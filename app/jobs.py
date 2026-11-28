@@ -103,6 +103,11 @@ async def _await_thread_write[T](write: Callable[..., T], /, **kwargs: Any) -> T
     cancellation so the caller's terminal write happens after this one.
     """
     task = asyncio.create_task(asyncio.to_thread(write, **kwargs))
+    return await _await_admitted_task(task)
+
+
+async def _await_admitted_task[T](task: asyncio.Task[T]) -> T:
+    """Drain an admitted operation, then propagate the caller's cancellation."""
     cancelled = False
     while True:
         try:
@@ -336,6 +341,7 @@ class JobManager:
             raise ValueError("shutdown_timeout_seconds must be positive")
         self._shutdown_timeout_seconds = shutdown_timeout_seconds
         self._job_tags: Dict[str, list[str]] = {}
+        self._tag_locks: dict[str, asyncio.Lock] = {}
         self._job_owners: Dict[str, str | None] = {}
         self._watchdog_task: asyncio.Task[None] | None = None
         self._started_at = datetime.now(timezone.utc)
@@ -894,66 +900,60 @@ class JobManager:
         if record is None:
             raise KeyError(f"Job {job_id} not found")
 
-    def add_tag(self, job_id: str, tag: str) -> None:
+    async def add_tag(self, job_id: str, tag: str) -> None:
         """Append a tag to the in-memory + persisted run record."""
-        for t in self.add_tags(job_id, [tag]):
-            del t  # consume generator for side-effects
+        await self.add_tags(job_id, [tag])
 
-    def add_tags(self, job_id: str, tags: list[str]) -> list[str]:
-        """Append a batch of tags. Returns the deduped + sorted final tag set."""
-        self._ensure_job_exists(job_id)
-        current = list(self._job_tags.get(job_id, []))
-        changed = False
-        for tag in tags:
-            tag = str(tag).strip()
-            if not tag or tag in current:
-                continue
-            current.append(tag)
-            changed = True
-        if not changed:
-            return current
-        self._job_tags[job_id] = current
-        # Persist each new tag individually (store API is per-tag)
-        for tag in tags:
-            try:
-                self.store.add_tag(job_id=job_id, tag=tag)
-            except Exception:  # pragma: no cover - persistence is best-effort
-                pass
-        snapshot = self._snapshots.get(job_id)
-        if snapshot is not None:
-            snapshot["tags"] = list(current)
-            self._broadcast(job_id)
-        return current
+    async def add_tags(self, job_id: str, tags: list[str]) -> list[str]:
+        """Append normalized tags, committing before publishing their snapshot."""
+        return await _await_admitted_task(
+            asyncio.create_task(self._mutate_tags(job_id, add=tags))
+        )
 
-    def remove_tag(self, job_id: str, tag: str) -> list[str]:
+    async def remove_tag(self, job_id: str, tag: str) -> list[str]:
         """Remove a tag. Returns the new (deduped) tag set.
 
         No-op if the tag isn't present. Persists via store.set_tags.
         """
-        self._ensure_job_exists(job_id)
-        current = list(self._job_tags.get(job_id, []))
-        if tag not in current:
-            return current
-        current = [t for t in current if t != tag]
-        self._job_tags[job_id] = current
-        try:
-            self.store.set_tags(job_id=job_id, tags=current)
-        except Exception:  # pragma: no cover
-            pass
-        snapshot = self._snapshots.get(job_id)
-        if snapshot is not None:
-            snapshot["tags"] = list(current)
-            self._broadcast(job_id)
-        return current
+        return await _await_admitted_task(
+            asyncio.create_task(self._mutate_tags(job_id, remove=tag))
+        )
 
-    def cancel_job(self, job_id: str, *, reason: str = "cancelled by user") -> bool:
-        """Cancel an in-flight job. Returns True if a task was cancelled."""
-        snapshot = self.get_snapshot(job_id)
-        if snapshot is None or snapshot.get("state") in {
-            JobState.DONE,
-            JobState.FAILED,
-            JobState.CANCELLED,
-        }:
+    async def _mutate_tags(
+        self, job_id: str, *, add: Sequence[str] = (), remove: str | None = None
+    ) -> list[str]:
+        # Serialize hydration too: concurrent cold reads must not overwrite a
+        # snapshot whose tags were just committed by another request.
+        async with self._tag_locks.setdefault(job_id, asyncio.Lock()):
+            snapshot = await asyncio.to_thread(self.get_snapshot, job_id)
+            if snapshot is None:
+                self._tag_locks.pop(job_id, None)
+                raise KeyError(f"Job {job_id} not found")
+            current = list(snapshot.get("tags") or [])
+            for tag in add:
+                tag = str(tag).strip()
+                if tag and tag not in current:
+                    current.append(tag)
+            if remove is not None:
+                current = [tag for tag in current if tag != remove]
+            if current == list(snapshot.get("tags") or []):
+                return current
+            await _await_thread_write(self.store.set_tags, job_id=job_id, tags=current)
+            self._job_tags[job_id] = list(current)
+            self._snapshots[job_id]["tags"] = list(current)
+            self._broadcast(job_id)
+            await self.flush_events()
+            return current
+
+    async def cancel_job(self, job_id: str, *, reason: str = "cancelled by user") -> bool:
+        """Acknowledge cancellation durably without waiting for capture cleanup.
+
+        Tasks, queues, and broadcasts belong to this event loop. Only Store
+        operations run in threads; the runner drains its admitted writes before
+        persisting its terminal status.
+        """
+        snapshot = await asyncio.to_thread(self.get_snapshot, job_id)
+        if snapshot is None or self._is_terminal(job_id):
             return False
         task = self._tasks.get(job_id)
         cancelled = False
@@ -964,14 +964,16 @@ class JobManager:
         if snapshot is not None:
             snapshot["error"] = reason
             self._set_state(job_id, JobState.CANCELLED)
-        try:
-            self.store.update_status(
+        # The live runner owns its final write, after outstanding artifact or
+        # status writes drain. A cold manager has no runner to do that work.
+        if not cancelled:
+            await _await_thread_write(
+                self.store.update_status,
                 job_id=job_id,
                 status=JobState.CANCELLED,
                 finished_at=datetime.now(timezone.utc).replace(tzinfo=None),
             )
-        except Exception:
-            pass
+        await self.flush_events()
         return cancelled
 
     def remove_job_state(self, job_id: str) -> bool:
@@ -981,6 +983,7 @@ class JobManager:
         self._event_logs.pop(job_id, None)
         self._subscribers.pop(job_id, None)
         self._job_tags.pop(job_id, None)
+        self._tag_locks.pop(job_id, None)
         self._job_owners.pop(job_id, None)
         self._webhooks.pop(job_id, None)
         self._pending_webhooks.pop(job_id, None)
@@ -1215,7 +1218,7 @@ class JobManager:
         await self.stop_watchdog()
         active_tasks = [task for task in self._tasks.values() if not task.done()]
         for job_id in list(self._tasks.keys()):
-            self.cancel_job(job_id, reason="server shutdown")
+            await self.cancel_job(job_id, reason="server shutdown")
         if active_tasks:
             try:
                 await asyncio.wait_for(
@@ -1270,6 +1273,7 @@ class JobManager:
             self._webhooks.pop(job_id, None)
             self._pending_webhooks.pop(job_id, None)
             self._cache_keys.pop(job_id, None)
+            self._tag_locks.pop(job_id, None)
             # Defensive cleanup of tasks (should already be cleaned up, but just in case)
             self._tasks.pop(job_id, None)
 

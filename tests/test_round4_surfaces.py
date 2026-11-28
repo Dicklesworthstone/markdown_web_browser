@@ -68,7 +68,7 @@ def test_cancelled_state_is_defined() -> None:
 
 
 def test_multi_tag_add_is_idempotent(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    def _add_tags(job_id, tags):
+    async def _add_tags(job_id, tags):
         return ["a", "b", "c"]
 
     def _get_snap(job_id):
@@ -83,7 +83,10 @@ def test_multi_tag_add_is_idempotent(client: TestClient, monkeypatch: pytest.Mon
 def test_remove_tag_returns_empty_when_not_present(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _patch_jm(monkeypatch, remove_tag=lambda job_id, tag: [])
+    async def _remove_tag(job_id, tag):
+        return []
+
+    _patch_jm(monkeypatch, remove_tag=_remove_tag)
     response = client.delete("/jobs/abc/tag/anything")
     assert response.status_code == 200
     assert response.json()["tags"] == []
@@ -95,7 +98,7 @@ def test_remove_tag_returns_empty_when_not_present(
 
 
 def test_cancel_sets_cancelled_state(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    def _cancel(job_id, *, reason):
+    async def _cancel(job_id, *, reason):
         return True
 
     def _get_snap(job_id):
@@ -114,7 +117,7 @@ def test_cancel_sets_cancelled_state(client: TestClient, monkeypatch: pytest.Mon
 
 
 def test_cancel_404_for_unknown_job(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    def _cancel(job_id, *, reason):
+    async def _cancel(job_id, *, reason):
         return False
 
     def _get_snap(job_id):

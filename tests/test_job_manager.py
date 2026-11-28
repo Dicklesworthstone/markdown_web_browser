@@ -7,7 +7,7 @@ from collections.abc import AsyncGenerator
 from datetime import datetime
 from typing import Any, cast
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 
 from dataclasses import replace
 
@@ -769,7 +769,7 @@ async def test_job_cancellation_prevents_done_overwrite_and_persists(tmp_path: P
     job_id = snapshot["id"]
     await asyncio.wait_for(started.wait(), timeout=2.0)
 
-    cancelled = manager.cancel_job(job_id, reason="user requested abort")
+    cancelled = await manager.cancel_job(job_id, reason="user requested abort")
     assert cancelled is True
 
     task = manager._tasks.get(job_id)
@@ -786,6 +786,219 @@ async def test_job_cancellation_prevents_done_overwrite_and_persists(tmp_path: P
     record = store.fetch_run(job_id)
     assert record is not None
     assert record.status == JobState.CANCELLED.value
+
+
+async def test_public_cancel_uses_real_manager_and_commits_terminal_events(tmp_path, monkeypatch):
+    """The HTTP route must cancel real loop-owned tasks and persist its reply."""
+    import httpx
+    from app import main
+
+    entered = asyncio.Event()
+
+    async def runner(**kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store, runner=runner)
+    monkeypatch.setattr(main, "JOB_MANAGER", manager)
+    monkeypatch.setattr(main, "store", store)
+    monkeypatch.setattr(main, "settings", replace(main.settings, REQUIRE_API_KEY=False))
+    snapshot = await manager.create_job(
+        JobCreateRequest(url="https://example.com/public-cancel", reuse_cache=False)
+    )
+    job_id = snapshot["id"]
+    task = manager._tasks[job_id]
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        await manager.flush_events()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+        ) as client:
+            response = await client.post(
+                f"/jobs/{job_id}/cancel", params={"reason": "stop this capture"}
+            )
+            assert response.status_code == 200
+            assert response.json()["state"] == "CANCELLED"
+            assert response.json()["error"] == "stop this capture"
+            # The response is backed by the journal even before a cold reader
+            # reconciles the final run status after a process restart.
+            events = store.read_job_events(job_id, owner=None)
+            assert events[-1]["snapshot"]["state"] == "CANCELLED"
+            assert events[-1]["snapshot"]["error"] == "stop this capture"
+            assert not any(event.get("snapshot", {}).get("state") == "DONE" for event in events)
+            assert (await client.post(f"/jobs/{job_id}/cancel")).status_code == 200
+            assert (await client.post("/jobs/unknown/cancel")).status_code == 404
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        record = store.fetch_run(job_id)
+        assert record is not None and record.status == "CANCELLED"
+        assert job_id not in manager._tasks
+        recovered = JobManager(store=store)
+        await recovered.restore_job_history(job_id)
+        restored = recovered.get_snapshot(job_id)
+        assert restored is not None and restored["state"] == "CANCELLED"
+        assert restored["error"] == "stop this capture"
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await store.aclose()
+
+
+async def test_public_tag_mutations_reopen_preserve_and_serialize_tags(tmp_path, monkeypatch):
+    """Exercise tag routes with durable history, cold state, and concurrent writes."""
+    import httpx
+    from app import main
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store, runner=_fake_runner)
+    snapshot = await manager.create_job(
+        JobCreateRequest(url="https://example.com/tags", tags=["original"], reuse_cache=False)
+    )
+    job_id = snapshot["id"]
+    await manager._tasks[job_id]
+    entered, release, second_read = Event(), Event(), Event()
+    read_lock = Lock()
+    reads = 0
+
+    class GatedHydrationManager(JobManager):
+        def get_snapshot(self, job_id):
+            nonlocal reads
+            snapshot = super().get_snapshot(job_id)
+            with read_lock:
+                reads += 1
+                read_number = reads
+            if read_number == 1:
+                entered.set()
+                assert release.wait(3), "cold hydration barrier was not released"
+            elif read_number == 2:
+                second_read.set()
+            return snapshot
+
+    recovered = GatedHydrationManager(store=store)
+    monkeypatch.setattr(main, "JOB_MANAGER", recovered)
+    monkeypatch.setattr(main, "store", store)
+    monkeypatch.setattr(main, "settings", replace(main.settings, REQUIRE_API_KEY=False))
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+        ) as client:
+            first = asyncio.create_task(
+                client.post(f"/jobs/{job_id}/tags", json={"tags": [" first ", "second"]})
+            )
+            try:
+                assert await asyncio.to_thread(entered.wait, 2)
+                second = asyncio.create_task(
+                    client.post(f"/jobs/{job_id}/tags", json={"tags": ["third"]})
+                )
+                # A second cold read must not import the old tag snapshot while
+                # the first request still owns its read/modify/write operation.
+                assert not await asyncio.to_thread(second_read.wait, 0.05)
+            finally:
+                release.set()
+            responses = await asyncio.gather(first, second)
+            assert all(response.status_code == 200 for response in responses)
+            response = await client.post(f"/jobs/{job_id}/tag", json={"tag": "first"})
+            assert response.status_code == 200
+            assert response.json()["tags"] == ["original", "first", "second", "third"]
+            response = await client.delete(f"/jobs/{job_id}/tag/original")
+            assert response.status_code == 200
+            assert set(response.json()["tags"]) == {"first", "second", "third"}
+            unchanged = await client.delete(f"/jobs/{job_id}/tag/absent")
+            assert unchanged.json() == response.json()
+            assert (await client.post("/jobs/unknown/tag", json={"tag": "tag"})).status_code == 404
+            assert (await client.delete("/jobs/unknown/tag/tag")).status_code == 404
+        persisted = store.fetch_run(job_id)
+        assert persisted is not None and set(persisted.tags or []) == {"first", "second", "third"}
+        events = store.read_job_events(job_id, owner=None)
+        assert set(events[-1]["snapshot"]["tags"]) == {"first", "second", "third"}
+        assert events == recovered.get_events(job_id)
+    finally:
+        release.set()
+        await store.aclose()
+
+
+async def test_public_tag_write_leaves_api_responsive_and_does_not_publish_early(
+    tmp_path, monkeypatch
+):
+    import httpx
+    from app import main
+
+    entered, release = Event(), Event()
+
+    class GatedStore(Store):
+        def set_tags(self, *, job_id, tags):
+            entered.set()
+            assert release.wait(3), "tag persistence barrier was not released"
+            return super().set_tags(job_id=job_id, tags=tags)
+
+    store = GatedStore(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store, runner=_fake_runner)
+    snapshot = await manager.create_job(
+        JobCreateRequest(url="https://example.com/tags-blocked", reuse_cache=False)
+    )
+    job_id = snapshot["id"]
+    await manager._tasks[job_id]
+    monkeypatch.setattr(main, "JOB_MANAGER", manager)
+    monkeypatch.setattr(main, "store", store)
+    monkeypatch.setattr(main, "settings", replace(main.settings, REQUIRE_API_KEY=False))
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+        ) as client:
+            request = asyncio.create_task(client.post(f"/jobs/{job_id}/tag", json={"tag": "new"}))
+            try:
+                assert await asyncio.to_thread(entered.wait, 2)
+                assert not request.done()
+                assert (await asyncio.wait_for(client.get("/health"), 0.2)).status_code == 200
+                current = manager.get_snapshot(job_id)
+                assert current is not None and current["tags"] == []
+                assert store.read_job_events(job_id, owner=None)[-1]["snapshot"]["tags"] == []
+            finally:
+                release.set()
+            response = await request
+            assert response.status_code == 200 and response.json()["tags"] == ["new"]
+    finally:
+        release.set()
+        await store.aclose()
+
+
+async def test_cancelled_tag_mutation_finishes_publication_before_releasing_writer(tmp_path):
+    entered, release = Event(), Event()
+
+    class GatedStore(Store):
+        def set_tags(self, *, job_id, tags):
+            entered.set()
+            assert release.wait(3), "cancelled tag write barrier was not released"
+            return super().set_tags(job_id=job_id, tags=tags)
+
+    store = GatedStore(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store, runner=_fake_runner)
+    snapshot = await manager.create_job(
+        JobCreateRequest(url="https://example.com/tag-cancel", reuse_cache=False)
+    )
+    job_id = snapshot["id"]
+    await manager._tasks[job_id]
+    mutation = asyncio.create_task(manager.add_tags(job_id, ["committed"]))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        mutation.cancel()
+        await asyncio.sleep(0)
+        assert not mutation.done()
+    finally:
+        release.set()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await mutation
+        current = manager.get_snapshot(job_id)
+        assert current is not None and current["tags"] == ["committed"]
+        assert store.read_job_events(job_id, owner=None)[-1]["snapshot"]["tags"] == ["committed"]
+        assert await manager.add_tags(job_id, ["next"]) == ["committed", "next"]
+        persisted = store.fetch_run(job_id)
+        assert persisted is not None and persisted.tags == ["committed", "next"]
+    finally:
+        await store.aclose()
 
 
 @pytest.mark.asyncio
@@ -1275,9 +1488,9 @@ async def test_capture_artifact_write_keeps_api_responsive_and_drains_before_can
         response = await asyncio.wait_for(main.fetch_job(job_id), 0.2)
         assert response.state == "PERSISTING"
         if cancel:
-            assert manager.cancel_job(job_id)
+            assert await manager.cancel_job(job_id)
             await asyncio.sleep(0)
-            assert not manager.cancel_job(job_id)  # API cancellation is idempotent.
+            assert not await manager.cancel_job(job_id)  # API cancellation is idempotent.
             task.cancel()  # Shutdown may cancel an already draining task again.
             await asyncio.sleep(0)
             assert not task.done() and not finished.is_set()
@@ -1795,15 +2008,15 @@ async def test_cancelled_runner_cannot_report_late_success(tmp_path: Path):
     job_id = snapshot["id"]
     task = manager._tasks[job_id]
     await asyncio.wait_for(entered.wait(), 2)
-    assert manager.cancel_job(job_id)
+    assert await manager.cancel_job(job_id)
     with pytest.raises(asyncio.CancelledError):
         await task
     final = manager.get_snapshot(job_id)
     assert final is not None and final["state"] == "CANCELLED"
     record = store.fetch_run(job_id)
     assert record is not None and record.status == "CANCELLED" and record.finished_at
-    assert not manager.cancel_job(job_id)
-    assert not manager.cancel_job("unknown")
+    assert not await manager.cancel_job(job_id)
+    assert not await manager.cancel_job("unknown")
     assert job_id not in manager._tasks
 
 
@@ -1827,7 +2040,7 @@ async def test_cancellation_during_allocation_leaves_no_queued_ghost(tmp_path: P
     task = manager._tasks[job_id]
     try:
         assert await asyncio.to_thread(entered.wait, 2)
-        assert manager.cancel_job(job_id)
+        assert await manager.cancel_job(job_id)
     finally:
         release.set()
     with pytest.raises(asyncio.CancelledError):
@@ -1995,7 +2208,7 @@ async def test_cancellation_drains_status_write_before_terminal_commit(
     task = manager._tasks[job_id]
     try:
         assert await asyncio.to_thread(entered.wait, 5)
-        assert manager.cancel_job(job_id)
+        assert await manager.cancel_job(job_id)
         # A second cancellation must not interrupt the draining wait and allow
         # the blocked CAPTURING/DONE transaction to overwrite CANCELLED later.
         await asyncio.sleep(0)

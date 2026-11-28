@@ -523,7 +523,7 @@ async def submit_and_wait_for_job(
             cancel_fn = getattr(job_manager, "cancel_job", None)
             if callable(cancel_fn):
                 try:
-                    cancel_fn(job_id, reason=f"crawl timeout after {timeout_s}s")
+                    await cancel_fn(job_id, reason=f"crawl timeout after {timeout_s}s")
                 except Exception:
                     pass
             timeout_err = TimeoutError(

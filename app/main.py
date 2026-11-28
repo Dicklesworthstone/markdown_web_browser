@@ -1632,7 +1632,7 @@ async def job_slo(job_id: str) -> Slosummary:
 async def job_add_tag(job_id: str, request: JobTagRequest) -> JobTagResponse:
     """Append a tag to a job so it shows up in `GET /jobs?tag=...` queries."""
     try:
-        await asyncio.to_thread(JOB_MANAGER.add_tag, job_id, request.tag)
+        await JOB_MANAGER.add_tag(job_id, request.tag)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Job not found") from exc
     snap = await _async_get_snapshot(job_id) or {}
@@ -1647,7 +1647,7 @@ async def job_add_tags(job_id: str, request: JobTagMultiRequest) -> JobTagRespon
     agents don't have to follow up with GET /jobs/{id}/tag.
     """
     try:
-        tags = await asyncio.to_thread(JOB_MANAGER.add_tags, job_id, list(request.tags))
+        tags = await JOB_MANAGER.add_tags(job_id, list(request.tags))
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Job not found") from exc
     return JobTagResponse(job_id=job_id, tags=tags)
@@ -1660,7 +1660,7 @@ async def job_remove_tag(job_id: str, tag: str) -> JobTagResponse:
     Path-encoded so ``/`` in tag names is escaped as ``%2F`` (rare but supported).
     """
     try:
-        tags = await asyncio.to_thread(JOB_MANAGER.remove_tag, job_id, tag)
+        tags = await JOB_MANAGER.remove_tag(job_id, tag)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Job not found") from exc
     return JobTagResponse(job_id=job_id, tags=tags)
@@ -1669,7 +1669,7 @@ async def job_remove_tag(job_id: str, tag: str) -> JobTagResponse:
 @app.post("/jobs/{job_id}/cancel", response_model=JobSnapshotResponse)
 async def job_cancel(job_id: str, reason: str = "cancelled by user") -> JobSnapshotResponse:
     """Cancel an in-flight job. Sets state to CANCELLED and broadcasts."""
-    await asyncio.to_thread(JOB_MANAGER.cancel_job, job_id, reason=reason)
+    await JOB_MANAGER.cancel_job(job_id, reason=reason)
     snapshot = await _async_get_snapshot(job_id)
     if snapshot is None:
         raise HTTPException(status_code=404, detail="Job not found")
