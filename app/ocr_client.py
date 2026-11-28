@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 import base64
 import logging
 import time
@@ -1043,92 +1043,63 @@ async def _submit_tiles_single_backend(
     if settings.ocr.api_key and not backend.backend_id.endswith("-local-openai"):
         headers["Authorization"] = f"Bearer {settings.ocr.api_key}"
 
-    request_timeout = _resolve_request_timeout(backend=backend)
-    owns_client = client is None
-    http_client = client or httpx.AsyncClient(timeout=request_timeout, http2=True)
-
     min_limit, max_limit, _ = _resolve_runtime_concurrency_limits(
         settings=settings,
         backend=backend,
         capabilities=capabilities,
     )
     limiter = _AdaptiveLimiter(_AutotuneController(min_limit=min_limit, max_limit=max_limit))
-    encoded_tiles = [_encode_request(req, settings) for req in requests]
-
-    max_batch_tiles = (
-        1
-        if backend.backend_mode in {BACKEND_MODE_OPENAI_COMPATIBLE, BACKEND_MODE_MAAS}
-        else max(1, settings.ocr.max_batch_tiles)
-    )
-    batches = _group_tiles(
-        encoded_tiles,
-        max_tiles=max_batch_tiles,
-        max_bytes=max(1, settings.ocr.max_batch_bytes),
-    )
-
     telemetry: list[OCRBatchTelemetry] = []
-    markdown_by_id: dict[str, str] = {req.tile_id: "" for req in requests}
+    markdown_chunks = [""] * len(requests)
     observed_served_models: list[str] = []
     observed_prompt_templates: list[str] = []
-    total_tiles = len(requests)
-    completed_tile_ids: set[str] = set()
-    reported_done = 0
+    pending = enumerate(requests)
 
-    async def _submit(group: list[_EncodedTile]) -> None:
-        nonlocal reported_done
-        async with limiter.slot():
-            batch_result = await _submit_batch(
-                group,
-                endpoint=endpoint,
-                headers=headers,
-                http_client=http_client,
-                use_fp8=settings.ocr.use_fp8,
-                backend_mode=backend.backend_mode,
-                backend_id=backend.backend_id,
-            )
-        telemetry.append(batch_result.telemetry)
-        if batch_result.served_model:
-            observed_served_models.append(batch_result.served_model)
-        if batch_result.prompt_template:
-            observed_prompt_templates.append(batch_result.prompt_template)
-        for tile_id, chunk in zip(batch_result.tile_ids, batch_result.markdown, strict=True):
-            markdown_by_id[tile_id] = chunk
-            completed_tile_ids.add(tile_id)
-        if callable(on_progress):
-            target_done = len(completed_tile_ids)
-            while reported_done < target_done:
-                reported_done += 1
-                progress_meta = {
-                    "done": reported_done,
-                    "total": total_tiles,
-                    "tile_ids": list(batch_result.tile_ids),
-                    "request_id": batch_result.telemetry.request_id,
-                }
-                try:
-                    on_progress(reported_done, total_tiles, progress_meta)
-                except TypeError:
-                    try:
-                        on_progress(reported_done, total_tiles)
-                    except Exception:
-                        pass
-                except Exception:
-                    pass
-        await limiter.record(batch_result.telemetry)
+    async def submit_worker(http_client: httpx.AsyncClient) -> None:
+        # Both protocols accept one tile per response. Only encode after a
+        # slot opens, including while the adaptive limiter is shrinking.
+        for index, request in pending:
+            async with limiter.slot():
+                batch = await _submit_batch(
+                    [_encode_request(request, settings)],
+                    endpoint=endpoint,
+                    headers=headers,
+                    http_client=http_client,
+                    use_fp8=settings.ocr.use_fp8,
+                    backend_mode=backend.backend_mode,
+                    backend_id=backend.backend_id,
+                )
+                await limiter.record(batch.telemetry)
+            (markdown_chunks[index],) = batch.markdown
+            telemetry.append(batch.telemetry)
+            if batch.served_model:
+                observed_served_models.append(batch.served_model)
+            if batch.prompt_template:
+                observed_prompt_templates.append(batch.prompt_template)
+            if on_progress is not None:
+                on_progress(
+                    len(telemetry),
+                    len(requests),
+                    {
+                        "tile_ids": list(batch.tile_ids),
+                        "request_id": batch.telemetry.request_id,
+                    },
+                )
 
-    tasks = [asyncio.create_task(_submit(group)) for group in batches]
-    try:
-        await asyncio.gather(*tasks)
-    except BaseException:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
-    finally:
-        if owns_client:
-            try:
-                await asyncio.shield(http_client.aclose())
-            except BaseException:
-                pass
+    client_context = (
+        nullcontext(client)
+        if client is not None
+        else httpx.AsyncClient(timeout=_resolve_request_timeout(backend=backend), http2=True)
+    )
+    async with client_context as http_client:
+        try:
+            async with asyncio.TaskGroup() as group:
+                for _ in range(min(len(requests), max_limit)):
+                    group.create_task(submit_worker(http_client))
+        except ExceptionGroup as errors:
+            # Preserve the provider exception and HTTP status for failover
+            # telemetry after the task group has drained all sibling requests.
+            raise errors.exceptions[0]
 
     quota_status = _quota_tracker.record(
         len(requests), limit=settings.ocr.daily_quota_tiles, ratio=_QUOTA_WARNING_RATIO
@@ -1149,8 +1120,7 @@ async def _submit_tiles_single_backend(
         )
         autotune_snapshot.policy_flap_suppression_count = policy_state.flap_suppression_count
         autotune_snapshot.policy_switch_count_window = len(policy_state.switch_timestamps)
-    markdown_chunks = [markdown_by_id[tile.tile_id] for tile in encoded_tiles]
-    default_model = encoded_tiles[0].model if encoded_tiles else settings.ocr.model
+    default_model = requests[0].model or settings.ocr.model
     served_model = observed_served_models[0] if observed_served_models else default_model
     prompt_template = (
         observed_prompt_templates[0]
@@ -1385,44 +1355,6 @@ def _encode_request(request: OCRRequest, settings: Settings) -> _EncodedTile:
         size_bytes=len(image_b64),
         model=model,
     )
-
-
-def _group_tiles(
-    tiles: Sequence[_EncodedTile],
-    *,
-    max_tiles: int,
-    max_bytes: int,
-) -> list[list[_EncodedTile]]:
-    groups: list[list[_EncodedTile]] = []
-    current: list[_EncodedTile] = []
-    current_bytes = 0
-    current_model: str | None = None
-
-    for tile in tiles:
-        tile_bytes = tile.size_bytes
-        flush = False
-        if current and len(current) >= max_tiles:
-            flush = True
-        if current and current_bytes + tile_bytes > max_bytes:
-            flush = True
-        if current and current_model and tile.model != current_model:
-            flush = True
-        if flush:
-            groups.append(current[:])
-            current = []
-            current_bytes = 0
-            current_model = None
-        current.append(tile)
-        current_bytes += tile_bytes
-        current_model = current_model or tile.model
-        if current_bytes >= max_bytes:
-            groups.append(current[:])
-            current = []
-            current_bytes = 0
-            current_model = None
-    if current:
-        groups.append(current)
-    return groups
 
 
 def _extract_markdown_batch(

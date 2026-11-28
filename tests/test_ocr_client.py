@@ -6,6 +6,7 @@ as live provider evidence.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from dataclasses import replace
 import io
@@ -897,6 +898,59 @@ async def test_submit_tiles_failover_from_local_to_remote_on_unhealthy_local(
     assert first_event.status_code == 503
     assert result.failover_events[-1].event == "backend_selected"
     assert result.failover_events[-1].reason_code == "runtime.failover.promoted"
+
+
+async def test_cancellation_bounds_encoding_and_drains_inflight_ocr(monkeypatch):
+    settings = get_settings()
+    settings = replace(
+        settings,
+        ocr=replace(
+            settings.ocr,
+            server_url="https://ocr.example/v1",
+            local_url=None,
+            min_concurrency=2,
+            max_concurrency=2,
+        ),
+    )
+    two_inflight = asyncio.Event()
+    encoded = []
+    encode_request = ocr_client_module._encode_request
+
+    def record_encoding(request, settings):
+        encoded.append(request.tile_id)
+        return encode_request(request, settings)
+
+    monkeypatch.setattr(ocr_client_module, "_encode_request", record_encoding)
+    active = set()
+
+    async def handle(request):
+        active.add(request)
+        if len(active) == 2:
+            two_inflight.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            active.remove(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        existing_tasks = asyncio.all_tasks()
+        job = asyncio.create_task(
+            submit_tiles(
+                requests=[OCRRequest(str(i), b"tile") for i in range(128)],
+                settings=settings,
+                client=client,
+            )
+        )
+        try:
+            await asyncio.wait_for(two_inflight.wait(), 2)
+            assert encoded == ["0", "1"]
+            assert len(asyncio.all_tasks() - existing_tasks) == 3  # submission and two workers
+        finally:
+            job.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await job
+        assert not active and not client.is_closed
+        assert not asyncio.all_tasks() - existing_tasks
 
 
 @pytest.mark.asyncio
