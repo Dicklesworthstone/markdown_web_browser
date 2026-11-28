@@ -302,6 +302,9 @@ def request_from_manifest(manifest: Mapping[str, Any]) -> JobCreateRequest:
             options[name] = manifest[name]
     if "ocr_policy" not in options:
         options["ocr_policy"] = manifest.get("requested_ocr_policy")
+    if options.get("ocr_policy") is None and manifest.get("backend_id") == "focr":
+        # Replaying a server-default local capture must still request local OCR.
+        options["ocr_policy"] = "focr"
     return JobCreateRequest.model_validate(options)
 
 
@@ -660,7 +663,10 @@ class JobManager:
             return self._snapshot_payload(job_id)
 
         cache_record = None
-        if request.reuse_cache:
+        # The batch CLI reports the requested model, but does not attest to
+        # the loaded weights or tokenizer. Keep each such capture independent.
+        reuse_cache = request.reuse_cache and active_settings.ocr.backend != "focr"
+        if reuse_cache:
             try:
                 cache_record = self.store.find_cache_hit(cache_key, owner=owner)
             except TypeError:
@@ -678,7 +684,7 @@ class JobManager:
             await self.flush_events()
             return self._snapshot_payload(job_id)
 
-        if request.reuse_cache and cache_key and getattr(self.store, "cache_ttl_hours", 24) > 0:
+        if reuse_cache and cache_key and getattr(self.store, "cache_ttl_hours", 24) > 0:
             inflight_job_id = None
             for existing_id, existing_task in list(self._tasks.items()):
                 if existing_id == job_id or existing_task is None or existing_task.done():
@@ -2425,6 +2431,9 @@ def _build_capture_config(request: JobCreateRequest, settings: Settings) -> Capt
         long_side_px=long_side_px,
         semantic_post_enabled=request.semantic_post_enabled,
         semantic_post_max_chars=request.semantic_post_max_chars,
+        ocr_policy="focr" if settings.ocr.backend == "focr" else request.ocr_policy,
+        ocr_model=settings.ocr.model,
+        ocr_use_fp8=settings.ocr.use_fp8,
     )
 
 
@@ -2469,6 +2478,9 @@ def _build_cache_seed(*, config: CaptureConfig, settings: Settings) -> str:
         "owner_key": current_owner(),
         "network_policy": network_policy(settings, owner=current_owner()).summary(),
     }
+    if settings.ocr.backend == "focr":
+        payload["focr_executable"] = settings.ocr.focr_executable
+        payload["focr_model"] = settings.ocr.focr_model
     try:
         from app.blocklist import cached_blocklist
 

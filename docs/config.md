@@ -13,6 +13,16 @@ print(settings.browser.cft_version)
 print(settings.ocr.server_url)
 ```
 
+## Local FrankenOCR
+
+Install the v0.10.0 binary and the desired model and tokenizer on each worker. The upstream CLI's `focr models` lists supported models. Its `focr pull` command provisions weights separately. Review the model's license and storage requirements before downloading it.
+
+Set `MDWB_FOCR_MODEL` on the API and worker, then submit `{"url": "https://example.com", "ocr_policy": "focr"}` to `POST /jobs`. Set `MDWB_OCR_BACKEND=focr` to make local OCR mandatory for the service. A local batch failure fails the capture. The pipeline passes the entire tile set to one `ocr-batch` invocation.
+
+Run `mdwb ocr-doctor --ocr-policy focr` on the worker to verify the CLI version. Add `--inference` to load the model and run a generated image through the same batch adapter. This second check can take as long as the batch timeout.
+
+The manifest records the requested model, CLI version, decode mode, tile IDs, and batch diagnostics. A successful local batch records the process exit status as `ocr_batches[].status_code=0`. The v0.10.0 batch protocol omits the loaded weights and tokenizer identity, so each capture runs OCR independently, including when `reuse_cache` is enabled.
+
 ## Environment Variables
 
 | Name | Default | Purpose / Manifest Echo |
@@ -26,6 +36,10 @@ print(settings.ocr.server_url)
 | `API_KEY_HEADER` | `X-API-Key` | HTTP header inspected for API keys alongside `Authorization: Bearer`. |
 | `RATE_LIMIT_PER_MINUTE` | `60` | Token-bucket rate limit per minute per identity/IP. |
 | `OCR_LOCAL_URL` | *(unset)* | Optional self-hosted olmOCR endpoint; overrides `OLMOCR_SERVER` when set. |
+| `MDWB_OCR_BACKEND` | `auto` | Select `focr` to require the local batch backend for all jobs. `auto` uses the existing HTTP policy unless a job explicitly requests `focr`. |
+| `MDWB_FOCR_MODEL` | *(unset)* | Installed model identifier or absolute artifact path on the worker. Setting this enables jobs to request `"ocr_policy": "focr"`. |
+| `MDWB_FOCR_EXECUTABLE` | `focr` | Operator-installed FrankenOCR v0.10.0 executable name or path. |
+| `MDWB_FOCR_TIMEOUT_SECONDS` | `300` | Positive wall-clock budget in seconds for the local batch. |
 | `OCR_LOCAL_AUTOSTART` | `true` | Enables automatic probe/reuse + local server autostart for local OpenAI-compatible OCR backends. |
 | `OCR_LOCAL_STARTUP_TIMEOUT_S` | `180` | Max seconds to wait for local OCR service readiness before deterministic failure/restart handling. |
 | `OCR_LOCAL_HEALTHCHECK_TIMEOUT_S` | `5` | Timeout (seconds) for each local OCR health probe attempt. |

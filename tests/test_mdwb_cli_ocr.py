@@ -10,6 +10,33 @@ from scripts import mdwb_cli
 runner = CliRunner()
 
 
+def test_focr_doctor_distinguishes_binary_compatibility_and_inference(tmp_path, monkeypatch):
+    import json
+    from dataclasses import replace
+    import app.settings as settings_module
+
+    executable = tmp_path / "focr"
+    executable.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = --version ]; then echo 'focr 0.10.0'; else exit 5; fi\n"
+    )
+    executable.chmod(0o755)
+    original = settings_module.get_settings()
+    cfg = replace(original, ocr=replace(
+        original.ocr, focr_executable=str(executable), focr_model="unlimited-ocr"
+    ))
+    monkeypatch.setattr(settings_module, "get_settings", lambda: cfg)
+    command = ["ocr-doctor", "--ocr-policy", "focr"]
+    version = runner.invoke(mdwb_cli.cli, command)
+    assert version.exit_code == 0, version.output
+    assert json.loads(version.stdout)["local_service"] == {
+        "binary_ready": True, "cli_version": "0.10.0", "model_inference_verified": False,
+    }
+    inference = runner.invoke(mdwb_cli.cli, [*command, "--inference"])
+    assert inference.exit_code == 1
+    assert json.loads(inference.stdout)["reason_code"] == "focr-inference-failed"
+
+
 class StubClient:
     def __init__(self, responses: dict[str, Any]) -> None:
         self.responses = responses

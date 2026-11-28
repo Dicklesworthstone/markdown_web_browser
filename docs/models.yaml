@@ -21,6 +21,15 @@ olmOCR-2-7B-1025:
   max_tiles_in_flight: 6
   prompt_template: "olmocr_v4"
 
+focr:
+  provider: "franken_ocr"
+  display_name: "FrankenOCR local batch"
+  long_side_px: 1288
+  fp8_preferred: false
+  max_tiles_in_flight: 1
+  prompt_template: "focr-native"
+  notes: "One local batch process per capture. The operator configures its installed model."
+
 # GLM-OCR contracts validated in bd-361.1.2. Keep disabled until adapter rollout beads land.
 GLM-OCR-MaaS:
   provider: "zai"

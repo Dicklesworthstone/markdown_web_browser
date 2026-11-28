@@ -149,6 +149,98 @@ async def _fake_runner(*, job_id: str, url: str, store: Store, config=None, requ
     return CaptureResult(tiles=tiles, manifest=manifest), artifacts
 
 
+async def test_job_route_runs_explicit_focr_batches_and_never_reuses_unverified_weights(
+    tmp_path, monkeypatch
+):
+    """Real job, CLI subprocess, stitching and SQLite; browser and OCR outputs are fixtures."""
+    import copy
+    import httpx
+    from app import main
+    from app.ocr_policy import settings_for_policy
+    from app.settings import get_settings
+
+    executable = tmp_path / "fixture-focr"
+    calls = tmp_path / "calls.txt"
+    executable.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, pathlib, sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('focr 0.10.0'); sys.exit(0)\n"
+        "assert sys.argv[1] == 'ocr-batch' and '--json' in sys.argv\n"
+        "assert sys.argv[sys.argv.index('--model') + 1] == 'unlimited-ocr'\n"
+        f"calls = pathlib.Path({str(calls)!r})\n"
+        "n = int(calls.read_text()) + 1 if calls.exists() else 1\n"
+        "calls.write_text(str(n))\n"
+        "if n == 3: sys.exit(5)\n"
+        "inputs = pathlib.Path(sys.argv[sys.argv.index('--inputs-from') + 1]).read_text().splitlines()\n"
+        "rows = [dict(image=i, ok=True, markdown='Invoice run ' + str(n), seconds=0.01) for i in inputs]\n"
+        "print(json.dumps(dict(schema_version=1, command='ocr-batch', count=len(rows), "
+        "decode_mode='conservative_recipe', results=rows)))\n"
+    )
+    executable.chmod(0o755)
+    cfg = get_settings()
+    cfg = replace(cfg, REQUIRE_API_KEY=False, ocr=replace(
+        cfg.ocr, backend="auto", focr_model="unlimited-ocr", focr_executable=str(executable)
+    ))
+    monkeypatch.setattr(jobs_module, "global_settings", cfg)
+    monkeypatch.setattr(main, "settings", cfg)
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "db.sqlite"))
+    manager = JobManager(store=store)
+    monkeypatch.setattr(main, "store", store)
+    monkeypatch.setattr(main, "JOB_MANAGER", manager)
+    url = "https://example.com/local-batch"
+    store.allocate_run(job_id="fixture", url=url, started_at=datetime.now())
+    source, _ = await _fake_runner(job_id="fixture", url=url, store=store)
+
+    async def capture(config):
+        result = copy.deepcopy(source)
+        result.manifest.cft_version = cfg.browser.cft_version
+        result.manifest.ocr_model = config.ocr_model
+        result.manifest.selected_ocr_policy = config.ocr_policy
+        return result
+
+    monkeypatch.setattr(jobs_module, "capture_tiles", capture)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+        ) as client:
+            cache_keys = []
+            for expected in (1, 2, 3):
+                response = await client.post("/jobs", json={"url": url, "ocr_policy": "focr"})
+                assert response.status_code == 202, response.text
+                job_id = response.json()["id"]
+                task = manager._tasks.get(job_id)
+                if task is not None:
+                    await asyncio.gather(task, return_exceptions=True)
+                result = (await client.get(f"/jobs/{job_id}")).json()
+                assert int(calls.read_text()) == expected
+                if expected == 3:
+                    assert result["state"] == "FAILED" and result["error"]
+                    break
+                assert result["state"] == "DONE", result.get("error")
+                manifest = store.read_manifest(job_id)
+                assert manifest["selected_ocr_policy"] == "focr"
+                assert manifest["backend_id"] == "focr" and manifest["fallback_chain"] == ["focr"]
+                assert manifest["ocr_batches"][0]["requested_model"] == "unlimited-ocr"
+                assert manifest["ocr_local_service"]["cli_version"] == "0.10.0"
+                assert not manifest.get("served_ocr_model") and not manifest["cache_hit"]
+                assert f"Invoice run {expected}" in store.read_markdown(job_id)
+                cache_keys.append(manifest["cache_key"])
+            assert cache_keys[0] == cache_keys[1]
+            assert jobs_module.request_from_manifest({
+                "url": url, "backend_id": "focr", "request_options": {"ocr_policy": None}
+            }).ocr_policy == "focr"
+            with pytest.raises(ValueError, match="local focr captures only"):
+                settings_for_policy(settings_for_policy(cfg, "focr"), "olmOCR-2-7B-1025")
+            assert settings_for_policy(cfg, None).ocr.backend == "auto"
+            monkeypatch.setattr(jobs_module, "global_settings", replace(cfg, ocr=replace(cfg.ocr, focr_model=None)))
+            missing = await client.post("/jobs", json={"url": url, "ocr_policy": "focr"})
+            assert missing.status_code == 400 and "MDWB_FOCR_MODEL" in missing.text
+    finally:
+        await manager.shutdown()
+        store.engine.dispose()
+
+
 @pytest.mark.parametrize("served", ["olmOCR-2-7B-1025", "google/gemma-4-31B-it", None])
 async def test_manifest_preserves_provider_model_identity_and_substitution_warning(
     tmp_path, served

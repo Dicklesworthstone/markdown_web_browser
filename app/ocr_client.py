@@ -642,6 +642,11 @@ def resolve_ocr_backend(
     backend_id, backend_mode, hardware_path, fallback_chain, provider = (
         resolve_ocr_backend_defaults(cfg.ocr)
     )
+    if cfg.ocr.backend == "focr":
+        return OCRBackendRuntime(
+            backend_id, backend_mode, hardware_path, fallback_chain, provider,
+            reason_codes=("policy.focr.explicit",),
+        )
     ordered_ids = [backend_id, *fallback_chain]
     deduped_ids: list[str] = []
     for candidate_id in ordered_ids:
@@ -690,6 +695,31 @@ async def probe_ocr_backend(
     capabilities_snapshot = get_host_capabilities()
     backend = resolve_ocr_backend(cfg, capabilities=capabilities_snapshot)
     local_service: dict[str, object] | None = None
+    if backend.backend_id == "focr":
+        from app.focr import FocrError, probe_focr_version
+
+        local_service = {"model_inference_verified": False}
+        try:
+            version = await probe_focr_version(
+                executable=cfg.ocr.focr_executable,
+                timeout_seconds=min(cfg.ocr.focr_timeout_seconds, 5),
+            )
+            local_service.update(binary_ready=True, cli_version=version)
+        except FocrError as exc:
+            local_service.update(binary_ready=False, error=str(exc))
+        return OCRBackendProbe(
+            backend=backend,
+            endpoint=cfg.ocr.focr_executable,
+            model=cfg.ocr.model,
+            capabilities={
+                "supports_submit": local_service["binary_ready"],
+                "supports_probe": True,
+                "supports_health": True,
+                "protocol": "ocr-batch --json",
+                "batches_per_capture": 1,
+            },
+            local_service=local_service,
+        )
     if backend.backend_id.endswith("-local-openai"):
         status = await ensure_local_ocr_service(
             settings=cfg,
@@ -750,6 +780,48 @@ async def healthcheck_ocr_backend(
 
     probe = await probe_ocr_backend(settings=settings, client=client)
     cfg = settings or get_settings()
+    if probe.backend.backend_id == "focr":
+        from io import BytesIO
+
+        from PIL import Image, ImageDraw
+
+        from app.focr import FocrError, run_focr_batch
+
+        local_service = dict(probe.local_service or {})
+        if not local_service.get("binary_ready"):
+            return OCRBackendHealth(
+                backend=probe.backend,
+                healthy=False,
+                reason_code="focr-binary-unavailable",
+                detail=str(local_service.get("error")),
+                local_service=local_service,
+            )
+        image = Image.new("RGB", (192, 64), "white")
+        ImageDraw.Draw(image).text((10, 15), "OCR health check", fill="black")
+        png = BytesIO()
+        image.save(png, format="PNG")
+        started = time.perf_counter()
+        try:
+            result = await run_focr_batch(
+                requests=[OCRRequest("health-check", png.getvalue())],
+                executable=probe.endpoint,
+                model=probe.model,
+                timeout_seconds=cfg.ocr.focr_timeout_seconds,
+            )
+        except FocrError as exc:
+            return OCRBackendHealth(
+                backend=probe.backend,
+                healthy=False,
+                reason_code="focr-inference-failed",
+                detail=str(exc),
+                local_service=local_service,
+            )
+        return OCRBackendHealth(
+            backend=probe.backend,
+            healthy=True,
+            latency_ms=int((time.perf_counter() - started) * 1000),
+            local_service={**result.diagnostics, "model_inference_verified": True},
+        )
     # The HTTP probe is the source of truth: a reachable endpoint (status < 500) wins
     # even when the local vLLM autostart failed. Only when both the probe failed AND
     # local service is unhealthy do we surface local-service-unhealthy so operators see
@@ -844,8 +916,10 @@ async def submit_tiles(
             backend=backend,
             host_capabilities=capabilities_snapshot.to_dict(),
             local_service=None,
-            served_model=cfg.ocr.model,
-            prompt_template=resolve_prompt_template(cfg.ocr.model),
+            served_model=None if backend.backend_id == "focr" else cfg.ocr.model,
+            prompt_template=(
+                None if backend.backend_id == "focr" else resolve_prompt_template(cfg.ocr.model)
+            ),
         )
 
     failover_events: list[OCRFailoverEvent] = []
@@ -870,6 +944,37 @@ async def submit_tiles(
                 pass
         except Exception:
             pass
+
+    if backend.backend_id == "focr":
+        from app.focr import run_focr_batch
+
+        if any(request.model not in (None, cfg.ocr.model) for request in requests):
+            raise ValueError("A focr batch must use the configured local model")
+        started = time.perf_counter()
+        batch = await run_focr_batch(
+            requests=requests,
+            executable=cfg.ocr.focr_executable,
+            model=cfg.ocr.model,
+            timeout_seconds=cfg.ocr.focr_timeout_seconds,
+        )
+        telemetry = OCRBatchTelemetry(
+            tile_ids=tuple(request.tile_id for request in requests),
+            latency_ms=int((time.perf_counter() - started) * 1000),
+            status_code=0,  # Process exit status for the local CLI protocol.
+            request_id=None,
+            payload_bytes=sum(len(request.tile_bytes) for request in requests),
+            attempts=1,
+            requested_model=cfg.ocr.model,
+        )
+        notify_progress(len(requests), {"tile_ids": list(telemetry.tile_ids), "backend_id": "focr"})
+        return SubmitTilesResult(
+            markdown_chunks=batch.markdown_chunks,
+            batches=[telemetry],
+            quota=OCRQuotaStatus(None, None, _QUOTA_WARNING_RATIO, False),
+            backend=backend,
+            host_capabilities=capabilities_snapshot.to_dict(),
+            local_service=batch.diagnostics,
+        )
 
     for idx, candidate_id in enumerate(chain):
         candidate = _runtime_for_backend_candidate(

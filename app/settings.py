@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import ipaddress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Final
@@ -80,6 +80,22 @@ class OCRSettings:
     max_batch_tiles: int
     max_batch_bytes: int
     daily_quota_tiles: int | None
+    backend: str = "auto"
+    focr_executable: str = "focr"
+    focr_model: str | None = None
+    focr_timeout_seconds: int = 300
+
+    def for_focr(self) -> OCRSettings:
+        if not self.focr_model:
+            raise ValueError("Configure MDWB_FOCR_MODEL before selecting the focr backend")
+        return replace(
+            self,
+            backend="focr",
+            model=self.focr_model,
+            use_fp8=False,
+            min_concurrency=1,
+            max_concurrency=1,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,6 +325,8 @@ def resolve_ocr_backend_defaults(
     while exposing structured fields required by contract-v2 manifests.
     """
 
+    if ocr.backend == "focr":
+        return "focr", "focr-batch", "cpu", ("focr",), "franken_ocr"
     model_lower = ocr.model.lower()
     provider = "glm-ocr" if "glm-ocr" in model_lower else "olmocr"
     server_url = (ocr.server_url or "").strip().lower()
@@ -422,7 +440,17 @@ def get_settings(env_path: str = ".env") -> Settings:
         max_batch_tiles=_int(cfg, "OCR_MAX_BATCH_TILES", default=3),
         max_batch_bytes=_int(cfg, "OCR_MAX_BATCH_BYTES", default=25_000_000),
         daily_quota_tiles=_optional_int(cfg, "OCR_DAILY_QUOTA_TILES"),
+        backend=cfg("MDWB_OCR_BACKEND", default="auto").strip().lower(),
+        focr_executable=cfg("MDWB_FOCR_EXECUTABLE", default="focr").strip(),
+        focr_model=cfg("MDWB_FOCR_MODEL", default="").strip() or None,
+        focr_timeout_seconds=_int(cfg, "MDWB_FOCR_TIMEOUT_SECONDS", default=300),
     )
+    if ocr.backend not in {"auto", "focr"}:
+        raise ValueError("MDWB_OCR_BACKEND must be auto or focr")
+    if not ocr.focr_executable or ocr.focr_timeout_seconds < 1:
+        raise ValueError("focr requires an executable name and a positive timeout")
+    if ocr.backend == "focr":
+        ocr = ocr.for_focr()
     if ocr.max_concurrency < ocr.min_concurrency:
         msg = "OCR_MAX_CONCURRENCY must be >= OCR_MIN_CONCURRENCY"
         raise ValueError(msg)

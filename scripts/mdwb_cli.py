@@ -85,6 +85,37 @@ cli.add_typer(beads_cli, name="beads")
 OutputFormat = Literal["json", "toon"]
 
 
+@cli.command("ocr-doctor")
+def ocr_doctor(
+    ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy", help="Inspect a named OCR policy."),
+    inference: bool = typer.Option(False, "--inference", help="Run a one-image local focr batch."),
+) -> None:
+    """Check the OCR backend configured on this machine."""
+    import asyncio
+    from dataclasses import asdict
+
+    from app.ocr_client import healthcheck_ocr_backend, probe_ocr_backend
+    from app.ocr_policy import settings_for_policy
+    from app.settings import get_settings
+
+    try:
+        settings = settings_for_policy(get_settings(), ocr_policy)
+        if inference and settings.ocr.backend != "focr":
+            raise ValueError("--inference requires the focr backend")
+        if inference:
+            health = asyncio.run(healthcheck_ocr_backend(settings=settings))
+            result, ok = asdict(health), health.healthy
+        else:
+            probe = asyncio.run(probe_ocr_backend(settings=settings))
+            result = asdict(probe)
+            ok = bool((probe.local_service or {}).get("binary_ready", True))
+    except ValueError as exc:
+        result, ok = {"error": str(exc)}, False
+    typer.echo(json.dumps(result, sort_keys=True))
+    if not ok:
+        raise typer.Exit(1)
+
+
 def _resolve_output_format(
     json_output: bool, format_option: Optional[str]
 ) -> Optional[OutputFormat]:
