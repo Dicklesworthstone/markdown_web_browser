@@ -84,6 +84,64 @@ def test_event_journal_is_atomic_durable_and_owner_scoped(tmp_path):
         store.engine.dispose()
 
 
+@pytest.mark.parametrize("owner", [None, "owner:first-subscription"])
+def test_empty_global_feed_is_read_only_and_keeps_epoch_after_first_event(tmp_path, owner):
+    from concurrent.futures import ThreadPoolExecutor
+    import sqlite3
+    from uuid import uuid4
+
+    from app.store import EventCursorRecord
+
+    store = _storage(tmp_path)
+    store.allocate_run(
+        job_id="first-event",
+        url="https://example.com/first-event",
+        started_at=datetime.now(timezone.utc),
+        owner=owner,
+    )
+    legacy_epoch = uuid4().hex
+    with store.session() as session:
+        session.add(EventCursorRecord(scope_key="owner:legacy", epoch=legacy_epoch))
+        session.commit()
+    peer = Store(store.config)
+    writer = sqlite3.connect(store.db_path)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                first_read = pool.submit(store.read_global_events, owner=owner)
+                peer_read = pool.submit(peer.read_global_events, owner=owner)
+                first = first_read.result(timeout=0.5)
+                assert peer_read.result(timeout=0.5) == first
+                epoch, sequence, entries = first
+                assert sequence == 0 and entries == []
+                if owner is not None:
+                    assert writer.execute(
+                        "SELECT count(*) FROM event_cursors WHERE scope_key = ?", (owner,)
+                    ).fetchone()[0] == 0
+            finally:
+                writer.rollback()
+
+        committed = peer.append_job_event(
+            job_id="first-event", owner=owner, entry={"event": "first"}
+        )
+        assert committed["cursor"] == f"{epoch}:0"
+        assert store.read_global_events(owner=owner) == (epoch, 1, [committed])
+        other_epoch, other_sequence, other_entries = store.read_global_events(owner="owner:other")
+        assert other_epoch != epoch and other_sequence == 0 and other_entries == []
+        assert peer.read_global_events(owner="owner:legacy") == (legacy_epoch, 0, [])
+
+        separate = _storage(tmp_path / "separate-database")
+        try:
+            assert separate.read_global_events(owner=owner)[0] != epoch
+        finally:
+            separate.engine.dispose()
+    finally:
+        writer.close()
+        peer.engine.dispose()
+        store.engine.dispose()
+
+
 def test_competing_journal_writers_allocate_unique_dense_sequences(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -958,8 +1016,13 @@ def test_artifact_inventory_refuses_links_outside_run(
         )
 
     response = TestClient(main_mod.app).get(f"/jobs/{job_id}/artifacts")
-    assert response.status_code == 422
-    assert "escapes" in response.json()["detail"]
+    if listed:
+        assert response.status_code == 422
+        assert "escapes" in response.json()["detail"]
+    else:
+        assert response.status_code == 200
+        assert "artifact/outside.txt" not in {item["path"] for item in response.json()["files"]}
+    assert "private data must never be inventoried" not in response.text
     assert str(tmp_path) not in response.text
     assert private_file.read_text() == "private data must never be inventoried"
 
@@ -1455,13 +1518,55 @@ async def test_slow_db_writer_and_slow_embedder_do_not_stall_health_or_sse_strea
             assert ready_resp.status_code == 200
             assert health_elapsed_ms < 80.0, f"Health probes stalled for {health_elapsed_ms:.1f}ms"
 
-            # Verify SSE /jobs/stream yields its initial subscription frame promptly while lock + slow embedder are active
+            # HTTPX's ASGI transport buffers until response completion. Drive
+            # the real ASGI stream directly so this checks its first frame and
+            # disconnects explicitly rather than waiting forever for EOF.
+            subscribed = asyncio.Event()
+            disconnected = asyncio.Event()
+            request_sent = False
+            stream_status: list[int] = []
+            stream_chunks: list[bytes] = []
+
+            async def receive() -> dict[str, Any]:
+                nonlocal request_sent
+                if not request_sent:
+                    request_sent = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                await disconnected.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(message: dict[str, Any]) -> None:
+                if message["type"] == "http.response.start":
+                    stream_status.append(message["status"])
+                elif message["type"] == "http.response.body":
+                    stream_chunks.append(message.get("body", b""))
+                    if b'"event":"subscribed"' in b"".join(stream_chunks):
+                        subscribed.set()
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.3"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": "/jobs/stream",
+                "raw_path": b"/jobs/stream",
+                "query_string": b"",
+                "headers": [],
+                "client": ("127.0.0.1", 12345),
+                "server": ("test", 80),
+            }
             sse_t0 = time.perf_counter()
-            async with client.stream("GET", "/jobs/stream") as sse_resp:
-                assert sse_resp.status_code == 200
-                first_line = await asyncio.wait_for(sse_resp.aiter_lines().__anext__(), timeout=0.5)
-                assert "subscribed" in first_line
-            sse_elapsed_ms = (time.perf_counter() - sse_t0) * 1000.0
+            stream_task = asyncio.create_task(main_mod.app(scope, receive, send))
+            try:
+                await asyncio.wait_for(subscribed.wait(), timeout=0.5)
+                sse_elapsed_ms = (time.perf_counter() - sse_t0) * 1000.0
+                assert stream_status == [200]
+                assert b"id: " in stream_chunks[0]
+                assert b'data: {"event":"subscribed"}\n\n' in b"".join(stream_chunks)
+            finally:
+                disconnected.set()
+                await asyncio.wait_for(stream_task, timeout=1)
             assert sse_elapsed_ms < 100.0, f"SSE stream stalled for {sse_elapsed_ms:.1f}ms"
 
             release_lock.set()

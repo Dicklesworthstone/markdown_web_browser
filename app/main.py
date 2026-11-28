@@ -461,6 +461,7 @@ def _snapshot_to_response(snapshot: JobSnapshot) -> JobSnapshotResponse:
         manifest=manifest,
         error=snapshot.get("error"),
         profile_id=snapshot.get("profile_id"),
+        tags=list(snapshot.get("tags") or []),
         cache_hit=snapshot.get("cache_hit"),
     )
 
@@ -2841,49 +2842,82 @@ async def job_replay(
 
 
 @app.delete("/jobs/{job_id}", response_model=JobDeleteResponse)
-async def job_delete(job_id: str, purge_artifacts: bool = False) -> JobDeleteResponse:
-    """Remove a run; filesystem purging requires an explicit opt-in."""
+async def job_delete(
+    job_id: str, purge_artifacts: bool = False, dry_run: bool = False
+) -> JobDeleteResponse:
+    """Preview or remove a stopped run; filesystem purging is explicit."""
     import shutil
 
     task = JOB_MANAGER._tasks.get(job_id)
     if task is not None and not task.done():
         raise HTTPException(status_code=409, detail="Cancel the active job before removing its run")
 
-    paths: list = []
-    bytes_freed = 0
     active_store = _active_store()
-    try:
-        record = await _async_fetch_run(active_store, job_id)
-    except Exception:
-        record = None
-    if record is not None and purge_artifacts:
+
+    def inspect_and_delete() -> JobDeleteResponse:
+        record = active_store.fetch_run(job_id)
+        result = JobDeleteResponse(
+            job_id=job_id, deleted=False, dry_run=dry_run, artifacts_removed=0, bytes_freed=0
+        )
+        if record is None:
+            return result
+        if record.status not in {"DONE", "FAILED", "CANCELLED"}:
+            raise HTTPException(
+                status_code=409, detail="Cancel the active job before removing its run"
+            )
+        result.shared_with_job_ids = active_store.cache_path_references(job_id)
+        if purge_artifacts and result.shared_with_job_ids:
+            raise HTTPException(status_code=409, detail="Artifacts are shared with another run")
+        purge_at = getattr(record, "purge_at", None)
+        if isinstance(purge_at, datetime):
+            if purge_at.tzinfo is None:
+                purge_at = purge_at.replace(tzinfo=timezone.utc)
+            result.purge_at = purge_at.isoformat()
+        artifact_root = None
         try:
-            artifact_root = RunPaths.from_record(record).root.resolve()
+            candidate_root = RunPaths.from_record(record).root.resolve()
             cache_root = active_store.config.cache_root.resolve()
-            if not artifact_root.is_relative_to(cache_root) or artifact_root == cache_root:
-                raise HTTPException(status_code=409, detail="Artifact root is outside the cache")
-            if active_store.path_reference_count(record.cache_path) > 1:
-                raise HTTPException(status_code=409, detail="Artifacts are shared with another run")
-            if artifact_root.exists():
-                for p in artifact_root.rglob("*"):
-                    if p.is_file():
-                        try:
-                            bytes_freed += p.stat().st_size
-                        except OSError:
-                            pass
+            if not candidate_root.is_relative_to(cache_root) or candidate_root == cache_root:
+                if purge_artifacts:
+                    raise HTTPException(status_code=409, detail="Artifact root is outside the cache")
+                result.inventory_complete = False
+            else:
+                artifact_root = candidate_root
+                if artifact_root.exists():
+                    for path in artifact_root.rglob("*"):
+                        # Symlink targets are not part of the capture.
+                        if path.is_symlink() or not path.is_file():
+                            continue
+                        result.candidate_files += 1
+                        result.candidate_bytes += path.stat().st_size
+        except OSError:
+            if purge_artifacts:
+                raise
+            # Metadata-only cleanup remains available after cache relocation
+            # or file loss. An incomplete preview must say it is incomplete.
+            result.inventory_complete = False
+        if dry_run:
+            return result
+        try:
+            if purge_artifacts and artifact_root is not None and artifact_root.exists():
                 shutil.rmtree(artifact_root)
-                paths.append(artifact_root)
-        except HTTPException:
-            raise
+                result.artifacts_removed = 1
+                result.bytes_freed = result.candidate_bytes
+                result.artifacts_preserved = False
         except OSError as exc:
             raise HTTPException(
                 status_code=500, detail="Artifact purge failed; run metadata retained"
             ) from exc
+        result.deleted = bool(active_store.delete_run(job_id))
+        return result
+
     try:
-        removed = bool(await asyncio.to_thread(active_store.delete_run, job_id))
-    except Exception:
-        removed = False
-    if removed:
+        result = await asyncio.to_thread(inspect_and_delete)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Run removal is unavailable") from exc
+    if result.deleted:
         if hasattr(JOB_MANAGER, "remove_job_state"):
             try:
                 JOB_MANAGER.remove_job_state(job_id)
@@ -2892,12 +2926,7 @@ async def job_delete(job_id: str, purge_artifacts: bool = False) -> JobDeleteRes
         JOB_MANAGER._snapshots.pop(job_id, None)
         JOB_MANAGER._job_tags.pop(job_id, None)
         JOB_MANAGER._job_owners.pop(job_id, None)
-    return JobDeleteResponse(
-        job_id=job_id,
-        deleted=removed,
-        artifacts_removed=len(paths),
-        bytes_freed=bytes_freed,
-    )
+    return result
 
 
 @app.get("/health/live", tags=["health"])
@@ -3012,6 +3041,8 @@ async def job_artifacts(
         raise HTTPException(status_code=404, detail="Job not found") from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Artifact files are unavailable") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail="Artifact root is outside the cache") from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except OSError as exc:

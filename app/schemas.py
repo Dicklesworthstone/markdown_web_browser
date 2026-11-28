@@ -1205,6 +1205,7 @@ class JobDeleteResponse(BaseModel):
     bytes_freed: int
     candidate_files: int = 0
     candidate_bytes: int = 0
+    inventory_complete: bool = True
     shared_with_job_ids: list[str] = Field(default_factory=list)
     artifacts_preserved: bool = True
     purge_at: str | None = None

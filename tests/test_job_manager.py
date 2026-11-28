@@ -1630,6 +1630,108 @@ async def test_failed_event_commit_refuses_admission_and_never_broadcasts_succes
         store.engine.dispose()
 
 
+async def test_status_and_history_reads_do_not_drain_pending_journal_writes(
+    tmp_path, monkeypatch
+):
+    from app import main
+
+    entered, release = Event(), Event()
+
+    class GatedStore(Store):
+        gate = False
+
+        def append_job_event(self, **kwargs):
+            if self.gate:
+                entered.set()
+                if not release.wait(4):
+                    raise TimeoutError("journal barrier was not released")
+            return super().append_job_event(**kwargs)
+
+    store = GatedStore(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store, runner=_fake_runner)
+    job = await manager.create_job(
+        JobCreateRequest(url="https://example.com/committed-prefix", reuse_cache=False)
+    )
+    job_id = job["id"]
+    await manager._tasks[job_id]
+    original = manager.get_events(job_id)
+    cursor = manager.global_cursor()
+    _, queue = manager.subscribe_events(job_id, min_sequence=original[-1]["sequence"])
+    monkeypatch.setattr(main, "JOB_MANAGER", manager)
+    store.gate = True
+    reads = []
+    try:
+        manager._record_custom_event(job_id, "probe", {"value": "pending"})
+        assert await asyncio.to_thread(entered.wait, 2)
+        reads = [
+            asyncio.create_task(main.fetch_job(job_id)),
+            asyncio.create_task(main.job_events_json(job_id)),
+            asyncio.create_task(manager.restore_global_history()),
+        ]
+        _, pending = await asyncio.wait(reads, timeout=0.2)
+        assert not pending, "status/history reads waited for an uncommitted event"
+        assert reads[0].result().state == "DONE"
+        assert reads[1].result().events == original
+        reads[2].result()
+        assert manager.global_cursor() == cursor
+        assert manager.get_events(job_id) == original
+        assert queue.empty()
+        assert store.read_job_events(job_id, owner=None) == original
+    finally:
+        release.set()
+        await asyncio.gather(*reads, return_exceptions=True)
+        await manager.flush_events()
+        manager.unsubscribe_events(job_id, queue)
+        await manager.shutdown()
+        await store.aclose()
+    assert queue.get_nowait()["data"] == {"value": "pending"}
+
+
+async def test_cold_status_and_history_reads_remain_responsive_with_a_held_sqlite_writer(
+    tmp_path, monkeypatch
+):
+    from app import main
+
+    storage = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store = Store(storage)
+    manager = JobManager(store=store, runner=_fake_runner)
+    job = await manager.create_job(
+        JobCreateRequest(url="https://example.com/wal-reader", reuse_cache=False)
+    )
+    job_id = job["id"]
+    await manager._tasks[job_id]
+    original = manager.get_events(job_id)
+    cursor = manager.global_cursor()
+    reopened_store = Store(storage)
+    reopened = JobManager(store=reopened_store)
+    monkeypatch.setattr(main, "JOB_MANAGER", reopened)
+    writer = store.engine.connect()
+    reads = []
+    try:
+        writer.exec_driver_sql("BEGIN IMMEDIATE")
+        writer.exec_driver_sql("UPDATE runs SET url = url WHERE id = ?", (job_id,))
+        reads = [
+            asyncio.create_task(main.fetch_job(job_id)),
+            asyncio.create_task(main.job_events_json(job_id)),
+            asyncio.create_task(reopened.restore_global_history()),
+        ]
+        _, pending = await asyncio.wait(reads, timeout=0.2)
+        assert not pending, "cold status/history reads tried to acquire SQLite's writer lock"
+        assert reads[0].result().state == "DONE"
+        assert reads[1].result().events == original
+        reads[2].result()
+        assert reopened.global_cursor() == cursor
+        assert reopened.get_events(job_id) == original
+    finally:
+        writer.rollback()
+        writer.close()
+        await asyncio.gather(*reads, return_exceptions=True)
+        await reopened.shutdown()
+        await manager.shutdown()
+        await reopened_store.aclose()
+        await store.aclose()
+
+
 async def test_restore_cancellation_cannot_resurrect_as_capturing_and_purged_runs_stay_missing(
     tmp_path,
 ):

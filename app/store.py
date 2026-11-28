@@ -17,7 +17,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid5
 import tarfile
 import threading
 import types
@@ -286,6 +286,26 @@ class Store:
                 conn.exec_driver_sql(
                     "ALTER TABLE api_keys ADD COLUMN is_admin BOOLEAN NOT NULL DEFAULT 0"
                 )
+            # A durable database namespace lets empty owner feeds choose their
+            # eventual epoch without taking SQLite's writer lock on a read.
+            # Existing owner cursors keep their already-published epochs.
+            conn.exec_driver_sql(
+                "INSERT OR IGNORE INTO event_cursors (scope_key, epoch, sequence) "
+                "VALUES ('', :epoch, -1)",
+                {"epoch": uuid4().hex},
+            )
+            self._event_namespace = UUID(
+                str(
+                    conn.exec_driver_sql(
+                        "SELECT epoch FROM event_cursors WHERE scope_key = ''"
+                    ).scalar_one()
+                )
+            )
+
+    def _event_epoch_for_scope(self, scope_key: str) -> str:
+        if not scope_key:
+            return self._event_namespace.hex
+        return uuid5(self._event_namespace, scope_key).hex
 
     def _ensure_indexes(self) -> None:
         """Create workload-driven indexes on runs, links, webhooks, and embedding metadata."""
@@ -1265,11 +1285,12 @@ class Store:
         record = self.fetch_run(job_id)
         if record is None:
             raise KeyError(f"Run {job_id} not found")
+        resolved_root = RunPaths.from_record(record).root.resolve()
+        cache_root = self.config.cache_root.resolve()
+        if resolved_root == cache_root or not resolved_root.is_relative_to(cache_root):
+            raise PermissionError("Artifact root is outside the cache")
         paths = self._paths_for_job(job_id)
         root = paths.root
-        resolved_root = root.resolve()
-        if resolved_root == self.config.cache_root.resolve():
-            raise FileNotFoundError("Run root must be a capture directory")
         if not paths.manifest_path.exists():
             raise FileNotFoundError(paths.manifest_path)
         try:
@@ -1314,7 +1335,9 @@ class Store:
         files: list[dict[str, Any]] = []
         for p in sorted(root.rglob("*")) if root.exists() else []:
             if not p.resolve().is_relative_to(resolved_root):
-                raise ValueError("Artifact path escapes its run directory")
+                # Unlisted external links are not capture artifacts. Declared
+                # artifacts were checked above and still fail closed.
+                continue
             if not p.is_file():
                 continue
             rel_path = p.relative_to(root).as_posix()
@@ -1427,7 +1450,9 @@ class Store:
         sequence = previous.sequence + 1 if previous else 0
         cursor = session.get(EventCursorRecord, scope_key)
         if cursor is None:
-            cursor = EventCursorRecord(scope_key=scope_key, epoch=uuid4().hex)
+            cursor = EventCursorRecord(
+                scope_key=scope_key, epoch=self._event_epoch_for_scope(scope_key)
+            )
         cursor.sequence += 1
         payload.update(job_id=job_id, sequence=sequence, cursor=f"{cursor.epoch}:{cursor.sequence}")
         if isinstance(payload.get("snapshot"), dict):
@@ -1445,22 +1470,21 @@ class Store:
 
     def recover_terminal_event(self, *, job_id: str, owner: str | None) -> dict[str, Any] | None:
         """Reconcile a terminal run/event crash window without inventing past stages."""
+        # A normal status poll is a read, including while another capture owns
+        # SQLite's writer lock. Only enter a write transaction if the committed
+        # run and its latest snapshot actually require reconciliation.
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN")
+            if self._terminal_event_recovery_state(session, job_id=job_id, owner=owner) is None:
+                return None
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
-            run = session.get(RunRecord, job_id)
-            if run is None or run.owner_key != owner:
+            # Another reader may have repaired the crash window after our
+            # read. Recheck atomically so recovery cannot append it twice.
+            recovery = self._terminal_event_recovery_state(session, job_id=job_id, owner=owner)
+            if recovery is None:
                 return None
-            latest = session.exec(
-                select(JobEventRecord)
-                .where(
-                    JobEventRecord.job_id == job_id,
-                    col(JobEventRecord.payload)["event"].as_string() == "snapshot",
-                )
-                .order_by(col(JobEventRecord.sequence).desc())
-                .limit(1)
-            ).first()
-            if latest is None:
-                return None
+            run, latest = recovery
             snapshot = dict(latest.payload["snapshot"])
             recorded_state = snapshot.get("state")
             terminal = {"DONE", "FAILED", "CANCELLED"}
@@ -1490,6 +1514,31 @@ class Store:
             session.commit()
             return payload
 
+    def _terminal_event_recovery_state(
+        self, session: Session, *, job_id: str, owner: str | None
+    ) -> tuple[RunRecord, JobEventRecord] | None:
+        run = session.get(RunRecord, job_id)
+        if run is None or run.owner_key != owner:
+            return None
+        latest = session.exec(
+            select(JobEventRecord)
+            .where(
+                JobEventRecord.job_id == job_id,
+                col(JobEventRecord.payload)["event"].as_string() == "snapshot",
+            )
+            .order_by(col(JobEventRecord.sequence).desc())
+            .limit(1)
+        ).first()
+        if latest is None:
+            return None
+        recorded_state = latest.payload["snapshot"].get("state")
+        terminal = {"DONE", "FAILED", "CANCELLED"}
+        if run.status not in terminal and recorded_state in {"FAILED", "CANCELLED"}:
+            return run, latest
+        if run.status in terminal and recorded_state != run.status:
+            return run, latest
+        return None
+
     def read_job_events(
         self, job_id: str, *, owner: str | None, limit: int = 500
     ) -> list[dict[str, Any]]:
@@ -1511,25 +1560,21 @@ class Store:
             raise ValueError("Event history limit must be between 1 and 500")
         scope_key = owner or ""
         with self.session() as session:
-            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            # Keep the cursor and its page in one WAL read snapshot. Even a
+            # brand-new owner's empty feed must not wait for a capture writer.
+            session.connection().exec_driver_sql("BEGIN")
             cursor = session.get(EventCursorRecord, scope_key)
-            if cursor is None:
-                cursor = EventCursorRecord(scope_key=scope_key, epoch=uuid4().hex)
-                session.add(cursor)
-                session.flush()
             records = session.exec(
                 select(JobEventRecord)
                 .where(JobEventRecord.scope_key == scope_key)
                 .order_by(col(JobEventRecord.global_sequence).desc())
                 .limit(limit)
             ).all()
-            result = (
-                cursor.epoch,
-                cursor.sequence + 1,
+            return (
+                cursor.epoch if cursor else self._event_epoch_for_scope(scope_key),
+                cursor.sequence + 1 if cursor else 0,
                 [record.payload for record in reversed(records)],
             )
-            session.commit()
-            return result
 
     def _fetch_run(self, job_id: str) -> RunRecord | None:
         with self.session() as session:

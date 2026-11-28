@@ -121,7 +121,7 @@ def test_invalid_queries_are_rejected(store: Store, query: list[float]) -> None:
 
 @pytest.mark.parametrize("top_k", [0, -1])
 def test_nonpositive_result_limit_is_rejected(store: Store, top_k: int) -> None:
-    with pytest.raises(ValueError, match="top_k must be positive"):
+    with pytest.raises(ValueError, match="top_k must be a positive integer"):
         store.search_section_embeddings(job_id="first", vector=_vector(1, 0), top_k=top_k)
 
 

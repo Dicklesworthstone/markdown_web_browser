@@ -294,33 +294,41 @@ def test_store_embeddings_empty_sections(
 
 
 def test_store_embeddings_stores_sections(
-    monkeypatch: pytest.MonkeyPatch, client: TestClient
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, client: TestClient
 ) -> None:
-    def _structured(job_id):
-        return {
-            "sections": [
-                {"level": 1, "heading": "Intro", "body": "First section.", "anchor": "intro"},
-                {"level": 2, "heading": "Details", "body": "More text.", "anchor": "details"},
-            ]
-        }
+    import asyncio
+    from datetime import datetime, timezone
 
-    captured: dict = {}
+    from app.embedders import get_embedder
+    from app.jobs import JobManager
+    from app.store import StorageConfig, Store
 
-    def _upsert(self, run_id, sections):
-        captured["run_id"] = run_id
-        captured["count"] = len(sections)
-
-    monkeypatch.setattr(main_mod.JOB_MANAGER, "get_structured_result", _structured)
-    monkeypatch.setattr(type(main_mod.store), "upsert_embeddings", _upsert)
-
-    r = client.post("/jobs/abc/embeddings/store", json={"model": "hash-bucket-v1", "replace": True})
-    assert r.status_code == 200
-    body = r.json()
-    assert body["stored"] == 2
-    assert body["replaced"] == 2
-    assert body["dim"] == 1536
-    assert captured["run_id"] == "abc"
-    assert captured["count"] == 2
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    monkeypatch.setattr(main_mod, "store", store)
+    monkeypatch.setattr(main_mod, "JOB_MANAGER", JobManager(store=store))
+    paths = store.allocate_run(
+        job_id="abc", url="https://example.com", started_at=datetime.now(timezone.utc)
+    )
+    paths.manifest_path.write_text("{}")
+    paths.markdown_path.write_text("# Intro\n\nFirst section.\n\n## Details\n\nMore text.")
+    query = get_embedder().embed("First section")
+    try:
+        assert store.search_section_embeddings(job_id="abc", vector=query, top_k=5) == (0, [])
+        for _ in range(2):
+            r = client.post(
+                "/jobs/abc/embeddings/store", json={"model": "hash-bucket-v1", "replace": True}
+            )
+            assert r.status_code == 200
+            body = r.json()
+            assert body["stored"] == 2
+            assert body["replaced"] == 2
+            assert body["dim"] == 1536
+            count, matches = store.search_section_embeddings(job_id="abc", vector=query, top_k=5)
+            assert count == 2
+            assert {match.section_id for match in matches} == {"intro", "details"}
+            assert all(match.model == "hash-bucket-v1" for match in matches)
+    finally:
+        asyncio.run(store.aclose())
 
 
 # ---------------------------------------------------------------------------

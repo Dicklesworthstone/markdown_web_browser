@@ -770,7 +770,10 @@ class JobManager:
             return self._snapshot_payload(job_id)
 
     async def restore_global_history(self) -> None:
-        await self.flush_events()
+        # Readers replay the committed prefix; waiting for the writer here
+        # couples every poll/subscription to unrelated queued events. Publication
+        # still happens only after append_job_event commits in _write_events.
+        self.check_event_journal()
         owner = current_owner()
         try:
             epoch, sequence, entries = await asyncio.to_thread(
@@ -778,13 +781,14 @@ class JobManager:
             )
         except Exception as exc:
             raise EventPersistenceError("Event journal is unavailable") from exc
+        self.check_event_journal()
         if sequence >= self._global_sequences.get(owner, 0):
             self._global_epochs[owner] = epoch
             self._global_sequences[owner] = sequence
             self._global_logs[owner] = entries
 
     async def restore_job_history(self, job_id: str) -> None:
-        await self.flush_events()
+        self.check_event_journal()
         owner = current_owner()
         if job_id not in self._tasks:
             try:
@@ -803,6 +807,7 @@ class JobManager:
             )
         except Exception as exc:
             raise EventPersistenceError("Event journal is unavailable") from exc
+        self.check_event_journal()
         if events and events[-1]["sequence"] + 1 >= self._event_sequences.get(job_id, 0):
             self._event_logs[job_id] = events
             self._event_sequences[job_id] = events[-1]["sequence"] + 1

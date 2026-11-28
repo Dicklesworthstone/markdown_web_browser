@@ -343,34 +343,19 @@ def test_delete_retains_artifacts_by_default(
     assert paths.markdown_path.read_bytes() == b"# hi"
 
 
+@pytest.mark.parametrize("preview_purge", [False, True])
 def test_delete_purges_artifacts(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, client: TestClient
+    client: TestClient, delete_store: Store, purge_calls, preview_purge: bool
 ) -> None:
     """Default delete retains on-disk files and reports preserved candidates.
 
     Explicit purge is covered by test_delete_dispatches_explicit_purge_without_deleting_fixture_files.
     """
-    artifact_root = tmp_path / "artifacts"
-    artifact_root.mkdir()
-    (artifact_root / "manifest.json").write_text("{}")
-    (artifact_root / "out.md").write_text("# hi")
-
-    def _fetch(self, job_id):
-        from types import SimpleNamespace
-
-        return SimpleNamespace(
-            cache_path=str(artifact_root),
-            manifest_path=str(artifact_root / "manifest.json"),
-        )
-
-    def _delete(self, job_id):
-        return True
-
-    monkeypatch.setattr(type(main_mod.store), "fetch_run", _fetch)
-    monkeypatch.setattr(type(main_mod.store), "delete_run", _delete)
-    monkeypatch.setattr(type(main_mod.store), "cache_path_references", lambda self, job_id: [])
-
-    preview = client.delete("/jobs/abc?dry_run=true")
+    paths = _seed_delete_run(delete_store)
+    artifact_root = paths.root
+    preview = client.delete(
+        "/jobs/abc", params={"dry_run": "true", "purge_artifacts": str(preview_purge).lower()}
+    )
     assert preview.status_code == 200
     preview_body = preview.json()
     assert preview_body["dry_run"] is True
@@ -378,6 +363,10 @@ def test_delete_purges_artifacts(
     assert preview_body["candidate_files"] == 2
     assert preview_body["candidate_bytes"] > 0
     assert artifact_root.exists()
+    assert delete_store.fetch_run("abc") is not None
+    assert purge_calls == []
+    assert paths.manifest_path.read_bytes() == b"{}"
+    assert paths.markdown_path.read_bytes() == b"# hi"
 
     response = client.delete("/jobs/abc")
     assert response.status_code == 200
@@ -389,6 +378,56 @@ def test_delete_purges_artifacts(
     assert body["candidate_bytes"] > 0
     assert body["artifacts_preserved"] is True
     assert artifact_root.exists()
+    assert delete_store.fetch_run("abc") is None
+    assert purge_calls == []
+
+
+def test_delete_refuses_capture_owned_by_another_process(
+    client: TestClient, delete_store: Store, purge_calls
+) -> None:
+    paths = _seed_delete_run(delete_store)
+    delete_store.update_status(job_id="abc", status="CAPTURING")
+    assert "abc" not in main_mod.JOB_MANAGER._tasks
+    for params in ({}, {"purge_artifacts": "true"}):
+        assert client.delete("/jobs/abc", params=params).status_code == 409
+    assert delete_store.fetch_run("abc") is not None
+    assert purge_calls == []
+    assert paths.markdown_path.read_bytes() == b"# hi"
+
+
+async def test_delete_preview_keeps_health_responsive_during_storage_read(
+    delete_store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import httpx
+
+    paths = _seed_delete_run(delete_store)
+    entered, release = threading.Event(), threading.Event()
+    original = delete_store.cache_path_references
+
+    def delayed_references(job_id):
+        entered.set()
+        assert release.wait(3), "preview storage read was not released"
+        return original(job_id)
+
+    monkeypatch.setattr(delete_store, "cache_path_references", delayed_references)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        preview = asyncio.create_task(client.delete("/jobs/abc?dry_run=true"))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            health = await asyncio.wait_for(client.get("/health/live"), timeout=0.2)
+            assert health.status_code == 200
+            assert not preview.done()
+        finally:
+            release.set()
+        response = await preview
+    assert response.status_code == 200
+    assert response.json()["dry_run"] is True
+    assert response.json()["deleted"] is False
+    assert delete_store.fetch_run("abc") is not None
+    assert paths.markdown_path.read_bytes() == b"# hi"
 
 
 def test_delete_idempotent_for_missing_job(
@@ -441,6 +480,59 @@ def test_explicit_purge_refuses_roots_outside_cache(
     assert delete_store.fetch_run("abc") is not None
     assert sentinel.read_text("utf-8") == "outside-sentinel"
     assert paths.manifest_path.read_bytes() == b"{}"
+    assert paths.markdown_path.read_bytes() == b"# hi"
+
+
+def test_metadata_cleanup_after_cache_relocation_does_not_traverse_old_root(
+    client: TestClient, delete_store: Store, purge_calls, tmp_path: pathlib.Path, monkeypatch
+) -> None:
+    paths = _seed_delete_run(delete_store)
+    outside = tmp_path / "previous-cache"
+    outside.mkdir()
+    sentinel = outside / "retained.txt"
+    sentinel.write_text("old cache is preserved")
+    with delete_store.session() as session:
+        record = session.get(RunRecord, "abc")
+        assert record is not None
+        record.cache_path = str(outside)
+        session.add(record)
+        session.commit()
+
+    def refuse_traversal(*args, **kwargs):
+        raise AssertionError("metadata cleanup traversed the old cache")
+
+    monkeypatch.setattr(pathlib.Path, "rglob", refuse_traversal)
+    preview = client.delete("/jobs/abc?dry_run=true")
+    assert preview.status_code == 200 and not preview.json()["deleted"]
+    assert preview.json()["inventory_complete"] is False
+    assert delete_store.fetch_run("abc") is not None
+    response = client.delete("/jobs/abc")
+    assert response.status_code == 200 and response.json()["deleted"]
+    assert response.json()["inventory_complete"] is False
+    assert delete_store.fetch_run("abc") is None
+    assert purge_calls == []
+    assert sentinel.read_text() == "old cache is preserved"
+    assert paths.markdown_path.read_bytes() == b"# hi"
+
+
+def test_metadata_cleanup_survives_unavailable_artifact_inventory(
+    client: TestClient, delete_store: Store, purge_calls, monkeypatch
+) -> None:
+    paths = _seed_delete_run(delete_store)
+
+    def unavailable(*args, **kwargs):
+        raise PermissionError("controlled unavailable artifact directory")
+
+    monkeypatch.setattr(pathlib.Path, "rglob", unavailable)
+    preview = client.delete("/jobs/abc?dry_run=true")
+    assert preview.status_code == 200 and not preview.json()["deleted"]
+    assert preview.json()["inventory_complete"] is False
+    assert delete_store.fetch_run("abc") is not None
+    response = client.delete("/jobs/abc")
+    assert response.status_code == 200 and response.json()["deleted"]
+    assert response.json()["inventory_complete"] is False
+    assert delete_store.fetch_run("abc") is None
+    assert purge_calls == []
     assert paths.markdown_path.read_bytes() == b"# hi"
 
 

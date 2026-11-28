@@ -374,7 +374,12 @@ browser process; broader deployment qualification remains open.
 
 `DELETE /jobs/{id}` removes a stopped run's metadata and retains files by
 default. Filesystem purging requires `?purge_artifacts=true`; it refuses paths
-outside the configured cache and artifacts shared with another run.
+outside the configured cache and artifacts shared with another run. Add
+`dry_run=true` to preview candidate file counts, sizes, sharing, and retention
+without removing metadata or files. Preview and deletion perform storage work
+outside the API event loop; runs still recorded as active cannot be removed.
+Metadata-only cleanup remains available after cache relocation or file loss;
+`inventory_complete=false` identifies an unavailable or incomplete file estimate.
 
 Request `ocr_policy` selects an enabled entry from `docs/models.yaml` (names are
 case insensitive). It controls the provider model, FP8 preference, tile limit
