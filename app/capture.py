@@ -37,7 +37,7 @@ from app.tiler import (
 )
 
 LOGGER = logging.getLogger(__name__)
-CAPTURE_PIPELINE_VERSION = "uniform-tiles-css-fonts-egress-v4"
+CAPTURE_PIPELINE_VERSION = "bounded-sweep-overlap-v5"
 
 _VERSION_NUM_RE = re.compile(r"(\d+\.\d+\.\d+(?:\.\d+)?)")
 
@@ -591,6 +591,13 @@ async def _perform_viewport_sweeps(
             mask=mask_locators if mask_locators else None,
         )
         config.report_stage("TILING")
+        # The browser clamps a final scroll to the page bottom. Keep the
+        # configured seam, but do not OCR the entire old viewport a second time.
+        skip_top_css = 0.0
+        if previous_tile is not None:
+            previous_end = previous_tile.viewport_y_offset + config.viewport_height
+            first_needed = max(previous_tile.source_y_offset, previous_end - viewport_overlap_px)
+            skip_top_css = max(0.0, first_needed - y_offset)
         new_tiles = await slice_into_tiles(
             screenshot,
             overlap_px=tile_overlap_px,
@@ -598,6 +605,7 @@ async def _perform_viewport_sweeps(
             viewport_y_offset=y_offset,
             target_long_side_px=target_long_side_px,
             device_scale_factor=config.device_scale_factor,
+            skip_top_css=skip_top_css,
         )
         try:
             validate_tiles(new_tiles)
@@ -608,6 +616,7 @@ async def _perform_viewport_sweeps(
 
         if new_tiles:
             if top_hash:
+                top_hash = _seam_hash(new_tiles[0].css_y_offset)
                 new_tiles[0].seam_top_hash = top_hash
                 if previous_tile is not None:
                     previous_tile.seam_bottom_hash = top_hash
@@ -671,6 +680,8 @@ async def _perform_viewport_sweeps(
 
         if y_offset + config.viewport_height >= scroll_height:
             reached_bottom = True
+            break
+        if sweep_count == max_steps:
             break
 
         next_offset = min(

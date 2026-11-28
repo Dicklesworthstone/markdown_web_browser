@@ -146,13 +146,14 @@ async def slice_into_tiles(
     viewport_y_offset: int = 0,
     target_long_side_px: int = 1288,
     device_scale_factor: float = 1,
+    skip_top_css: float = 0,
 ) -> List[TileSlice]:
     """Slice a viewport-sized screenshot into <=1288 px-long aspect-preserving tiles.
 
     The longest dimension for each resulting tile is capped at ``target_long_side_px``
     while keeping ≈``overlap_px`` pixels of vertical overlap so OCR stitching can
-    deduplicate seams deterministically. A short final tile keeps the nominal step;
-    cross-sweep overlap larger than that step is recorded by ``set_tile_overlap``.
+    deduplicate seams deterministically. ``skip_top_css`` skips already captured
+    viewport rows while retaining crop coordinates in the original screenshot.
     """
 
     return await asyncio.to_thread(
@@ -163,6 +164,7 @@ async def slice_into_tiles(
         viewport_y_offset,
         target_long_side_px,
         device_scale_factor,
+        skip_top_css,
     )
 
 
@@ -173,6 +175,7 @@ def _slice_sync(
     viewport_y_offset: int,
     target_long_side_px: int,
     device_scale_factor: float,
+    skip_top_css: float = 0,
 ) -> List[TileSlice]:
     if not image_bytes:
         raise ValueError("image_bytes must be non-empty")
@@ -204,7 +207,9 @@ def _slice_sync(
     scale_x, scale_y = width / source_width, height / source_height
 
     step = max(1, target_long_side_px - overlap_px)
-    cursor = 0
+    cursor = round(skip_top_css * device_scale_factor * scale_y)
+    if not 0 <= cursor < height:
+        raise ValueError("skip_top_css must leave at least one row of the viewport")
     tile_idx = 0
 
     while cursor < height:

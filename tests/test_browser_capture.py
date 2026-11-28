@@ -31,6 +31,45 @@ from app.tiler import TileSlice
 COLORS = ((230, 20, 30), (20, 210, 40), (20, 80, 220))
 
 
+async def test_small_final_scroll_after_multitile_viewport(
+    monkeypatch: pytest.MonkeyPatch, capture_fixture_url, operator_network_settings
+) -> None:
+    """Only the 32 CSS-pixel seam and eight new rows belong to the last OCR tile."""
+    fixture = b"""<!doctype html><style>*{margin:0}
+    .body{height:208px;background:red}.seam{height:32px;background:green}
+    .new{height:8px;background:blue}</style>
+    <div class="body"></div><div class="seam"></div><div class="new"></div>"""
+    settings = replace(
+        operator_network_settings,
+        browser=replace(
+            operator_network_settings.browser,
+            playwright_channel="chromium",
+            viewport_overlap_px=32,
+            tile_overlap_px=16,
+            scroll_settle_ms=0,
+        ),
+    )
+    monkeypatch.setattr(capture_module, "get_settings", lambda: settings)
+    result = await capture_tiles(
+        CaptureConfig(
+            url=capture_fixture_url(fixture),
+            viewport_width=160,
+            viewport_height=240,
+            device_scale_factor=2,
+            long_side_px=160,
+        )
+    )
+    first, middle, last = result.tiles
+    assert [t.viewport_y_offset for t in result.tiles] == [0, 0, 8]
+    assert [t.source_y_offset for t in result.tiles] == [0, 144, 208]
+    assert (first.height, middle.height, last.height) == (160, 96, 40)
+    assert last.source_crop_box == (0, 400, 320, 80)
+    assert middle.bottom_overlap_px == last.top_overlap_px == 32
+    image = pyvips.Image.new_from_buffer(last.png_bytes, "")
+    assert image.getpoint(20, 16)[:3] == [0, 128, 0]
+    assert image.getpoint(20, 36)[:3] == [0, 0, 255]
+
+
 def _assert_tile_coverage(tiles: list[TileSlice], scroll_height: int) -> None:
     assert tiles, "Capture tiles missing"
     assert tiles[0].source_y_offset == 0, "Capture must include the page top"
@@ -40,7 +79,8 @@ def _assert_tile_coverage(tiles: list[TileSlice], scroll_height: int) -> None:
         assert tile.source_y_offset <= previous_end, "Capture left an uncaptured gap"
         assert tile.sha256 == hashlib.sha256(tile.png_bytes).hexdigest(), "Tile checksum mismatch"
         image = pyvips.Image.new_from_buffer(tile.png_bytes, "")
-        assert (image.width, image.height) == (320, 240)
+        assert image.width == 320
+        assert image.height == min(240, scroll_height - tile.source_y_offset)
         assert (tile.width, tile.height) == (image.width, image.height)
         assert tile.scale == 1.0
         expected = COLORS[(int(tile.source_y_offset) + 20) // 240]
@@ -95,7 +135,8 @@ async def test_basic_capture(
     result = await capture_tiles(config)
 
     _assert_tile_coverage(result.tiles, scroll_height=720)
-    assert len(result.tiles) == 4
+    assert [tile.source_y_offset for tile in result.tiles] == [0, 180, 360, 540]
+    assert result.tiles[-1].source_crop_y == 60
     assert result.manifest.tiles_total == len(result.tiles)
     assert result.manifest.viewport_width == 320
     assert result.manifest.viewport_height == 240

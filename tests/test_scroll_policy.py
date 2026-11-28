@@ -41,7 +41,12 @@ async def browser_context(record_property) -> AsyncIterator[BrowserContext]:
 
 @pytest.mark.parametrize(
     "document_height,max_steps,expected_offsets",
-    [(120, 10, [0]), (960, 10, [0, 180, 360, 540, 720]), (960, 2, [0, 180])],
+    [
+        (120, 10, [0]),
+        (960, 10, [0, 180, 360, 540, 720]),
+        (960, 2, [0, 180]),
+        (430, 2, [0, 180]),
+    ],
 )
 async def test_real_viewport_sweeps_reach_content_and_obey_budget(
     browser_context: BrowserContext,
@@ -81,6 +86,7 @@ async def test_real_viewport_sweeps_reach_content_and_obey_budget(
     assert [tile.viewport_y_offset for tile in tiles] == expected_offsets
     assert [tile.index for tile in tiles] == list(range(len(expected_offsets)))
     assert stats.sweep_count == len(expected_offsets)
+    assert stats.truncated_by_max_steps == (expected_offsets[-1] + 240 < document_height)
     assert stats.total_scroll_height == max(240, document_height)
     assert stats.shrink_events == 0
     assert stats.retry_attempts == 0

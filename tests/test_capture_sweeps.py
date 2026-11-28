@@ -85,6 +85,46 @@ class _FakeContext:
         return self._page
 
 
+@pytest.mark.parametrize("max_steps", [1, 2])
+async def test_multitile_sweeps_only_emit_new_rows_and_the_seam(monkeypatch, max_steps) -> None:
+    import pyvips
+
+    class RowPage(_FakePage):
+        async def screenshot(self, **kwargs: Any) -> bytes:
+            # An independent physical-pixel oracle: CSS row y has gray value y.
+            y = pyvips.Image.xyz(320, 480)[1]
+            return ((y / 2).floor() + self.scroll_calls[-1]).cast("uchar").pngsave_buffer()
+
+    page = RowPage([248, 248, 248])
+    monkeypatch.setattr(capture_module, "apply_blocklist", _stub_apply_blocklist)
+    monkeypatch.setattr(capture_module, "collect_capture_warnings", _stub_collect_warnings)
+    tiles, stats, _, _, warnings, *_ = await _perform_viewport_sweeps(
+        context=cast(Any, _FakeContext(page)),
+        config=CaptureConfig(url="https://example.com", viewport_width=160, viewport_height=240,
+                             device_scale_factor=2),
+        viewport_overlap_px=32,
+        tile_overlap_px=16,
+        target_long_side_px=160,
+        settle_ms=1,
+        max_steps=max_steps,
+        mask_selectors=(),
+        shrink_retry_limit=1,
+        blocklist_config=BlocklistConfig("test", (), {}),
+        warning_settings=WarningSettings(3, 2, 1, 0.6, 0.8, 1),
+    )
+    assert stats.truncated_by_max_steps == (max_steps == 1)
+    assert ("max-sweeps-truncated" in {w.code for w in warnings}) == (max_steps == 1)
+    assert [tile.source_y_offset for tile in tiles] == [0, 144, 208][:max_steps + 1]
+    assert [tile.height for tile in tiles] == [160, 96, 40][:max_steps + 1]
+    if max_steps == 2:
+        final = tiles[-1]
+        assert final.source_crop_box == (0, 400, 320, 80)
+        assert final.top_overlap_px == 32
+        image = pyvips.Image.new_from_buffer(final.png_bytes, "")
+        for row in range(1, 39):
+            assert image.getpoint(20, row)[0] == pytest.approx(208 + row, abs=1)
+
+
 async def _stub_apply_blocklist(page, *, url: str, config: BlocklistConfig) -> dict[str, int]:  # noqa: ARG001
     await page.add_style_tag(content="/* masked */")
     return {"#banner": 2}
@@ -149,7 +189,7 @@ async def test_perform_viewport_sweeps_handles_shrink_retry(
     assert len(stats.attempt_history) == 2
     assert stats.attempt_history[0]["reason"] == "scroll_height_shrank"
     assert stats.attempt_history[1]["reason"] == "completed"
-    assert stats.sweep_count == 2
+    assert stats.sweep_count == 4
     assert stats.overlap_pairs == stats.sweep_count - 1
     assert stats.overlap_match_ratio == pytest.approx(1.0)
     assert user_agent == "FakeAgent/1.0"
@@ -162,7 +202,8 @@ async def test_perform_viewport_sweeps_handles_shrink_retry(
     assert sweep_events, "sweep events should capture per-step telemetry"
     assert len(tiles) == stats.sweep_count
     # Active tiles must not duplicate y_offset=0 from the abandoned attempt
-    assert [t.viewport_y_offset for t in tiles] == [0, 500]
+    assert [t.viewport_y_offset for t in tiles] == [0, 600, 1200, 1700]
+    assert [t.source_y_offset for t in tiles] == [0, 600, 1200, 1800]
     # Ensure scrollTo was invoked with the expected offsets (0 for reset plus >0 for sweeps).
     assert page.scroll_calls[0] == 0
     assert any(offset > 0 for offset in page.scroll_calls[1:])
@@ -172,6 +213,7 @@ async def test_perform_viewport_sweeps_handles_shrink_retry(
 async def test_adversarial_lazy_content_seam_alignment_and_dom_overlay(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
+    operator_network_settings,
 ) -> None:
     """Real browser capture settles [aria-busy], triggers lazy growth, aligns cross-sweep seams, and harvests dom_overlay."""
     from dataclasses import replace
@@ -179,7 +221,6 @@ async def test_adversarial_lazy_content_seam_alignment_and_dom_overlay(
     from http.server import BaseHTTPRequestHandler, HTTPServer
     import threading
     from app.capture import capture_tiles
-    from app.settings import get_settings
     from app.store import StorageConfig, Store
 
     html_doc = b"""<!doctype html>
@@ -225,7 +266,7 @@ async def test_adversarial_lazy_content_seam_alignment_and_dom_overlay(
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        base_settings = get_settings()
+        base_settings = operator_network_settings
         browser_cfg = replace(
             base_settings.browser,
             viewport_overlap_px=120,
@@ -287,13 +328,13 @@ async def test_adversarial_lazy_content_seam_alignment_and_dom_overlay(
 @pytest.mark.asyncio()
 async def test_adversarial_busy_timeout_and_max_steps_truncation(
     monkeypatch: pytest.MonkeyPatch,
+    operator_network_settings,
 ) -> None:
     """Real browser capture bounds stuck [aria-busy='true'] and flags max_steps truncation."""
     from dataclasses import replace
     from http.server import BaseHTTPRequestHandler, HTTPServer
     import threading
     from app.capture import capture_tiles
-    from app.settings import get_settings
 
     html_doc = b"""<!doctype html>
     <html>
@@ -319,7 +360,7 @@ async def test_adversarial_busy_timeout_and_max_steps_truncation(
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        base_settings = get_settings()
+        base_settings = operator_network_settings
         browser_cfg = replace(
             base_settings.browser,
             scroll_settle_ms=20,
