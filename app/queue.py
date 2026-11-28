@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
-from datetime import timedelta
 from enum import Enum
 from typing import Any, Dict, Optional
 
@@ -223,11 +223,14 @@ class JobQueue:
         self.config = config or QueueConfig.from_env()
         self.redis_settings = get_redis_settings(self.config)
         self._pool: Optional[ArqRedis] = None
+        self._pool_lock = asyncio.Lock()
 
     async def get_pool(self) -> ArqRedis:
         """Get or create Redis connection pool."""
         if self._pool is None:
-            self._pool = await create_pool(self.redis_settings)
+            async with self._pool_lock:
+                if self._pool is None:
+                    self._pool = await create_pool(self.redis_settings)
         return self._pool
 
     async def enqueue(
@@ -235,7 +238,6 @@ class JobQueue:
         function: str,
         *args,
         priority: JobPriority = JobPriority.NORMAL,
-        timeout: Optional[int] = None,
         **kwargs,
     ) -> Job:
         """Enqueue a job for processing.
@@ -244,7 +246,6 @@ class JobQueue:
             function: Name of the worker function to execute
             *args: Positional arguments for the function
             priority: Job priority (affects queue order)
-            timeout: Job timeout in seconds
             **kwargs: Keyword arguments for the function
 
         Returns:
@@ -263,18 +264,21 @@ class JobQueue:
         # Convert priority to queue name (Arq supports multiple queues)
         queue_name = f"queue:{priority.name.lower()}"
 
+        # Arq reserves _job_id and _queue_name. Timeouts and retry limits
+        # belong to Worker; other underscored kwargs go straight to the job.
+        job_id = kwargs.get("job_id") or (args[0] if args else None)
+        if not isinstance(job_id, str) or not job_id:
+            raise ValueError("A capture or crawl job requires a nonempty job_id")
         job = await pool.enqueue_job(
             function,
             *args,
+            _job_id=job_id,
             _queue_name=queue_name,
-            _job_timeout=timeout or self.config.job_timeout,
-            _max_tries=self.config.max_retries + 1,  # +1 for initial attempt
-            _defer_by=timedelta(seconds=0),
             **kwargs,
         )
 
         if job is None:
-            raise RuntimeError(f"Failed to enqueue job for function={function}")
+            raise ValueError(f"Job ID already enqueued: {job_id}")
 
         LOGGER.info(f"Enqueued job {job.job_id} to {queue_name} (function={function})")
 
@@ -290,7 +294,18 @@ class JobQueue:
             Job object if found, None otherwise
         """
         pool = await self.get_pool()
-        return Job(job_id, pool)
+        # Arq's Job.status/result/abort inspect the named sorted set. A Job
+        # built with its default 'arq:queue' cannot see our pending jobs.
+        priorities = list(JobPriority)
+        async with pool.pipeline(transaction=False) as pipe:
+            for priority in priorities:
+                pipe.zscore(f"queue:{priority.name.lower()}", job_id)
+            scores = await pipe.execute()
+        for priority, score in zip(priorities, scores):
+            if score is not None:
+                return Job(job_id, pool, _queue_name=f"queue:{priority.name.lower()}")
+        job = Job(job_id, pool)
+        return job if await job.status() != JobStatus.not_found else None
 
     async def get_job_status(self, job_id: str) -> Optional[JobStatus]:
         """Get status of a job.
@@ -338,9 +353,7 @@ class JobQueue:
         """
         job = await self.get_job(job_id)
         if job:
-            await job.abort()
-            LOGGER.info(f"Cancelled job {job_id}")
-            return True
+            return await job.abort(timeout=5)
         return False
 
     async def get_queue_stats(self) -> Dict[str, Any]:
@@ -351,37 +364,32 @@ class JobQueue:
         """
         pool = await self.get_pool()
 
-        # Get info from Redis
-        info = await pool.info()
-
         queues: Dict[str, Any] = {}
-        stats: Dict[str, Any] = {
-            "queues": queues,
-            "workers": info.get("connected_clients", 0),
-            "total_processed": 0,
-        }
 
         # Get stats for each priority queue
         for priority in JobPriority:
             queue_name = f"queue:{priority.name.lower()}"
-            queue_length = await pool.llen(queue_name)
+            queue_length = await pool.zcard(queue_name)
             queues[priority.name] = {
                 "pending": queue_length,
                 "priority": priority.value,
             }
 
-        return stats
+        return {"queues": queues}
 
     async def close(self) -> None:
         """Close Redis connection pool."""
         if self._pool:
-            await self._pool.close()
+            await self._pool.aclose()
             self._pool = None
 
 
 def create_arq_worker(
     config: QueueConfig | None = None,
     functions: list[Any] | None = None,
+    *,
+    priority: JobPriority = JobPriority.NORMAL,
+    **worker_options: Any,
 ) -> Worker:
     """Create an Arq worker instance.
 
@@ -408,6 +416,9 @@ def create_arq_worker(
         job_timeout=config.job_timeout,
         keep_result=config.keep_result,
         max_tries=config.max_retries + 1,
+        queue_name=f"queue:{priority.name.lower()}",
+        allow_abort_jobs=True,
+        **worker_options,
     )
 
 

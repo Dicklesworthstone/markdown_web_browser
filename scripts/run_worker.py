@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Start Arq worker for processing background jobs."""
 
+import argparse
 import logging
 import sys
 from pathlib import Path
@@ -8,8 +9,7 @@ from pathlib import Path
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from app.queue import WorkerSettings, get_redis_settings, QueueConfig
-from arq import run_worker
+from app.queue import JobPriority, QueueConfig, create_arq_worker
 from rich.console import Console
 from rich.logging import RichHandler
 
@@ -30,22 +30,21 @@ def main():
     console.print("\n🚀 [bold cyan]Starting Arq Worker for Markdown Web Browser[/bold cyan]\n")
 
     config = QueueConfig.from_env()
-    redis_settings = get_redis_settings(config)
-
-    console.print(f"📡 Redis: {redis_settings.host}:{redis_settings.port}")
-    console.print(f"⚙️  Max concurrent jobs: {WorkerSettings.max_jobs}")
-    console.print(f"⏱️  Job timeout: {WorkerSettings.job_timeout}s")
-    console.print(f"🔄 Max retries: {WorkerSettings.max_tries - 1}")
-    console.print(f"📋 Registered functions: {len(WorkerSettings.functions)}")
-
-    for func in WorkerSettings.functions:
-        console.print(f"   - {func.name}")
-
-    console.print("\n✅ [bold green]Worker ready, waiting for jobs...[/bold green]\n")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--priority",
+        choices=[p.name.lower() for p in JobPriority],
+        default="normal",
+        help="Priority queue to consume (default: normal)",
+    )
+    args = parser.parse_args()
+    worker = create_arq_worker(config, priority=JobPriority[args.priority.upper()])
+    console.print(f"Redis: {config.redis_host}:{config.redis_port}, queue: {worker.queue_name}")
+    console.print(f"Concurrent jobs: {config.max_jobs}, timeout: {config.job_timeout}s")
 
     try:
         # Run the worker (blocks until shutdown)
-        run_worker(dict(vars(WorkerSettings)), redis_settings=redis_settings)
+        worker.run()
     except KeyboardInterrupt:
         console.print("\n⚠️  [yellow]Worker shutdown requested[/yellow]")
     except Exception as e:
