@@ -1747,6 +1747,59 @@ def search(
         )
 
 
+agent_cli = typer.Typer(help="Agent commands with versioned JSON results.")
+cli.add_typer(agent_cli, name="agent")
+
+
+@agent_cli.command("cite")
+def agent_cite(
+    job_id: str = typer.Argument(..., help="Job containing the quotation"),
+    span: str = typer.Argument(..., help="Exact text in the stitched Markdown"),
+    api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
+    json_output: bool = typer.Option(True, "--json/--text", help="Select JSON or human output."),
+) -> None:
+    """Resolve a quotation to a source tile, with a DOM highlight when available."""
+    started_at = datetime.now(timezone.utc)
+    clock = time.monotonic()
+    data: dict[str, Any] = {}
+    error: dict[str, Any] | None = None
+    warnings: list[str] = []
+    try:
+        with _client_ctx(_resolve_settings(api_base)) as client:
+            response = client.post(f"/jobs/{quote(job_id, safe='')}/cite", json={"span": span})
+            if response.is_success:
+                data = response.json()
+                if data["support"] == "tile":
+                    warnings.append("Tile verified. A unique DOM element band is unavailable.")
+            else:
+                try:
+                    detail = response.json()["detail"]
+                except (ValueError, KeyError, TypeError):
+                    detail = f"HTTP {response.status_code}"
+                error = detail if isinstance(detail, dict) else {"message": detail}
+                error["http_status"] = response.status_code
+    except httpx.RequestError as exc:
+        error = {"code": "transport_error", "message": str(exc)}
+    envelope = {
+        "schema": "mdwb.agent.v1", "verb": "cite", "ok": error is None,
+        "started_at": started_at.isoformat(), "finished_at": datetime.now(timezone.utc).isoformat(),
+        "elapsed_ms": round((time.monotonic() - clock) * 1000), "data": data,
+        "diagnostics": {"error": error} if error else {}, "warnings": warnings,
+        "next_actions": [],
+    }
+    if json_output:
+        typer.echo(json.dumps(envelope, ensure_ascii=False))
+    elif error:
+        typer.echo(error.get("message") or error)
+    else:
+        typer.echo(f"{data['url']} — tile {data['tile_index']} ({data['tile_sha256']})")
+        typer.echo(data["highlight"] or warnings[0])
+    if error:
+        raise typer.Exit(1)
+    if warnings:
+        raise typer.Exit(2)
+
+
 @cli.command()
 def embedders(
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),

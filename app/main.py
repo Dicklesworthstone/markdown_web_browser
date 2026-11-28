@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Mapping, cast
 
-from fastapi import FastAPI, HTTPException, Query, Request, status
+from fastapi import Body, FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
@@ -25,6 +25,7 @@ from prometheus_client import start_http_server
 from prometheus_fastapi_instrumentator import Instrumentator
 
 from app import metrics
+from app.citations import CitationError, SpanCitation, cite_span
 from app.auth import AUTH_CONTEXT, authenticate, claim_resource, current_owner, owns_resource
 from app.rate_limit import consume_shared
 from app.crawler import CrawlConfig, get_crawler, submit_and_wait_for_job
@@ -693,6 +694,7 @@ async def schema_discovery() -> dict[str, Any]:
                 "GET /jobs/{id}/links.json": "DOM-harvested anchors/forms/headings.",
                 "GET /jobs/{id}/manifest.json": "Full CfT + timings + OCR telemetry + autotune + warnings.",
                 "GET /jobs/{id}/result.md": "Final Markdown output (raw text/markdown).",
+                "POST /jobs/{id}/cite": "Resolve a unique literal span to its verified tile and available DOM element bounds.",
                 "GET /jobs/{id}/result.json": "Structured sections (heading + body) + normalized links. Use this when you want a TOC without re-parsing Markdown.",
                 "GET /jobs/{id}/artifact/highlight?tile=...&y0=...&y1=...": "HTML viewer for a tile region referenced by a provenance comment.",
                 "GET /jobs/{id}/artifact/{path}": "Read any artifact (tiles, links.json, dom_snapshot.html, manifest.json).",
@@ -725,6 +727,7 @@ async def schema_discovery() -> dict[str, Any]:
             "mdwb replay manifest <manifest.json>": "Resubmit a stored manifest.",
             "mdwb jobs ocr-metrics <job_id>": "OCR batch telemetry.",
             "mdwb jobs embeddings search <job_id>": "sqlite-vec section search.",
+            "mdwb agent cite <job_id> <span>": "Resolve a Markdown quotation to its source tile.",
             "mdwb jobs bundle <job_id> --out file.tar.zst": "Tar+compress job artifacts.",
             "mdwb jobs artifacts manifest <job_id>": "List artifact paths.",
             "mdwb jobs agents bead-summary <plan.md>": "Convert checklist to bead summaries.",
@@ -3064,6 +3067,17 @@ async def job_result_json(job_id: str) -> StructuredResult:
         raise HTTPException(status_code=404, detail="Job not found")
     structured = await _async_get_structured(job_id)
     return StructuredResult(**structured)
+
+
+@app.post("/jobs/{job_id}/cite", response_model=SpanCitation)
+async def job_citation(
+    job_id: str, span: str = Body(embed=True, min_length=1, max_length=8192)
+) -> SpanCitation:
+    """Cite a unique literal span. Character offsets and tile pixel bands are half-open."""
+    try:
+        return await asyncio.to_thread(cite_span, _active_store(), job_id, span)
+    except CitationError as exc:
+        raise HTTPException(exc.status, detail={"code": exc.code, "message": str(exc)}) from exc
 
 
 @app.get("/jobs/{job_id}/result.md")

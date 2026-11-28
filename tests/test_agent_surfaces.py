@@ -54,6 +54,96 @@ def client(monkeypatch, isolated_store) -> TestClient:
 # ---------------------------------------------------------------------------
 
 
+def test_cite_from_persisted_capture(client, isolated_store, monkeypatch):
+    from contextlib import nullcontext
+    from datetime import datetime, timezone
+    import hashlib
+    import io
+    import json
+
+    from PIL import Image
+    from typer.testing import CliRunner
+
+    from app.stitch import stitch_markdown
+    from app.tiler import TileSlice
+    from scripts import mdwb_cli
+
+    quote = "Revenue grew 12%."
+    job_id = "citation"
+    url = "https://example.org/earnings"
+    isolated_store.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
+    png = io.BytesIO()
+    Image.new("RGB", (160, 200), "white").save(png, "PNG")
+    tile = TileSlice(
+        index=2, png_bytes=png.getvalue(), sha256=hashlib.sha256(png.getvalue()).hexdigest(),
+        width=160, height=200, scale=0.75, scale_y=0.75, device_scale_factor=2,
+        viewport_y_offset=90, source_y_offset=100, overlap_px=0,
+        top_overlap_sha256=None, bottom_overlap_sha256=None,
+    )
+    isolated_store.write_tiles(job_id=job_id, tiles=[tile])
+    isolated_store.write_manifest(job_id=job_id, manifest={"url": url})
+    markdown = stitch_markdown([f"# Résultats\n\n{quote}"], [tile], job_id=job_id).markdown
+    isolated_store.write_markdown(job_id=job_id, content=markdown)
+    box = {"text": quote, "viewport_y_offset": 90, "css_box": {"y": 120.5, "height": 10}}
+    isolated_store.write_dom_overlay(job_id=job_id, overlay=[box])
+
+    # Route the CLI through the public handlers and persisted store.
+    monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *a, **kw: nullcontext(client))
+    runner = CliRunner()
+    args = ["agent", "cite", job_id, quote, "--json"]
+    result = runner.invoke(mdwb_cli.cli, args)
+    assert result.exit_code == 0, result.output
+    envelope = json.loads(result.output)
+    assert envelope["schema"] == "mdwb.agent.v1" and envelope["ok"]
+    citation = envelope["data"]
+    assert citation["job_id"] == job_id and citation["url"] == url
+    assert markdown[citation["start_char"]:citation["end_char"]] == quote
+    assert citation["markdown_sha256"] == hashlib.sha256(markdown.encode()).hexdigest()
+    assert citation["tile_sha256"] == tile.sha256 and citation["tile_index"] == tile.index
+    assert citation["support"] == "dom_element"
+    assert (citation["y0_px"], citation["y1_px"]) == (30, 46)
+    assert client.get(citation["highlight"]).status_code == 200
+    assert client.get(f"/jobs/{job_id}/artifact/{citation['path']}").content == png.getvalue()
+
+    for overlay in (
+        [], [{**box, "viewport_y_offset": 42}],
+        [box, {**box, "css_box": {"y": 145, "height": 10}}],
+        [{**box, "css_box": {"y": 98, "height": 20}}],
+    ):
+        isolated_store.write_dom_overlay(job_id=job_id, overlay=overlay)
+        partial = runner.invoke(mdwb_cli.cli, args)
+        assert partial.exit_code == 2
+        payload = json.loads(partial.output)
+        assert payload["ok"] and payload["warnings"]
+        assert payload["data"]["support"] == "tile" and payload["data"]["highlight"] is None
+
+    metadata_only = client.post(f"/jobs/{job_id}/cite", json={"span": tile.sha256})
+    assert metadata_only.status_code == 404
+    assert metadata_only.json()["detail"]["code"] == "span_not_found"
+    appendix = "\n\n## Links Appendix\n<!-- links-appendix: total=1 -->\n- [Help](/help)"
+    isolated_store.write_markdown(job_id=job_id, content=markdown + appendix)
+    generated = client.post(f"/jobs/{job_id}/cite", json={"span": "Help"})
+    assert generated.status_code == 404
+    normalized_link = "\n\n[Read more](https://example.org/earnings/article)"
+    isolated_store.write_markdown(job_id=job_id, content=markdown + normalized_link)
+    target = client.post(f"/jobs/{job_id}/cite", json={"span": "earnings/article"})
+    assert target.status_code == 409
+    isolated_store.write_manifest(job_id=job_id, manifest={"semantic_post_summary": {"applied": True}})
+    rewritten = client.post(f"/jobs/{job_id}/cite", json={"span": quote})
+    assert rewritten.status_code == 409 and rewritten.json()["detail"]["code"] == "source_unavailable"
+    isolated_store.write_dom_overlay(job_id=job_id, overlay=[box])
+    corroborated = client.post(f"/jobs/{job_id}/cite", json={"span": quote})
+    assert corroborated.status_code == 200 and corroborated.json()["support"] == "dom_element"
+    isolated_store.write_markdown(job_id=job_id, content=f"{markdown}\n{quote}")
+    duplicate = runner.invoke(mdwb_cli.cli, args)
+    assert duplicate.exit_code == 1
+    assert json.loads(duplicate.output)["diagnostics"]["error"]["code"] == "ambiguous_span"
+    isolated_store.write_markdown(job_id=job_id, content=markdown)
+    isolated_store.resolve_artifact(job_id, citation["path"]).write_bytes(b"changed")
+    stale = client.post(f"/jobs/{job_id}/cite", json={"span": quote})
+    assert stale.status_code == 409 and stale.json()["detail"]["code"] == "source_mismatch"
+
+
 def test_batch_job_request_minimum() -> None:
     req = BatchJobRequest(urls=["https://example.com", "https://example.org"])
     assert len(req.urls) == 2
