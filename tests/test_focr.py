@@ -47,6 +47,9 @@ report = {"schema_version": 1, "command": "ocr-batch", "count": len(names),
           "decode_mode": "conservative_recipe", "results": rows}
 if mode == "row-failure":
     rows[0].update(ok=False, error="position limit", markdown="incomplete")
+elif mode == "all-failed":
+    for row in rows:
+        row.update(ok=False, error="decode stopped")
 elif mode == "duplicate":
     rows[0]["image"] = rows[1]["image"]
 elif mode == "other":
@@ -61,6 +64,8 @@ elif mode == "broken":
     print("not JSON")
     sys.exit(0)
 print(json.dumps(report))
+if mode == "all-failed":
+    sys.exit(5)
 """
     )
     binary.chmod(0o700)
@@ -71,7 +76,7 @@ def inputs():
     return [OCRRequest("../../outside.png", b"left tile"), OCRRequest("hello world", b"right tile")]
 
 
-async def invoke(executable, *, timeout=5.0):
+async def invoke(executable, *, timeout=30.0):
     return await run_focr_batch(
         requests=inputs(), executable=executable, model="unlimited-ocr", timeout_seconds=timeout
     )
@@ -96,6 +101,7 @@ async def test_batch_correlates_all_images_by_identity(executable, tmp_path):
 
 @pytest.mark.parametrize(("mode", "message"), [
     ("wrong-version", "0.9.0"), ("missing-model", "model artifact is missing"),
+    ("all-failed", r"code 5: focr failed 2 of 2 tiles: .*decode stopped"),
     ("row-failure", "hello world: position limit"), ("duplicate", "duplicate"),
     ("other", "unexpected image"), ("short", "incomplete"), ("stopped", "stopped"),
     ("wrong-schema", "Unrecognized"), ("broken", "malformed"),

@@ -59,7 +59,7 @@ async def _settle[T](task: asyncio.Task[T]) -> T:
     return task.result()
 
 
-async def _command(binary: str, args: list[str], cwd: Path | None, output_limit: int) -> bytes:
+async def _command(binary: str, args: list[str], cwd: Path | None, output_limit: int) -> tuple[int, bytes, str]:
     # Own the process even if cancellation races with its creation.
     spawning = asyncio.create_task(
         asyncio.create_subprocess_exec(
@@ -102,12 +102,9 @@ async def _command(binary: str, args: list[str], cwd: Path | None, output_limit:
             pass
         await _settle(reading)
         raise
-    if code:
-        message = stderr.decode("utf-8", errors="replace").strip()
-        raise FocrError(f"focr exited with code {code}: {message or 'no diagnostic on stderr'}")
     if overflow:
         raise FocrError(f"focr output exceeded {output_limit} bytes")
-    return stdout
+    return code, stdout, stderr.decode("utf-8", errors="replace").strip()
 
 
 def _timeout(seconds: float) -> float:
@@ -120,9 +117,11 @@ async def probe_focr_version(*, executable: str | Path, timeout_seconds: float =
     """Run the installed CLI, checking its machine-readable stdout version line."""
     try:
         async with asyncio.timeout(_timeout(timeout_seconds)):
-            output = await _command(_resolve_binary(executable), ["--version"], None, 1024)
+            code, output, stderr = await _command(_resolve_binary(executable), ["--version"], None, 1024)
     except TimeoutError as exc:
         raise FocrError("focr version probe timed out") from exc
+    if code:
+        raise FocrError(f"focr version probe exited with code {code}: {stderr}")
     version = output.decode("utf-8", errors="replace").strip()
     if version != f"focr {FOCR_VERSION}":
         raise FocrError(f"Expected focr {FOCR_VERSION}, observed {version!r}")
@@ -159,16 +158,21 @@ def _parse_batch(
         raise FocrError("focr returned unexpected image identities")
     chunks = []
     telemetry = []
+    failures = []
     for name, request in zip(names, requests, strict=True):
         row = by_name[name]
         if row.get("ok") is not True or row.get("error") is not None or not isinstance(row.get("markdown"), str):
             # A batch may exit 0 on mixed success and include partial Markdown on failure.
             reason = str(row.get("error") or "invalid result")[:400]
-            raise FocrError(f"focr failed tile {request.tile_id}: {reason}")
+            failures.append(f"{request.tile_id}: {reason}")
+            continue
         chunks.append(row["markdown"])
         telemetry.append({"tile_id": request.tile_id, **{
             key: row[key] for key in ("seconds", "finish_reason", "warnings") if key in row
         }})
+    if failures:
+        sample = "; ".join(failures[:5])
+        raise FocrError(f"focr failed {len(failures)} of {len(names)} tiles: {sample}")
     return FocrBatchResult(chunks, {
         "cli_version": FOCR_VERSION, "schema_version": 1, "decode_mode": report.get("decode_mode"),
         "requested_model": model, "tile_count": len(names), "tiles": telemetry,
@@ -193,7 +197,7 @@ async def run_focr_batch(
     names = [f"tile-{i:06d}.png" for i in range(len(requests))]
     try:
         async with asyncio.timeout(_timeout(timeout_seconds)):
-            await probe_focr_version(executable=binary, timeout_seconds=min(timeout_seconds, 5))
+            await probe_focr_version(executable=binary, timeout_seconds=timeout_seconds)
             with tempfile.TemporaryDirectory(prefix="mdwb-focr-") as directory:
                 root = Path(directory)
                 staging = asyncio.create_task(asyncio.to_thread(_stage, root, names, requests))
@@ -202,10 +206,18 @@ async def run_focr_batch(
                 except asyncio.CancelledError:
                     await _settle(staging)
                     raise
-                output = await _command(binary, [
+                code, output, stderr = await _command(binary, [
                     "ocr-batch", "--json", "--model", selected_model, "--inputs-from", "inputs.txt"
                 ], root, _MAX_BATCH_OUTPUT)
-            return await asyncio.to_thread(_parse_batch, output, names, requests, selected_model)
+            try:
+                result = await asyncio.to_thread(_parse_batch, output, names, requests, selected_model)
+            except FocrError as exc:
+                if code:
+                    raise FocrError(f"focr exited with code {code}: {exc}. {stderr}".rstrip()) from exc
+                raise
+            if code:
+                raise FocrError(f"focr exited with code {code}: {stderr or 'no diagnostic on stderr'}")
+            return result
     except TimeoutError as exc:
         raise FocrError("focr OCR batch timed out") from exc
     except OSError as exc:
