@@ -111,6 +111,9 @@ async def process_capture_job(
     url: str,
     profile_id: Optional[str] = None,
     cache_key: Optional[str] = None,
+    *,
+    request_options: dict[str, Any] | None = None,
+    owner: str | None = None,
 ) -> Dict[str, Any]:
     """Process a web page capture job.
 
@@ -126,37 +129,32 @@ async def process_capture_job(
     Returns:
         dict: Job result with status and output paths
     """
-    from app.capture import CaptureConfig
-    from app.jobs import execute_capture_job
+    from app.auth import queued_owner
+    from app.jobs import JobManager
+    from app.schemas import JobCreateRequest
 
-    LOGGER.info(f"Starting capture job {job_id} for URL: {url}")
-
-    try:
-        # Build config with optional profile and cache
-        config = CaptureConfig(
-            url=url,
-            profile_id=profile_id,
-            cache_key=cache_key,
+    if ctx["job_id"] != job_id:
+        raise ValueError("Arq identity does not match the capture job ID")
+    options = dict(request_options or {})
+    if options.setdefault("url", url) != url:
+        raise ValueError("Capture URL disagrees with request_options")
+    if profile_id is not None and options.setdefault("profile_id", profile_id) != profile_id:
+        raise ValueError("Capture profile disagrees with request_options")
+    request = JobCreateRequest.model_validate(options)
+    with queued_owner(owner):
+        manager = JobManager(store=ctx["capture_store"], job_timeout_seconds=ctx["capture_timeout"])
+        snapshot = await manager.run_queued_capture(
+            job_id, request, retry=ctx["job_try"] > 1, cache_key=cache_key
         )
-        # Execute the actual capture logic
-        capture_result, _artifacts = await execute_capture_job(
-            job_id=job_id,
-            url=url,
-            config=config,
-        )
-
-        LOGGER.info(f"Completed capture job {job_id}")
-
+        if snapshot["state"] != "DONE":
+            raise RuntimeError(snapshot.get("error") or f"Capture ended in {snapshot['state']}")
+        # Keep the result small; screenshot bytes and manifests live with the run.
         return {
             "status": "success",
             "job_id": job_id,
             "url": url,
-            "result": capture_result,
+            "manifest_path": snapshot["manifest_path"],
         }
-
-    except Exception as e:
-        LOGGER.error(f"Failed capture job {job_id}: {e}", exc_info=True)
-        raise
 
 
 async def process_crawl_job(
@@ -269,6 +267,10 @@ class JobQueue:
         job_id = kwargs.get("job_id") or (args[0] if args else None)
         if not isinstance(job_id, str) or not job_id:
             raise ValueError("A capture or crawl job requires a nonempty job_id")
+        if function == "capture":
+            from app.auth import current_owner
+
+            kwargs["owner"] = current_owner()
         job = await pool.enqueue_job(
             function,
             *args,
@@ -418,6 +420,13 @@ def create_arq_worker(
         max_tries=config.max_retries + 1,
         queue_name=f"queue:{priority.name.lower()}",
         allow_abort_jobs=True,
+        ctx={
+            **worker_options.pop("ctx", {}),
+            "capture_timeout": config.job_timeout,
+            "handles_capture": any(
+                getattr(fn, "coroutine", fn) is process_capture_job for fn in functions
+            ),
+        },
         **worker_options,
     )
 
@@ -425,11 +434,19 @@ def create_arq_worker(
 # Worker lifecycle callbacks
 async def worker_startup(ctx: Dict[str, Any]) -> None:
     """Called when worker starts."""
+    from app.store import build_store
+
+    if "capture_timeout" not in ctx:
+        ctx["capture_timeout"] = QueueConfig.from_env().job_timeout
+    if ctx.get("handles_capture", True):
+        ctx["capture_store"] = await asyncio.to_thread(build_store)
     LOGGER.info("Arq worker started")
 
 
 async def worker_shutdown(ctx: Dict[str, Any]) -> None:
     """Called when worker shuts down."""
+    if "capture_store" in ctx:
+        await ctx["capture_store"].aclose()
     LOGGER.info("Arq worker shutdown")
 
 

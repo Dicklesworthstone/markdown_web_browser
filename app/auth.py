@@ -6,6 +6,7 @@ import hashlib
 import re
 import secrets
 import threading
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -69,11 +70,22 @@ class AuthContext:
 
 
 AUTH_CONTEXT: ContextVar[AuthContext | None] = ContextVar("mdwb_auth", default=None)
+_WORKER_OWNER: ContextVar[str | None] = ContextVar("mdwb_worker_owner", default=None)
+
+
+@contextmanager
+def queued_owner(owner: str | None):
+    """Carry the submitting tenant into background profile, cache and egress operations."""
+    token = _WORKER_OWNER.set(owner)
+    try:
+        yield
+    finally:
+        _WORKER_OWNER.reset(token)
 
 
 def current_owner() -> str | None:
     context = AUTH_CONTEXT.get()
-    return context.owner_key if context else None
+    return context.owner_key if context else _WORKER_OWNER.get()
 
 
 def claim_resource(store: Store, resource: str) -> None:

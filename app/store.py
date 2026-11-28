@@ -1414,6 +1414,15 @@ class Store:
     def fetch_run(self, job_id: str) -> RunRecord | None:
         return self._fetch_run(job_id)
 
+    def fetch_queued_run(self, job_id: str, *, owner: str | None) -> RunRecord | None:
+        """Distinguish an unused queue ID from a collision without disclosing another run."""
+        with self.session() as session:
+            grant = session.get(ResourceOwner, f"job:{job_id}")
+            record = session.get(RunRecord, job_id)
+            if (grant and grant.owner_key != owner) or (record and record.owner_key != owner):
+                raise ValueError("Queued capture conflicts with the existing run")
+            return record
+
     def append_job_event(
         self, *, job_id: str, owner: str | None, entry: Mapping[str, Any]
     ) -> dict[str, Any]:

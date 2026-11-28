@@ -592,17 +592,24 @@ class JobManager:
         *,
         tags: list[str] | None,
         owner: str | None,
+        job_id: str | None = None,
+        expected_cache_key: str | None = None,
     ) -> JobSnapshot:
         active_settings = settings_for_policy(global_settings, request.ocr_policy)
         capture_config = _build_capture_config(request, active_settings)
-        job_id = uuid4().hex
-        claim_resource(self.store, f"job:{job_id}")
-        self._job_owners[job_id] = current_owner()
-        tags = tags if tags is not None else list(getattr(request, "tags", None) or [])
         cache_seed = _build_cache_seed(config=capture_config, settings=active_settings)
         capture_config.cache_seed = cache_seed
         cache_key = _build_cache_key(config=capture_config, settings=active_settings)
+        if expected_cache_key is not None and expected_cache_key != cache_key:
+            raise ValueError("Capture cache key disagrees with the request configuration")
         capture_config.cache_key = cache_key
+        if job_id is None:
+            job_id = uuid4().hex
+            claim_resource(self.store, f"job:{job_id}")
+        elif owner and not owns_resource(self.store, f"job:{job_id}", owner):
+            claim_resource(self.store, f"job:{job_id}")
+        self._job_owners[job_id] = current_owner()
+        tags = tags if tags is not None else list(getattr(request, "tags", None) or [])
         snapshot = build_initial_snapshot(
             url=request.url,
             job_id=job_id,
@@ -717,6 +724,48 @@ class JobManager:
             error = task.exception()
             if error is not None:
                 LOGGER.error("Capture job task failed: %s", error)
+
+    async def run_queued_capture(
+        self, job_id: str, request: JobCreateRequest, *, retry: bool, cache_key: str | None
+    ) -> JobSnapshot:
+        """Run a claimed Arq capture and wait for its durable terminal result."""
+        owner = current_owner()
+        record = await asyncio.to_thread(self.store.fetch_queued_run, job_id, owner=owner)
+        if record is not None:
+            if (record.owner_key, record.url, record.profile_id) != (
+                owner, request.url, request.profile_id
+            ):
+                raise ValueError("Queued capture conflicts with the existing run")
+            if not retry:
+                raise ValueError("Run ID has already been used")
+            await self.restore_job_history(job_id)
+            previous = await asyncio.to_thread(self.get_snapshot, job_id)
+            if previous is None:
+                raise ValueError("Queued capture owner grant is missing")
+            if self._is_terminal_value(previous.get("state")):
+                stored_options = (previous.get("manifest") or {}).get("request_options")
+                # A cache-hit manifest carries the source request's admission
+                # flags and tags; compare the options that define the capture.
+                if isinstance(stored_options, dict):
+                    saved = JobCreateRequest.model_validate(stored_options)
+                    flags = {"reuse_cache", "tags"}
+                    if saved.model_dump(exclude=flags) != request.model_dump(exclude=flags):
+                        raise ValueError("Queued capture options conflict with the terminal run")
+                return previous
+            # Redis delivery identity cannot fence a worker still writing the
+            # original artifacts. Leave the active run for explicit recovery.
+            raise RuntimeError("Cannot resume an unfinished capture without an exclusive claim")
+
+        if retry:
+            raise RuntimeError("Cannot confirm the previous capture's allocation")
+        await self._submit_job(
+            request, job_id=job_id, owner=owner, tags=None,
+            expected_cache_key=cache_key,
+        )
+        task = self._tasks.get(job_id)
+        if task is not None:
+            await task
+        return self._snapshot_payload(job_id)
 
     async def replay_job(
         self,
