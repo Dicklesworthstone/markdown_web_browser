@@ -9,6 +9,7 @@ from itertools import chain
 from typing import Any, Literal
 from urllib.parse import quote, urlencode
 
+from PIL import Image
 from pydantic import BaseModel
 
 from app.store import Store
@@ -45,7 +46,7 @@ _APPENDIX = re.compile(r"^## Links Appendix\n<!-- links-appendix:", re.MULTILINE
 _LINK_DESTINATION = re.compile(r"\]\(([^)\n]*)\)")
 
 
-def _locate_span(markdown: str, span: str) -> tuple[int, int, str]:
+def _locate_span(markdown: str, span: str) -> tuple[int, int, str, str]:
     """Find one occurrence outside metadata and retain its active source marker."""
     appendix = _APPENDIX.search(markdown)
     if appendix:
@@ -80,11 +81,32 @@ def _locate_span(markdown: str, span: str) -> tuple[int, int, str]:
     digest = _SOURCE_HASH.search(source)
     if not index or not digest:
         raise CitationError(409, "source_unavailable", "Span has no verifiable tile marker")
-    return position, int(index[1]), digest[1]
+    return position, int(index[1]), digest[1], source
 
 
 def _finite(value: Any) -> bool:
     return type(value) in (int, float) and math.isfinite(value)
+
+
+def _check_source_geometry(marker: str, tile: dict[str, Any]) -> None:
+    """Cross-check the geometry recorded at stitch time before projecting DOM boxes."""
+    fields = {
+        "y": "source_y_offset",
+        "height": "height",
+        "scale_x": "scale_x",
+        "scale_y": "scale_y",
+        "dpr": "device_scale_factor",
+        "viewport_y": "viewport_y_offset",
+    }
+    for key, value in re.findall(r", (y|height|scale_x|scale_y|dpr|viewport_y)=([^, ]+)", marker):
+        stored = tile.get(fields[key])
+        try:
+            recorded = float(value)
+        except ValueError:
+            recorded = math.nan
+        # Effective scales are serialized with eight significant digits.
+        if not _finite(stored) or not math.isclose(stored, recorded, rel_tol=1e-7, abs_tol=1e-8):
+            raise CitationError(409, "source_mismatch", "Tile geometry disagrees with source marker")
 
 
 def _element_band(
@@ -94,9 +116,10 @@ def _element_band(
     top, height = tile.get("source_y_offset"), tile.get("height")
     scale, dpr = tile.get("scale_y"), tile.get("device_scale_factor")
     viewport = tile.get("viewport_y_offset")
-    if not all(_finite(v) for v in (top, height, scale, dpr, viewport)):
+    width, scale_x = tile.get("width"), tile.get("scale_x")
+    if not all(_finite(v) for v in (top, height, scale, dpr, viewport, width, scale_x)):
         return None
-    if height <= 0 or scale <= 0 or dpr <= 0:
+    if min(height, scale, dpr, width, scale_x) <= 0:
         return None
     normalized = " ".join(span.split())
     band = None
@@ -112,7 +135,13 @@ def _element_band(
         start, end = (y - top) * dpr * scale, (y + h - top) * dpr * scale
         if end <= 0 or start >= height:
             continue
-        if not (0 <= start < end <= height):
+        x, w = box.get("x"), box.get("width")
+        if not _finite(x) or not _finite(w) or w <= 0:
+            return None
+        left, right = x * dpr * scale_x, (x + w) * dpr * scale_x
+        if right <= 0 or left >= width:
+            continue
+        if not (0 <= left < right <= width and 0 <= start < end <= height):
             return None
         candidate = (math.floor(start), math.ceil(end))
         if band is not None and band != candidate:
@@ -127,24 +156,32 @@ def cite_span(store: Store, job_id: str, span: str) -> SpanCitation:
     record = store.fetch_run(job_id)
     if record is None:
         raise CitationError(404, "job_not_found", "Job not found")
+    if record.status != "DONE":
+        raise CitationError(409, "capture_incomplete", "Citations require a completed capture")
     try:
         markdown_bytes = store.resolve_artifact(job_id, "out.md").read_bytes()
     except FileNotFoundError as exc:
         raise CitationError(404, "markdown_unavailable", "Markdown not available") from exc
-    position, index, digest = _locate_span(markdown_bytes.decode("utf-8"), span)
+    position, index, digest, marker = _locate_span(markdown_bytes.decode("utf-8"), span)
     path = f"artifact/tiles/tile_{index:04d}.png"
     artifacts = store.read_artifacts(job_id)
     tiles = [t for t in artifacts if isinstance(t, dict) and t.get("index") == index]
     if len(tiles) != 1 or tiles[0].get("sha256") != digest or tiles[0].get("path") != path:
         raise CitationError(409, "source_mismatch", "Tile manifest does not match source marker")
+    tile = tiles[0]
+    _check_source_geometry(marker, tile)
     try:
         with store.resolve_artifact(job_id, path).open("rb") as image:
-            actual = hashlib.file_digest(image, "sha256").hexdigest()
+            if hashlib.file_digest(image, "sha256").hexdigest() != digest:
+                raise CitationError(409, "source_mismatch", "Stored tile does not match source marker")
+            image.seek(0)
+            with Image.open(image, formats=["PNG"]) as png:
+                if png.size != (tile.get("width"), tile.get("height")):
+                    raise CitationError(409, "source_mismatch", "PNG dimensions disagree with the tile manifest")
     except FileNotFoundError as exc:
         raise CitationError(409, "tile_unavailable", "Source tile is missing") from exc
-    if actual != digest:
-        raise CitationError(409, "source_mismatch", "Stored tile does not match source marker")
-    tile = tiles[0]
+    except (OSError, Image.DecompressionBombError) as exc:
+        raise CitationError(409, "source_mismatch", "Source tile is not a readable PNG") from exc
     band = _element_band(span, tile, store.read_dom_overlay(job_id))
     if band is None:
         try:

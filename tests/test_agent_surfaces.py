@@ -118,7 +118,11 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     isolated_store.write_manifest(job_id=job_id, manifest={"url": url})
     markdown = stitch_markdown([f"# Résultats\n\n{quote}"], [tile], job_id=job_id).markdown
     isolated_store.write_markdown(job_id=job_id, content=markdown)
-    box = {"text": quote, "viewport_y_offset": 90, "css_box": {"y": 120.5, "height": 10}}
+    box = {
+        "text": quote,
+        "viewport_y_offset": 90,
+        "css_box": {"x": 20, "y": 120.5, "width": 60, "height": 10},
+    }
     isolated_store.write_dom_overlay(job_id=job_id, overlay=[box])
     assert client.post(f"/jobs/{job_id}/cite", json={"span": quote}).status_code == 401
     denied = client.post(
@@ -130,7 +134,15 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     # Route the CLI through the public handlers and persisted store.
     monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *a, **kw: nullcontext(client))
     runner = CliRunner()
-    args = ["agent", "cite", job_id, quote, "--json"]
+    not_done = client.post(f"/jobs/{job_id}/cite", json={"span": quote})
+    assert not_done.status_code == 409 and not_done.json()["detail"]["code"] == "capture_incomplete"
+    isolated_store.update_status(job_id=job_id, status="DONE")
+
+    hit = client.post(f"/jobs/{job_id}/embeddings/search", json={"query": "Revenue"}).json()
+    assert hit["matches"][0]["tile_start"] == tile.index
+    heading = client.get(f"/jobs/{job_id}/headings/Résultats").json()
+    assert heading["body"] == quote
+    args = ["agent", "cite", job_id, heading["body"], "--json"]
     result = runner.invoke(mdwb_cli.cli, args)
     assert result.exit_code == 0, result.output
     envelope = json.loads(result.output)
@@ -147,8 +159,10 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
 
     for overlay in (
         [], [{**box, "viewport_y_offset": 42}],
-        [box, {**box, "css_box": {"y": 145, "height": 10}}],
-        [{**box, "css_box": {"y": 98, "height": 20}}],
+        [box, {**box, "css_box": {**box["css_box"], "y": 145}}],
+        [{**box, "css_box": {**box["css_box"], "y": 98, "height": 20}}],
+        [{**box, "css_box": {**box["css_box"], "x": 100}}],
+        [{**box, "css_box": {**box["css_box"], "x": -80}}],
     ):
         isolated_store.write_dom_overlay(job_id=job_id, overlay=overlay)
         partial = runner.invoke(mdwb_cli.cli, args)
@@ -179,6 +193,16 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     assert duplicate.exit_code == 1
     assert json.loads(duplicate.output)["diagnostics"]["error"]["code"] == "ambiguous_span"
     isolated_store.write_markdown(job_id=job_id, content=markdown)
+    # A valid PNG digest alone cannot establish the metadata used to calculate the crop.
+    manifest_path = isolated_store.resolve_artifact(job_id, "artifact/artifacts.json")
+    inventory = manifest_path.read_text()
+    for field, altered in (("source_y_offset", 108), ("scale_y", 0.8), ("width", 161)):
+        artifacts = json.loads(inventory)
+        artifacts[0][field] = altered
+        manifest_path.write_text(json.dumps(artifacts))
+        mismatch = client.post(f"/jobs/{job_id}/cite", json={"span": quote})
+        assert mismatch.status_code == 409 and mismatch.json()["detail"]["code"] == "source_mismatch"
+    manifest_path.write_text(inventory)
     isolated_store.resolve_artifact(job_id, citation["path"]).write_bytes(b"changed")
     stale = client.post(f"/jobs/{job_id}/cite", json={"span": quote})
     assert stale.status_code == 409 and stale.json()["detail"]["code"] == "source_mismatch"
