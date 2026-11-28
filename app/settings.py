@@ -9,8 +9,9 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Final
 
-from decouple import Config as DecoupleConfig, RepositoryEnv
+from decouple import Config as DecoupleConfig, RepositoryEmpty, RepositoryEnv
 
+from app import bundled_path
 from app.schemas import ConcurrencyWindow, ManifestEnvironment, ViewportSettings
 
 LOGGER = logging.getLogger(__name__)
@@ -230,7 +231,7 @@ def load_config(env_path: str = ".env") -> DecoupleConfig:
         if fallback.exists():
             LOGGER.warning("%s missing; falling back to %s", env_path, fallback)
             target = fallback
-    return DecoupleConfig(RepositoryEnv(str(target)))
+    return DecoupleConfig(RepositoryEnv(str(target)) if target.is_file() else RepositoryEmpty())
 
 
 def _int(cfg: DecoupleConfig, key: str, *, default: int) -> int:
@@ -348,7 +349,9 @@ def get_settings(env_path: str = ".env") -> Settings:
     max_viewport_sweeps = _int(cfg, "MAX_VIEWPORT_SWEEPS", default=200)
     long_side_px = _int(cfg, "CAPTURE_LONG_SIDE_PX", default=1288)
     shrink_retry_limit = _int(cfg, "SCROLL_SHRINK_RETRIES", default=2)
-    blocklist_path = Path(cfg("BLOCKLIST_PATH", default="config/blocklist.json"))
+    blocklist_path = Path(
+        cfg("BLOCKLIST_PATH", default=str(bundled_path("config") / "blocklist.json"))
+    )
     mask_selectors = _csv_tuple(cfg, "SCREENSHOT_MASK_SELECTORS")
     screenshot_hash = _derive_screenshot_hash(
         explicit=cfg("SCREENSHOT_STYLE_HASH", default=""),

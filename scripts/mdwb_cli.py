@@ -41,6 +41,7 @@ from rich.console import Console
 from rich.table import Table
 import zstandard as zstd
 
+from scripts.run_server import app as server_cli
 
 class _DefaultTimeout:
     """Distinguish an omitted timeout from explicitly disabling timeouts."""
@@ -57,6 +58,7 @@ except ImportError:  # pragma: no cover - fallback when typer internals move
 
 console = Console()
 cli = typer.Typer(help="Interact with the Markdown Web Browser API")
+cli.add_typer(server_cli, name="serve")
 demo_cli = typer.Typer(help="Demo commands hitting the built-in /jobs/demo endpoints.")
 cli.add_typer(demo_cli, name="demo")
 jobs_cli = typer.Typer(help="Job utilities (events/watch/replay).")

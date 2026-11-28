@@ -238,7 +238,7 @@ See `PLAN_TO_IMPLEMENT_MARKDOWN_WEB_BROWSER_PROJECT.md` §§2–5, 19 for the fu
 
 1. **Start the server:**
    ```bash
-   mdwb demo stream
+   mdwb serve
    ```
 
 2. **Open your browser:**
@@ -260,7 +260,10 @@ See `PLAN_TO_IMPLEMENT_MARKDOWN_WEB_BROWSER_PROJECT.md` §§2–5, 19 for the fu
 
 **Step 1: Verify Setup**
 ```bash
-# Test the installation
+# Start the API in one terminal
+mdwb serve
+
+# Check its built-in event stream from a second terminal
 mdwb demo stream
 ```
 **✅ Success indicators:**
@@ -319,7 +322,7 @@ mdwb fetch https://finviz.com --watch
 1. **Install prerequisites**
    - Python 3.13, uv ≥0.8, and the system deps Playwright requires.
    - Install system dependencies: `sudo apt-get install libvips-dev` (Ubuntu/Debian) or `brew install vips` (macOS).
-   - Sync the Python3.13 environment: `uv sync --python 3.13 --extra dev`.
+   - Sync the Python 3.13 environment: `uv sync --locked --python 3.13`. Use `uv run --frozen mdwb` to invoke the installed CLI from the checkout.
    - Install bundled Chromium/system dependencies with `uv run playwright install chromium --with-deps`. Separately install the exact [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) build selected by `CFT_VERSION` and set `CFT_EXECUTABLE`; the capture adapter verifies the observed build. On Linux x86_64, `install.sh` does this for the default `chrome-130.0.6723.69` pin (`python -m scripts.install_helpers install-cft`), checking the archive against the same SHA-256 as CI.
    - Optional (GPU/olmOCR power users): run `scripts/setup_olmocr_cuda12.sh` to provision CUDA 12.6 + the local vLLM toolchain described in `docs/olmocr_cli_tool_documentation.md`.
 2. **Configure environment**
@@ -329,7 +332,7 @@ mdwb fetch https://finviz.com --watch
    - Capture/webhook destinations default to public networks. Private fixtures or intranet sites require server-owned network grants; see [network configuration](docs/config.md#api-access).
 3. **Run the API/UI**
    - `scripts/dev_run.sh` (defaults to uvicorn with reload). Open `http://localhost:8000` for the HTMX/Alpine interface.
-   - For production-style smoke, flip to Granian: `SERVER_IMPL=granian UVICORN_RELOAD=false HOST=0.0.0.0 PORT=8000 scripts/dev_run.sh --workers 4 --granian-runtime-threads 2`. This wraps `scripts/run_server.py`, so the same flags work in CI or systemd units.
+   - To serve with Granian, run `uv run --frozen mdwb serve --server granian --no-reload --workers 1`. The default address is `127.0.0.1:8000`. If your existing client configuration uses a different local port, pass the same port to `mdwb serve --port`.
 4. **Trigger a capture**
    - UI Run button posts `/jobs`.
    - CLI example: `uv run python scripts/mdwb_cli.py fetch https://example.com --watch`

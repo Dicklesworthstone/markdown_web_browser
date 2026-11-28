@@ -36,6 +36,9 @@ dependencies = [
   "redis>=5.0",
 ]
 
+[project.scripts]
+mdwb = "scripts.mdwb_cli:cli"
+
 [project.optional-dependencies]
 local-ocr = [
   "vllm>=0.32.0",
@@ -65,6 +68,16 @@ dev = [
     "ruff>=0.6",
 ]
 
-[tool.setuptools.packages.find]
-include = ["app*"]
+[tool.setuptools]
+packages = ["app", "scripts", "scripts.agents", "app.web", "app.docs", "app.config"]
+
+[tool.setuptools.package-dir]
+"app.web" = "web"
+"app.docs" = "docs"
+"app.config" = "config"
+
+[tool.setuptools.package-data]
+"app.web" = ["*.html", "*.css", "*.js", "*.LICENSE"]
+"app.docs" = ["models.yaml"]
+"app.config" = ["blocklist.json"]
 

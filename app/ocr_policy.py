@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
+from app import bundled_path
+
 if TYPE_CHECKING:
     from app.settings import Settings
 
@@ -34,7 +36,7 @@ class OCRModelPolicy(BaseModel):
 
 @lru_cache(maxsize=4)
 def load_model_policies(
-    path: Path = Path(__file__).resolve().parents[1] / "docs/models.yaml",
+    path: Path = bundled_path("docs") / "models.yaml",
 ) -> tuple[OCRModelPolicy, ...]:
     payload = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict) or not payload:

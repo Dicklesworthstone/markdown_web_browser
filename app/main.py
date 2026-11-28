@@ -113,12 +113,12 @@ from app.schemas import (
     WebhookSubscription,
     WebhookDeleteRequest,
 )
+from app import bundled_path
 from app.settings import settings
 from app.store import RunPaths, build_store
 from app.warning_log import summarize_dom_assists
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-WEB_ROOT = BASE_DIR / "web"
+WEB_ROOT = bundled_path("web")
 
 LOGGER = logging.getLogger(__name__)
 _PROMETHEUS_EXPORTER_STARTED = False

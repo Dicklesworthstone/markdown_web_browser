@@ -7,9 +7,21 @@ from typing import Any, Dict, cast
 from typer.testing import CliRunner
 
 from scripts import run_server
+from scripts.mdwb_cli import cli
 
 
 runner = CliRunner()
+
+
+def test_mdwb_serve_starts_configured_app(monkeypatch):
+    calls = []
+    monkeypatch.setattr(run_server.uvicorn, "run", lambda app, **kw: calls.append((app, kw)))
+    result = runner.invoke(cli, ["serve", "--server", "uvicorn", "--port", "8112", "--no-reload"])
+    assert result.exit_code == 0, result.output
+    [(target, options)] = calls
+    assert target == "app.main:app"
+    assert options["port"] == 8112
+    assert options["reload"] is False
 
 
 def test_run_server_uvicorn(monkeypatch):
