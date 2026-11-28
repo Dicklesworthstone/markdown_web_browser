@@ -256,6 +256,17 @@ def test_profile_namespaces_and_symlink_escape(secured_api, tmp_path):
         AUTH_CONTEXT.reset(token)
 
 
+def test_profile_state_files_cannot_alias_another_profile(tmp_path):
+    first = _profile_storage_state_path(tmp_path, "research", owner="alice")
+    second = _profile_storage_state_path(tmp_path, "research", owner="bob")
+    first.parent.mkdir(parents=True)
+    second.parent.mkdir(parents=True)
+    second.write_text("{}", encoding="utf-8")
+    first.symlink_to(second)
+    with pytest.raises(ValueError, match="assigned owner or profile"):
+        _profile_storage_state_path(tmp_path, "research", owner="alice")
+
+
 def test_crawl_owner_grant_is_durable(secured_api):
     client, store, _, settings, alice, bob, _ = secured_api
     token = AUTH_CONTEXT.set(authenticate(alice, store, settings))

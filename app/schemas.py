@@ -21,6 +21,8 @@ from app.ocr_policy import validate_ocr_policy
 
 
 def validate_profile_id(value: str) -> str:
+    if value.endswith("."):
+        raise ValueError("Profile IDs cannot end with a dot")
     if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}", value):
         raise ValueError(
             "Profile IDs must start with a letter, digit, _ or - and contain only letters, digits, ., _ or - (max 128)"

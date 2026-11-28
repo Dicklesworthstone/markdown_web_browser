@@ -334,7 +334,9 @@ def test_same_second_captures_keep_independent_artifacts(tmp_path: Path, cache_k
     reopened = _storage(tmp_path)
     for owner, root in zip(owners, roots, strict=True):
         assert reopened.read_markdown(owner) == f"Report for {owner}"
-        assert reopened.fetch_run(owner).cache_path == str(root)
+        record = reopened.fetch_run(owner)
+        assert record is not None
+        assert record.cache_path == str(root)
         assert reopened.cache_path_references(owner) == []
 
 

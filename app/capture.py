@@ -1359,9 +1359,9 @@ def _profile_storage_state_path(
     root = base.resolve()
     resolved_owner = owner if owner is not None else current_owner()
     namespace = hashlib.sha256(resolved_owner.encode()).hexdigest() if resolved_owner else "anonymous"
-    target = (root / namespace / safe / "storage_state.json").resolve()
-    if not target.is_relative_to(root):
-        raise ValueError("Profile storage path escapes profiles root")
+    target = root / namespace / safe / "storage_state.json"
+    if target.resolve() != target:
+        raise ValueError("Profile storage path escapes its assigned owner or profile")
     return target
 
 
