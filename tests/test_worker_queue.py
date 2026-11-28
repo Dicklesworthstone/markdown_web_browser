@@ -408,3 +408,43 @@ async def test_redis_worker_setup_failure_and_fenced_interruption(
     record = store.fetch_run(second["id"])
     assert record is not None and record.cache_path != pending.cache_path
     await store.aclose()
+
+
+async def test_arq_timeout_releases_durable_admission(redis_queue, tmp_path):
+    from dataclasses import replace
+    from app import jobs, store as storage
+    from app.jobs import JobManager
+    from app.schemas import JobCreateRequest
+
+    config = storage.StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store = storage.Store(config)
+    api = JobManager(store=store, dispatch_queue=redis_queue, max_active_jobs=1, max_waiting_jobs=0)
+    request = JobCreateRequest(url="https://example.com/timeout", reuse_cache=False)
+    snapshot = await api.create_job(request)
+    entered = asyncio.Event()
+
+    async def blocked_capture(config):
+        entered.set()
+        await asyncio.Event().wait()
+
+    worker = create_arq_worker(
+        replace(redis_queue.config, job_timeout=1),
+        burst=True,
+        handle_signals=False,
+        poll_delay=0.02,
+    )
+    with (
+        patch.object(storage, "build_store", return_value=storage.Store(config)),
+        patch.object(jobs, "capture_tiles", blocked_capture),
+    ):
+        try:
+            await worker.async_run()
+        finally:
+            await worker.close()
+    assert entered.is_set()
+    with pytest.raises((RuntimeError, TimeoutError), match="timeout after 1s"):
+        await redis_queue.get_job_result(snapshot["id"])
+    record = store.fetch_run(snapshot["id"])
+    assert record is not None and record.status == "FAILED" and record.finished_at
+    assert (await api.create_job(request))["state"] == "QUEUED"
+    await store.aclose()

@@ -643,11 +643,20 @@ class Store:
             },
         )
 
-    def fail_dispatch_setup(self, *, job_id: str, owner: str | None, error: str) -> None:
+    def fail_dispatch_setup(
+        self, *, job_id: str, owner: str | None, error: str, request: dict[str, Any] | None = None
+    ) -> None:
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             run = session.get(RunRecord, job_id)
-            if run and run.owner_key == owner and run.status == "CAPTURING":
+            dispatch = session.get(CaptureDispatch, job_id)
+            if (
+                run
+                and dispatch
+                and run.owner_key == owner
+                and run.status in {"CAPTURING", "QUEUED"}
+                and (request is None or dispatch.request == request)
+            ):
                 self._finish_dispatch(session, run, "FAILED", error)
                 session.commit()
 

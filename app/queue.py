@@ -9,7 +9,7 @@ import logging
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -177,9 +177,27 @@ async def process_capture_job(
         capture_writer_lock(store.db_path, job_id, retry_delay=ctx.get("capture_retry_delay", 60)),
     ):
         manager = JobManager(store=store, job_timeout_seconds=ctx["capture_timeout"])
-        snapshot = await manager.run_queued_capture(
-            job_id, request, retry=ctx["job_try"] > 1, cache_key=cache_key, recover_interrupted=True
-        )
+        admitted = await asyncio.to_thread(store.has_dispatch, job_id)
+        try:
+            async with asyncio.timeout(ctx["capture_timeout"] if admitted else None):
+                snapshot = await manager.run_queued_capture(
+                    job_id,
+                    request,
+                    retry=ctx["job_try"] > 1,
+                    cache_key=cache_key,
+                    recover_interrupted=True,
+                )
+        except TimeoutError as exc:
+            message = f"Job timeout after {ctx['capture_timeout']}s"
+            if admitted:
+                await asyncio.to_thread(
+                    store.fail_dispatch_setup,
+                    job_id=job_id,
+                    owner=owner,
+                    request=request.model_dump(mode="json"),
+                    error=message,
+                )
+            raise TimeoutError(message) from exc
         if snapshot["state"] != "DONE":
             raise RuntimeError(snapshot.get("error") or f"Capture ended in {snapshot['state']}")
         # Keep the result small; screenshot bytes and manifests live with the run.
@@ -227,8 +245,9 @@ async def process_crawl_job(
 
 # Arq worker function registry
 # These functions will be available to the worker
+_CAPTURE_DRAIN_SECONDS = 30
 WORKER_FUNCTIONS = [
-    func(process_capture_job, name="capture"),  # type: ignore[arg-type]
+    func(process_capture_job, name="capture", timeout=3600 + _CAPTURE_DRAIN_SECONDS),  # type: ignore[arg-type]
     func(process_crawl_job, name="crawl"),  # type: ignore[arg-type]
 ]
 
@@ -445,6 +464,14 @@ def create_arq_worker(
     """
     config = config or QueueConfig.from_env()
     functions = functions or WORKER_FUNCTIONS
+    # The capture wrapper owns the execution deadline and records FAILED.
+    # Give it time to drain an admitted write before Arq cancels the task.
+    functions = [
+        replace(fn, timeout_s=config.job_timeout + _CAPTURE_DRAIN_SECONDS)
+        if fn is WORKER_FUNCTIONS[0]
+        else fn
+        for fn in functions
+    ]
 
     return create_worker(
         dict(vars(WorkerSettings)),
