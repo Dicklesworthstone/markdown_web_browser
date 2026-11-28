@@ -1946,12 +1946,15 @@ async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> Embed
                 run_id=job_id,
                 sections=section_objs,
                 model=request.model,
+                replace_run=request.replace,
             )
         else:
             await asyncio.to_thread(
                 active_store.upsert_embeddings,
                 run_id=job_id,
                 sections=section_objs,
+                model=request.model,
+                replace_run=request.replace,
             )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

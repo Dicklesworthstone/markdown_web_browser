@@ -9,7 +9,7 @@ import math
 from typing import Sequence
 
 import sqlite_vec
-from sqlmodel import Session
+from sqlalchemy.orm import Session
 
 
 EMBEDDING_DIM = 1536
@@ -133,8 +133,15 @@ def upsert_embeddings(
     sections: Sequence[SectionEmbedding],
     model: str | None = None,
     replace_run: bool = True,
-) -> None:
-    """Idempotently replace and persist embeddings for ``run_id``."""
+    commit: bool = True,
+) -> tuple[str, int] | None:
+    """Persist a batch and return its effective model and dimension.
+
+    Empty batches are a no-op. With ``commit=False``, the caller owns the write
+    transaction, including locking before the append compatibility check and
+    committing any related run metadata. Otherwise this helper starts and
+    commits its own immediate transaction.
+    """
 
     if not sections:
         return
@@ -175,7 +182,35 @@ def upsert_embeddings(
         prepared.append((section, padded, sec_model, raw_dim))
 
     connection = session.connection()
+    if commit:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
     _ensure_meta_table(connection)
+
+    resolved_model, resolved_dim = prepared[0][2], prepared[0][3]
+    if not replace_run:
+        existing_spaces = connection.exec_driver_sql(
+            "SELECT DISTINCT model, dim FROM section_embedding_meta WHERE run_id = :run_id",
+            {"run_id": run_id},
+        ).fetchall()
+        for stored_model, stored_dim in existing_spaces:
+            if (stored_model, stored_dim) != (resolved_model, resolved_dim):
+                raise ValueError(
+                    f"Incompatible embedding space for run {run_id!r}: "
+                    f"indexed with {stored_model!r}/{stored_dim}, "
+                    f"received {resolved_model!r}/{resolved_dim}; use replace=True to rebuild"
+                )
+        missing_metadata = connection.exec_driver_sql(
+            "SELECT 1 FROM section_embeddings AS e "
+            "LEFT JOIN section_embedding_meta AS m "
+            "ON m.run_id = e.run_id AND m.section_id = e.section_id "
+            "WHERE e.run_id = :run_id AND m.section_id IS NULL LIMIT 1",
+            {"run_id": run_id},
+        ).fetchone()
+        if missing_metadata:
+            raise ValueError(
+                f"Existing embeddings for run {run_id!r} have missing metadata; "
+                "use replace=True to rebuild"
+            )
 
     if replace_run:
         # vec0 virtual tables allocate new rowids on INSERT OR REPLACE unless deleted first
@@ -225,7 +260,9 @@ def upsert_embeddings(
                 "dim": raw_dim,
             },
         )
-    session.commit()
+    if commit:
+        session.commit()
+    return resolved_model, resolved_dim
 
 
 def delete_embeddings(

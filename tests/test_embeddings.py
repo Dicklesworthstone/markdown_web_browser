@@ -168,6 +168,298 @@ def test_invalid_replacement_preserves_existing_section(store: Store) -> None:
     ] == [("original", 0, 1, 1.0)]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_write", [False, True])
+async def test_embedding_replacement_rolls_back_if_run_metadata_write_fails(
+    store: Store, async_write: bool
+) -> None:
+    """Vector rows and their run metadata must survive or roll back together."""
+    from sqlalchemy import event
+
+    store.upsert_embeddings(
+        run_id="first", sections=[SectionEmbedding("original", 0, 1, _vector(1, 0))]
+    )
+    target_engine = store.async_engine.sync_engine if async_write else store.engine
+
+    def fail_run_update(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("UPDATE runs SET"):
+            raise RuntimeError("injected metadata write failure")
+
+    event.listen(target_engine, "before_cursor_execute", fail_run_update)
+    try:
+        replacement = [
+            SectionEmbedding(
+                "replacement", 5, 6, [1.0] + [0.0] * 383,
+                model="sentence-transformers", dim=384,
+            )
+        ]
+        with pytest.raises(RuntimeError, match="injected metadata write failure"):
+            if async_write:
+                await store.aupsert_embeddings(run_id="first", sections=replacement)
+            else:
+                store.upsert_embeddings(run_id="first", sections=replacement)
+    finally:
+        event.remove(target_engine, "before_cursor_execute", fail_run_update)
+
+    reopened = Store(store.config)
+    try:
+        run = reopened.fetch_run("first")
+        assert run is not None
+        assert (run.embedding_model, run.embedding_dim) == ("hash-bucket-v1", 1536)
+        total, matches = reopened.search_section_embeddings(
+            job_id="first", vector=_vector(1, 0), top_k=5, model="hash-bucket-v1"
+        )
+        assert total == 1
+        assert [(match.section_id, match.similarity) for match in matches] == [("original", 1.0)]
+    finally:
+        reopened.engine.dispose()
+        await store.async_engine.dispose()
+
+
+@pytest.mark.parametrize("mismatch", ["model", "dimension", "missing_metadata"])
+def test_append_rejects_incompatible_existing_embedding_space(
+    store: Store, mismatch: str
+) -> None:
+    store.upsert_embeddings(
+        run_id="first", sections=[SectionEmbedding("original", 0, 1, _vector(1, 0))]
+    )
+    model = "other-model" if mismatch == "model" else "hash-bucket-v1"
+    vector = [1.0] + [0.0] * 383 if mismatch == "dimension" else _vector(0, 1)
+    if mismatch == "missing_metadata":
+        with store.session() as session:
+            session.connection().exec_driver_sql(
+                "DELETE FROM section_embedding_meta WHERE run_id = ?", ("first",)
+            )
+            session.commit()
+
+    with store.session() as session:
+        with pytest.raises(ValueError, match="Incompatible|metadata"):
+            upsert_embeddings(
+                session=session,
+                run_id="first",
+                sections=[SectionEmbedding("new-section", 2, 3, vector, model=model)],
+                replace_run=False,
+            )
+
+    with store.session() as session:
+        rows = session.connection().exec_driver_sql(
+            "SELECT section_id FROM section_embeddings WHERE run_id = ?", ("first",)
+        ).fetchall()
+    assert [row[0] for row in rows] == ["original"]
+
+
+def test_http_reembedding_backend_failure_preserves_searchable_index(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A provider failure after a valid prefix cannot erase the prior index."""
+    import app.embedders as embedders
+    import app.main as main_mod
+
+    store.upsert_embeddings(
+        run_id="first", sections=[SectionEmbedding("original", 0, 1, _vector(1, 0))]
+    )
+
+    class FailingEmbedder:
+        dim = 1536
+
+        def embed(self, text: str) -> list[float]:
+            if text == "backend failure":
+                raise RuntimeError("injected provider outage")
+            return _vector(0, 1)
+
+    monkeypatch.setitem(embedders._EMBEDDERS, "hash-bucket-v1", FailingEmbedder())
+    monkeypatch.setattr(main_mod, "store", store)
+    response = TestClient(main_mod.app).post(
+        "/jobs/first/embeddings/store",
+        json={"sections": ["valid prefix", "backend failure"], "replace": True},
+    )
+    assert response.status_code == 503, response.text
+
+    reopened = Store(store.config)
+    try:
+        run = reopened.fetch_run("first")
+        assert run is not None
+        assert (run.embedding_model, run.embedding_dim) == ("hash-bucket-v1", 1536)
+        total, matches = reopened.search_section_embeddings(
+            job_id="first", vector=_vector(1, 0), top_k=5
+        )
+        assert total == 1
+        assert [match.section_id for match in matches] == ["original"]
+    finally:
+        reopened.engine.dispose()
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_http_reembedding_honors_append_and_replace(
+    store: Store, monkeypatch: pytest.MonkeyPatch, replace: bool
+) -> None:
+    import app.main as main_mod
+
+    store.upsert_embeddings(
+        run_id="first",
+        sections=[
+            SectionEmbedding("first-0", 0, 1, _vector(1, 0)),
+            SectionEmbedding("untouched", 8, 9, _vector(0, 1)),
+        ],
+    )
+    monkeypatch.setattr(main_mod, "store", store)
+    client = TestClient(main_mod.app)
+    for _ in range(2):
+        response = client.post(
+            "/jobs/first/embeddings/store",
+            json={"sections": ["Security authentication token", "Pricing plan"], "replace": replace},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["stored"] == 2
+        assert response.json()["replaced"] == (2 if replace else 0)
+
+    reopened = Store(store.config)
+    try:
+        total, matches = reopened.search_section_embeddings(
+            job_id="first", vector=_vector(1, 0), top_k=5
+        )
+        expected = {"first-0", "first-1"} if replace else {"first-0", "first-1", "untouched"}
+        assert total == len(expected)
+        assert {match.section_id for match in matches} == expected
+        assert len(matches) == len(expected)
+        if not replace:
+            untouched = next(match for match in matches if match.section_id == "untouched")
+            assert (untouched.tile_start, untouched.tile_end) == (8, 9)
+    finally:
+        reopened.engine.dispose()
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_http_embedding_model_change_requires_explicit_replacement(
+    store: Store, monkeypatch: pytest.MonkeyPatch, replace: bool
+) -> None:
+    import app.embedders as embedders
+    import app.main as main_mod
+
+    store.upsert_embeddings(
+        run_id="first", sections=[SectionEmbedding("original", 0, 1, _vector(1, 0))]
+    )
+
+    class SmallEmbedder:
+        dim = 384
+
+        def embed(self, text: str) -> list[float]:
+            return [1.0] + [0.0] * 383
+
+    monkeypatch.setitem(embedders._EMBEDDERS, "sentence-transformers", SmallEmbedder())
+    monkeypatch.setattr(main_mod, "store", store)
+    response = TestClient(main_mod.app).post(
+        "/jobs/first/embeddings/store",
+        json={"model": "sentence-transformers", "sections": ["New model"], "replace": replace},
+    )
+    assert response.status_code == (200 if replace else 400), response.text
+    if not replace:
+        assert "replace=True" in response.json()["detail"]
+
+    reopened = Store(store.config)
+    try:
+        run = reopened.fetch_run("first")
+        assert run is not None
+        expected_model, expected_dim = ("sentence-transformers", 384) if replace else ("hash-bucket-v1", 1536)
+        assert (run.embedding_model, run.embedding_dim) == (expected_model, expected_dim)
+        total, matches = reopened.search_section_embeddings(
+            job_id="first", vector=[1.0] + [0.0] * (expected_dim - 1),
+            top_k=5, model=expected_model,
+        )
+        assert total == 1
+        assert [match.section_id for match in matches] == (["first-0"] if replace else ["original"])
+    finally:
+        reopened.engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_write", [False, True])
+async def test_run_metadata_uses_the_last_duplicate_section(store: Store, async_write: bool) -> None:
+    sections = [
+        SectionEmbedding("same-id", 0, 1, _vector(1, 0), model="hash-bucket-v1"),
+        SectionEmbedding(
+            "same-id", 5, 6, [1.0] + [0.0] * 383, model="sentence-transformers", dim=384
+        ),
+    ]
+    try:
+        if async_write:
+            await store.aupsert_embeddings(run_id="first", sections=sections)
+        else:
+            store.upsert_embeddings(run_id="first", sections=sections)
+        run = store.fetch_run("first")
+        assert run is not None
+        assert (run.embedding_model, run.embedding_dim) == ("sentence-transformers", 384)
+        total, matches = store.search_section_embeddings(
+            job_id="first", vector=[1.0] + [0.0] * 383, top_k=5, model="sentence-transformers"
+        )
+        assert total == 1
+        assert [(match.section_id, match.tile_start, match.tile_end) for match in matches] == [
+            ("same-id", 5, 6)
+        ]
+    finally:
+        await store.async_engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_write", [False, True])
+@pytest.mark.parametrize("space", ["compatible", "other_model", "other_dimension"])
+async def test_concurrent_incremental_writers_preserve_one_embedding_space(
+    store: Store, async_write: bool, space: str
+) -> None:
+    """Independent connections append together or reject an incompatible writer."""
+    import asyncio
+
+    other = Store(store.config)
+    other_model = "openai-compatible" if space == "other_model" else "hash-bucket-v1"
+    other_vector = [1.0] + [0.0] * 383 if space == "other_dimension" else _vector(0, 1)
+    sections = [
+        SectionEmbedding("first-writer", 0, 1, _vector(1, 0), model="hash-bucket-v1"),
+        SectionEmbedding("second-writer", 4, 5, other_vector, model=other_model),
+    ]
+
+    async def write(target: Store, section: SectionEmbedding) -> None:
+        if async_write:
+            await target.aupsert_embeddings(run_id="first", sections=[section], replace_run=False)
+        else:
+            await asyncio.to_thread(
+                target.upsert_embeddings, run_id="first", sections=[section], replace_run=False
+            )
+
+    try:
+        results = await asyncio.wait_for(
+            asyncio.gather(write(store, sections[0]), write(other, sections[1]), return_exceptions=True),
+            timeout=10,
+        )
+        if space == "compatible":
+            assert results == [None, None]
+        else:
+            failures = [result for result in results if result is not None]
+            assert len(failures) == 1
+            assert isinstance(failures[0], ValueError)
+            assert "Incompatible embedding space" in str(failures[0])
+        successful = {
+            section.section_id for section, result in zip(sections, results, strict=True)
+            if result is None
+        }
+        run = other.fetch_run("first")
+        assert run is not None and run.embedding_dim is not None
+        total, matches = other.search_section_embeddings(
+            job_id="first", vector=[1.0] + [0.0] * (run.embedding_dim - 1),
+            top_k=5, model=run.embedding_model,
+        )
+        assert total == len(successful)
+        assert {match.section_id for match in matches} == successful
+        with other.session() as session:
+            rows = session.connection().exec_driver_sql(
+                "SELECT DISTINCT model, dim FROM section_embedding_meta WHERE run_id = ?",
+                ("first",),
+            ).fetchall()
+        assert [tuple(row) for row in rows] == [(run.embedding_model, run.embedding_dim)]
+    finally:
+        await other.aclose()
+        await store.async_engine.dispose()
+
+
 def _unit_vec(dim: int, hot_index: int = 0, secondary_index: int = 1, alpha: float = 0.8) -> list[float]:
     vec = [0.0] * dim
     vec[hot_index % dim] = alpha

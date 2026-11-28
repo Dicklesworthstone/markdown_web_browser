@@ -1765,30 +1765,30 @@ class Store:
         run_id: str,
         sections,
         model: str | None = None,
+        replace_run: bool = True,
     ) -> None:
-        """Persist section embeddings for a run (idempotently replaces prior run rows)."""
-        from .embeddings import DEFAULT_EMBEDDING_MODEL, upsert_embeddings as _upsert
+        """Atomically persist vector rows and run metadata; empty batches are a no-op."""
+        from .embeddings import upsert_embeddings as _upsert
 
         section_list = list(sections)
         if not section_list:
             return
         with self.session() as session:
-            _upsert(
+            # Serialize append compatibility checks with competing writers.
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            metadata = _upsert(
                 session=session,
                 run_id=run_id,
                 sections=section_list,
                 model=model,
-                replace_run=True,
+                replace_run=replace_run,
+                commit=False,
             )
             run = session.get(RunRecord, run_id)
-            if run is not None:
-                first = section_list[0]
-                resolved_model = getattr(first, "model", None) or model or DEFAULT_EMBEDDING_MODEL
-                resolved_dim = getattr(first, "dim", None) or len(first.vector)
-                run.embedding_model = str(resolved_model)
-                run.embedding_dim = int(resolved_dim)
+            if run is not None and metadata is not None:
+                run.embedding_model, run.embedding_dim = metadata
                 session.add(run)
-                session.commit()
+            session.commit()
 
     def delete_section_embeddings(
         self,
@@ -2020,34 +2020,39 @@ class Store:
         run_id: str,
         sections: Sequence[Any],
         model: str | None = None,
+        replace_run: bool = True,
     ) -> None:
         if "upsert_embeddings" in self.__dict__:
             await asyncio.to_thread(
-                partial(self.upsert_embeddings, run_id=run_id, sections=sections, model=model)
+                partial(
+                    self.upsert_embeddings,
+                    run_id=run_id,
+                    sections=sections,
+                    model=model,
+                    replace_run=replace_run,
+                )
             )
             return
-        from .embeddings import DEFAULT_EMBEDDING_MODEL, upsert_embeddings as _upsert
+        from .embeddings import upsert_embeddings as _upsert
 
         section_list = list(sections)
         if not section_list:
             return
         async with self.async_session() as session:
-            await session.run_sync(
+            await session.execute(text("BEGIN IMMEDIATE"))
+            metadata = await session.run_sync(
                 lambda sync_s: _upsert(
                     session=sync_s,
                     run_id=run_id,
                     sections=section_list,
                     model=model,
-                    replace_run=True,
+                    replace_run=replace_run,
+                    commit=False,
                 )
             )
             run = await session.get(RunRecord, run_id)
-            if run is not None:
-                first = section_list[0]
-                resolved_model = getattr(first, "model", None) or model or DEFAULT_EMBEDDING_MODEL
-                resolved_dim = getattr(first, "dim", None) or len(first.vector)
-                run.embedding_model = str(resolved_model)
-                run.embedding_dim = int(resolved_dim)
+            if run is not None and metadata is not None:
+                run.embedding_model, run.embedding_dim = metadata
                 session.add(run)
             await session.commit()
 
