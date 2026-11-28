@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import hashlib
 import logging
+import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any, Dict, Optional
 
-from arq import create_pool
+from arq import Retry, create_pool
 from arq.connections import ArqRedis, RedisSettings
 from arq.jobs import Job, JobStatus
 from arq.worker import Worker, create_worker, func
@@ -101,8 +107,32 @@ def get_redis_settings(config: QueueConfig | None = None) -> RedisSettings:
     )
 
 
-# Arq worker functions
-# These are the actual task implementations that will be executed by workers
+@contextmanager
+def capture_writer_lock(db_path: Path, job_id: str, *, retry_delay: int) -> Iterator[None]:
+    """Fence capture writers across worker processes sharing a run database.
+
+    Keep the lock file's inode stable across attempts. Closing its descriptor,
+    including on process death, releases the OS lock without a lease timeout.
+    """
+    directory = db_path.parent / (db_path.name + ".capture-locks")
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    digest = hashlib.sha256(job_id.encode("utf-8")).hexdigest()
+    with (directory / digest).open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}:
+                raise
+            raise Retry(defer=max(1, retry_delay)) from exc
+        yield
 
 
 async def process_capture_job(
@@ -141,8 +171,12 @@ async def process_capture_job(
     if profile_id is not None and options.setdefault("profile_id", profile_id) != profile_id:
         raise ValueError("Capture profile disagrees with request_options")
     request = JobCreateRequest.model_validate(options)
-    with queued_owner(owner):
-        manager = JobManager(store=ctx["capture_store"], job_timeout_seconds=ctx["capture_timeout"])
+    store = ctx["capture_store"]
+    with (
+        queued_owner(owner),
+        capture_writer_lock(store.db_path, job_id, retry_delay=ctx.get("capture_retry_delay", 60)),
+    ):
+        manager = JobManager(store=store, job_timeout_seconds=ctx["capture_timeout"])
         snapshot = await manager.run_queued_capture(
             job_id, request, retry=ctx["job_try"] > 1, cache_key=cache_key
         )
@@ -422,6 +456,7 @@ def create_arq_worker(
         allow_abort_jobs=True,
         ctx={
             **worker_options.pop("ctx", {}),
+            "capture_retry_delay": config.retry_delay,
             "capture_timeout": config.job_timeout,
             "handles_capture": any(
                 getattr(fn, "coroutine", fn) is process_capture_job for fn in functions
