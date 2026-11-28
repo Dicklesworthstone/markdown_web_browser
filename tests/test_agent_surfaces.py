@@ -13,6 +13,10 @@ These tests use the in-process FastAPI TestClient (no live capture).
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from dataclasses import replace
+import secrets
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -23,6 +27,31 @@ from app.schemas import (
     StructuredResult,
 )
 from app.store import StorageConfig, build_store
+
+
+@pytest.fixture
+def secured_settings(monkeypatch):
+    from app import main
+
+    settings = replace(
+        main.settings, REQUIRE_API_KEY=True, API_KEY_HEADER="X-API-Key",
+        webhook_secret=secrets.token_urlsafe(32),
+    )
+    monkeypatch.setattr(main, "settings", settings)
+    return settings
+
+
+@contextmanager
+def grant_capture(store, settings, key, job_id):
+    from app.auth import AUTH_CONTEXT, authenticate, claim_resource
+
+    owner = authenticate(key, store, settings)
+    token = AUTH_CONTEXT.set(owner)
+    try:
+        claim_resource(store, f"job:{job_id}")
+        yield owner.owner_key
+    finally:
+        AUTH_CONTEXT.reset(token)
 
 
 @pytest.fixture
@@ -54,7 +83,7 @@ def client(monkeypatch, isolated_store) -> TestClient:
 # ---------------------------------------------------------------------------
 
 
-def test_cite_from_persisted_capture(client, isolated_store, monkeypatch):
+def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secured_settings):
     from contextlib import nullcontext
     from datetime import datetime, timezone
     import hashlib
@@ -64,6 +93,7 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch):
     from PIL import Image
     from typer.testing import CliRunner
 
+    from app.auth import create_api_key
     from app.stitch import stitch_markdown
     from app.tiler import TileSlice
     from scripts import mdwb_cli
@@ -71,7 +101,11 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch):
     quote = "Revenue grew 12%."
     job_id = "citation"
     url = "https://example.org/earnings"
-    isolated_store.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
+    with isolated_store.session() as session:
+        alice, _ = create_api_key(session, "author", owner="alice", rate_limit=1000)
+        bob, _ = create_api_key(session, "reader", owner="bob", rate_limit=1000)
+    with grant_capture(isolated_store, secured_settings, alice, job_id):
+        isolated_store.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
     png = io.BytesIO()
     Image.new("RGB", (160, 200), "white").save(png, "PNG")
     tile = TileSlice(
@@ -86,6 +120,12 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch):
     isolated_store.write_markdown(job_id=job_id, content=markdown)
     box = {"text": quote, "viewport_y_offset": 90, "css_box": {"y": 120.5, "height": 10}}
     isolated_store.write_dom_overlay(job_id=job_id, overlay=[box])
+    assert client.post(f"/jobs/{job_id}/cite", json={"span": quote}).status_code == 401
+    denied = client.post(
+        f"/jobs/{job_id}/cite", json={"span": quote}, headers={"X-API-Key": bob}
+    )
+    assert denied.status_code == 404 and denied.json()["detail"] == "Resource not found"
+    client.headers["X-API-Key"] = alice
 
     # Route the CLI through the public handlers and persisted store.
     monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *a, **kw: nullcontext(client))
@@ -467,13 +507,11 @@ def test_cli_auth_headers_send_both_x_api_key_and_bearer() -> None:
     assert olm_headers["Authorization"] == "Bearer mdwb_secret_456"
 
 
-@pytest.mark.asyncio
-async def test_api_key_auth_enforced_when_required(
-    client: TestClient, isolated_store, monkeypatch: pytest.MonkeyPatch
+def test_api_key_auth_enforced_when_required(
+    client: TestClient, isolated_store, monkeypatch: pytest.MonkeyPatch, secured_settings
 ) -> None:
+    from app import main
     from app.auth import create_api_key, revoke_api_key
-
-    monkeypatch.setattr("app.auth.effective_require_api_key", lambda *_a, **_kw: True)
 
     with isolated_store.session() as session:
         plaintext_valid, _ = create_api_key(session, name="alice-key", rate_limit=60, owner="alice")
@@ -507,21 +545,19 @@ async def test_api_key_auth_enforced_when_required(
     assert resp_bearer.status_code == 200
 
     # Custom API_KEY_HEADER also works
-    monkeypatch.setattr("app.auth.effective_api_key_header", lambda *_a, **_kw: "X-Custom-Token")
+    monkeypatch.setattr(main, "settings", replace(secured_settings, API_KEY_HEADER="X-Custom-Token"))
+    assert client.get("/jobs", headers={"X-API-Key": plaintext_valid}).status_code == 401
     resp_custom = client.get("/jobs", headers={"X-Custom-Token": plaintext_valid})
     assert resp_custom.status_code == 200
 
 
-@pytest.mark.asyncio
-async def test_multi_tenant_owner_isolation_across_jobs_and_cache(
-    client: TestClient, isolated_store, monkeypatch: pytest.MonkeyPatch
+def test_multi_tenant_owner_isolation_across_jobs_and_cache(
+    client: TestClient, isolated_store, secured_settings
 ) -> None:
     from datetime import UTC, datetime
 
     from app.auth import create_api_key
     from app.jobs import JobState
-
-    monkeypatch.setattr("app.auth.effective_require_api_key", lambda *_a, **_kw: True)
 
     with isolated_store.session() as session:
         alice_key, _ = create_api_key(session, name="alice-key", rate_limit=60, owner="alice")
@@ -529,15 +565,11 @@ async def test_multi_tenant_owner_isolation_across_jobs_and_cache(
 
     # Seed completed runs for Alice and Bob in isolated_store
     now = datetime.now(UTC)
-    paths_a = isolated_store.allocate_run(
-        job_id="job_alice_1",
-        url="https://example.com/secret-a",
-        started_at=now,
-        owner="alice",
-        profile_id="work",
-        cache_key="shared-cache-key",
-        tags=["alice-tag"],
-    )
+    with grant_capture(isolated_store, secured_settings, alice_key, "job_alice_1") as alice_owner:
+        isolated_store.allocate_run(
+            job_id="job_alice_1", url="https://example.com/secret-a", started_at=now,
+            profile_id="work", cache_key="shared-cache-key", tags=["alice-tag"],
+        )
     isolated_store.write_markdown(
         job_id="job_alice_1", content="# Alice Secret Heading\n\nAlice confidential body."
     )
@@ -551,14 +583,11 @@ async def test_multi_tenant_owner_isolation_across_jobs_and_cache(
         finished_at=now,
     )
 
-    paths_b = isolated_store.allocate_run(
-        job_id="job_bob_1",
-        url="https://example.com/secret-b",
-        started_at=now,
-        owner="bob",
-        profile_id="work",
-        tags=["bob-tag"],
-    )
+    with grant_capture(isolated_store, secured_settings, bob_key, "job_bob_1") as bob_owner:
+        isolated_store.allocate_run(
+            job_id="job_bob_1", url="https://example.com/secret-b", started_at=now,
+            profile_id="work", tags=["bob-tag"],
+        )
     isolated_store.write_markdown(job_id="job_bob_1", content="# Bob Heading\n\nBob body.")
     isolated_store.write_manifest(
         job_id="job_bob_1",
@@ -570,37 +599,15 @@ async def test_multi_tenant_owner_isolation_across_jobs_and_cache(
         finished_at=now,
     )
 
-    # Populate in-memory snapshots in JOB_MANAGER
-    import app.main as _main
-
-    _main.JOB_MANAGER._snapshots["job_alice_1"] = {
-        "id": "job_alice_1",
-        "url": "https://example.com/secret-a",
-        "state": JobState.DONE,
-        "owner": "alice",
-        "profile_id": "work",
-        "manifest_path": str(paths_a.manifest_path),
-        "manifest": {"url": "https://example.com/secret-a", "profile_id": "work"},
-    }
-    _main.JOB_MANAGER._snapshots["job_bob_1"] = {
-        "id": "job_bob_1",
-        "url": "https://example.com/secret-b",
-        "state": JobState.DONE,
-        "owner": "bob",
-        "profile_id": "work",
-        "manifest_path": str(paths_b.manifest_path),
-        "manifest": {"url": "https://example.com/secret-b", "profile_id": "work"},
-    }
-
     alice_headers = {"X-API-Key": alice_key}
     bob_headers = {"X-API-Key": bob_key}
 
-    # Alice can read her job; Bob gets 403 on Alice's job and artifacts
+    # Alice can read her job. Bob cannot distinguish it from an unknown job.
     assert client.get("/jobs/job_alice_1", headers=alice_headers).status_code == 200
-    assert client.get("/jobs/job_alice_1", headers=bob_headers).status_code == 403
-    assert client.get("/jobs/job_alice_1/result.md", headers=bob_headers).status_code == 403
-    assert client.get("/jobs/job_alice_1/manifest.json", headers=bob_headers).status_code == 403
-    assert client.delete("/jobs/job_alice_1", headers=bob_headers).status_code == 403
+    assert client.get("/jobs/job_alice_1", headers=bob_headers).status_code == 404
+    assert client.get("/jobs/job_alice_1/result.md", headers=bob_headers).status_code == 404
+    assert client.get("/jobs/job_alice_1/manifest.json", headers=bob_headers).status_code == 404
+    assert client.delete("/jobs/job_alice_1", headers=bob_headers).status_code == 404
 
     # Bob cannot diff his job against Alice's job
     diff_resp = client.post(
@@ -608,7 +615,7 @@ async def test_multi_tenant_owner_isolation_across_jobs_and_cache(
         headers=bob_headers,
         json={"other_job_id": "job_alice_1"},
     )
-    assert diff_resp.status_code == 403
+    assert diff_resp.status_code == 404
 
     # GET /jobs only lists the caller's own jobs
     alice_list = client.get("/jobs", headers=alice_headers).json()
@@ -632,13 +639,13 @@ async def test_multi_tenant_owner_isolation_across_jobs_and_cache(
     assert len(alice_search["matches"]) == 1
     assert alice_search["matches"][0]["job_id"] == "job_alice_1"
 
-    # POST /jobs/batch/status rejects cross-owner job IDs with 403 and allows own job IDs
+    # Batch status conceals cross-owner job IDs and accepts the caller's IDs.
     batch_forbidden = client.post(
         "/jobs/batch/status",
         headers=bob_headers,
         json={"job_ids": ["job_alice_1", "job_bob_1"]},
     )
-    assert batch_forbidden.status_code == 403
+    assert batch_forbidden.status_code == 404
 
     batch_ok = client.post(
         "/jobs/batch/status",
@@ -649,8 +656,8 @@ async def test_multi_tenant_owner_isolation_across_jobs_and_cache(
     assert batch_ok["statuses"][0]["state"] == "DONE"
 
     # Cache hit lookup is strictly scoped to owner
-    assert isolated_store.find_cache_hit("shared-cache-key", owner="bob") is None
-    alice_hit = isolated_store.find_cache_hit("shared-cache-key", owner="alice")
+    assert isolated_store.find_cache_hit("shared-cache-key", owner=bob_owner) is None
+    alice_hit = isolated_store.find_cache_hit("shared-cache-key", owner=alice_owner)
     assert alice_hit is not None
     assert alice_hit.id == "job_alice_1"
 
@@ -667,15 +674,12 @@ async def test_multi_tenant_owner_isolation_across_jobs_and_cache(
     assert "profile_id" not in (public_body.get("manifest") or {})
 
 
-@pytest.mark.asyncio
-async def test_rate_limiter_enforces_429_and_syncs_across_workers(
-    client: TestClient, isolated_store, monkeypatch: pytest.MonkeyPatch
+def test_rate_limiter_enforces_429_and_syncs_across_workers(
+    client: TestClient, isolated_store, secured_settings
 ) -> None:
     from app.auth import create_api_key
-    from app.rate_limit import RateLimiter, reset_rate_limiter
-
-    reset_rate_limiter()
-    monkeypatch.setattr("app.auth.effective_require_api_key", lambda *_a, **_kw: True)
+    from app.rate_limit import consume_shared
+    from app.store import Store
 
     with isolated_store.session() as session:
         limited_key, _ = create_api_key(
@@ -692,12 +696,14 @@ async def test_rate_limiter_enforces_429_and_syncs_across_workers(
     assert "Retry-After" in res_429.headers
     assert res_429.headers["X-RateLimit-Remaining"] == "0"
 
-    # Verify cross-worker SQLite bucket sync with two distinct RateLimiter instances
-    worker_a = RateLimiter(requests_per_minute=2, burst_capacity=2, store=isolated_store)
-    worker_b = RateLimiter(requests_per_minute=2, burst_capacity=2, store=isolated_store)
-    allowed_1, _ = worker_a.check_rate_limit("shared-worker-key", requests_per_minute=2)
-    allowed_2, _ = worker_b.check_rate_limit("shared-worker-key", requests_per_minute=2)
-    allowed_3, info_3 = worker_a.check_rate_limit("shared-worker-key", requests_per_minute=2)
+    # Two independent pools contend for the same persisted token bucket.
+    second_worker = Store(isolated_store.config)
+    try:
+        allowed_1, _ = consume_shared(isolated_store.engine, "shared-worker-key", 2)
+        allowed_2, _ = consume_shared(second_worker.engine, "shared-worker-key", 2)
+        allowed_3, info_3 = consume_shared(isolated_store.engine, "shared-worker-key", 2)
+    finally:
+        second_worker.engine.dispose()
     assert allowed_1 is True
     assert allowed_2 is True
     assert allowed_3 is False

@@ -607,8 +607,8 @@ class Store:
             scoped_owner = current_owner()
             if scoped_owner is None:
                 scoped_owner = owner
-            if scoped_owner is not None:
-                statement = statement.where(col(RunRecord.owner_key) == scoped_owner)
+            # NULL identifies anonymous runs; it must also constrain cache reuse.
+            statement = statement.where(col(RunRecord.owner_key) == scoped_owner)
             for record in session.exec(statement):
                 if bool(getattr(record, "cache_invalidated", False)):
                     continue

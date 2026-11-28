@@ -2415,3 +2415,36 @@ async def test_shutdown_deadline_includes_watchdog_cleanup(tmp_path):
         release.set()
         await asyncio.gather(watchdog, return_exceptions=True)
         store.engine.dispose()
+
+
+async def test_anonymous_submission_cannot_reuse_owned_artifacts_with_matching_key(
+    tmp_path, monkeypatch
+):
+    from app.store import RunRecord
+
+    settings = jobs_module.global_settings
+    monkeypatch.setattr(
+        jobs_module, "global_settings", replace(settings, ocr=replace(settings.ocr, local_url=""))
+    )
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store, runner=_fake_runner)
+    request = JobCreateRequest(url="https://example.com/shared")
+    try:
+        seed = await manager.create_job(request)
+        await manager._tasks[seed["id"]]
+        # Older/imported runs can have matching lookup keys across owners.
+        with store.session() as session:
+            record = session.get(RunRecord, seed["id"])
+            assert record is not None
+            record.owner_key = "owner:alice"
+            session.add(record)
+            session.commit()
+        fresh = await manager.create_job(request)
+        assert fresh["cache_hit"] is False
+        await manager._tasks[fresh["id"]]
+        reused = await manager.create_job(request)
+        assert reused["cache_hit"] is True
+        assert reused["cache_source_job_id"] == fresh["id"]
+    finally:
+        await manager.shutdown()
+        await store.aclose()
