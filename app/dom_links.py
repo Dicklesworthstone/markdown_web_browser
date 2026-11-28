@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, List, Mapping, Sequence
+from typing import Any, Iterable, List, Literal, Mapping, Sequence
 from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
@@ -36,7 +36,11 @@ class DomHeading:
 
 @dataclass(slots=True)
 class DomTextOverlay:
-    """Small DOM text fragments that can patch low-confidence OCR output."""
+    """DOM fragments with document bounds for localized OCR repairs.
+
+    Coordinates describe either CSS document pixels or physical screenshot
+    document pixels. They must never be compared without an explicit conversion.
+    """
 
     text: str
     normalized: str
@@ -46,6 +50,7 @@ class DomTextOverlay:
     x: float | None = None
     width: float | None = None
     href: str | None = None
+    coordinate_space: Literal["css_document", "screenshot_document"] = "css_document"
 
 
 def extract_headings_from_html(html: bytes | str) -> Sequence[DomHeading]:
@@ -114,10 +119,14 @@ def extract_dom_text_overlays(html: bytes | str) -> Sequence[DomTextOverlay]:
             normalized = normalize_heading_text(text)
             if not normalized:
                 continue
-            y_val = _parse_float_attr(element, "data-mdwb-src-y", "data-mdwb-css-y")
-            h_val = _parse_float_attr(element, "data-mdwb-src-h", "data-mdwb-css-h")
-            x_val = _parse_float_attr(element, "data-mdwb-src-x", "data-mdwb-css-x")
-            w_val = _parse_float_attr(element, "data-mdwb-src-w", "data-mdwb-css-w")
+            # Keep a complete coordinate family together: CSS y with physical
+            # height (or vice versa) cannot establish an observed text region.
+            css_coordinates = element.has_attr("data-mdwb-css-y")
+            prefix = "data-mdwb-css" if css_coordinates else "data-mdwb-src"
+            y_val = _parse_float_attr(element, f"{prefix}-y")
+            h_val = _parse_float_attr(element, f"{prefix}-h")
+            x_val = _parse_float_attr(element, f"{prefix}-x")
+            w_val = _parse_float_attr(element, f"{prefix}-w")
             overlays.append(
                 DomTextOverlay(
                     text=text,
@@ -127,6 +136,7 @@ def extract_dom_text_overlays(html: bytes | str) -> Sequence[DomTextOverlay]:
                     height=h_val,
                     x=x_val,
                     width=w_val,
+                    coordinate_space="css_document" if css_coordinates else "screenshot_document",
                 )
             )
     return overlays
@@ -146,11 +156,12 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
         source = str(item.get("source") or item.get("tag") or "dom")
         src_box = item.get("screenshot_box")
         css_box = item.get("css_box")
-        box = src_box if isinstance(src_box, Mapping) else (css_box if isinstance(css_box, Mapping) else {})
-        y_val = box.get("y") if isinstance(box, Mapping) else item.get("y")
-        h_val = box.get("height") if isinstance(box, Mapping) else item.get("height")
-        x_val = box.get("x") if isinstance(box, Mapping) else item.get("x")
-        w_val = box.get("width") if isinstance(box, Mapping) else item.get("width")
+        css_coordinates = isinstance(css_box, Mapping)
+        box = css_box if css_coordinates else src_box if isinstance(src_box, Mapping) else {}
+        y_val = box.get("y")
+        h_val = box.get("height")
+        x_val = box.get("x")
+        w_val = box.get("width")
         href_raw = item.get("href")
         result.append(
             DomTextOverlay(
@@ -162,6 +173,7 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
                 x=float(x_val) if isinstance(x_val, (int, float)) else None,
                 width=float(w_val) if isinstance(w_val, (int, float)) else None,
                 href=str(href_raw) if isinstance(href_raw, str) and href_raw else None,
+                coordinate_space="css_document" if css_coordinates else "screenshot_document",
             )
         )
     return result

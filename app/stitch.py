@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 import difflib
+import math
 import re
 from typing import Sequence
 from urllib.parse import quote_plus
@@ -217,27 +218,32 @@ class HeadingGuide:
 
 
 def _overlay_matches_tile_bounds(overlay: DomTextOverlay, tile: TileSlice | None) -> bool:
-    """Return True if overlay has no y coordinate or falls within tile's vertical span."""
-    if tile is None or overlay.y is None:
+    """Require positive intersection in the same CSS document coordinate space."""
+    if tile is None:
         return True
+    if overlay.y is None or overlay.height is None:
+        return False
     ov_y0 = float(overlay.y)
-    ov_y1 = ov_y0 + max(0.0, float(overlay.height or 0.0))
-    margin = float(max(60, tile.overlap_px))
-
-    src_y0 = float(tile.source_y_offset) - margin
-    src_span = float(max(tile.source_crop_height, tile.height))
-    src_y1 = float(tile.source_y_offset) + src_span + margin
-    if ov_y1 >= src_y0 and ov_y0 <= src_y1:
-        return True
-
-    if tile.device_scale_factor > 1.0:
-        css_margin = margin / float(tile.device_scale_factor)
-        css_y0 = float(tile.css_y_offset) - css_margin
-        css_y1 = float(tile.css_y_offset + tile.css_height) + css_margin
-        if ov_y1 >= css_y0 and ov_y0 <= css_y1:
-            return True
-
-    return False
+    ov_height = float(overlay.height)
+    dpr = float(tile.device_scale_factor)
+    pixels_per_css = float(tile.scale_y or tile.scale) * dpr
+    tile_y0 = float(tile.source_y_offset)
+    if not all(math.isfinite(value) for value in (ov_y0, ov_height, dpr, pixels_per_css, tile_y0)):
+        return False
+    if ov_height <= 0 or dpr <= 0 or pixels_per_css <= 0 or tile.height <= 0:
+        return False
+    if overlay.coordinate_space == "screenshot_document":
+        ov_y0 /= dpr
+        ov_height /= dpr
+    elif overlay.coordinate_space != "css_document":
+        return False
+    ov_y1 = ov_y0 + ov_height
+    tile_y1 = tile_y0 + tile.height / pixels_per_css
+    if not math.isfinite(ov_y1) or not math.isfinite(tile_y1):
+        return False
+    # Screenshot overlap is already included in the tile's actual rectangle.
+    # Adding a margin would admit text that was never visible in this tile.
+    return ov_y1 > tile_y0 and ov_y0 < tile_y1
 
 
 class DomOverlayIndex:

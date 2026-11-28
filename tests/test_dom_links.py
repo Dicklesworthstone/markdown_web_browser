@@ -6,6 +6,7 @@ from app.dom_links import (
     extract_dom_text_overlays,
     extract_headings_from_html,
     extract_links_from_markdown,
+    overlays_from_dom_boxes,
     serialize_links,
 )
 
@@ -90,6 +91,41 @@ def test_extract_dom_text_overlays_includes_captions() -> None:
 
     assert any(entry.normalized == "chart title" for entry in overlays)
     assert any(entry.normalized == "revenue q4" for entry in overlays)
+
+
+def test_dom_overlay_coordinates_preserve_the_recorded_space() -> None:
+    boxes = [
+        {
+            "text": "CSS coordinates",
+            "css_box": {"x": 12, "y": 650, "width": 100, "height": 40},
+            "screenshot_box": {"x": 24, "y": 1300, "width": 200, "height": 80},
+        },
+        {
+            "text": "Physical coordinates only",
+            "screenshot_box": {"x": 24, "y": 1300, "width": 200, "height": 80},
+        },
+    ]
+
+    css, physical = overlays_from_dom_boxes(boxes)
+
+    assert (css.y, css.height, css.x, css.width, css.coordinate_space) == (
+        650, 40, 12, 100, "css_document"
+    )
+    assert (physical.y, physical.height, physical.x, physical.width, physical.coordinate_space) == (
+        1300, 80, 24, 200, "screenshot_document"
+    )
+
+
+def test_dom_snapshot_never_mixes_css_positions_with_physical_heights() -> None:
+    overlays = extract_dom_text_overlays(
+        '<h2 data-mdwb-css-y="650" data-mdwb-src-y="1300" data-mdwb-src-h="80">'
+        'Incomplete CSS box</h2>'
+    )
+
+    assert len(overlays) == 1
+    assert overlays[0].coordinate_space == "css_document"
+    assert overlays[0].y == 650
+    assert overlays[0].height is None
 
 
 def test_serialize_links_includes_metadata() -> None:

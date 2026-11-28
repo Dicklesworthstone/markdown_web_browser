@@ -1,6 +1,14 @@
 from __future__ import annotations
 
-from app.dom_links import DomHeading, DomTextOverlay, normalize_heading_text
+import pytest
+
+from app.dom_links import (
+    DomHeading,
+    DomTextOverlay,
+    extract_dom_text_overlays,
+    normalize_heading_text,
+    overlays_from_dom_boxes,
+)
 from app.stitch import stitch_markdown
 from app.tiler import TileSlice
 
@@ -180,7 +188,9 @@ def test_table_header_trim_skips_leading_blank_lines_and_comments() -> None:
 
 def test_dom_assist_overlays_low_confidence_line() -> None:
     tiles = [_tile(0, 0)]
-    overlays = [DomTextOverlay(text="Revenue Q4", normalized="revenue q4", source="figcaption")]
+    overlays = [
+        DomTextOverlay(text="Revenue Q4", normalized="revenue q4", source="figcaption", y=10, height=20)
+    ]
     chunk = "Revenue Q4???"
 
     result = stitch_markdown([chunk], tiles, dom_overlays=overlays)
@@ -197,6 +207,8 @@ def test_dom_assist_hyphen_break_merges_lines() -> None:
             text=overlay_text,
             normalized=normalize_heading_text(overlay_text),
             source="h2",
+            y=10,
+            height=20,
         )
     ]
     chunk = "## Revenue-\n growth"
@@ -211,7 +223,9 @@ def test_dom_assist_hyphen_break_merges_lines() -> None:
 
 def test_dom_assist_preserves_list_prefix() -> None:
     tiles = [_tile(0, 0)]
-    overlays = [DomTextOverlay(text="Revenue Growth", normalized="revenue growth", source="li")]
+    overlays = [
+        DomTextOverlay(text="Revenue Growth", normalized="revenue growth", source="li", y=10, height=20)
+    ]
     chunk = "- Revenue Growth???"
 
     result = stitch_markdown([chunk], tiles, dom_overlays=overlays)
@@ -222,8 +236,8 @@ def test_dom_assist_preserves_list_prefix() -> None:
 def test_dom_assist_queue_consumes_duplicate_normalized_entries() -> None:
     tiles = [_tile(0, 0), _tile(1, 400)]
     overlays = [
-        DomTextOverlay(text="Revenue Growth", normalized="revenue growth", source="h2"),
-        DomTextOverlay(text="Revenue Growth!!", normalized="revenue growth", source="h2"),
+        DomTextOverlay(text="Revenue Growth", normalized="revenue growth", source="h2", y=10, height=20),
+        DomTextOverlay(text="Revenue Growth!!", normalized="revenue growth", source="h2", y=410, height=20),
     ]
     chunks = ["## Revenue-\n growth", "## Revenue-\n growth"]
 
@@ -236,7 +250,9 @@ def test_dom_assist_queue_consumes_duplicate_normalized_entries() -> None:
 
 def test_dom_assist_skips_code_fence_blocks() -> None:
     tiles = [_tile(0, 0)]
-    overlays = [DomTextOverlay(text="Function foo", normalized="function foo", source="code")]
+    overlays = [
+        DomTextOverlay(text="Function foo", normalized="function foo", source="code", y=10, height=20)
+    ]
     chunk = """```
 function foo???
 ```"""
@@ -249,7 +265,9 @@ function foo???
 
 def test_dom_assist_detects_spaced_letters() -> None:
     tiles = [_tile(0, 0)]
-    overlays = [DomTextOverlay(text="Revenue", normalized="revenue", source="heading")]
+    overlays = [
+        DomTextOverlay(text="Revenue", normalized="revenue", source="heading", y=10, height=20)
+    ]
     chunk = "R e v e n u e"
 
     result = stitch_markdown([chunk], tiles, dom_overlays=overlays)
@@ -317,6 +335,8 @@ def test_stitch_does_not_flag_normal_prose_numbers_as_mixed_numeric() -> None:
             text="In 2026 Q4 revenue grew 15% across 3 regions",
             normalized="in 2026 q4 revenue grew 15 across 3 regions",
             source="p",
+            y=10,
+            height=20,
         )
     ]
     chunk = "In 2026 Q4 revenue grew 15% across 3 regions"
@@ -331,7 +351,7 @@ def test_dom_assist_repairs_mixed_numeric_ocr_corruption_and_respects_tile_coord
         _tile(1, 400, height=400, source_y=800),
     ]
     overlays = [
-        # Located on tile 1 (y=950), NOT tile 0 (y=0..400)
+        # Located on tile 1 (CSS y=950), NOT tile 0 (CSS y=0..200).
         DomTextOverlay(
             text="Revenue Growth",
             normalized="revenue growth",
@@ -340,7 +360,7 @@ def test_dom_assist_repairs_mixed_numeric_ocr_corruption_and_respects_tile_coord
             height=32.0,
         ),
     ]
-    # Tile 0 has corrupted text at y=0..400, Tile 1 has corrupted text at y=800..1200
+    # With scale=2, each 400-pixel tile covers 200 CSS document pixels.
     chunks = ["## Reven0e Gr0wth", "## Reven0e Gr0wth"]
     result = stitch_markdown(chunks, tiles, dom_overlays=overlays)
 
@@ -350,3 +370,101 @@ def test_dom_assist_repairs_mixed_numeric_ocr_corruption_and_respects_tile_coord
     assert result.dom_assists[0].reason == "mixed-numeric"
     assert result.dom_assists[0].dom_text == "Revenue Growth"
 
+
+@pytest.mark.parametrize("dpr", [1.0, 1.5, 2.0, 3.0])
+@pytest.mark.parametrize(
+    "source", ["boxes", "css_only", "screenshot_only", "snapshot", "snapshot_physical"]
+)
+def test_dom_assist_uses_the_same_document_region_at_every_dpr(dpr, source) -> None:
+    # Three different viewport screenshots contain the same damaged OCR text.
+    # The DOM fragment belongs to the middle one at CSS y=650..690, regardless
+    # of screenshot density or the subsequent resize to the OCR tile size.
+    tiles = [
+        TileSlice(
+            index=index,
+            png_bytes=b"",
+            sha256=f"sha{index}",
+            width=100,
+            height=200,
+            scale=200 / (400 * dpr),
+            source_y_offset=index * 400,
+            viewport_y_offset=index * 400,
+            source_crop_height=int(400 * dpr),
+            device_scale_factor=dpr,
+            overlap_px=0,
+            top_overlap_sha256=None,
+            bottom_overlap_sha256=None,
+        )
+        for index in range(3)
+    ]
+    if source.startswith("snapshot"):
+        css_attrs = 'data-mdwb-css-y="650" data-mdwb-css-h="40"' if source == "snapshot" else ""
+        overlays = extract_dom_text_overlays(
+            f'<h2 {css_attrs} '
+            f'data-mdwb-src-y="{650 * dpr}" data-mdwb-src-h="{40 * dpr}">'
+            'Revenue Growth</h2>'
+        )
+    else:
+        box: dict[str, object] = {"text": "Revenue Growth", "source": "h2"}
+        if source != "screenshot_only":
+            box["css_box"] = {"x": 0, "y": 650, "width": 100, "height": 40}
+        if source != "css_only":
+            box["screenshot_box"] = {
+                "x": 0,
+                "y": 650 * dpr,
+                "width": 100 * dpr,
+                "height": 40 * dpr,
+            }
+        overlays = overlays_from_dom_boxes([box])
+
+    result = stitch_markdown(["## Reven0e Gr0wth"] * 3, tiles, dom_overlays=overlays)
+
+    assert [assist.tile_index for assist in result.dom_assists] == [1]
+    assert result.markdown.count("## Reven0e Gr0wth") == 2
+    assert "## Revenue Growth" in result.markdown
+
+
+@pytest.mark.parametrize(
+    ("y", "height", "should_patch"),
+    [
+        (399, 2, True),
+        (799, 2, True),
+        (350, 50, False),  # Touches the top edge without entering the tile.
+        (800, 10, False),  # Begins at the next tile, outside this one.
+        (750, 0, False),
+        (750, -1, False),
+        (None, 20, False),
+        (650, None, False),
+        (float("nan"), 20, False),
+        (650, float("inf"), False),
+    ],
+)
+def test_dom_assist_requires_observed_positive_overlap(y, height, should_patch) -> None:
+    tile = TileSlice(
+        index=1,
+        png_bytes=b"",
+        sha256="sha1",
+        width=200,
+        height=200,
+        scale=0.25,
+        source_y_offset=400,
+        viewport_y_offset=400,
+        device_scale_factor=2,
+        source_crop_height=800,
+        overlap_px=120,
+        top_overlap_sha256=None,
+        bottom_overlap_sha256=None,
+    )
+    overlay = DomTextOverlay(
+        text="Revenue Growth",
+        normalized="revenue growth",
+        source="h2",
+        y=y,
+        height=height,
+    )
+
+    result = stitch_markdown(["## Reven0e Gr0wth"], [tile], dom_overlays=[overlay])
+
+    assert bool(result.dom_assists) is should_patch
+    if not should_patch:
+        assert "## Reven0e Gr0wth" in result.markdown
