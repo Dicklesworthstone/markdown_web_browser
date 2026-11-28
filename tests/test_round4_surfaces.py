@@ -267,7 +267,10 @@ def test_artifacts_lists_files_in_root(client: TestClient, artifact_store: Store
     assert "tile_0000.png" in paths
     assert "tiles/tile_0001.png" in paths
     assert paths == {"manifest.json", "out.md", "tile_0000.png", "tiles/tile_0001.png"}
-    assert body["artifact_root"] == str(root.resolve())
+    assert body["artifact_root"] == "/jobs/abc/artifact"
+    assert str(root.resolve()) not in json.dumps(body)
+    assert all(file["url"].startswith("/jobs/abc/artifact/") for file in body["files"])
+    assert all(len(file["sha256"]) == 64 for file in body["files"])
     assert {file["path"]: file["size"] for file in body["files"]} == {
         "manifest.json": 2,
         "out.md": 4,

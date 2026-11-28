@@ -763,7 +763,9 @@ def test_artifact_inventory_fresh_and_cached_matches_sha_and_bundle_replays_inde
             )
         ],
     )
-    store.write_dom_snapshot(job_id=job_id, html=b"<html><body><a href='https://a.example'>A</a></body></html>")
+    store.write_dom_snapshot(
+        job_id=job_id, html=b"<html><body><a href='https://a.example'>A</a></body></html>"
+    )
     blended = blend_dom_with_ocr(
         dom_links=[DomLink(text="Alpha", href="https://a.example", source="DOM", delta="✓")],
         ocr_links=[
@@ -772,7 +774,9 @@ def test_artifact_inventory_fresh_and_cached_matches_sha_and_bundle_replays_inde
         ],
     )
     store.write_links(job_id=job_id, links=serialize_links(blended))
-    store.write_markdown(job_id=job_id, content="# Overview\n\nBody text with [Alpha](https://a.example).\n")
+    store.write_markdown(
+        job_id=job_id, content="# Overview\n\nBody text with [Alpha](https://a.example).\n"
+    )
     store.write_manifest(
         job_id=job_id,
         manifest={
@@ -819,7 +823,16 @@ def test_artifact_inventory_fresh_and_cached_matches_sha_and_bundle_replays_inde
     page_body = resp_page.json()
     assert page_body["file_count"] == body_fresh["file_count"]
     assert len(page_body["files"]) == 2
+    assert page_body["files"] == body_fresh["files"][1:3]
+    assert page_body["offset"] == 1 and page_body["limit"] == 2
     assert page_body["has_more"] is True
+    empty_page = client.get("/jobs/run-fresh/artifacts?offset=1000").json()
+    assert empty_page["files"] == [] and empty_page["has_more"] is False
+    assert empty_page["file_count"] == body_fresh["file_count"]
+    for item in body_fresh["files"]:
+        downloaded = client.get(item["url"])
+        assert downloaded.status_code == 200
+        assert hashlib.sha256(downloaded.content).hexdigest() == item["sha256"]
 
     # On-demand bundle download and independent bundle inspection
     bundle_resp = client.get("/jobs/run-fresh/artifact/bundle.tar.zst")
@@ -874,6 +887,182 @@ def test_artifact_inventory_and_bundle_reject_corrupt_files_with_typed_errors(
     assert art_resp.status_code == 422
 
 
+@pytest.mark.parametrize("listed", [False, True])
+def test_artifact_inventory_refuses_links_outside_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, listed: bool
+) -> None:
+    from fastapi.testclient import TestClient
+    import app.main as main_mod
+    from app.jobs import JobManager
+
+    store = _storage(tmp_path)
+    monkeypatch.setattr(main_mod, "store", store)
+    monkeypatch.setattr(main_mod, "JOB_MANAGER", JobManager(store=store))
+    job_id, root = _allocate_run(store, job_id="run-contained")
+    _seed_run_files(root)
+    private_file = tmp_path / "private.txt"
+    private_file.write_text("private data must never be inventoried")
+    escaped = root / "artifact" / "outside.txt"
+    escaped.symlink_to(private_file)
+    if listed:
+        (root / "artifact" / "artifacts.json").write_text(
+            json.dumps([{"path": "artifact/outside.txt"}])
+        )
+
+    response = TestClient(main_mod.app).get(f"/jobs/{job_id}/artifacts")
+    assert response.status_code == 422
+    assert "escapes" in response.json()["detail"]
+    assert str(tmp_path) not in response.text
+    assert private_file.read_text() == "private data must never be inventoried"
+
+
+@pytest.mark.asyncio
+async def test_artifact_inventory_does_not_block_health(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import threading
+    import httpx
+    import app.main as main_mod
+    from app.jobs import JobManager
+
+    store = _storage(tmp_path)
+    monkeypatch.setattr(main_mod, "store", store)
+    monkeypatch.setattr(main_mod, "JOB_MANAGER", JobManager(store=store))
+    job_id, root = _allocate_run(store, job_id="run-inventory")
+    _seed_run_files(root)
+    inventory = store.inventory_artifacts
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    event_loop_thread = threading.get_ident()
+
+    def slow_inventory(target: str) -> dict:
+        assert threading.get_ident() != event_loop_thread
+        loop.call_soon_threadsafe(started.set)
+        if not release.wait(timeout=3):
+            raise RuntimeError("inventory was never released")
+        return inventory(target)
+
+    monkeypatch.setattr(store, "inventory_artifacts", slow_inventory)
+    pending = None
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=main_mod.app), base_url="http://test"
+        ) as client:
+            pending = asyncio.create_task(client.get(f"/jobs/{job_id}/artifacts"))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            health = await asyncio.wait_for(client.get("/health/live"), timeout=1)
+            assert health.status_code == 200 and not pending.done()
+            release.set()
+            response = await pending
+            assert response.status_code == 200
+            assert response.json()["file_count"] > 0
+    finally:
+        release.set()
+        if pending is not None:
+            await asyncio.gather(pending, return_exceptions=True)
+        await store.aclose()
+
+
+@pytest.mark.parametrize("failure", ["provider", "invalid_vector"])
+def test_failed_reembedding_preserves_the_searchable_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from fastapi.testclient import TestClient
+    import app.main as main_mod
+    import app.embedders as embedders_mod
+    from app.jobs import JobManager
+
+    store = _storage(tmp_path)
+    monkeypatch.setattr(main_mod, "store", store)
+    monkeypatch.setattr(main_mod, "JOB_MANAGER", JobManager(store=store))
+    job_id, _ = _allocate_run(store, job_id="run-reembed")
+    store.write_markdown(job_id=job_id, content="# Original\n\nThe searchable original text.")
+    base = embedders_mod.get_embedder()
+    query = base.embed("searchable original text")
+    before = store.search_section_embeddings(job_id=job_id, vector=query, top_k=5)
+    assert before[0] == 1
+
+    class FailingEmbedder:
+        dim = 1536
+
+        def embed(self, text: str) -> list[float]:
+            if failure == "provider":
+                raise RuntimeError("provider unavailable")
+            return [0.0] * self.dim
+
+    monkeypatch.setattr(embedders_mod, "get_embedder", lambda _: FailingEmbedder())
+    response = TestClient(main_mod.app).post(
+        f"/jobs/{job_id}/embeddings/store",
+        json={"sections": ["replacement content"], "replace": True},
+    )
+    assert response.status_code == (503 if failure == "provider" else 400)
+    assert store.search_section_embeddings(job_id=job_id, vector=query, top_k=5) == before
+    stored_run = store.fetch_run(job_id)
+    assert stored_run is not None
+    assert stored_run.embedding_model == "hash-bucket-v1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "payload"),
+    [
+        ("/embeddings/text", {"text": "test"}),
+        ("/embeddings/text/batch", {"texts": ["test", "more text"]}),
+        ("/jobs/run-load/embeddings/store", {"sections": ["test"]}),
+        ("/jobs/run-load/embeddings/search", {"query": "test"}),
+    ],
+)
+async def test_model_initialization_does_not_block_api_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, payload: dict
+) -> None:
+    import asyncio
+    import threading
+    import httpx
+    import app.main as main_mod
+    import app.embedders as embedders_mod
+    from app.jobs import JobManager
+
+    store = _storage(tmp_path)
+    monkeypatch.setattr(main_mod, "store", store)
+    monkeypatch.setattr(main_mod, "JOB_MANAGER", JobManager(store=store))
+    monkeypatch.setattr(main_mod, "_EMBEDDER_SEMAPHORE", asyncio.Semaphore(1))
+    job_id, _ = _allocate_run(store, job_id="run-load")
+    store.write_markdown(job_id=job_id, content="# Test\n\nTest content for retrieval.")
+    base = embedders_mod.get_embedder()
+    loop = asyncio.get_running_loop()
+    event_loop_thread = threading.get_ident()
+    started = asyncio.Event()
+    release = threading.Event()
+
+    def slow_load(_: str):
+        assert threading.get_ident() != event_loop_thread
+        loop.call_soon_threadsafe(started.set)
+        if not release.wait(timeout=3):
+            raise RuntimeError("model load was never released")
+        return base
+
+    monkeypatch.setattr(embedders_mod, "get_embedder", slow_load)
+    pending = None
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=main_mod.app), base_url="http://test"
+        ) as client:
+            pending = asyncio.create_task(client.post(route, json=payload))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            health = await asyncio.wait_for(client.get("/health/live"), timeout=1)
+            assert health.status_code == 200 and not pending.done()
+            release.set()
+            response = await pending
+            assert response.status_code == 200, response.text
+    finally:
+        release.set()
+        if pending is not None:
+            await asyncio.gather(pending, return_exceptions=True)
+        await store.aclose()
+
+
 def test_all_nine_links_endpoints_and_sqlite_link_records_work_on_list_payloads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -896,11 +1085,15 @@ def test_all_nine_links_endpoints_and_sqlite_link_records_work_on_list_payloads(
         ],
         ocr_links=[
             DomLink(text="Shared", href="https://example.com/shared", source="OCR", delta="✓"),
-            DomLink(text="OCR Only", href="https://example.com/ocr", source="OCR", delta="OCR only"),
+            DomLink(
+                text="OCR Only", href="https://example.com/ocr", source="OCR", delta="OCR only"
+            ),
         ],
     )
     store.write_links(job_id=job_id, links=serialize_links(blended))
-    store.write_markdown(job_id=job_id, content="# Guide\n\nSee [Docs](https://example.com/docs).\n")
+    store.write_markdown(
+        job_id=job_id, content="# Guide\n\nSee [Docs](https://example.com/docs).\n"
+    )
     store.write_manifest(job_id=job_id, manifest={"url": "https://example.com"})
     store.update_status(job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc))
 
@@ -985,14 +1178,20 @@ def test_retention_delete_and_admin_prune_preserve_shared_cache_and_cleanup_db_r
     monkeypatch.setattr(main_mod, "JOB_MANAGER", jm)
 
     old_dt = datetime.now(timezone.utc) - timedelta(days=15)
-    src_id, src_root = _allocate_run(store, job_id="run-old-src", started_at=old_dt, cache_key="shared-k")
+    src_id, src_root = _allocate_run(
+        store, job_id="run-old-src", started_at=old_dt, cache_key="shared-k"
+    )
     _seed_run_files(src_root)
-    store.write_links(job_id=src_id, links=[{"href": "https://example.com/a", "text": "A", "source": "DOM"}])
+    store.write_links(
+        job_id=src_id, links=[{"href": "https://example.com/a", "text": "A", "source": "DOM"}]
+    )
     store.write_markdown(job_id=src_id, content="# Shared Heading\n\nShared content body.\n")
     store.write_manifest(job_id=src_id, manifest={"url": "https://example.com"})
     store.update_status(job_id=src_id, status="DONE", finished_at=old_dt)
     with store.session() as session:
-        session.add(WebhookRecord(job_id=src_id, url="https://hooks.example.com/cb", events=["DONE"]))
+        session.add(
+            WebhookRecord(job_id=src_id, url="https://hooks.example.com/cb", events=["DONE"])
+        )
         session.commit()
 
     src_rec = store.fetch_run(src_id)
@@ -1024,8 +1223,13 @@ def test_retention_delete_and_admin_prune_preserve_shared_cache_and_cleanup_db_r
 
     assert store.fetch_run("run-old-src") is None
     with store.session() as session:
-        assert list(session.exec(select(LinkRecord).where(LinkRecord.run_id == "run-old-src"))) == []
-        assert list(session.exec(select(WebhookRecord).where(WebhookRecord.job_id == "run-old-src"))) == []
+        assert (
+            list(session.exec(select(LinkRecord).where(LinkRecord.run_id == "run-old-src"))) == []
+        )
+        assert (
+            list(session.exec(select(WebhookRecord).where(WebhookRecord.job_id == "run-old-src")))
+            == []
+        )
 
     # 3. Alias run still has full access to all shared files on disk!
     alias_art = client.get("/jobs/run-recent-alias/artifacts")

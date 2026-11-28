@@ -177,6 +177,38 @@ JOB_MANAGER.store = store
 _crawler = get_crawler(store=store)
 _crawl_owners: dict[str, str | None] = {}
 _EMBEDDER_SEMAPHORE = asyncio.Semaphore(8)
+_EMBEDDER_TASKS: set[asyncio.Task[tuple[int, list[list[float]]]]] = set()
+
+
+async def _embed_texts(model: str, texts: list[str]) -> tuple[int, list[list[float]]]:
+    """Load and run an embedder off-loop, retaining admission until work finishes."""
+    from app.embedders import get_embedder
+
+    def _compute() -> tuple[int, list[list[float]]]:
+        embedder = get_embedder(model)
+        vectors = [embedder.embed(text) for text in texts]
+        return embedder.dim, vectors
+
+    # Cancelling a request cannot stop an already running Python thread. Shield
+    # its task and release the permit only on completion, so disconnected callers
+    # cannot create unbounded model loads or provider requests.
+    semaphore = _EMBEDDER_SEMAPHORE
+    await semaphore.acquire()
+    try:
+        worker = asyncio.create_task(asyncio.to_thread(_compute))
+    except BaseException:
+        semaphore.release()
+        raise
+    _EMBEDDER_TASKS.add(worker)
+
+    def _finished(task: asyncio.Task[tuple[int, list[list[float]]]]) -> None:
+        _EMBEDDER_TASKS.discard(task)
+        semaphore.release()
+        if not task.cancelled():
+            task.exception()  # Consume failures if the HTTP request was cancelled.
+
+    worker.add_done_callback(_finished)
+    return await asyncio.shield(worker)
 
 
 def _active_store():
@@ -241,6 +273,7 @@ def _normalize_links_anchors(payload: Any) -> list[dict[str, Any]]:
     else:
         return []
     return [dict(a) for a in anchors if isinstance(a, Mapping)]
+
 
 _SESSION_COOKIE = "mdwb_session"
 _PUBLIC_PATHS = {"/", "/browser", "/health", "/health/live", "/health/ready", "/auth/config"}
@@ -437,7 +470,6 @@ def _link_anchors(payload: Any) -> list[dict[str, Any]]:
     if not isinstance(values, list):
         return []
     return [entry for entry in values if isinstance(entry, dict)]
-
 
 
 def get_request_owner(request: Request | None = None) -> str | None:
@@ -1215,7 +1247,7 @@ async def embed_text(request: EmbeddingTextRequest) -> EmbeddingTextResponse:
       (reads ``OPENAI_BASE_URL`` / ``OPENAI_API_KEY`` / ``OPENAI_EMBEDDING_MODEL``)
     - ``sentence-transformers``: local model, requires the optional ``local-ocr`` extras
     """
-    from app.embedders import get_embedder, list_embedders
+    from app.embedders import list_embedders
 
     known = list_embedders()
     if request.model not in known:
@@ -1224,15 +1256,8 @@ async def embed_text(request: EmbeddingTextRequest) -> EmbeddingTextResponse:
             detail=f"Unknown embedder {request.model!r}; known: {known}",
         )
     try:
-        embedder = get_embedder(request.model)
-    except Exception as exc:
-        raise HTTPException(
-            status_code=503,
-            detail=f"embedder {request.model!r} unavailable: {exc}",
-        ) from exc
-    try:
-        async with _EMBEDDER_SEMAPHORE:
-            vector = await asyncio.to_thread(embedder.embed, request.text)
+        _, vectors = await _embed_texts(request.model, [request.text])
+        vector = vectors[0]
     except Exception as exc:
         raise HTTPException(
             status_code=503,
@@ -1725,7 +1750,9 @@ def _redact_public_manifest(manifest: Any) -> dict[str, Any] | None:
         if isinstance(value, str):
             if "mdwb_" in value:
                 continue
-            if value.startswith(("/tmp/", "/var/", "/home/", "/data/", cache_root_str, profiles_root_str)):
+            if value.startswith(
+                ("/tmp/", "/var/", "/home/", "/data/", cache_root_str, profiles_root_str)
+            ):
                 continue
         redacted[str(key)] = _clean_val(value)
     return redacted
@@ -1806,18 +1833,13 @@ async def public_share_view(token: str) -> JobSharePublicResponse:
 @app.post("/jobs/{job_id}/embeddings/store", response_model=EmbeddingStoreResponse)
 async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> EmbeddingStoreResponse:
     """Re-compute and persist section embeddings (any model in /embedders)."""
-    from app.embedders import get_embedder, list_embedders
+    from app.embedders import list_embedders
 
     if request.model not in list_embedders():
         raise HTTPException(
             status_code=400,
             detail=f"Unknown embedder {request.model!r}; known: {list_embedders()}",
         )
-    try:
-        embedder = get_embedder(request.model)
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"embedder unavailable: {exc}") from exc
-
     active_store = _active_store()
     section_specs: list[dict[str, Any]] = []
     if request.sections:
@@ -1877,56 +1899,33 @@ async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> Embed
                     }
                 )
 
-    if not section_specs:
-        return EmbeddingStoreResponse(
-            job_id=job_id, model=request.model, stored=0, replaced=0, dim=embedder.dim
-        )
-
-    if request.replace:
-        try:
-            if hasattr(active_store, "adelete_section_embeddings"):
-                await active_store.adelete_section_embeddings(
-                    job_id=job_id,
-                    model=request.model,
-                )
-            else:
-                await asyncio.to_thread(
-                    active_store.delete_section_embeddings,
-                    job_id=job_id,
-                    model=request.model,
-                )
-        except Exception:
-            pass
-        replaced = len(section_specs)
-    else:
-        replaced = 0
-
     from app.embeddings import SectionEmbedding
 
-    def _compute_sections() -> list[SectionEmbedding]:
-        computed: list[SectionEmbedding] = []
-        for spec in section_specs:
-            vec = embedder.embed(spec["text"])
-            computed.append(
-                SectionEmbedding(
-                    section_id=spec["section_id"],
-                    tile_start=spec["tile_start"],
-                    tile_end=spec["tile_end"],
-                    vector=vec,
-                    model=request.model,
-                    dim=len(vec),
-                )
-            )
-        return computed
-
     try:
-        async with _EMBEDDER_SEMAPHORE:
-            section_objs = await asyncio.to_thread(_compute_sections)
+        dim, vectors = await _embed_texts(request.model, [spec["text"] for spec in section_specs])
     except Exception as exc:
         raise HTTPException(
             status_code=503, detail=f"embedder {request.model} failed: {exc}"
         ) from exc
 
+    if not section_specs:
+        return EmbeddingStoreResponse(
+            job_id=job_id, model=request.model, stored=0, replaced=0, dim=dim
+        )
+    section_objs = [
+        SectionEmbedding(
+            section_id=spec["section_id"],
+            tile_start=spec["tile_start"],
+            tile_end=spec["tile_end"],
+            vector=vector,
+            model=request.model,
+            dim=len(vector),
+        )
+        for spec, vector in zip(section_specs, vectors, strict=True)
+    ]
+
+    # The store validates and replaces vectors in one transaction. Never delete
+    # the searchable index before model loading, generation and validation succeed.
     try:
         if hasattr(active_store, "aupsert_embeddings"):
             await active_store.aupsert_embeddings(
@@ -1949,8 +1948,8 @@ async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> Embed
         job_id=job_id,
         model=request.model,
         stored=len(section_objs),
-        replaced=replaced,
-        dim=embedder.dim,
+        replaced=len(section_objs) if request.replace else 0,
+        dim=dim,
     )
 
 
@@ -2139,14 +2138,20 @@ async def batch_queries(job_id: str, request: BatchQueryRequest) -> BatchQueryRe
             except Exception:
                 links_payload = None
             anchors = _normalize_links_anchors(links_payload)
-            outbound = sorted(
-                {str(a.get("href")) for a in anchors if a.get("href")}
-            )
+            outbound = sorted({str(a.get("href")) for a in anchors if a.get("href")})
             results["toc"] = {
-                "sections": results.get("sections", [
-                    {"level": s.get("level", 1), "heading": s.get("heading"), "anchor": s.get("anchor"), "body_chars": len(s.get("body") or "")}
-                    for s in secs
-                ]),
+                "sections": results.get(
+                    "sections",
+                    [
+                        {
+                            "level": s.get("level", 1),
+                            "heading": s.get("heading"),
+                            "anchor": s.get("anchor"),
+                            "body_chars": len(s.get("body") or ""),
+                        }
+                        for s in secs
+                    ],
+                ),
                 "outbound_links": outbound[:200],
             }
     if "links" in qset:
@@ -2716,7 +2721,7 @@ async def search_jobs_text(
 @app.post("/embeddings/text/batch", response_model=EmbeddingBatchResponse)
 async def embed_text_batch(request: EmbeddingBatchRequest) -> EmbeddingBatchResponse:
     """Compute embeddings for N texts in one call."""
-    from app.embedders import get_embedder, list_embedders
+    from app.embedders import list_embedders
 
     if request.model not in list_embedders():
         raise HTTPException(
@@ -2724,25 +2729,18 @@ async def embed_text_batch(request: EmbeddingBatchRequest) -> EmbeddingBatchResp
             detail=f"Unknown embedder {request.model!r}; known: {list_embedders()}",
         )
     try:
-        embedder = get_embedder(request.model)
+        dim, raw_vectors = await _embed_texts(request.model, request.texts)
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"embedder unavailable: {exc}") from exc
-
-    def _compute_batch() -> list[EmbeddingBatchItem]:
-        items: list[EmbeddingBatchItem] = []
-        for text in request.texts:
-            v = embedder.embed(text)
-            items.append(EmbeddingBatchItem(text=text, dim=len(v), vector=v))
-        return items
-
-    try:
-        async with _EMBEDDER_SEMAPHORE:
-            vectors = await asyncio.to_thread(_compute_batch)
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"embedder {request.model} failed: {exc}") from exc
+        raise HTTPException(
+            status_code=503, detail=f"embedder {request.model} failed: {exc}"
+        ) from exc
+    vectors = [
+        EmbeddingBatchItem(text=text, dim=len(vector), vector=vector)
+        for text, vector in zip(request.texts, raw_vectors, strict=True)
+    ]
     return EmbeddingBatchResponse(
         model=request.model,
-        dim=embedder.dim,
+        dim=dim,
         count=len(vectors),
         vectors=vectors,
     )
@@ -2801,7 +2799,9 @@ async def metrics_embedders() -> EmbedderStatsResponse:
     )
 
 
-@app.post("/jobs/{job_id}/replay", response_model=JobReplayResponse, status_code=status.HTTP_202_ACCEPTED)
+@app.post(
+    "/jobs/{job_id}/replay", response_model=JobReplayResponse, status_code=status.HTTP_202_ACCEPTED
+)
 async def job_replay(
     job_id: str,
     request: JobReplayRequest,
@@ -2999,37 +2999,28 @@ async def job_artifacts(
     Resolves ``RunPaths`` from ``Store`` as authority, verifies SHA256 digests,
     paginates inventory, and emits relative URLs without leaking host paths.
     """
-    record = store.fetch_run(job_id)
-    if record is None:
-        raise HTTPException(status_code=404, detail="Job not found")
-    root = RunPaths.from_record(record).root.resolve()
-    if not root.is_relative_to(store.config.cache_root.resolve()):
-        raise HTTPException(status_code=409, detail="Artifact root is outside the cache")
-    if not root.is_dir():
-        raise HTTPException(status_code=404, detail="Artifact root is unavailable")
-    artifact_root = str(root)
-    files: list[dict] = []
-    if artifact_root:
-        from pathlib import Path as _P
-
-        root = _P(artifact_root)
-        for p in sorted(root.rglob("*")) if root.exists() else []:
-            if p.is_file() and p.resolve().is_relative_to(root):
-                files.append(
-                    {
-                        "path": str(p.relative_to(root)),
-                        "absolute": str(p),
-                        "size": p.stat().st_size,
-                        "kind": "tile" if "tile" in p.parts else p.suffix.lstrip(".") or "file",
-                    }
-                )
+    active_store = _active_store()
+    try:
+        if hasattr(active_store, "ainventory_artifacts"):
+            inventory = await active_store.ainventory_artifacts(job_id)
+        else:
+            inventory = await asyncio.to_thread(active_store.inventory_artifacts, job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Job not found") from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Artifact files are unavailable") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="Artifact inventory is unavailable") from exc
+    files = inventory["files"]
     return JobArtifactsResponse.model_validate(
         {
-            "job_id": job_id,
-            "artifact_root": artifact_root,
-            "file_count": len(files),
-            "total_bytes": sum(f["size"] for f in files),
-            "files": files,
+            **inventory,
+            "offset": offset,
+            "limit": limit,
+            "has_more": offset + limit < len(files),
+            "files": files[offset : offset + limit],
             "synthetic": {
                 "structured_result": f"/jobs/{job_id}/result.json",
                 "per_job_slo": f"/jobs/{job_id}/slo",
@@ -3053,9 +3044,7 @@ async def jobs_batch_status(
         raise HTTPException(status_code=400, detail="job_ids must be a non-empty list")
     for jid in request.job_ids:
         await asyncio.to_thread(check_job_owner_access, http_request, str(jid))
-    statuses = await asyncio.to_thread(
-        JOB_MANAGER.batch_status, [str(i) for i in request.job_ids]
-    )
+    statuses = await asyncio.to_thread(JOB_MANAGER.batch_status, [str(i) for i in request.job_ids])
     return BatchStatusResponse(
         count=len(statuses),
         statuses=[BatchStatusItem(**s) for s in statuses],
@@ -3156,7 +3145,7 @@ async def embeddings_search(
                 status_code=400,
                 detail="Provide either 'vector' or 'query' for embedding search",
             )
-        from app.embedders import get_embedder, list_embedders
+        from app.embedders import list_embedders
 
         if not target_model:
             try:
@@ -3172,9 +3161,8 @@ async def embeddings_search(
                 detail=f"Unknown embedder {target_model!r}; known: {list_embedders()}",
             )
         try:
-            embedder = get_embedder(target_model)
-            async with _EMBEDDER_SEMAPHORE:
-                query_vector = await asyncio.to_thread(embedder.embed, payload.query)
+            _, vectors = await _embed_texts(target_model, [payload.query])
+            query_vector = vectors[0]
         except Exception as exc:
             raise HTTPException(
                 status_code=503,

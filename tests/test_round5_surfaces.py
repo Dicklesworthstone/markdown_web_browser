@@ -96,6 +96,115 @@ def test_embeddings_text_embedder_unavailable_returns_503(
         embedders._EMBEDDERS.pop("broken-v1", None)
 
 
+def test_concurrent_embedder_initialization_loads_each_backend_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from app import embedders
+
+    monkeypatch.setattr(embedders, "_EMBEDDERS", {})
+    ready = threading.Barrier(5)
+    loading = threading.Event()
+    release = threading.Event()
+    created: list[object] = []
+
+    class SlowModel:
+        def __init__(self) -> None:
+            created.append(self)
+            loading.set()
+            if not release.wait(timeout=3):
+                raise RuntimeError("load was never released")
+
+    monkeypatch.setattr(embedders, "HashBucketEmbedder", SlowModel)
+
+    def load():
+        ready.wait(timeout=2)
+        return embedders.get_embedder("hash-bucket-v1")
+
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        futures = [executor.submit(load) for _ in range(4)]
+        try:
+            ready.wait(timeout=2)
+            assert loading.wait(timeout=2)
+            # A large local model loading must not block an unrelated backend.
+            other = executor.submit(embedders.get_embedder, "openai-compatible")
+            assert other.result(timeout=1).name == "openai-compatible"
+        finally:
+            release.set()
+        results = [future.result(timeout=2) for future in futures]
+    assert len(created) == 1
+    assert all(result is results[0] for result in results)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abandoned_worker_fails", [False, True])
+async def test_cancelled_embedding_request_keeps_worker_concurrency_bounded(
+    monkeypatch: pytest.MonkeyPatch, abandoned_worker_fails: bool
+) -> None:
+    import asyncio
+    import threading
+    import httpx
+    from app import embedders
+
+    monkeypatch.setattr(main_mod, "_EMBEDDER_SEMAPHORE", asyncio.Semaphore(1))
+    monkeypatch.setattr(main_mod, "_EMBEDDER_TASKS", set())
+    loop = asyncio.get_running_loop()
+    first_started = asyncio.Event()
+    second_started = asyncio.Event()
+    release = threading.Event()
+
+    class ControlledEmbedder:
+        dim = 1536
+
+        def embed(self, text: str) -> list[float]:
+            if text == "first":
+                loop.call_soon_threadsafe(first_started.set)
+                if not release.wait(timeout=3):
+                    raise RuntimeError("worker was never released")
+                if abandoned_worker_fails:
+                    raise RuntimeError("provider failed after client disconnected")
+            else:
+                loop.call_soon_threadsafe(second_started.set)
+            return [1.0] + [0.0] * (self.dim - 1)
+
+    monkeypatch.setattr(embedders, "get_embedder", lambda _: ControlledEmbedder())
+    first = second = None
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as async_client:
+            first = asyncio.create_task(
+                async_client.post("/embeddings/text", json={"text": "first"})
+            )
+            await asyncio.wait_for(first_started.wait(), timeout=2)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            second = asyncio.create_task(
+                async_client.post("/embeddings/text", json={"text": "second"})
+            )
+            # The first HTTP task is gone, but its thread still occupies the
+            # only slot. A second provider invocation must not start yet.
+            await asyncio.sleep(0.05)
+            assert not second_started.is_set()
+            assert not second.done()
+            health = await asyncio.wait_for(async_client.get("/health/live"), timeout=1)
+            assert health.status_code == 200
+            release.set()
+            response = await asyncio.wait_for(second, timeout=2)
+            assert response.status_code == 200
+            assert second_started.is_set()
+            assert response.json()["vector"][0] == 1.0
+    finally:
+        release.set()
+        await asyncio.gather(
+            *(task for task in (first, second) if task is not None), return_exceptions=True
+        )
+        await asyncio.gather(*main_mod._EMBEDDER_TASKS, return_exceptions=True)
+    assert not main_mod._EMBEDDER_TASKS
+
+
 # ---------------------------------------------------------------------------
 # /jobs/{id}/share + /jobs/share/{token}
 # ---------------------------------------------------------------------------

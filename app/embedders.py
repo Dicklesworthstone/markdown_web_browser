@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import threading
 from importlib import import_module
 from typing import Protocol
 
@@ -387,7 +388,20 @@ def _stem_token(token: str) -> str:
     """Lightweight deterministic English suffix stripper."""
     if len(token) <= 3:
         return token
-    for suffix in ("ation", "ition", "ments", "ment", "ings", "ing", "edly", "ness", "able", "ible", "alli", "less"):
+    for suffix in (
+        "ation",
+        "ition",
+        "ments",
+        "ment",
+        "ings",
+        "ing",
+        "edly",
+        "ness",
+        "able",
+        "ible",
+        "alli",
+        "less",
+    ):
         if token.endswith(suffix) and len(token) - len(suffix) >= 3:
             base = token[: -len(suffix)]
             if len(base) >= 4 and base[-1] == base[-2]:
@@ -565,22 +579,32 @@ class SentenceTransformersEmbedder:
 
 
 _EMBEDDERS: dict[str, Embedder] = {}
+_EMBEDDER_LOCKS = {
+    name: threading.Lock()
+    for name in ("hash-bucket-v1", "openai-compatible", "sentence-transformers")
+}
 
 
 def get_embedder(name: str = "hash-bucket-v1") -> Embedder:
     """Return the named embedder, memoized so we don't re-load models per call."""
     if name in _EMBEDDERS:
         return _EMBEDDERS[name]
-    if name == "hash-bucket-v1":
-        emb: Embedder = HashBucketEmbedder()
-    elif name == "openai-compatible":
-        emb = OpenAICompatibleEmbedder()
-    elif name == "sentence-transformers":
-        emb = SentenceTransformersEmbedder()
-    else:
+    if name not in _EMBEDDER_LOCKS:
         raise ValueError(f"Unknown embedder {name!r}")
-    _EMBEDDERS[name] = emb
-    return emb
+    # First use can come from several request/capture threads at once. Loading
+    # the same local model repeatedly exhausts memory; unrelated backends should
+    # remain available while one backend loads.
+    with _EMBEDDER_LOCKS[name]:
+        if name in _EMBEDDERS:
+            return _EMBEDDERS[name]
+        if name == "hash-bucket-v1":
+            emb: Embedder = HashBucketEmbedder()
+        elif name == "openai-compatible":
+            emb = OpenAICompatibleEmbedder()
+        else:
+            emb = SentenceTransformersEmbedder()
+        _EMBEDDERS[name] = emb
+        return emb
 
 
 def list_embedders() -> list[str]:

@@ -1253,11 +1253,16 @@ class Store:
 
     def inventory_artifacts(self, job_id: str) -> dict[str, Any]:
         """Enumerate and verify on-disk artifacts for ``job_id`` using RunPaths as authority."""
+        from urllib.parse import quote
+
         record = self.fetch_run(job_id)
         if record is None:
             raise KeyError(f"Run {job_id} not found")
-        paths = RunPaths.from_record(record)
+        paths = self._paths_for_job(job_id)
         root = paths.root
+        resolved_root = root.resolve()
+        if resolved_root == self.config.cache_root.resolve():
+            raise FileNotFoundError("Run root must be a capture directory")
         if not paths.manifest_path.exists():
             raise FileNotFoundError(paths.manifest_path)
         try:
@@ -1281,7 +1286,13 @@ class Store:
                     if not rel:
                         continue
                     tile_file = root / rel
-                    if not tile_file.exists():
+                    if (
+                        Path(rel).is_absolute()
+                        or ".." in Path(rel).parts
+                        or not tile_file.resolve().is_relative_to(resolved_root)
+                    ):
+                        raise ValueError("Artifact path escapes its run directory")
+                    if not tile_file.is_file():
                         raise FileNotFoundError(f"Missing expected tile artifact: {rel}")
                     sha = str(item.get("sha256") or "").strip()
                     if sha:
@@ -1295,12 +1306,14 @@ class Store:
 
         files: list[dict[str, Any]] = []
         for p in sorted(root.rglob("*")) if root.exists() else []:
+            if not p.resolve().is_relative_to(resolved_root):
+                raise ValueError("Artifact path escapes its run directory")
             if not p.is_file():
                 continue
             rel_path = p.relative_to(root).as_posix()
-            data = p.read_bytes()
-            size = len(data)
-            sha256 = hashlib.sha256(data).hexdigest()
+            size = p.stat().st_size
+            with p.open("rb") as artifact_file:
+                sha256 = hashlib.file_digest(artifact_file, "sha256").hexdigest()
             if rel_path in expected_tile_shas and expected_tile_shas[rel_path] != sha256:
                 raise ValueError(
                     f"Corrupt artifact SHA256 mismatch for {rel_path}: "
@@ -1323,16 +1336,9 @@ class Store:
             else:
                 kind = p.suffix.lstrip(".") or "file"
 
-            if rel_path == "manifest.json":
-                rel_url = f"/jobs/{job_id}/manifest.json"
-            elif rel_path == "out.md":
-                rel_url = f"/jobs/{job_id}/result.md"
-            elif rel_path == "links.json":
-                rel_url = f"/jobs/{job_id}/links.json"
-            elif rel_path == "artifact/dom.html":
-                rel_url = f"/jobs/{job_id}/dom.html"
-            else:
-                rel_url = f"/jobs/{job_id}/artifact/{rel_path}"
+            # Hashes describe exact file bytes, so downloads must bypass JSON
+            # reserialization and other presentation-only endpoint transforms.
+            rel_url = f"/jobs/{quote(job_id, safe='')}/artifact/{quote(rel_path, safe='/')}"
 
             files.append(
                 {
