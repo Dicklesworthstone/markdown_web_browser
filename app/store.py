@@ -16,6 +16,7 @@ from enum import Enum
 from pathlib import Path
 import sqlite3
 import sys
+import tempfile
 from uuid import uuid4
 import tarfile
 import threading
@@ -213,13 +214,19 @@ class RunPaths:
             )
         else:
             run_root = config.cache_root / host / slug / timestamp
+        return cls.from_root(run_root, cache_key=cache_key)
+
+    @classmethod
+    def from_root(
+        cls, run_root: Path, *, cache_key: str | None, manifest_path: Path | None = None
+    ) -> RunPaths:
         artifacts = run_root / "artifact"
         tiles = artifacts / "tiles"
         return cls(
             root=run_root,
             artifacts_dir=artifacts,
             tiles_dir=tiles,
-            manifest_path=run_root / "manifest.json",
+            manifest_path=manifest_path or run_root / "manifest.json",
             markdown_path=run_root / "out.md",
             links_path=run_root / "links.json",
             dom_snapshot_path=artifacts / "dom.html",
@@ -245,17 +252,10 @@ class RunPaths:
         if not raw_root and raw_manifest:
             raw_root = str(Path(raw_manifest).parent)
         root = Path(raw_root or ".")
-        manifest_path = Path(raw_manifest) if raw_manifest else (root / "manifest.json")
-        return cls(
-            root=root,
-            artifacts_dir=root / "artifact",
-            tiles_dir=root / "artifact" / "tiles",
-            manifest_path=manifest_path,
-            markdown_path=root / "out.md",
-            links_path=root / "links.json",
-            dom_snapshot_path=root / "artifact" / "dom.html",
-            artifacts_manifest_path=root / "artifact" / "artifacts.json",
+        return cls.from_root(
+            root,
             cache_key=getattr(record, "cache_key", None),
+            manifest_path=Path(raw_manifest) if raw_manifest else None,
         )
 
 
@@ -444,6 +444,13 @@ class Store:
         paths = RunPaths.from_url(
             url=url, started_at=started_at, config=self.config, cache_key=cache_key
         )
+        # Capture roots belong to a single writer. Only an explicit cache hit
+        # may share artifacts, even when workers allocate in the same second.
+        try:
+            paths.root.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            root = tempfile.mkdtemp(dir=paths.root.parent, prefix=f"{paths.root.name}-")
+            paths = RunPaths.from_root(Path(root), cache_key=cache_key)
         paths.ensure_directories()
         effective_purge_at = purge_at
         if effective_purge_at is None and self.cache_ttl_hours > 0:

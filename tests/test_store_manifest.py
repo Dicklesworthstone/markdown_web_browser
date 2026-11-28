@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 import hashlib
@@ -252,6 +253,31 @@ def test_allocate_run_without_cache_key_preserves_timestamp_layout(tmp_path: Pat
     parts = relative.parts
     assert "cache" not in parts[:3]
     assert parts[-1] == started.astimezone(timezone.utc).strftime("%Y-%m-%d_%H%M%S")
+
+
+@pytest.mark.parametrize("cache_key", [None, "shared-content-key"])
+def test_same_second_captures_keep_independent_artifacts(tmp_path: Path, cache_key) -> None:
+    store = _storage(tmp_path)
+    started = datetime.now(timezone.utc)
+
+    def allocate(owner: str) -> Path:
+        paths = store.allocate_run(
+            job_id=owner, owner=owner, url="https://example.com/report",
+            started_at=started, cache_key=cache_key,
+        )
+        store.write_markdown(job_id=owner, content=f"Report for {owner}")
+        return paths.root
+
+    owners = ["alice", "bob", "carol", "dave"]
+    with ThreadPoolExecutor(max_workers=len(owners)) as pool:
+        roots = list(pool.map(allocate, owners))
+
+    assert len(set(roots)) == len(owners)
+    reopened = _storage(tmp_path)
+    for owner, root in zip(owners, roots, strict=True):
+        assert reopened.read_markdown(owner) == f"Report for {owner}"
+        assert reopened.fetch_run(owner).cache_path == str(root)
+        assert reopened.cache_path_references(owner) == []
 
 
 def test_store_records_profile_id(tmp_path: Path) -> None:
