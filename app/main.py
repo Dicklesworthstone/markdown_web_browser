@@ -34,6 +34,7 @@ from app.jobs import (
     EventHistoryGap,
     EventPersistenceError,
     GlobalEventHistoryGap,
+    JobCapacityError,
     JobManager,
     JobSnapshot,
     JobState,
@@ -279,6 +280,15 @@ def _normalize_links_anchors(payload: Any) -> list[dict[str, Any]]:
 _SESSION_COOKIE = "mdwb_session"
 _PUBLIC_PATHS = {"/", "/browser", "/health", "/health/live", "/health/ready", "/auth/config"}
 _JOB_COLLECTIONS = {"batch", "crawl", "search", "stream", "demo"}
+
+
+@app.exception_handler(JobCapacityError)
+async def capture_queue_full(request: Request, exc: JobCapacityError) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        headers={"Retry-After": "1"},
+        content={"detail": {"code": "capture-queue-full"}},
+    )
 
 
 @app.exception_handler(EventPersistenceError)

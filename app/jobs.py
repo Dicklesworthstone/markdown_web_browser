@@ -58,7 +58,7 @@ from app.egress import (
 from app.ocr_client import OCRRequest, SubmitTilesResult, resolve_ocr_backend, submit_tiles
 from app.ocr_policy import resolve_model_policy, settings_for_policy
 from app.schemas import JobCreateRequest, ManifestMetadata
-from app.settings import Settings, resolve_semantic_post_settings, settings as global_settings
+from app.settings import Settings, load_config, resolve_semantic_post_settings, settings as global_settings
 from app.store import Store, build_store
 from app.semantic_post import SemanticPostSettings, apply_semantic_post
 from app.stitch import stitch_markdown
@@ -139,6 +139,7 @@ except metadata.PackageNotFoundError:  # pragma: no cover - dev fallback
 class JobState(str, Enum):
     """Enumerated lifecycle states for a capture job."""
 
+    QUEUED = "QUEUED"
     BROWSER_STARTING = "BROWSER_STARTING"
     NAVIGATING = "NAVIGATING"
     SCROLLING = "SCROLLING"
@@ -151,6 +152,10 @@ class JobState(str, Enum):
     DONE = "DONE"
     FAILED = "FAILED"
     CANCELLED = "CANCELLED"
+
+
+class JobCapacityError(RuntimeError):
+    """The API process has no remaining capture admission capacity."""
 
 
 class EventHistoryGap(ValueError):
@@ -311,7 +316,20 @@ class JobManager:
         webhook_sender: WebhookSender | None = None,
         job_timeout_seconds: int = 600,  # 10 minutes default
         shutdown_timeout_seconds: float = 10,
+        max_active_jobs: int | None = None,
+        max_waiting_jobs: int | None = None,
     ) -> None:
+        env = load_config(global_settings.env_path)
+        if max_active_jobs is None:
+            max_active_jobs = env("QUEUE_MAX_JOBS", cast=int, default=10)
+        if max_waiting_jobs is None:
+            max_waiting_jobs = env("QUEUE_MAX_WAITING", cast=int, default=64)
+        if max_active_jobs < 1 or max_waiting_jobs < 0:
+            raise ValueError("QUEUE_MAX_JOBS must be positive and QUEUE_MAX_WAITING nonnegative")
+        self._capture_slots = asyncio.Semaphore(max_active_jobs)
+        self._admission_limit = max_active_jobs + max_waiting_jobs
+        self._submitting = 0
+        self._capture_started: dict[str, float] = {}
         self.store = store or build_store()
         self._runner = runner or execute_capture_job
         self._snapshots: Dict[str, JobSnapshot] = {}
@@ -488,7 +506,7 @@ class JobManager:
                     await asyncio.shield(source_task)
                 except asyncio.CancelledError:
                     current_task = asyncio.current_task()
-                    if current_task is not None and current_task.cancelled():
+                    if current_task is not None and current_task.cancelling():
                         raise
                 except Exception:
                     pass
@@ -558,6 +576,23 @@ class JobManager:
         ``tags`` are persisted on the underlying RunRecord so agents can scope
         follow-up queries (e.g. all jobs in dataset:2026-q1) via GET /jobs?tag=...
         """
+        # Reserve capacity before the first await, including concurrent submissions
+        # that are still checking the cache or committing their initial event.
+        if self._shutdown or self._submitting + len(self._tasks) >= self._admission_limit:
+            raise JobCapacityError("Capture queue unavailable, retry later")
+        self._submitting += 1
+        try:
+            return await self._submit_job(request, tags=tags, owner=owner)
+        finally:
+            self._submitting -= 1
+
+    async def _submit_job(
+        self,
+        request: JobCreateRequest,
+        *,
+        tags: list[str] | None,
+        owner: str | None,
+    ) -> JobSnapshot:
         active_settings = settings_for_policy(global_settings, request.ocr_policy)
         capture_config = _build_capture_config(request, active_settings)
         job_id = uuid4().hex
@@ -611,6 +646,11 @@ class JobManager:
             snapshot["tags"] = list(combined_tags)
         self._broadcast(job_id)
         await self.flush_events()
+
+        if self._shutdown:
+            self._set_state(job_id, JobState.CANCELLED)
+            await self.flush_events()
+            return self._snapshot_payload(job_id)
 
         cache_record = None
         if request.reuse_cache:
@@ -1307,20 +1347,13 @@ class JobManager:
                     if self._is_terminal_value(snapshot["state"]):
                         continue
 
-                    # Get the run record to check start time (run in thread to avoid blocking)
-                    record = await asyncio.to_thread(self.store.fetch_run, job_id)
-                    if not record:
+                    # Only the process executing a capture owns its timeout.
+                    # Queue residence and hydrated jobs from other processes have
+                    # no running clock here.
+                    started = self._capture_started.get(job_id)
+                    if started is None or self._job_timeout_seconds <= 0:
                         continue
-
-                    # Calculate elapsed time (SQLite strips timezone, so normalize both to UTC-naive)
-                    started_at = record.started_at
-                    # Normalize both timestamps to naive UTC for consistent comparison
-                    started_at_naive = (
-                        started_at.replace(tzinfo=None) if started_at.tzinfo else started_at
-                    )
-                    now_naive = now.replace(tzinfo=None)
-                    elapsed_seconds = (now_naive - started_at_naive).total_seconds()
-
+                    elapsed_seconds = time.monotonic() - started
                     if elapsed_seconds > self._job_timeout_seconds:
                         LOGGER.error(
                             "Job %s timed out after %.1fs in state %s",
@@ -1392,6 +1425,7 @@ class JobManager:
         profile_id = getattr(config, "profile_id", None)
         cache_key = self._cache_keys.get(job_id)
         allocated = False
+        slot_acquired = False
         try:
             try:
                 await _await_thread_write(
@@ -1408,6 +1442,12 @@ class JobManager:
                 # The write helper drains allocation even on repeated cancellation.
                 allocated = True
                 raise
+            if self._capture_slots.locked():
+                await _await_thread_write(storage.update_status, job_id=job_id, status=JobState.QUEUED)
+                self._set_state(job_id, JobState.QUEUED)
+            await self._capture_slots.acquire()
+            slot_acquired = True
+            self._capture_started[job_id] = time.monotonic()
             await _await_thread_write(
                 storage.update_status, job_id=job_id, status=JobState.CAPTURING
             )
@@ -1500,6 +1540,9 @@ class JobManager:
             self._set_error(job_id, str(exc))
             raise
         finally:
+            if slot_acquired:
+                self._capture_started.pop(job_id, None)
+                self._capture_slots.release()
             try:
                 await self.flush_events()
             finally:

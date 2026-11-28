@@ -398,3 +398,9 @@ Queue configuration reads `REDIS_URL` and `QUEUE_MAX_JOBS` (10),
 `QUEUE_MAX_RETRIES` (3), and `QUEUE_RETRY_DELAY` (60 seconds). Concurrency and
 timeout must be positive; retention/retry counts/delay must be nonnegative.
 Durable API-to-worker integration remains tracked separately from these settings.
+
+The built-in API dispatcher allows `QUEUE_MAX_JOBS` simultaneous captures per
+process and up to `QUEUE_MAX_WAITING` additional submissions (default 64).
+Waiting runs appear as `QUEUED` and can be cancelled before Chromium starts.
+On saturation, an individual submission receives HTTP 503 with `Retry-After`.
+Each API process has its own limits.
