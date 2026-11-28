@@ -161,16 +161,16 @@ async def test_pinned_browser_exercises_real_cdp_and_refuses_mismatch():
             )
 
 
-def test_effective_style_hash_binds_actual_css_and_masks(monkeypatch):
+def test_effective_style_hash_binds_actual_css_and_masks(tmp_path):
     settings = get_settings()
     config = CaptureConfig(url="https://example.com")
     first = capture_module.effective_screenshot_hash(config, settings.browser)
     masked = replace(settings.browser, screenshot_mask_selectors=("#volatile",))
     assert capture_module.effective_screenshot_hash(config, masked) != first
-    monkeypatch.setattr(
-        capture_module, "_WATERMARK_STYLE", capture_module._WATERMARK_STYLE + "body { color: red; }"
-    )
-    assert capture_module.effective_screenshot_hash(config, settings.browser) != first
+    blocklist = tmp_path / "blocklist.json"
+    blocklist.write_text('{"global":[".volatile"]}', encoding="utf-8")
+    custom_css = replace(settings.browser, blocklist_path=blocklist)
+    assert capture_module.effective_screenshot_hash(config, custom_css) != first
 
 
 async def test_pinned_browser_refuses_font_configuration_without_glyphs(tmp_path):

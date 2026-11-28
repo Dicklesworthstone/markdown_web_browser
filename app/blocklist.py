@@ -32,21 +32,25 @@ class BlocklistConfig:
         deduped: dict[str, None] = {selector: None for selector in selectors}
         return tuple(deduped.keys())
 
+    def css_for_url(self, url: str) -> str:
+        return ";".join(f"{selector}{{display:none!important}}" for selector in self.selectors_for_url(url))
+
 
 async def apply_blocklist(page: Page, *, url: str, config: BlocklistConfig) -> dict[str, int]:
     """Inject CSS to hide overlays and return selector hit counts."""
 
     selectors = config.selectors_for_url(url)
-    if selectors:
-        css_rules = ";".join(f"{selector}{{display:none!important}}" for selector in selectors)
-        await page.add_style_tag(content=css_rules)
-
     if not selectors:
         return {}
 
     return await page.evaluate(
         """
-        (selectors) => {
+        ({selectors, css}) => {
+            // A constructed stylesheet affects capture without adding a
+            // capture-owned style element to the persisted page markup.
+            const sheet = new CSSStyleSheet();
+            sheet.replaceSync(css);
+            document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
             const stats = {};
             for (const selector of selectors) {
                 try {
@@ -58,7 +62,7 @@ async def apply_blocklist(page: Page, *, url: str, config: BlocklistConfig) -> d
             return stats;
         }
         """,
-        list(selectors),
+        {"selectors": list(selectors), "css": config.css_for_url(url)},
     )
 
 

@@ -235,7 +235,7 @@ async def test_adversarial_lazy_content_seam_alignment_and_dom_overlay(
     </head>
     <body>
       <main id="app" aria-busy="true">
-        <section class="block" id="sec-1"><h1>Section One Alpha</h1><p>Initial visible paragraph.</p></section>
+        <section class="block" id="sec-1"><h1>Section One Alpha</h1><div id="mdwb-watermark-bottom">Initial visible paragraph.</div></section>
         <section class="block" id="sec-2"><h2>Section Two Beta</h2><p>Overlap seam region content.</p></section>
         <div id="lazy-slot" data-lazy="true" style="min-height: 50px;"></div>
       </main>
@@ -296,6 +296,9 @@ async def test_adversarial_lazy_content_seam_alignment_and_dom_overlay(
         # Verify no visible watermark DOM element was injected
         assert "mdwb-watermark-top" not in dom_text
         assert "__mdwb_capture_watermark" not in dom_text
+        # The old marker ID can legitimately belong to the captured page.
+        assert '<div id="mdwb-watermark-bottom">Initial visible paragraph.</div>' in dom_text
+        assert "#onetrust-consent-sdk{display:none!important}" not in dom_text
 
         # Cross-sweep seam hashes AND pixel overlap SHA256 must match across sweeps!
         assert result.tiles[0].seam_bottom_hash is not None

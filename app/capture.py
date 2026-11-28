@@ -37,7 +37,7 @@ from app.tiler import (
 )
 
 LOGGER = logging.getLogger(__name__)
-CAPTURE_PIPELINE_VERSION = "bounded-sweep-overlap-v5"
+CAPTURE_PIPELINE_VERSION = "metadata-only-seams-v6"
 
 _VERSION_NUM_RE = re.compile(r"(\d+\.\d+\.\d+(?:\.\d+)?)")
 
@@ -511,7 +511,7 @@ async def _perform_viewport_sweeps(
     if response is not None and "x-mdwb-egress-denied" in response.headers:
         raise EgressDenied("Capture navigation refused by the network policy")
     blocklist_hits = await apply_blocklist(page, url=config.url, config=blocklist_config)
-    await _ensure_watermark_injected(page)
+    await _install_viewport_observers(page)
     warning_entries: list[CaptureWarningEntry] = await collect_capture_warnings(
         page, warning_settings
     )
@@ -556,14 +556,6 @@ async def _perform_viewport_sweeps(
         top_hash = _seam_hash(y_offset) if y_offset > 0 else None
         bottom_reference = min(y_offset + config.viewport_height, scroll_height)
         bottom_hash = _seam_hash(bottom_reference)
-        await _update_watermark_overlay(
-            page,
-            top_hash=top_hash,
-            bottom_hash=bottom_hash,
-            show_top=y_offset > 0,
-            show_bottom=True,
-        )
-
         step_boxes = await _harvest_viewport_dom_overlay(
             page,
             y_offset=y_offset,
@@ -778,28 +770,12 @@ async def _perform_viewport_sweeps(
     )
 
 
-_WATERMARK_STYLE = """
-#mdwb-watermark-top,#mdwb-watermark-bottom {
-  position: fixed;
-  left: 0;
-  right: 0;
-  height: 2px;
-  z-index: 2147483647;
-  pointer-events: none;
-  mix-blend-mode: difference;
-  opacity: 0.55;
-  background-size: 24px 2px;
-}
-#mdwb-watermark-top { top: 0; }
-#mdwb-watermark-bottom { bottom: 0; }
-"""
-
-
 def effective_screenshot_hash(config: CaptureConfig, browser: BrowserSettings) -> str:
     """Bind effective viewport, mask selectors and actual injected style bytes."""
+    blocklist = cached_blocklist(str(browser.blocklist_path))
     payload = {
         "configured_style_hash": browser.screenshot_style_hash,
-        "watermark_css": _WATERMARK_STYLE,
+        "blocklist_css": blocklist.css_for_url(config.url),
         "masks": list(browser.screenshot_mask_selectors),
         "viewport": [config.viewport_width, config.viewport_height, config.device_scale_factor],
         "color_scheme": config.color_scheme,
@@ -906,25 +882,7 @@ def _browser_launch_environment(path: Path | None) -> dict[str, str] | None:
     return merged
 
 
-async def _ensure_watermark_injected(page: Page) -> None:
-    await page.add_style_tag(content=_WATERMARK_STYLE)
-    await page.evaluate(
-        """
-(() => {
-  if (window.__mdwbWatermarkReady) return;
-  const top = document.getElementById('mdwb-watermark-top') || document.createElement('div');
-  top.id = 'mdwb-watermark-top';
-  const bottom = document.getElementById('mdwb-watermark-bottom') || document.createElement('div');
-  bottom.id = 'mdwb-watermark-bottom';
-  if (!top.isConnected) document.body.appendChild(top);
-  if (!bottom.isConnected) document.body.appendChild(bottom);
-  window.__mdwbWatermarkTop = top;
-  window.__mdwbWatermarkBottom = bottom;
-  window.__mdwbWatermarkReady = true;
-  window.__mdwbSeamState = { topHash: null, bottomHash: null, showTop: false, showBottom: false };
-})();
-        """
-    )
+async def _install_viewport_observers(page: Page) -> None:
     await page.evaluate(
         """
 (() => {
@@ -969,44 +927,6 @@ async def _ensure_watermark_injected(page: Page) -> None:
   } catch (_err) {}
 })();
         """
-    )
-
-
-async def _update_watermark_overlay(
-    page: Page,
-    *,
-    top_hash: str | None,
-    bottom_hash: str | None,
-    show_top: bool,
-    show_bottom: bool,
-) -> None:
-    await page.evaluate(
-        """
-({ topHash, bottomHash, showTop, showBottom }) => {
-  window.__mdwbSeamState = { topHash, bottomHash, showTop, showBottom };
-  if (!window.__mdwbWatermarkReady) {
-    return;
-  }
-  const apply = (el, hash, visible) => {
-    if (!el) return;
-    if (!visible || !hash) {
-      el.style.display = 'none';
-      return;
-    }
-    const color = `#${hash}`;
-    el.style.display = 'block';
-    el.style.backgroundImage = `repeating-linear-gradient(90deg, ${color} 0 12px, transparent 12px 24px)`;
-  };
-  apply(window.__mdwbWatermarkTop, topHash, showTop);
-  apply(window.__mdwbWatermarkBottom, bottomHash, showBottom);
-};
-        """,
-        {
-            "topHash": top_hash,
-            "bottomHash": bottom_hash,
-            "showTop": show_top,
-            "showBottom": show_bottom,
-        },
     )
 
 
