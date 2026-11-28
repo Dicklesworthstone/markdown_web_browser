@@ -822,7 +822,13 @@ async def submit_tiles(
     client: httpx.AsyncClient | None = None,
     on_progress: Callable[..., None] | None = None,
 ) -> SubmitTilesResult:
-    """Submit tiles to the configured olmOCR endpoint and return Markdown + telemetry."""
+    """Submit tiles to the configured olmOCR endpoint and return Markdown + telemetry.
+
+    Progress is a monotonic high-water mark across backend attempts. The optional
+    third callback argument reports the current backend's actual ``attempt_done``
+    count, so retrying earlier tiles does not masquerade as new work. Completion
+    is reported only after the winning backend returns the complete output.
+    """
 
     cfg = settings or get_settings()
     capabilities_snapshot = get_host_capabilities()
@@ -848,6 +854,22 @@ async def submit_tiles(
         chain = [backend.backend_id]
     last_error: Exception | None = None
     previous_backend_id: str | None = None
+    reported_done = 0
+    backend_attempt = 0
+
+    def notify_progress(done: int, metadata: dict[str, Any]) -> None:
+        if not callable(on_progress):
+            return
+        metadata.update(done=done, total=len(requests))
+        try:
+            on_progress(done, len(requests), metadata)
+        except TypeError:
+            try:
+                on_progress(done, len(requests))
+            except Exception:
+                pass
+        except Exception:
+            pass
 
     for idx, candidate_id in enumerate(chain):
         candidate = _runtime_for_backend_candidate(
@@ -914,6 +936,33 @@ async def submit_tiles(
                 )
                 continue
 
+        backend_attempt += 1
+        completion_metadata: dict[str, Any] = {
+            "backend_id": candidate.backend_id,
+            "backend_attempt": backend_attempt,
+            "attempt_done": len(requests),
+            "retrying": False,
+        }
+
+        def report_attempt_progress(
+            done: int, total: int, metadata: dict[str, Any] | None = None
+        ) -> None:
+            nonlocal reported_done, completion_metadata
+            details = dict(metadata or {})
+            details.update(
+                backend_id=candidate.backend_id,
+                backend_attempt=backend_attempt,
+                attempt_done=done,
+                retrying=done < reported_done,
+            )
+            if done == total:
+                # The submission can still fail while validating/assembling its
+                # result. Never expose 100% for an attempt that is discarded.
+                completion_metadata = details
+                return
+            reported_done = max(reported_done, done)
+            notify_progress(reported_done, details)
+
         try:
             result = await _submit_tiles_single_backend(
                 requests=requests,
@@ -922,7 +971,7 @@ async def submit_tiles(
                 backend=candidate,
                 local_service=local_service,
                 client=client,
-                on_progress=on_progress,
+                on_progress=report_attempt_progress if callable(on_progress) else None,
             )
         except Exception as exc:
             circuit_opened, cooldown_s = _circuit_breaker.record_failure(candidate.backend_id)
@@ -961,6 +1010,7 @@ async def submit_tiles(
                 )
             )
         result.failover_events = failover_events
+        notify_progress(len(requests), completion_metadata)
         return result
 
     if last_error is None:

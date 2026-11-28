@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, replace
-from typing import Iterator
+import json
+from typing import Any, Iterator
 
 import httpx
 import pytest
@@ -44,8 +46,8 @@ def _cpu_snapshot() -> HardwareCapabilitySnapshot:
     )
 
 
-def _mock_local_service_unhealthy(
-    monkeypatch: pytest.MonkeyPatch, *, status_code: int = 503
+def _mock_local_service_status(
+    monkeypatch: pytest.MonkeyPatch, *, healthy: bool = False, status_code: int = 503
 ) -> None:
     @dataclass(slots=True)
     class _Status:
@@ -73,12 +75,12 @@ def _mock_local_service_unhealthy(
     async def _fake_ensure_local_ocr_service(**_: object) -> _Status:
         return _Status(
             managed=False,
-            healthy=False,
+            healthy=healthy,
             endpoint="http://localhost:8001/v1",
-            action="unhealthy",
+            action="reused" if healthy else "unhealthy",
             launch_attempts=1,
             restart_count=0,
-            reason="startup-timeout",
+            reason=None if healthy else "startup-timeout",
             status_code=status_code,
         )
 
@@ -101,7 +103,7 @@ async def test_failover_events_use_stable_schema(monkeypatch: pytest.MonkeyPatch
         ),
     )
     monkeypatch.setattr("app.ocr_client.get_host_capabilities", _cpu_snapshot)
-    _mock_local_service_unhealthy(monkeypatch, status_code=503)
+    _mock_local_service_status(monkeypatch, status_code=503)
 
     def _handler(_: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"choices": [{"message": {"content": "remote-ok"}}]})
@@ -137,7 +139,7 @@ async def test_local_failures_open_circuit_and_next_run_skips_local(
         ),
     )
     monkeypatch.setattr("app.ocr_client.get_host_capabilities", _cpu_snapshot)
-    _mock_local_service_unhealthy(monkeypatch, status_code=503)
+    _mock_local_service_status(monkeypatch, status_code=503)
 
     def _handler(_: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"choices": [{"message": {"content": "remote-ok"}}]})
@@ -154,3 +156,120 @@ async def test_local_failures_open_circuit_and_next_run_skips_local(
     assert second.failover_events[0].circuit_open is True
     assert third.failover_events[0].event == "backend_skipped"
     assert third.failover_events[0].reason_code == "runtime.failover.circuit-open"
+
+
+@pytest.mark.parametrize("metadata_callback", [False, True])
+async def test_failover_progress_is_monotonic_and_retains_winning_backend_output(
+    monkeypatch: pytest.MonkeyPatch, metadata_callback: bool
+) -> None:
+    """Real submission/retry paths, with controlled HTTP responses for each tile."""
+    settings = get_settings()
+    failover_settings = replace(
+        settings,
+        ocr=replace(
+            settings.ocr,
+            server_url="https://remote.example.com/api",
+            local_url="http://localhost:8001/v1",
+            model="glm-ocr",
+            min_concurrency=1,
+            max_concurrency=1,
+        ),
+    )
+    monkeypatch.setattr("app.ocr_client.get_host_capabilities", _cpu_snapshot)
+    _mock_local_service_status(monkeypatch, healthy=True, status_code=200)
+
+    async def no_retry_delay(_: float) -> None:
+        pass
+
+    monkeypatch.setattr("app.ocr_client._sleep", no_retry_delay)
+    attempted: list[tuple[str, int]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        image = next(
+            part["image_url"]["url"]
+            for part in body["messages"][0]["content"]
+            if part["type"] == "image_url"
+        )
+        tile = int(base64.b64decode(image.split(",", 1)[1]))
+        backend = "local" if request.url.host == "localhost" else "remote"
+        attempted.append((backend, tile))
+        if backend == "local" and tile >= 2:
+            return httpx.Response(503, json={"error": "controlled backend failure"})
+        return httpx.Response(
+            200,
+            headers={"x-request-id": f"{backend}-{tile}"},
+            json={"choices": [{"message": {"content": f"{backend} output {tile}"}}]},
+        )
+
+    counts: list[tuple[int, int]] = []
+    details: list[dict[str, Any]] = []
+
+    def basic_progress(done: int, total: int) -> None:
+        counts.append((done, total))
+
+    def detailed_progress(done: int, total: int, metadata: dict[str, Any]) -> None:
+        basic_progress(done, total)
+        details.append(metadata.copy())
+
+    requests = [OCRRequest(tile_id=f"tile-{i}", tile_bytes=str(i).encode()) for i in range(4)]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await submit_tiles(
+            requests=requests,
+            settings=failover_settings,
+            client=client,
+            on_progress=detailed_progress if metadata_callback else basic_progress,
+        )
+
+    assert counts[:2] == [(1, 4), (2, 4)]
+    assert all(total == 4 for _, total in counts)
+    assert [done for done, _ in counts] == sorted(done for done, _ in counts)
+    assert counts[-1] == (4, 4) and counts.count((4, 4)) == 1
+    assert attempted.count(("local", 2)) == 3  # The original retry budget is preserved.
+    assert result.markdown_chunks == [f"remote output {i}" for i in range(4)]
+    assert result.backend.backend_id == "glm-ocr-remote-openai"
+    assert [batch.request_id for batch in result.batches] == [f"remote-{i}" for i in range(4)]
+    if metadata_callback:
+        retry = next(
+            detail
+            for detail in details
+            if detail["backend_id"] == "glm-ocr-remote-openai" and detail["attempt_done"] == 1
+        )
+        assert retry["done"] == 2 and retry["retrying"] is True
+        assert retry["backend_attempt"] == 2
+        assert details[-1]["attempt_done"] == 4 and details[-1]["retrying"] is False
+
+
+async def test_ocr_result_finalization_failure_does_not_report_complete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even a successful last HTTP response cannot acknowledge an unreturned result."""
+    settings = get_settings()
+    remote_settings = replace(
+        settings,
+        ocr=replace(settings.ocr, local_url="", model="olmOCR-2-7B-1025-FP8"),
+    )
+    monkeypatch.setattr("app.ocr_client.get_host_capabilities", _cpu_snapshot)
+
+    def fail_finalization(*args: object, **kwargs: object) -> None:
+        raise OSError("controlled result finalization failure")
+
+    monkeypatch.setattr("app.ocr_client._quota_tracker.record", fail_finalization)
+    counts: list[tuple[int, int]] = []
+
+    def progress(done: int, total: int) -> None:
+        counts.append((done, total))
+
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(200, json={"choices": [{"message": {"content": "a tile"}}]})
+    )
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(RuntimeError, match="failover exhausted") as failure:
+            await submit_tiles(
+                requests=[OCRRequest(tile_id="single", tile_bytes=b"tile")],
+                settings=remote_settings,
+                client=client,
+                on_progress=progress,
+            )
+    assert isinstance(failure.value.__cause__, OSError)
+    assert counts == []
