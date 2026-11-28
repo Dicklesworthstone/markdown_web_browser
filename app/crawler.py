@@ -14,9 +14,23 @@ from urllib.robotparser import RobotFileParser
 
 import json
 from pathlib import Path
+import httpcore
 import httpx
 
+from app.auth import current_owner
+from app.egress import (
+    EgressDenied,
+    NetworkPolicy,
+    PinnedNetworkBackend,
+    network_policy,
+    validate_network_url,
+)
+from app.settings import get_settings
+
 LOGGER = logging.getLogger(__name__)
+_ROBOTS_TIMEOUT_S = 5.0
+_ROBOTS_MAX_REDIRECTS = 5
+_ROBOTS_MAX_BYTES = 512 * 1024
 
 
 class CrawlStatus(str, Enum):
@@ -76,11 +90,11 @@ class CrawlState:
 
 
 class RobotsChecker:
-    """Check robots.txt compliance."""
+    """Read robots.txt through the same owner-scoped network boundary as capture."""
 
     def __init__(self, user_agent: str = "MarkdownWebBrowser/0.1.0"):
         self.user_agent = user_agent
-        self._parsers: Dict[str, RobotFileParser] = {}
+        self._parsers: dict[tuple[str, str | None, NetworkPolicy], RobotFileParser] = {}
 
     async def can_fetch(self, url: str) -> bool:
         """Check if URL can be crawled according to robots.txt.
@@ -91,29 +105,89 @@ class RobotsChecker:
         Returns:
             True if crawling is allowed, False otherwise
         """
-        parsed = urlparse(url)
-        domain = f"{parsed.scheme}://{parsed.netloc}"
-        robots_url = urljoin(domain, "/robots.txt")
+        try:
+            validate_network_url(url)
+            normalized = httpx.URL(url)
+            if normalized.scheme not in {"http", "https"}:
+                raise EgressDenied("robots-requires-http-url")
+            domain = f"{normalized.scheme}://{normalized.netloc.decode('ascii')}"
+            owner = current_owner()
+            policy = network_policy(get_settings(), owner=owner)
+            cache_key = (domain, owner, policy)
+            parser = self._parsers.get(cache_key)
+            if parser is None:
+                parser = await self._read_robots(f"{domain}/robots.txt", policy)
+                if parser is None:
+                    return False
+                self._parsers[cache_key] = parser
+            return parser.can_fetch(self.user_agent, str(normalized))
+        except Exception as exc:
+            # Network failures must not grant permission or poison the cache.
+            # Do not include URLs, credentials, or resolved addresses in logs.
+            LOGGER.warning("Robots fetch failed: error=%s", type(exc).__name__)
+            return False
 
-        # Get or fetch robots.txt parser
-        if domain not in self._parsers:
-            parser = RobotFileParser()
-            parser.set_url(robots_url)
-
-            try:
-                async with httpx.AsyncClient() as client:
-                    response = await client.get(robots_url, timeout=5.0)
-                    if response.status_code == 200:
-                        parser.parse(response.text.splitlines())
-                    # If robots.txt doesn't exist, allow everything
-            except Exception:
-                # On error, allow everything (conservative approach)
-                pass
-
-            self._parsers[domain] = parser
-
-        parser = self._parsers[domain]
-        return parser.can_fetch(self.user_agent, url)
+    async def _read_robots(self, robots_url: str, policy: NetworkPolicy) -> RobotFileParser | None:
+        parser = RobotFileParser(robots_url)
+        backend = PinnedNetworkBackend(policy)
+        # This deadline includes DNS, every redirect, and the complete body.
+        async with asyncio.timeout(_ROBOTS_TIMEOUT_S):
+            async with httpcore.AsyncConnectionPool(network_backend=backend) as client:
+                for _ in range(_ROBOTS_MAX_REDIRECTS + 1):
+                    validate_network_url(robots_url)
+                    normalized = httpx.URL(robots_url)
+                    if normalized.scheme not in {"http", "https"}:
+                        raise EgressDenied("robots-requires-http-url")
+                    # Keep the original authority for Host/TLS SNI; the backend
+                    # validates every DNS answer and pins the numeric TCP peer.
+                    headers = {
+                        "Host": normalized.netloc.decode("ascii"),
+                        "User-Agent": self.user_agent,
+                        "Accept": "text/plain",
+                        "Accept-Encoding": "identity",
+                    }
+                    async with client.stream(
+                        "GET",
+                        str(normalized),
+                        headers=list(headers.items()),
+                        extensions={
+                            "timeout": dict.fromkeys(
+                                ("connect", "read", "write", "pool"), _ROBOTS_TIMEOUT_S
+                            )
+                        },
+                    ) as response:
+                        response_headers = {name.lower(): value for name, value in response.headers}
+                        if response.status in {301, 302, 303, 307, 308}:
+                            location = response_headers.get(b"location")
+                            if not location:
+                                return None
+                            robots_url = urljoin(str(normalized), location.decode("latin-1"))
+                            continue
+                        if response.status in {401, 403}:
+                            parser.parse(["User-agent: *", "Disallow: /"])
+                            return parser
+                        if response.status == 429:
+                            return None
+                        if 400 <= response.status < 500:
+                            parser.parse([])
+                            return parser
+                        if not 200 <= response.status < 300:
+                            return None
+                        encoding = response_headers.get(b"content-encoding", b"identity")
+                        if encoding.strip().lower() != b"identity":
+                            return None
+                        chunks: list[bytes] = []
+                        size = 0
+                        async for chunk in response.aiter_stream():
+                            size += len(chunk)
+                            if size > _ROBOTS_MAX_BYTES:
+                                return None
+                            chunks.append(chunk)
+                        parser.parse(
+                            b"".join(chunks).decode("utf-8", errors="replace").splitlines()
+                        )
+                        return parser
+        return None
 
 
 class CrawlOrchestrator:
@@ -298,9 +372,12 @@ class CrawlOrchestrator:
         state = self._active_crawls[crawl_id]
         config = state.config
 
-        # Initialize robots checker if needed
-        if config.respect_robots_txt and not self._robots_checker:
-            self._robots_checker = RobotsChecker(config.user_agent)
+        robots_checker = self._robots_checker
+        if config.respect_robots_txt and (
+            robots_checker is None or robots_checker.user_agent != config.user_agent
+        ):
+            robots_checker = RobotsChecker(config.user_agent)
+            self._robots_checker = robots_checker
 
         try:
             while state.pending and len(state.visited) < config.max_pages:
@@ -317,8 +394,8 @@ class CrawlOrchestrator:
                     continue
 
                 # Check robots.txt
-                if config.respect_robots_txt and self._robots_checker:
-                    if not await self._robots_checker.can_fetch(url):
+                if config.respect_robots_txt and robots_checker:
+                    if not await robots_checker.can_fetch(url):
                         LOGGER.info(f"Skipping {url} (robots.txt)")
                         continue
 

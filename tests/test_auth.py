@@ -605,6 +605,8 @@ async def _controlled_http(
     content_type: str = "text/plain",
     redirect: str | None = None,
     port: int = 0,
+    response_status: int = 200,
+    content_encoding: str | None = None,
 ) -> AsyncGenerator[tuple[str, list[dict]], None]:
     received: list[dict] = []
 
@@ -634,11 +636,14 @@ async def _controlled_http(
                     await writer.drain()
                     await reader.read(256)
                 else:
-                    status = "302 Found" if redirect else "200 OK"
+                    status = "302 Found" if redirect else f"{response_status} Controlled"
                     location = f"Location: {redirect}\r\n" if redirect else ""
+                    encoding = (
+                        f"Content-Encoding: {content_encoding}\r\n" if content_encoding else ""
+                    )
                     writer.write(
                         (
-                            f"HTTP/1.1 {status}\r\n{location}Content-Type: {content_type}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+                            f"HTTP/1.1 {status}\r\n{location}{encoding}Content-Type: {content_type}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n"
                         ).encode()
                         + body
                     )
@@ -1080,3 +1085,426 @@ async def test_webhook_backend_pins_dns_and_refuses_mixed_answers(monkeypatch, m
                     assert len(received) == 1 and backend.opened == 1
                     assert received[0]["headers"]["host"] == f"fixture.test:{port}"
             assert resolutions == ["fixture.test"] and wrong == []
+
+
+async def test_robots_policy_blocks_untrusted_fetch_and_scopes_cached_grants(
+    monkeypatch, operator_network_settings
+):
+    from app import crawler
+
+    active_settings = replace(
+        operator_network_settings,
+        REQUIRE_API_KEY=True,
+        NETWORK_TRUSTED_OWNERS=("owner:alice",),
+    )
+    monkeypatch.setattr(crawler, "get_settings", lambda: active_settings)
+    monkeypatch.setenv("NO_PROXY", "*")
+    checker = crawler.RobotsChecker()
+    robots = b"User-agent: *\nDisallow: /private\n"
+    async with _controlled_http(body=robots) as (url, received):
+        token = AUTH_CONTEXT.set(AuthContext(1, "Bob", "prefix", None, "bob"))
+        try:
+            assert not await checker.can_fetch(f"{url}/public")
+        finally:
+            AUTH_CONTEXT.reset(token)
+        assert received == []
+
+        token = AUTH_CONTEXT.set(AuthContext(2, "Alice", "prefix", None, "alice"))
+        try:
+            assert await checker.can_fetch(f"{url}/public")
+            assert not await checker.can_fetch(f"{url}/private")
+        finally:
+            AUTH_CONTEXT.reset(token)
+        assert len(received) == 1
+        assert received[0]["request"] == "GET /robots.txt HTTP/1.1"
+        assert received[0]["headers"]["user-agent"] == checker.user_agent
+        assert "authorization" not in received[0]["headers"]
+        assert "cookie" not in received[0]["headers"]
+
+        # Neither a different tenant nor a withdrawn server grant can reuse
+        # the trusted owner's cached permission for this private origin.
+        for owner in ("bob", "alice"):
+            active_settings = replace(active_settings, NETWORK_TRUSTED_OWNERS=())
+            token = AUTH_CONTEXT.set(AuthContext(3, owner, "prefix", None, owner))
+            try:
+                assert not await checker.can_fetch(f"{url}/public")
+            finally:
+                AUTH_CONTEXT.reset(token)
+            assert len(received) == 1
+
+
+@pytest.mark.parametrize("blocked_target", [False, True])
+async def test_robots_redirects_revalidate_destinations_and_ignore_ambient_proxies(
+    monkeypatch, operator_network_settings, blocked_target
+):
+    from app import crawler
+
+    monkeypatch.setattr(crawler, "get_settings", lambda: operator_network_settings)
+    checker = crawler.RobotsChecker()
+    async with (
+        _controlled_http(host="127.0.0.2") as (proxy, proxy_hits),
+        _controlled_http(
+            host="127.0.0.2" if blocked_target else "127.0.0.1",
+            body=b"User-agent: *\nDisallow: /private\n",
+        ) as (target, target_hits),
+        _controlled_http(redirect=f"{target}/rules.txt") as (origin, origin_hits),
+    ):
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            monkeypatch.setenv(name, proxy)
+        monkeypatch.setenv("NO_PROXY", "")
+        assert await checker.can_fetch(f"{origin}/public") is not blocked_target
+        assert len(origin_hits) == 1
+        assert len(target_hits) == (0 if blocked_target else 1)
+        assert proxy_hits == []
+        if not blocked_target:
+            assert not await checker.can_fetch(f"{origin}/private")
+            assert len(origin_hits) == len(target_hits) == 1
+            assert target_hits[0]["request"] == "GET /rules.txt HTTP/1.1"
+            assert target_hits[0]["headers"]["host"] == target.removeprefix("http://")
+            assert "authorization" not in target_hits[0]["headers"]
+            assert "cookie" not in target_hits[0]["headers"]
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_robots_pins_dns_and_rejects_all_mixed_answers(
+    monkeypatch, operator_network_settings, mixed
+):
+    from app import crawler
+
+    monkeypatch.setattr(crawler, "get_settings", lambda: operator_network_settings)
+    loop = asyncio.get_running_loop()
+    original = loop.getaddrinfo
+    resolutions = []
+    async with _controlled_http(body=b"User-agent: *\nDisallow: /private\n") as (url, received):
+        port = int(url.rsplit(":", 1)[1])
+        async with _controlled_http(host="127.0.0.2", port=port) as (_, wrong):
+
+            async def controlled_dns(host, target_port, **options):
+                if host == "fixture.test":
+                    resolutions.append(host)
+                    ips = (
+                        ["127.0.0.1", "127.0.0.2"]
+                        if mixed
+                        else ["127.0.0.1" if len(resolutions) == 1 else "127.0.0.2"]
+                    )
+                    return [
+                        (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, target_port)) for ip in ips
+                    ]
+                return await original(host, target_port, **options)
+
+            monkeypatch.setattr(loop, "getaddrinfo", controlled_dns)
+            checker = crawler.RobotsChecker()
+            assert await checker.can_fetch(f"http://fixture.test:{port}/public") is not mixed
+            assert resolutions == ["fixture.test"] and wrong == []
+            assert len(received) == (0 if mixed else 1)
+            if not mixed:
+                assert received[0]["headers"]["host"] == f"fixture.test:{port}"
+                assert not await checker.can_fetch(f"http://fixture.test:{port}/private")
+                assert resolutions == ["fixture.test"]
+
+
+@pytest.mark.parametrize("in_redirect", [False, True])
+async def test_robots_refuses_embedded_credentials_before_connecting(
+    monkeypatch, operator_network_settings, in_redirect
+):
+    from app import crawler
+
+    monkeypatch.setattr(crawler, "get_settings", lambda: operator_network_settings)
+    checker = crawler.RobotsChecker()
+    async with _controlled_http() as (url, received):
+        secret_url = url.replace("http://", "http://name:secret@")
+        if in_redirect:
+            async with _controlled_http(redirect=secret_url) as (origin, origin_hits):
+                assert not await checker.can_fetch(f"{origin}/public")
+                assert len(origin_hits) == 1
+        else:
+            assert not await checker.can_fetch(f"{secret_url}/public")
+        assert received == []
+
+
+async def test_robots_enforces_real_ipv6_and_refuses_mapped_loopback(
+    monkeypatch, operator_network_settings
+):
+    from app import crawler
+
+    settings = replace(
+        operator_network_settings,
+        REQUIRE_API_KEY=True,
+        NETWORK_PRIVATE_CIDRS=("::1/128", "127.0.0.1/32"),
+        NETWORK_TRUSTED_OWNERS=("owner:alice",),
+    )
+    monkeypatch.setattr(crawler, "get_settings", lambda: settings)
+    checker = crawler.RobotsChecker()
+    async with _controlled_http(host="::1") as (url, received):
+        for owner, allowed in (("bob", False), ("alice", True)):
+            token = AUTH_CONTEXT.set(AuthContext(1, owner, "prefix", None, owner))
+            try:
+                assert await checker.can_fetch(f"{url}/public") is allowed
+            finally:
+                AUTH_CONTEXT.reset(token)
+            assert len(received) == int(allowed)
+        assert received[0]["headers"]["host"].startswith("[::1]:")
+    async with _controlled_http() as (url, received):
+        port = int(url.rsplit(":", 1)[1])
+        token = AUTH_CONTEXT.set(AuthContext(1, "Alice", "prefix", None, "alice"))
+        try:
+            assert not await checker.can_fetch(f"http://[::ffff:127.0.0.1]:{port}/public")
+        finally:
+            AUTH_CONTEXT.reset(token)
+        assert received == []
+
+
+@pytest.mark.parametrize(
+    "status,allowed,cached",
+    [
+        (401, False, True),
+        (403, False, True),
+        (404, True, True),
+        (410, True, True),
+        (429, False, False),
+        (500, False, False),
+        (503, False, False),
+    ],
+)
+async def test_robots_status_handling_does_not_cache_transient_failures(
+    monkeypatch, operator_network_settings, status, allowed, cached
+):
+    from app import crawler
+
+    monkeypatch.setattr(crawler, "get_settings", lambda: operator_network_settings)
+    checker = crawler.RobotsChecker()
+    async with _controlled_http(response_status=status) as (url, received):
+        assert await checker.can_fetch(f"{url}/public") is allowed
+        assert await checker.can_fetch(f"{url}/public") is allowed
+        assert len(received) == (1 if cached else 2)
+        port = int(url.rsplit(":", 1)[1])
+    if not cached:
+        async with _controlled_http(port=port) as (url, received):
+            assert await checker.can_fetch(f"{url}/public")
+            assert len(received) == 1
+
+
+@pytest.mark.parametrize("invalid_body", ["oversized", "compressed"])
+async def test_robots_rejects_unbounded_body_without_caching_permission(
+    monkeypatch, operator_network_settings, invalid_body
+):
+    from app import crawler
+
+    monkeypatch.setattr(crawler, "get_settings", lambda: operator_network_settings)
+    checker = crawler.RobotsChecker()
+    # Keep the same boundary semantics while avoiding a large test payload.
+    monkeypatch.setattr(crawler, "_ROBOTS_MAX_BYTES", 1024)
+    async with _controlled_http(
+        body=b"#" * 1025,
+        content_encoding="gzip" if invalid_body == "compressed" else None,
+    ) as (url, received):
+        assert not await checker.can_fetch(f"{url}/public")
+        assert not await checker.can_fetch(f"{url}/public")
+        assert len(received) == 2
+        port = int(url.rsplit(":", 1)[1])
+    async with _controlled_http(port=port, body=b"#" * 1024) as (url, received):
+        assert await checker.can_fetch(f"{url}/public")
+        assert len(received) == 1
+
+
+async def test_robots_limits_redirect_chain_and_does_not_cache_it(
+    monkeypatch, operator_network_settings
+):
+    from app import crawler
+
+    monkeypatch.setattr(crawler, "get_settings", lambda: operator_network_settings)
+    checker = crawler.RobotsChecker()
+    async with _controlled_http(redirect="/robots.txt") as (url, received):
+        assert not await checker.can_fetch(f"{url}/public")
+        assert len(received) == 6
+        assert not await checker.can_fetch(f"{url}/public")
+        assert len(received) == 12
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_robots_deadline_and_cancellation_close_partial_response(
+    monkeypatch, operator_network_settings, cancel
+):
+    from app import crawler
+
+    monkeypatch.setattr(crawler, "get_settings", lambda: operator_network_settings)
+    monkeypatch.setattr(crawler, "_ROBOTS_TIMEOUT_S", 0.1 if not cancel else 5.0)
+    started = asyncio.Event()
+    closed = asyncio.Event()
+    handler_tasks = set()
+
+    async def handle(reader, writer):
+        handler_tasks.add(asyncio.current_task())
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 10000\r\n\r\n# partial")
+            await writer.drain()
+            started.set()
+            assert await reader.read() == b""
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            closed.set()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    checker = crawler.RobotsChecker()
+    async with asyncio.timeout(2), server:
+        task = asyncio.create_task(checker.can_fetch(f"http://127.0.0.1:{port}/public"))
+        await started.wait()
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            assert not await task
+        await closed.wait()
+        await asyncio.gather(*handler_tasks)
+        assert checker._parsers == {}
+
+
+async def test_robots_deadline_includes_dns_resolution(monkeypatch, operator_network_settings):
+    from app import crawler
+
+    monkeypatch.setattr(crawler, "get_settings", lambda: operator_network_settings)
+    monkeypatch.setattr(crawler, "_ROBOTS_TIMEOUT_S", 0.05)
+    cancelled = asyncio.Event()
+
+    async def blocked_dns(*args, **kwargs):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", blocked_dns)
+    checker = crawler.RobotsChecker()
+    async with asyncio.timeout(2):
+        assert not await checker.can_fetch("http://fixture.test/public")
+    assert cancelled.is_set()
+    assert checker._parsers == {}
+
+
+async def test_crawl_api_carries_owner_policy_into_robots_fetch(
+    tmp_path, monkeypatch, operator_network_settings
+):
+    import httpx
+    from app import crawler
+    from app.auth import current_owner
+
+    settings = replace(
+        operator_network_settings,
+        REQUIRE_API_KEY=True,
+        NETWORK_TRUSTED_OWNERS=("owner:alice",),
+    )
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    with store.session() as session:
+        alice, _ = create_api_key(session, "Alice", owner="alice", rate_limit=1000)
+        bob, _ = create_api_key(session, "Bob", owner="bob", rate_limit=1000)
+    orchestrator = crawler.CrawlOrchestrator(store=store)
+    captures = []
+
+    async def record_capture(manager, **options):
+        captures.append((options["url"], options["owner"], current_owner()))
+        return "controlled-capture"
+
+    monkeypatch.setattr(main, "settings", settings)
+    monkeypatch.setattr(main, "store", store)
+    monkeypatch.setattr(main, "_crawler", orchestrator)
+    monkeypatch.setattr(main, "submit_and_wait_for_job", record_capture)
+    monkeypatch.setattr(crawler, "get_settings", lambda: settings)
+    try:
+        async with (
+            _controlled_http(body=b"User-agent: *\nDisallow: /private\n") as (url, received),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+            ) as client,
+            asyncio.timeout(5),
+        ):
+            for key, allowed in ((bob, False), (alice, True), (bob, False)):
+                headers = {settings.API_KEY_HEADER: key}
+                response = await client.post(
+                    "/jobs/crawl",
+                    headers=headers,
+                    json={
+                        "url": f"{url}/public",
+                        "max_depth": 0,
+                        "max_pages": 1,
+                        "crawl_delay_ms": 0,
+                        "respect_robots_txt": True,
+                    },
+                )
+                assert response.status_code == 202
+                await asyncio.gather(*tuple(orchestrator._tasks.values()))
+                state = await client.get(f"/crawl/{response.json()['crawl_id']}", headers=headers)
+                assert state.status_code == 200
+                assert state.json()["status"] == "completed"
+                assert state.json()["visited"] == int(allowed)
+                assert state.json()["completed"] == int(allowed)
+                assert len(received) == len(captures)
+            assert len(received) == 1
+            assert captures == [(f"{url}/public", "owner:alice", "owner:alice")]
+    finally:
+        tasks = tuple(orchestrator._tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        store.engine.dispose()
+
+
+async def test_robots_concurrent_crawls_keep_their_configured_user_agent(
+    monkeypatch, operator_network_settings
+):
+    from app import crawler
+
+    monkeypatch.setattr(crawler, "get_settings", lambda: operator_network_settings)
+    seed_captured = asyncio.Event()
+    release_seed = asyncio.Event()
+    captured = []
+
+    async with _controlled_http(
+        body=b"User-agent: FirstCrawler\nDisallow:\n\nUser-agent: SecondCrawler\nDisallow: /\n"
+    ) as (url, received):
+
+        class LinkStore:
+            def read_links(self, job_id):
+                return [{"href": f"{url}/next"}] if job_id == "seed" else []
+
+        orchestrator = crawler.CrawlOrchestrator(store=LinkStore())
+
+        async def record_capture(page_url):
+            captured.append(page_url)
+            if page_url.endswith("/seed"):
+                seed_captured.set()
+                await release_seed.wait()
+                return "seed"
+            return "next"
+
+        first = crawler.CrawlConfig(
+            seed_url=f"{url}/seed", max_pages=2, crawl_delay_ms=0, user_agent="FirstCrawler"
+        )
+        second = crawler.CrawlConfig(
+            seed_url=f"{url}/other", max_pages=1, crawl_delay_ms=0, user_agent="SecondCrawler"
+        )
+        tasks = []
+        try:
+            async with asyncio.timeout(5):
+                first_id = await orchestrator.start_crawl(first, capture_fn=record_capture)
+                tasks.append(orchestrator._tasks[first_id])
+                await seed_captured.wait()
+                second_id = await orchestrator.start_crawl(second, capture_fn=record_capture)
+                tasks.append(orchestrator._tasks[second_id])
+                await tasks[-1]
+                release_seed.set()
+                await tasks[0]
+            assert captured == [f"{url}/seed", f"{url}/next"]
+            assert [request["headers"]["user-agent"] for request in received] == [
+                "FirstCrawler",
+                "SecondCrawler",
+            ]
+            second_state = orchestrator.get_crawl_status(second_id)
+            assert second_state is not None
+            assert second_state["visited"] == 0
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
