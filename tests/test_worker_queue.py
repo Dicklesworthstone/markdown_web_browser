@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 from arq.jobs import JobStatus
 from arq.worker import func
@@ -117,7 +118,6 @@ async def _run_fixture_worker(port: int, root: Path):
     from tests.test_job_manager import _fake_runner
 
     config = storage.StorageConfig(root / "cache", root / "runs.db")
-    storage.build_store = lambda: storage.Store(config)
     fixture_store = storage.Store(storage.StorageConfig(root / "input", root / "input.db"))
     url = "https://example.com/worker-test"
     fixture_store.allocate_run(job_id="input", url=url, started_at=datetime.now(timezone.utc))
@@ -138,18 +138,21 @@ async def _run_fixture_worker(port: int, root: Path):
         assert kwargs["request"].semantic_post_enabled
         return "# Worker fixture\n\nInvoice 7319.", 1, 1, []
 
-    jobs.capture_tiles = capture
-    jobs._run_ocr_pipeline = ocr
     worker = create_arq_worker(
         QueueConfig(redis_host="127.0.0.1", redis_port=port, max_jobs=1),
         burst=True,
         handle_signals=False,
         poll_delay=0.02,
     )
-    try:
-        await worker.async_run()
-    finally:
-        await worker.close()
+    with (
+        patch.object(storage, "build_store", return_value=storage.Store(config)),
+        patch.object(jobs, "capture_tiles", capture),
+        patch.object(jobs, "_run_ocr_pipeline", ocr),
+    ):
+        try:
+            await worker.async_run()
+        finally:
+            await worker.close()
 
 
 async def test_registered_capture_persists_owned_results_and_failures(redis_queue, tmp_path):
@@ -206,8 +209,9 @@ async def test_registered_capture_persists_owned_results_and_failures(redis_queu
         await manager.restore_job_history("success")
         snapshot = manager.get_snapshot("success")
         assert snapshot and snapshot["state"] == "DONE" and snapshot["tags"] == ["worker-test"]
-        assert snapshot["manifest"]["request_options"]["viewport_width"] == 704
-        request = JobCreateRequest.model_validate(snapshot["manifest"]["request_options"])
+        options = snapshot["manifest"]["request_options"]
+        assert isinstance(options, dict) and options["viewport_width"] == 704
+        request = JobCreateRequest.model_validate(options)
         before = manager.get_events("success")
         repeated = await manager.run_queued_capture("success", request, retry=True, cache_key=None)
         assert repeated["state"] == "DONE" and manager.get_events("success") == before

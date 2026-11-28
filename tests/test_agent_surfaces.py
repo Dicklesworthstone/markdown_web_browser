@@ -163,6 +163,8 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
         [{**box, "css_box": {**box["css_box"], "y": 98, "height": 20}}],
         [{**box, "css_box": {**box["css_box"], "x": 100}}],
         [{**box, "css_box": {**box["css_box"], "x": -80}}],
+        [{**box, "css_box": {**box["css_box"], "x": 10**400}}],
+        [{**box, "css_box": {**box["css_box"], "y": True}}],
     ):
         isolated_store.write_dom_overlay(job_id=job_id, overlay=overlay)
         partial = runner.invoke(mdwb_cli.cli, args)
@@ -196,7 +198,10 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     # A valid PNG digest alone cannot establish the metadata used to calculate the crop.
     manifest_path = isolated_store.resolve_artifact(job_id, "artifact/artifacts.json")
     inventory = manifest_path.read_text()
-    for field, altered in (("source_y_offset", 108), ("scale_y", 0.8), ("width", 161)):
+    for field, altered in (
+        ("source_y_offset", 108), ("scale_y", 0.8), ("width", 161),
+        ("source_y_offset", 10**400), ("device_scale_factor", True), ("scale_x", "0.75"),
+    ):
         artifacts = json.loads(inventory)
         artifacts[0][field] = altered
         manifest_path.write_text(json.dumps(artifacts))

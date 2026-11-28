@@ -84,8 +84,14 @@ def _locate_span(markdown: str, span: str) -> tuple[int, int, str, str]:
     return position, int(index[1]), digest[1], source
 
 
-def _finite(value: Any) -> bool:
-    return type(value) in (int, float) and math.isfinite(value)
+def _coordinate(value: object) -> float:
+    """Read a JSON number in floating-point geometry space; invalid values become NaN."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return float(value)
+        except OverflowError:
+            pass
+    return math.nan
 
 
 def _check_source_geometry(marker: str, tile: dict[str, Any]) -> None:
@@ -99,44 +105,56 @@ def _check_source_geometry(marker: str, tile: dict[str, Any]) -> None:
         "viewport_y": "viewport_y_offset",
     }
     for key, value in re.findall(r", (y|height|scale_x|scale_y|dpr|viewport_y)=([^, ]+)", marker):
-        stored = tile.get(fields[key])
+        stored = _coordinate(tile.get(fields[key]))
         try:
             recorded = float(value)
         except ValueError:
             recorded = math.nan
         # Effective scales are serialized with eight significant digits.
-        if not _finite(stored) or not math.isclose(stored, recorded, rel_tol=1e-7, abs_tol=1e-8):
-            raise CitationError(409, "source_mismatch", "Tile geometry disagrees with source marker")
+        if not math.isfinite(stored) or not math.isclose(
+            stored, recorded, rel_tol=1e-7, abs_tol=1e-8
+        ):
+            raise CitationError(
+                409, "source_mismatch", "Tile geometry disagrees with source marker"
+            )
 
 
 def _element_band(
     span: str, tile: dict[str, Any], overlays: list[dict[str, Any]]
 ) -> tuple[int, int] | None:
     """Map a fully visible, unique DOM element band into this tile's pixel space."""
-    top, height = tile.get("source_y_offset"), tile.get("height")
-    scale, dpr = tile.get("scale_y"), tile.get("device_scale_factor")
-    viewport = tile.get("viewport_y_offset")
-    width, scale_x = tile.get("width"), tile.get("scale_x")
-    if not all(_finite(v) for v in (top, height, scale, dpr, viewport, width, scale_x)):
+    top, height, scale, dpr, viewport, width, scale_x = (
+        _coordinate(tile.get(key))
+        for key in (
+            "source_y_offset",
+            "height",
+            "scale_y",
+            "device_scale_factor",
+            "viewport_y_offset",
+            "width",
+            "scale_x",
+        )
+    )
+    if not all(math.isfinite(v) for v in (top, height, scale, dpr, viewport, width, scale_x)):
         return None
     if min(height, scale, dpr, width, scale_x) <= 0:
         return None
     normalized = " ".join(span.split())
     band = None
     for overlay in overlays:
-        if overlay.get("viewport_y_offset") != viewport:
+        if _coordinate(overlay.get("viewport_y_offset")) != viewport:
             continue
         text, box = overlay.get("text"), overlay.get("css_box")
         if not isinstance(text, str) or normalized not in text or not isinstance(box, dict):
             continue
-        y, h = box.get("y"), box.get("height")
-        if not _finite(y) or not _finite(h) or h <= 0:
+        y, h = _coordinate(box.get("y")), _coordinate(box.get("height"))
+        if not math.isfinite(y) or not math.isfinite(h) or h <= 0:
             return None
         start, end = (y - top) * dpr * scale, (y + h - top) * dpr * scale
         if end <= 0 or start >= height:
             continue
-        x, w = box.get("x"), box.get("width")
-        if not _finite(x) or not _finite(w) or w <= 0:
+        x, w = _coordinate(box.get("x")), _coordinate(box.get("width"))
+        if not math.isfinite(x) or not math.isfinite(w) or w <= 0:
             return None
         left, right = x * dpr * scale_x, (x + w) * dpr * scale_x
         if right <= 0 or left >= width:
@@ -200,6 +218,7 @@ def cite_span(store: Store, job_id: str, span: str) -> SpanCitation:
     if band:
         query = urlencode({"tile": path, "y0": band[0], "y1": band[1]})
         highlight = f"/jobs/{quote(job_id, safe='')}/artifact/highlight?{query}"
+    source_y = _coordinate(tile.get("source_y_offset"))
     return SpanCitation(
         job_id=job_id,
         url=record.url,
@@ -209,9 +228,7 @@ def cite_span(store: Store, job_id: str, span: str) -> SpanCitation:
         end_char=position + len(span),
         tile_index=index,
         tile_sha256=digest,
-        source_y_offset=tile.get("source_y_offset")
-        if _finite(tile.get("source_y_offset"))
-        else None,
+        source_y_offset=source_y if math.isfinite(source_y) else None,
         path=path,
         support="dom_element" if band else "tile",
         y0_px=start,
