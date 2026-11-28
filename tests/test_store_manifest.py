@@ -752,6 +752,28 @@ def test_build_bundle_excludes_tiles_when_requested(tmp_path: Path) -> None:
     assert not any("tiles" in name for name in names)
     assert any(name.endswith("out.md") for name in names)
 
+    full = store.resolve_artifact(job_id, "bundle.tar.zst")
+    assert full != bundle
+    assert any(name.endswith("tile_0000.png") for name in _tar_members(full))
+    assert not any(name.endswith(".tar.zst") for name in _tar_members(full))
+
+
+def test_failed_bundle_rebuild_preserves_last_download(tmp_path: Path, monkeypatch) -> None:
+    store = _storage(tmp_path)
+    job_id, root = _allocate_run(store, job_id="interrupted-bundle")
+    _seed_run_files(root)
+    published = store.build_bundle(job_id=job_id)
+    previous = published.read_bytes()
+
+    def fail_mid_build(*args, **kwargs):
+        assert store.resolve_artifact(job_id, "bundle.tar.zst").read_bytes() == previous
+        raise OSError("interrupted write")
+
+    monkeypatch.setattr(tarfile.TarFile, "add", fail_mid_build)
+    with pytest.raises(OSError, match="interrupted write"):
+        store.build_bundle(job_id=job_id)
+    assert published.read_bytes() == previous
+
 
 def test_artifact_inventory_fresh_and_cached_matches_sha_and_bundle_replays_independently(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

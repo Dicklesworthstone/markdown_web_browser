@@ -1605,28 +1605,28 @@ class Store:
         include_tiles: bool = True,
         compression_level: int = 7,
     ) -> Path:
-        record = self.fetch_run(job_id)
-        if not record:
-            raise KeyError(f"Run {job_id} not found")
-        paths = RunPaths.from_record(record)
-        paths.ensure_directories()
-        bundle_path = paths.bundle_path()
-        bundle_path.parent.mkdir(parents=True, exist_ok=True)
+        paths = self._paths_for_job(job_id)
+        bundle_path = paths.bundle_path() if include_tiles else paths.root / "bundle-no-tiles.tar.zst"
         arcname = str(paths.root.relative_to(paths.root.parent))
 
         def _filter(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
             rel = Path(member.name)
-            if member.name.endswith("bundle.tar.zst"):
+            if rel.name in {"bundle.tar.zst", "bundle-no-tiles.tar.zst"}:
                 return None
             if not include_tiles and "artifact" in rel.parts and "tiles" in rel.parts:
                 return None
             return member
 
         compressor = zstd.ZstdCompressor(level=compression_level)
-        with open(bundle_path, "wb") as bundle_handle:
-            with compressor.stream_writer(bundle_handle) as zstd_stream:
-                with tarfile.open(mode="w|", fileobj=zstd_stream) as tar:
-                    tar.add(paths.root, arcname=arcname, filter=_filter)
+        # Stage beside the run, outside the directory being archived. Readers
+        # keep the last complete archive until compression and close succeed.
+        with tempfile.TemporaryDirectory(dir=paths.root.parent) as staging:
+            staged = Path(staging) / bundle_path.name
+            with staged.open("wb") as bundle_handle:
+                with compressor.stream_writer(bundle_handle) as zstd_stream:
+                    with tarfile.open(mode="w|", fileobj=zstd_stream) as tar:
+                        tar.add(paths.root, arcname=arcname, filter=_filter)
+            staged.replace(bundle_path)
         return bundle_path
 
     @staticmethod
