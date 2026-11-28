@@ -2028,7 +2028,7 @@ function initStreamControls(sse) {
       payload.profile_id = profileSelect.value;
     }
     if (ocrSelect?.value) {
-      payload.ocr = { policy: ocrSelect.value };
+      payload.ocr_policy = ocrSelect.value;
     }
 
     runButton.disabled = true;

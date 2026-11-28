@@ -681,10 +681,15 @@ async def schema_discovery() -> dict[str, Any]:
     return {
         "version": "1.0",
         "service": "markdown-web-browser",
-        "intent": "Render any URL to clean Markdown via tiled screenshots + olmOCR.",
+        "intent": "Render any URL to clean Markdown via tiled screenshots and a selected OCR/vision model.",
         "invariants": {
             "cache_key": "url + CfT + viewport + DSF + OCR model + profile_id (content-addressed)",
-            "ocr_models_default": "olmOCR-2-7B-1025-FP8 (hosted). Local: any OpenAI-compatible vLLM/SGLang server.",
+            "ocr_models_default": settings.ocr.model,
+            "remote_ocr_policies": {
+                "luna": "gpt-6-luna (OpenAI Responses)",
+                "haiku": "claude-haiku-5-5 (Anthropic Messages)",
+                "hydrogen": "gemini-4-hydrogen (Gemini Interactions)",
+            },
             "determinism": "Chrome for Testing pinned, reduced motion, animations frozen.",
             "long_side_px": 1288,
             "viewport_overlap_px": 120,

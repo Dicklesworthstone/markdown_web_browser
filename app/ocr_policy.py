@@ -60,8 +60,11 @@ def resolve_model_policy(name: str) -> OCRModelPolicy:
         if name.casefold() in {value.casefold() for value in [policy.key, *policy.aliases]}:
             if policy.disabled:
                 raise ValueError(f"OCR policy {policy.key} is disabled")
+            native_remote = policy.provider in {"openai", "anthropic", "gemini"}
             expected_prompt = "focr-native" if policy.key == "focr" else "olmocr_v4"
-            if policy.prompt_template != expected_prompt:
+            if policy.prompt_template != expected_prompt and not (
+                policy.key != "focr" and native_remote and policy.prompt_template == "generic_ocr"
+            ):
                 raise ValueError(f"OCR prompt {policy.prompt_template} is not implemented")
             return policy
     raise ValueError(f"Unknown OCR policy: {name}")
@@ -89,6 +92,9 @@ def settings_for_policy(settings: Settings, name: str | None) -> Settings:
             use_fp8=policy.fp8_preferred,
             min_concurrency=min(settings.ocr.min_concurrency, limit),
             max_concurrency=limit,
+            remote_provider=(
+                policy.provider if policy.provider in {"openai", "anthropic", "gemini"} else None
+            ),
         ),
     )
 

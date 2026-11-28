@@ -41,6 +41,187 @@ from app.ocr_client import (
 from app.settings import get_settings, load_config
 
 
+NATIVE_CASES = [
+    ("luna", "openai-responses", "gpt-6-luna", "https://api.openai.com/v1/responses"),
+    ("haiku", "anthropic-messages", "claude-haiku-5-5", "https://api.anthropic.com/v1/messages"),
+    ("hydrogen", "gemini-interactions", "gemini-4-hydrogen", "https://generativelanguage.googleapis.com/v1beta/interactions"),
+]
+
+
+def _native_settings(alias):
+    from app.ocr_policy import settings_for_policy
+    from app.settings import RemoteOCRSettings
+
+    base = get_settings()
+    return settings_for_policy(
+        replace(base, ocr=replace(
+            base.ocr,
+            local_url="http://localhost:8001/v1",
+            api_key="olm-key-must-not-leave",
+            min_concurrency=2,
+            max_concurrency=2,
+            remote=RemoteOCRSettings(
+                openai_api_key="openai-fixture", anthropic_api_key="anthropic-fixture",
+                gemini_api_key="gemini-fixture", transport="httpx",
+            ),
+        )),
+        alias,
+    )
+
+
+def _native_response(mode, model, text):
+    common = {"model": model, "usage": {"input_tokens": 17, "output_tokens": 11}}
+    if mode == "openai-responses":
+        return {**common, "status": "completed", "output": [
+            {"type": "message", "role": "assistant", "status": "completed",
+             "content": [{"type": "output_text", "text": text}]},
+        ]}
+    if mode == "anthropic-messages":
+        return {**common, "type": "message", "role": "assistant", "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": text}]}
+    return {**common, "status": "completed", "steps": [
+        {"type": "model_output", "content": [{"type": "text", "text": text}]},
+    ], "usage": {"total_input_tokens": 17, "total_output_tokens": 11}}
+
+
+def _native_image(payload, mode):
+    if mode == "openai-responses":
+        encoded = payload["input"][0]["content"][1]["image_url"].split(",", 1)[1]
+    elif mode == "anthropic-messages":
+        encoded = payload["messages"][0]["content"][0]["source"]["data"]
+    else:
+        encoded = payload["input"][1]["data"]
+    return base64.b64decode(encoded, validate=True)
+
+
+@pytest.mark.parametrize("alias,mode,model,endpoint", NATIVE_CASES)
+async def test_native_submit_preserves_order_limits_and_manifest_telemetry(alias, mode, model, endpoint):
+    from dataclasses import asdict
+
+    from app.schemas import ManifestOCRBatch
+
+    settings = _native_settings(alias)
+    images = [create_real_test_image(width=256, height=192, text=str(i)) for i in range(3)]
+    second_started = asyncio.Event()
+    active = peak = 0
+    completed = []
+
+    async def handle(request):
+        nonlocal active, peak
+        assert str(request.url) == endpoint
+        payload = json.loads(request.content)
+        assert payload["model"] == model
+        index = images.index(_native_image(payload, mode))
+        active += 1
+        peak = max(peak, active)
+        try:
+            if index == 0:
+                await asyncio.wait_for(second_started.wait(), timeout=2)
+            elif index == 1:
+                second_started.set()
+            completed.append(index)
+            return httpx.Response(
+                200, headers={"x-request-id": f"provider-{index}"},
+                json=_native_response(mode, model, f"# Tile {index}"),
+            )
+        finally:
+            active -= 1
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        result = await submit_tiles(
+            requests=[OCRRequest(tile_id=f"tile-{i}", tile_bytes=img) for i, img in enumerate(images)],
+            settings=settings, client=client,
+        )
+    assert completed[0] == 1
+    assert peak == 2 and active == 0
+    assert result.markdown_chunks == ["# Tile 0", "# Tile 1", "# Tile 2"]
+    assert result.backend.backend_mode == mode
+    assert result.backend.hardware_path == "remote"
+    assert result.local_service is None
+    assert result.prompt_template == "generic_ocr"
+    assert result.served_model == model
+    for batch in result.batches:
+        persisted = ManifestOCRBatch.model_validate(asdict(batch)).model_dump()
+        assert persisted["requested_model"] == model
+        assert persisted["served_model"] == model
+        assert persisted["usage"] == {"input_tokens": 17, "output_tokens": 11}
+        assert persisted["request_id"] == "provider-" + persisted["tile_ids"][0].split("-")[1]
+
+
+@pytest.mark.parametrize("alias,mode,model,endpoint", NATIVE_CASES)
+async def test_native_probe_health_and_unknown_served_identity(alias, mode, model, endpoint):
+    settings = _native_settings(alias)
+    probe = await probe_ocr_backend(settings=settings)
+    assert probe.endpoint == endpoint
+    assert probe.model == model
+    assert probe.capabilities["supports_submit"] is True
+    assert probe.capabilities["transport"] == "httpx"
+    assert probe.capabilities["reasoning_effort"] == "low"
+
+    seen = []
+
+    def handle(request):
+        seen.append(request)
+        if request.method == "GET":
+            return httpx.Response(401, json={"error": "fixture auth failure"})
+        payload = _native_response(mode, model, "# Visible text")
+        payload.pop("model")
+        return httpx.Response(200, json=payload)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), auth=("wrong-provider", "wrong-key"),
+        cookies={"session": "must-not-leave"}, headers={"X-Ambient": "must-not-leave"},
+        follow_redirects=True,
+    ) as client:
+        health = await healthcheck_ocr_backend(settings=settings, client=client)
+        assert health.healthy is False and health.status_code == 401
+        result = await submit_tiles(
+            requests=[OCRRequest(tile_id="tile", tile_bytes=create_real_test_image())],
+            settings=settings, client=client,
+        )
+    assert seen[0].url.path.endswith("/models")
+    for request in seen:
+        assert "cookie" not in request.headers and "x-ambient" not in request.headers
+        if mode == "openai-responses":
+            assert request.headers["Authorization"] == "Bearer openai-fixture"
+        else:
+            assert "authorization" not in request.headers
+            header = "x-api-key" if mode == "anthropic-messages" else "x-goog-api-key"
+            assert request.headers[header] == ("anthropic-fixture" if mode == "anthropic-messages" else "gemini-fixture")
+    assert result.served_model is None and result.batches[0].served_model is None
+    empty = await submit_tiles(requests=[], settings=settings)
+    assert empty.served_model is None and empty.prompt_template == "generic_ocr"
+
+
+async def test_native_incomplete_output_cancels_and_drains_sibling_requests():
+    from app.remote_ocr import RemoteOCRError
+
+    settings = _native_settings("luna")
+    second_started = asyncio.Event()
+    sibling_drained = asyncio.Event()
+    count = 0
+
+    async def handle(request):
+        nonlocal count
+        count += 1
+        if count == 1:
+            await asyncio.wait_for(second_started.wait(), timeout=2)
+            return httpx.Response(200, json={"status": "incomplete", "output": []})
+        second_started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            sibling_drained.set()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        with pytest.raises(RemoteOCRError, match="incomplete"):
+            await submit_tiles(
+                requests=[OCRRequest(tile_id=str(i), tile_bytes=create_real_test_image()) for i in range(3)],
+                settings=settings, client=client,
+            )
+    assert count == 2 and sibling_drained.is_set()
+
+
 # Load environment variables using decouple
 decouple_config = load_config()
 OLMOCR_API_KEY = decouple_config("OLMOCR_API_KEY", default="")

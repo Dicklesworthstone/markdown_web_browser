@@ -358,3 +358,134 @@ def test_model_registry_rejects_malformed_definition(tmp_path, content):
     path.write_text(content)
     with pytest.raises(ValueError):
         load_model_policies(path)
+
+
+@pytest.mark.parametrize(
+    "alias,provider,model,mode",
+    [
+        ("luna", "openai", "gpt-6-luna", "openai-responses"),
+        ("haiku", "anthropic", "claude-haiku-5-5", "anthropic-messages"),
+        ("hydrogen", "gemini", "gemini-4-hydrogen", "gemini-interactions"),
+    ],
+)
+def test_native_policy_selects_provider_over_local_backend(alias, provider, model, mode):
+    from dataclasses import replace
+
+    from app.ocr_policy import settings_for_policy
+    from app.schemas import BatchJobRequest, CrawlRequest, JobCreateRequest, JobReplayRequest
+    from app.settings import get_settings, resolve_ocr_backend_defaults
+
+    base = get_settings()
+    base = replace(base, ocr=replace(base.ocr, local_url="http://localhost:8001/v1"))
+    for schema, payload in (
+        (JobCreateRequest, {"url": "https://example.com"}),
+        (BatchJobRequest, {"urls": ["https://example.com"]}),
+        (CrawlRequest, {"url": "https://example.com"}),
+        (JobReplayRequest, {}),
+    ):
+        request = schema.model_validate({**payload, "ocr_policy": alias})
+        settings = settings_for_policy(base, request.ocr_policy)
+        backend_id, backend_mode, hardware, fallbacks, actual_provider = (
+            resolve_ocr_backend_defaults(settings.ocr)
+        )
+        assert (settings.ocr.model, settings.ocr.remote_provider) == (model, provider)
+        assert (backend_mode, hardware, actual_provider) == (mode, "remote", provider)
+        assert fallbacks == (backend_id,)
+        assert settings.ocr.max_concurrency <= 8
+        assert settings.ocr.use_fp8 is False
+    returned = settings_for_policy(settings, "olmOCR-2-7B-1025-FP8")
+    assert returned.ocr.remote_provider is None
+    assert resolve_ocr_backend_defaults(returned.ocr)[0].endswith("-local-openai")
+
+
+@pytest.mark.parametrize(
+    "provider,model",
+    [("openai", "gpt-6-luna"), ("anthropic", "claude-haiku-5-5"), ("gemini", "gemini-4-hydrogen")],
+)
+def test_native_environment_defaults_and_secret_free_metadata(tmp_path, monkeypatch, provider, model):
+    from app.settings import get_settings
+
+    config = tmp_path / "native.env"
+    config.write_text("OCR_LOCAL_URL=http://localhost:8001/v1\n", encoding="utf-8")
+    monkeypatch.setenv("OCR_REMOTE_PROVIDER", provider)
+    monkeypatch.setenv("OCR_REMOTE_MODEL", "")
+    monkeypatch.setenv("OCR_REMOTE_TRANSPORT", "asupersync")
+    monkeypatch.setenv("OPENAI_API_KEY", "private-openai-fixture")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "private-anthropic-fixture")
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("GOOGLE_API_KEY", "private-gemini-fixture")
+    settings = get_settings(str(config))
+    assert settings.ocr.model == model
+    assert settings.ocr.remote_provider == provider
+    assert settings.ocr.use_fp8 is False
+    assert settings.ocr.remote.transport == "asupersync"
+    assert settings.ocr.remote.gemini_api_key == "private-gemini-fixture"
+    metadata = settings.manifest_environment().model_dump_json()
+    assert model in metadata and provider in metadata
+    assert "private-" not in metadata
+    assert "private-" not in repr(settings.ocr.remote)
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("OCR_REMOTE_PROVIDER", "unsupported"),
+        ("OCR_REMOTE_TRANSPORT", "auto"),
+        ("OCR_REMOTE_TIMEOUT_S", "0"),
+        ("OCR_REMOTE_TIMEOUT_S", "601"),
+        ("OCR_REMOTE_MAX_OUTPUT_TOKENS", "0"),
+        ("OCR_REMOTE_MAX_OUTPUT_TOKENS", "65537"),
+        ("OCR_REMOTE_REASONING_EFFORT", "unbounded"),
+        ("MDWB_RUNTIME_BINARY", ""),
+    ],
+)
+def test_native_environment_refuses_invalid_limits(tmp_path, monkeypatch, key, value):
+    from app.settings import get_settings
+
+    config = tmp_path / "invalid-native.env"
+    config.write_text("", encoding="utf-8")
+    monkeypatch.setenv(key, value)
+    with pytest.raises(ValueError, match=key):
+        get_settings(str(config))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "alias,provider,mode",
+    [
+        ("luna", "openai", "openai-responses"),
+        ("haiku", "anthropic", "anthropic-messages"),
+        ("hydrogen", "gemini", "gemini-interactions"),
+    ],
+)
+async def test_native_policy_and_mandatory_focr_keep_distinct_routing(alias, provider, mode):
+    from dataclasses import replace
+
+    from app.ocr_client import resolve_ocr_backend, submit_tiles
+    from app.ocr_policy import resolve_model_policy, settings_for_policy
+    from app.settings import get_settings, resolve_ocr_backend_defaults
+
+    base = get_settings()
+    base = replace(base, ocr=replace(base.ocr, backend="auto", focr_model="unlimited-ocr"))
+    remote = settings_for_policy(base, alias)
+    assert remote.ocr.remote_provider == provider and remote.ocr.backend == "auto"
+    assert resolve_ocr_backend(remote).backend_mode == mode
+    remote_empty = await submit_tiles(requests=[], settings=remote)
+    assert remote_empty.served_model is None and remote_empty.prompt_template == "generic_ocr"
+
+    local = settings_for_policy(remote, "focr")
+    assert resolve_model_policy("focr").prompt_template == "focr-native"
+    assert local.ocr.backend == "focr" and local.ocr.remote_provider is None
+    assert local.ocr.model == "unlimited-ocr"
+    assert local.ocr.min_concurrency == local.ocr.max_concurrency == 1
+    assert resolve_ocr_backend_defaults(local.ocr) == (
+        "focr", "focr-batch", "cpu", ("focr",), "franken_ocr",
+    )
+    assert resolve_ocr_backend(local).backend_id == "focr"
+    assert resolve_ocr_backend_defaults(replace(local.ocr, remote_provider=provider))[0] == "focr"
+    assert settings_for_policy(local, None) is local
+    with pytest.raises(ValueError, match="local focr captures only"):
+        settings_for_policy(local, alias)
+    local_empty = await submit_tiles(requests=[], settings=local)
+    assert local_empty.markdown_chunks == [] and local_empty.batches == []
+    assert local_empty.served_model is None and local_empty.prompt_template is None

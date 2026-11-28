@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import ipaddress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Final
@@ -19,6 +19,7 @@ LOGGER = logging.getLogger(__name__)
 __all__ = [
     "BrowserSettings",
     "OCRSettings",
+    "RemoteOCRSettings",
     "TelemetrySettings",
     "StorageSettings",
     "WarningSettings",
@@ -63,6 +64,23 @@ class BrowserSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class RemoteOCRSettings:
+    """Operator-owned credentials and limits for native vision model APIs."""
+
+    openai_api_key: str | None = field(default=None, repr=False)
+    anthropic_api_key: str | None = field(default=None, repr=False)
+    gemini_api_key: str | None = field(default=None, repr=False)
+    openai_base_url: str = "https://api.openai.com/v1"
+    anthropic_base_url: str = "https://api.anthropic.com/v1"
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    transport: str = "asupersync"
+    runtime_binary: str = "mdwb-runtime"
+    timeout_s: int = 90
+    max_output_tokens: int = 8192
+    reasoning_effort: str = "low"
+
+
+@dataclass(frozen=True, slots=True)
 class OCRSettings:
     """Parameters for remote/local olmOCR orchestration."""
 
@@ -80,6 +98,8 @@ class OCRSettings:
     max_batch_tiles: int
     max_batch_bytes: int
     daily_quota_tiles: int | None
+    remote_provider: str | None = None
+    remote: RemoteOCRSettings = field(default_factory=RemoteOCRSettings)
     backend: str = "auto"
     focr_executable: str = "focr"
     focr_model: str | None = None
@@ -95,6 +115,7 @@ class OCRSettings:
             use_fp8=False,
             min_concurrency=1,
             max_concurrency=1,
+            remote_provider=None,
         )
 
 
@@ -327,6 +348,23 @@ def resolve_ocr_backend_defaults(
 
     if ocr.backend == "focr":
         return "focr", "focr-batch", "cpu", ("focr",), "franken_ocr"
+    if ocr.remote_provider:
+        modes = {
+            "openai": "openai-responses",
+            "anthropic": "anthropic-messages",
+            "gemini": "gemini-interactions",
+        }
+        if ocr.remote_provider not in modes:
+            raise ValueError("Unknown remote OCR provider")
+        backend_id = f"{ocr.remote_provider}-remote-native"
+        return (
+            backend_id,
+            modes[ocr.remote_provider],
+            "remote",
+            (backend_id,),
+            ocr.remote_provider,
+        )
+
     model_lower = ocr.model.lower()
     provider = "glm-ocr" if "glm-ocr" in model_lower else "olmocr"
     server_url = (ocr.server_url or "").strip().lower()
@@ -425,6 +463,53 @@ def get_settings(env_path: str = ".env") -> Settings:
     ocr_model = cfg("OLMOCR_MODEL", default=None) or cfg(
         "OCR_MODEL", default="olmOCR-2-7B-1025-FP8"
     )
+    remote_provider = str(cfg("OCR_REMOTE_PROVIDER", default="") or "").strip().lower()
+    remote_defaults = {
+        "openai": "gpt-6-luna",
+        "anthropic": "claude-haiku-5-5",
+        "gemini": "gemini-4-hydrogen",
+    }
+    if remote_provider:
+        if remote_provider not in remote_defaults:
+            raise ValueError("OCR_REMOTE_PROVIDER must be openai, anthropic, or gemini")
+        ocr_model = (
+            str(cfg("OCR_REMOTE_MODEL", default="") or "").strip()
+            or remote_defaults[remote_provider]
+        )
+    remote = RemoteOCRSettings(
+        openai_api_key=cfg("OPENAI_API_KEY", default=None) or None,
+        anthropic_api_key=cfg("ANTHROPIC_API_KEY", default=None) or None,
+        gemini_api_key=(
+            cfg("GEMINI_API_KEY", default=None)
+            or cfg("GOOGLE_API_KEY", default=None)
+            or None
+        ),
+        openai_base_url=str(
+            cfg("OPENAI_BASE_URL", default="") or "https://api.openai.com/v1"
+        ).rstrip("/"),
+        anthropic_base_url=str(
+            cfg("ANTHROPIC_BASE_URL", default="") or "https://api.anthropic.com/v1"
+        ).rstrip("/"),
+        gemini_base_url=str(
+            cfg("GEMINI_BASE_URL", default="")
+            or "https://generativelanguage.googleapis.com/v1beta"
+        ).rstrip("/"),
+        transport=str(cfg("OCR_REMOTE_TRANSPORT", default="asupersync")).strip().lower(),
+        runtime_binary=str(cfg("MDWB_RUNTIME_BINARY", default="mdwb-runtime")),
+        timeout_s=_int(cfg, "OCR_REMOTE_TIMEOUT_S", default=90),
+        max_output_tokens=_int(cfg, "OCR_REMOTE_MAX_OUTPUT_TOKENS", default=8192),
+        reasoning_effort=str(cfg("OCR_REMOTE_REASONING_EFFORT", default="low")).strip().lower(),
+    )
+    if remote.transport not in {"asupersync", "httpx"}:
+        raise ValueError("OCR_REMOTE_TRANSPORT must be asupersync or httpx")
+    if not remote.runtime_binary.strip():
+        raise ValueError("MDWB_RUNTIME_BINARY must not be empty")
+    if not 1 <= remote.timeout_s <= 600:
+        raise ValueError("OCR_REMOTE_TIMEOUT_S must be between 1 and 600")
+    if not 1 <= remote.max_output_tokens <= 65536:
+        raise ValueError("OCR_REMOTE_MAX_OUTPUT_TOKENS must be between 1 and 65536")
+    if remote.reasoning_effort not in {"low", "medium", "high"}:
+        raise ValueError("OCR_REMOTE_REASONING_EFFORT must be low, medium, or high")
     ocr = OCRSettings(
         server_url=ocr_server,
         api_key=ocr_api_key,
@@ -434,12 +519,14 @@ def get_settings(env_path: str = ".env") -> Settings:
         local_startup_timeout_s=_int(cfg, "OCR_LOCAL_STARTUP_TIMEOUT_S", default=180),
         local_healthcheck_timeout_s=_int(cfg, "OCR_LOCAL_HEALTHCHECK_TIMEOUT_S", default=5),
         local_max_restarts=_int(cfg, "OCR_LOCAL_MAX_RESTARTS", default=1),
-        use_fp8=_bool(cfg, "OCR_USE_FP8", default=True),
+        use_fp8=False if remote_provider else _bool(cfg, "OCR_USE_FP8", default=True),
         min_concurrency=_int(cfg, "OCR_MIN_CONCURRENCY", default=2),
         max_concurrency=_int(cfg, "OCR_MAX_CONCURRENCY", default=8),
         max_batch_tiles=_int(cfg, "OCR_MAX_BATCH_TILES", default=3),
         max_batch_bytes=_int(cfg, "OCR_MAX_BATCH_BYTES", default=25_000_000),
         daily_quota_tiles=_optional_int(cfg, "OCR_DAILY_QUOTA_TILES"),
+        remote_provider=remote_provider or None,
+        remote=remote,
         backend=cfg("MDWB_OCR_BACKEND", default="auto").strip().lower(),
         focr_executable=cfg("MDWB_FOCR_EXECUTABLE", default="focr").strip(),
         focr_model=cfg("MDWB_FOCR_MODEL", default="").strip() or None,

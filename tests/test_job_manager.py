@@ -179,9 +179,13 @@ async def test_job_route_runs_explicit_focr_batches_and_never_reuses_unverified_
     )
     executable.chmod(0o755)
     cfg = get_settings()
-    cfg = replace(cfg, REQUIRE_API_KEY=False, ocr=replace(
-        cfg.ocr, backend="auto", focr_model="unlimited-ocr", focr_executable=str(executable)
-    ))
+    cfg = replace(
+        cfg,
+        REQUIRE_API_KEY=False,
+        ocr=replace(
+            cfg.ocr, backend="auto", focr_model="unlimited-ocr", focr_executable=str(executable)
+        ),
+    )
     monkeypatch.setattr(jobs_module, "global_settings", cfg)
     monkeypatch.setattr(main, "settings", cfg)
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "db.sqlite"))
@@ -227,13 +231,15 @@ async def test_job_route_runs_explicit_focr_batches_and_never_reuses_unverified_
                 assert f"Invoice run {expected}" in store.read_markdown(job_id)
                 cache_keys.append(manifest["cache_key"])
             assert cache_keys[0] == cache_keys[1]
-            assert jobs_module.request_from_manifest({
-                "url": url, "backend_id": "focr", "request_options": {"ocr_policy": None}
-            }).ocr_policy == "focr"
+            assert jobs_module.request_from_manifest(
+                {"url": url, "backend_id": "focr", "request_options": {"ocr_policy": None}}
+            ).ocr_policy == "focr"
             with pytest.raises(ValueError, match="local focr captures only"):
                 settings_for_policy(settings_for_policy(cfg, "focr"), "olmOCR-2-7B-1025")
             assert settings_for_policy(cfg, None).ocr.backend == "auto"
-            monkeypatch.setattr(jobs_module, "global_settings", replace(cfg, ocr=replace(cfg.ocr, focr_model=None)))
+            monkeypatch.setattr(
+                jobs_module, "global_settings", replace(cfg, ocr=replace(cfg.ocr, focr_model=None))
+            )
             missing = await client.post("/jobs", json={"url": url, "ocr_policy": "focr"})
             assert missing.status_code == 400 and "MDWB_FOCR_MODEL" in missing.text
     finally:
@@ -246,11 +252,14 @@ async def test_manifest_preserves_provider_model_identity_and_substitution_warni
     tmp_path, served
 ):
     """Telemetry contract; fixture metadata does not prove model availability."""
+    from app.schemas import ManifestOCRBatch
+
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     store.allocate_run(job_id="identity", url="https://example.com", started_at=datetime.now())
     capture_result, _ = await _fake_runner(
         job_id="identity", url="https://example.com", store=store
     )
+    usage = {"input_tokens": 12, "output_tokens": 5, "reasoning_tokens": 2, "total_tokens": 17}
     result = SubmitTilesResult(
         markdown_chunks=["known content"],
         batches=[
@@ -263,6 +272,7 @@ async def test_manifest_preserves_provider_model_identity_and_substitution_warni
                 attempts=1,
                 requested_model="olmOCR-2-7B-1025",
                 served_model=served,
+                usage=usage,
             )
         ],
         quota=OCRQuotaStatus(limit=None, used=1, threshold_ratio=0.7, warning_triggered=False),
@@ -275,6 +285,8 @@ async def test_manifest_preserves_provider_model_identity_and_substitution_warni
     assert batch["requested_model"] == "olmOCR-2-7B-1025"
     assert batch["served_model"] == served
     assert batch["request_id"] == "identity-request"
+    assert batch["usage"] == usage
+    assert ManifestOCRBatch.model_validate(batch).model_dump()["usage"] == usage
     warnings = [w for w in persisted["warnings"] if w["code"] == "ocr-model-substitution"]
     assert bool(warnings) == (served == "google/gemma-4-31B-it")
     if warnings:
@@ -688,6 +700,518 @@ async def test_cache_key_changes_when_ocr_model_differs(
         await manager._tasks[second["id"]]
     finally:
         monkeypatch.setattr(jobs_module, "global_settings", base_settings)
+
+
+@pytest.fixture
+def native_ocr_settings():
+    settings = jobs_module.global_settings
+    return replace(
+        settings,
+        ocr=replace(
+            settings.ocr,
+            remote=replace(
+                settings.ocr.remote,
+                openai_api_key="fixture-openai-key",
+                anthropic_api_key="fixture-anthropic-key",
+                gemini_api_key="fixture-gemini-key",
+            ),
+        ),
+    )
+
+
+@pytest.fixture
+def native_dispatch_queue():
+    from unittest.mock import create_autospec
+
+    from app.queue import JobQueue
+
+    return create_autospec(JobQueue, instance=True)
+
+
+@pytest.mark.parametrize(
+    "policy,endpoint_field,model",
+    [
+        ("luna", "openai_base_url", "gpt-6-luna"),
+        ("haiku", "anthropic_base_url", "claude-haiku-5-5"),
+        ("hydrogen", "gemini_base_url", "gemini-4-hydrogen"),
+    ],
+)
+def test_native_ocr_cache_identity_covers_actual_request_semantics(
+    monkeypatch, native_ocr_settings, policy, endpoint_field, model
+):
+    from app import remote_ocr
+    from app.ocr_policy import settings_for_policy
+
+    settings = settings_for_policy(native_ocr_settings, policy)
+    request = JobCreateRequest(url="https://example.com/native-cache", ocr_policy=policy)
+    config = jobs_module._build_capture_config(request, settings)
+    assert config.ocr_policy == policy
+    assert config.ocr_model == model
+    assert config.ocr_use_fp8 is False
+    assert config.ocr_max_tiles_in_flight == settings.ocr.max_concurrency
+    default_config = jobs_module._build_capture_config(JobCreateRequest(url=request.url), settings)
+    assert default_config.ocr_policy == model
+    assert default_config.ocr_model == model
+    original = jobs_module._build_cache_seed(config=config, settings=settings)
+    remote = settings.ocr.remote
+    for changes in (
+        {endpoint_field: "https://controlled-ocr.example/v2"},
+        {"max_output_tokens": remote.max_output_tokens + 1},
+        {"reasoning_effort": "high" if remote.reasoning_effort != "high" else "low"},
+        {"transport": "httpx" if remote.transport != "httpx" else "asupersync"},
+    ):
+        changed = replace(settings, ocr=replace(settings.ocr, remote=replace(remote, **changes)))
+        assert jobs_module._build_cache_seed(config=config, settings=changed) != original, changes
+
+    different_model = replace(settings, ocr=replace(settings.ocr, model="controlled-other-model"))
+    assert jobs_module._build_cache_seed(config=config, settings=different_model) != original
+    different_provider = replace(
+        settings,
+        ocr=replace(
+            settings.ocr,
+            remote_provider="anthropic" if settings.ocr.remote_provider == "openai" else "openai",
+        ),
+    )
+    assert jobs_module._build_cache_seed(config=config, settings=different_provider) != original
+    monkeypatch.setattr(remote_ocr, "OCR_PROMPT", remote_ocr.OCR_PROMPT + " Preserve captions.")
+    assert jobs_module._build_cache_seed(config=config, settings=settings) != original
+
+
+@pytest.mark.parametrize(
+    "policy,inactive_endpoint",
+    [("luna", "anthropic_base_url"), ("haiku", "gemini_base_url"), ("hydrogen", "openai_base_url")],
+)
+def test_native_ocr_cache_ignores_credentials_and_inactive_settings(
+    native_ocr_settings, policy, inactive_endpoint
+):
+    from app.ocr_policy import settings_for_policy
+
+    settings = settings_for_policy(native_ocr_settings, policy)
+    request = JobCreateRequest(url="https://example.com/native-cache", ocr_policy=policy)
+    config = jobs_module._build_capture_config(request, settings)
+    original = jobs_module._build_cache_seed(config=config, settings=settings)
+    rotated = replace(
+        settings,
+        ocr=replace(
+            settings.ocr,
+            api_key="rotated-generic-key",
+            server_url="https://unused-olm.example/v1",
+            local_url="http://unused-local.example/v1",
+            remote=replace(
+                settings.ocr.remote,
+                openai_api_key="rotated-openai-key",
+                anthropic_api_key="rotated-anthropic-key",
+                gemini_api_key="rotated-gemini-key",
+                runtime_binary="/operator/alternate-runtime",
+                timeout_s=settings.ocr.remote.timeout_s + 1,
+                **{inactive_endpoint: "https://unused-native.example/v2"},
+            ),
+        ),
+    )
+    assert jobs_module._build_cache_seed(config=config, settings=rotated) == original
+
+
+async def test_native_ocr_job_cache_reuses_aliases_and_credentials_but_not_changed_output(
+    tmp_path, monkeypatch, native_ocr_settings
+):
+    from app import remote_ocr
+    from app.ocr_policy import settings_for_policy
+
+    settings = settings_for_policy(native_ocr_settings, "luna")
+    settings = replace(
+        settings,
+        ocr=replace(
+            settings.ocr, remote=replace(settings.ocr.remote, openai_api_key="fixture-key")
+        ),
+    )
+    monkeypatch.setattr(jobs_module, "global_settings", settings)
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    calls = []
+
+    async def runner(**kwargs):
+        calls.append(kwargs["config"].cache_key)
+        result, artifacts = await _fake_runner(**kwargs)
+        active = settings_for_policy(jobs_module.global_settings, kwargs["request"].ocr_policy)
+        backend = jobs_module.resolve_ocr_backend(active)
+        # Store normalizes the runtime key from recorded provenance. This
+        # capture fixture must report the selected native backend honestly.
+        result.manifest.backend_id = backend.backend_id
+        result.manifest.backend_mode = backend.backend_mode
+        result.manifest.hardware_path = backend.hardware_path
+        result.manifest.fallback_chain = list(backend.fallback_chain)
+        kwargs["store"].write_manifest(job_id=kwargs["job_id"], manifest=result.manifest)
+        return result, artifacts
+
+    manager = JobManager(store=store, runner=runner)
+    request = JobCreateRequest(url="https://example.com/native-cache", ocr_policy="luna")
+    try:
+        first = await manager.create_job(request)
+        await manager._tasks[first["id"]]
+        same_model = request.model_copy(update={"ocr_policy": settings.ocr.model})
+        assert (await manager.create_job(same_model))["cache_hit"] is True
+        assert len(calls) == 1
+
+        settings = replace(
+            settings,
+            ocr=replace(
+                settings.ocr, remote=replace(settings.ocr.remote, openai_api_key="new-key")
+            ),
+        )
+        monkeypatch.setattr(jobs_module, "global_settings", settings)
+        assert (await manager.create_job(request))["cache_hit"] is True
+        assert len(calls) == 1
+
+        for changes in (
+            {"max_output_tokens": settings.ocr.remote.max_output_tokens + 1},
+            {"reasoning_effort": "high"},
+            {"openai_base_url": "https://controlled-ocr.example/v2"},
+        ):
+            settings = replace(
+                settings,
+                ocr=replace(settings.ocr, remote=replace(settings.ocr.remote, **changes)),
+            )
+            monkeypatch.setattr(jobs_module, "global_settings", settings)
+            changed = await manager.create_job(request)
+            assert not changed["cache_hit"], changes
+            await manager._tasks[changed["id"]]
+            assert (await manager.create_job(request))["cache_hit"] is True
+        monkeypatch.setattr(remote_ocr, "OCR_PROMPT", remote_ocr.OCR_PROMPT + " Preserve captions.")
+        changed = await manager.create_job(request)
+        assert not changed["cache_hit"]
+        await manager._tasks[changed["id"]]
+        assert len(calls) == len(set(calls)) == 5
+    finally:
+        await manager.shutdown()
+        store.engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://name:secret@fixture.test/v1",
+        "https://fixture.test/v1?key=secret",
+        "https://fixture.test/v1#fragment",
+        "file:///tmp/ocr",
+    ],
+)
+async def test_native_ocr_bad_endpoint_fails_before_job_admission(
+    tmp_path, monkeypatch, native_ocr_settings, endpoint
+):
+    from app.ocr_policy import settings_for_policy
+
+    settings = settings_for_policy(native_ocr_settings, "luna")
+    settings = replace(
+        settings,
+        ocr=replace(
+            settings.ocr,
+            remote=replace(
+                settings.ocr.remote, openai_api_key="fixture-key", openai_base_url=endpoint
+            ),
+        ),
+    )
+    monkeypatch.setattr(jobs_module, "global_settings", settings)
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store, runner=_fake_runner)
+    try:
+        with pytest.raises(ValueError, match="Native OCR base URL"):
+            await manager.create_job(
+                JobCreateRequest(url="https://example.com/native-cache", ocr_policy="luna")
+            )
+        assert manager._snapshots == {}
+        assert manager._tasks == {}
+        assert manager._submitting == 0
+        assert store.list_runs()[1] == 0
+    finally:
+        await manager.shutdown()
+        store.engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "policy,key_field,key_name",
+    [
+        ("luna", "openai_api_key", "OPENAI_API_KEY"),
+        ("haiku", "anthropic_api_key", "ANTHROPIC_API_KEY"),
+        ("hydrogen", "gemini_api_key", "GEMINI_API_KEY"),
+    ],
+)
+@pytest.mark.parametrize("credential", [None, "", "private-key\r\ninjected-header"])
+@pytest.mark.parametrize("durable", [False, True])
+async def test_native_ocr_public_admission_requires_selected_provider_credentials(
+    tmp_path,
+    monkeypatch,
+    native_ocr_settings,
+    native_dispatch_queue,
+    policy,
+    key_field,
+    key_name,
+    credential,
+    durable,
+):
+    import httpx
+    from app import main
+
+    settings = replace(
+        native_ocr_settings,
+        REQUIRE_API_KEY=False,
+        ocr=replace(
+            native_ocr_settings.ocr,
+            api_key="generic-key-must-not-be-used",
+            remote=replace(native_ocr_settings.ocr.remote, **{key_field: credential}),
+        ),
+    )
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    invoked = False
+
+    async def capture(**kwargs):
+        nonlocal invoked
+        invoked = True
+        return await _fake_runner(**kwargs)
+
+    manager = JobManager(
+        store=store, runner=capture, dispatch_queue=native_dispatch_queue if durable else None
+    )
+    monkeypatch.setattr(main, "JOB_MANAGER", manager)
+    monkeypatch.setattr(main, "store", store)
+    monkeypatch.setattr(main, "settings", settings)
+    monkeypatch.setattr(jobs_module, "global_settings", settings)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+        ) as client:
+            response = await client.post(
+                "/jobs", json={"url": "https://example.com/native-cache", "ocr_policy": policy}
+            )
+        assert response.status_code == 400
+        assert key_name in response.json()["detail"]
+        assert "private-key" not in response.text
+        assert "generic-key-must-not-be-used" not in response.text
+        assert not invoked
+        assert manager._snapshots == {} and manager._tasks == {}
+        assert manager._submitting == 0
+        assert store.list_runs()[1] == 0
+        assert store.pending_dispatches() == []
+        native_dispatch_queue.enqueue.assert_not_awaited()
+    finally:
+        await manager.shutdown()
+        store.engine.dispose()
+
+
+@pytest.mark.parametrize("durable", [False, True])
+@pytest.mark.parametrize(
+    "policy,provider,mode,model,suffix",
+    [
+        ("luna", "openai", "openai-responses", "gpt-6-luna", "/responses"),
+        ("haiku", "anthropic", "anthropic-messages", "claude-haiku-5-5", "/messages"),
+        ("hydrogen", "gemini", "gemini-interactions", "gemini-4-hydrogen", "/interactions"),
+    ],
+)
+async def test_native_ocr_pipeline_persists_selected_policy_under_legacy_defaults(
+    tmp_path,
+    monkeypatch,
+    native_ocr_settings,
+    native_dispatch_queue,
+    policy,
+    provider,
+    mode,
+    model,
+    suffix,
+    durable,
+):
+    """Exercise real pipeline/protocol/stitch/storage wiring, not live OCR quality."""
+    import base64
+    import hashlib
+    import json
+
+    import httpx
+    import pyvips
+    from app import ocr_client
+    from app.ocr_policy import settings_for_policy
+    from app.schemas import ManifestOCRBatch
+    from tests.test_remote_ocr import response_document
+
+    legacy = replace(
+        native_ocr_settings,
+        ocr=replace(
+            native_ocr_settings.ocr,
+            remote_provider=None,
+            model="olmOCR-2-7B-1025-FP8",
+            use_fp8=True,
+            daily_quota_tiles=None,
+        ),
+    )
+    monkeypatch.setattr(jobs_module, "global_settings", legacy)
+    request = JobCreateRequest(url="https://example.com/native-pipeline", ocr_policy=policy)
+    selected = settings_for_policy(legacy, request.ocr_policy)
+    config = jobs_module._build_capture_config(request, selected)
+    assert config.ocr_model == model and config.ocr_use_fp8 is False
+    assert config.ocr_max_tiles_in_flight == selected.ocr.max_concurrency
+
+    # An authored high-contrast image, encoded by the same native image library
+    # as capture; HTTP replies below are protocol fixtures, not an OCR oracle.
+    pixels = pyvips.Image.black(32, 16).new_from_image([255, 255, 255])
+    pixels = pixels.draw_rect([0, 0, 0], 4, 4, 24, 8, fill=True)
+    png = pixels.pngsave_buffer(compression=9, interlace=False, palette=False)
+    tile = TileSlice(
+        index=0,
+        png_bytes=png,
+        sha256=hashlib.sha256(png).hexdigest(),
+        width=32,
+        height=16,
+        scale=1.0,
+        source_y_offset=0,
+        viewport_y_offset=0,
+        overlap_px=0,
+        top_overlap_sha256=None,
+        bottom_overlap_sha256=None,
+    )
+    manifest = CaptureManifest(
+        url=request.url,
+        cft_label="controlled-fixture",
+        cft_version=legacy.browser.cft_version,
+        playwright_channel="controlled-fixture",
+        playwright_version="controlled-fixture",
+        browser_transport=legacy.browser.browser_transport,
+        screenshot_style_hash="authored-native-png",
+        viewport_width=32,
+        viewport_height=16,
+        device_scale_factor=1,
+        long_side_px=1288,
+        capture_ms=0,
+        tiles_total=1,
+        scroll_policy=ScrollPolicy(
+            settle_ms=0, max_steps=1, viewport_overlap_px=0, viewport_step_px=16
+        ),
+        sweep_stats=SweepStats(
+            sweep_count=1,
+            total_scroll_height=16,
+            shrink_events=0,
+            retry_attempts=0,
+            overlap_pairs=0,
+            overlap_match_ratio=0.0,
+        ),
+        user_agent="controlled-native-pipeline",
+        shrink_retry_limit=0,
+        blocklist_version="fixture",
+        blocklist_hits={},
+        warnings=[],
+        overlap_match_ratio=0.0,
+        validation_failures=[],
+        profile_id=None,
+        # Stale capture-stage values must be replaced by the actual OCR path.
+        selected_ocr_policy=legacy.ocr.model,
+        ocr_model=legacy.ocr.model,
+        served_ocr_model="unverified-legacy-guess",
+        ocr_use_fp8=True,
+        ocr_prompt_template="olmocr_v4",
+    )
+    result = CaptureResult(tiles=[tile], manifest=manifest)
+    document = response_document(mode)
+    document.pop("model")
+    outgoing = []
+    clients = []
+
+    async def respond(http_request):
+        outgoing.append(http_request)
+        return httpx.Response(200, json=document, headers={"x-request-id": "pipeline-response"})
+
+    def remote_client(*, settings):
+        assert settings.remote_provider == provider
+        assert settings.model == model
+        client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(ocr_client, "remote_client", remote_client)
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    job_id = "native-pipeline"
+    front = None
+    worker = None
+    try:
+        if durable:
+            async def capture(selected_config):
+                assert selected_config.ocr_policy == policy
+                assert selected_config.ocr_model == model
+                assert selected_config.ocr_use_fp8 is False
+                return result
+
+            monkeypatch.setattr(jobs_module, "capture_tiles", capture)
+            front = JobManager(store=store, dispatch_queue=native_dispatch_queue)
+            worker = JobManager(store=store)
+            admission = await front.create_job(request)
+            job_id = admission["id"]
+            assert admission["state"] == JobState.QUEUED.value
+            envelope = native_dispatch_queue.enqueue.call_args.kwargs
+            assert envelope["job_id"] == job_id
+            assert envelope["request_options"]["ocr_policy"] == policy
+            assert envelope["cache_key"] == jobs_module._build_cache_key(
+                config=config, settings=selected
+            )
+            assert "fixture-openai-key" not in json.dumps(envelope)
+            assert "fixture-anthropic-key" not in json.dumps(envelope)
+            assert "fixture-gemini-key" not in json.dumps(envelope)
+            terminal = await worker.run_queued_capture(
+                job_id,
+                JobCreateRequest.model_validate(envelope["request_options"]),
+                retry=False,
+                cache_key=envelope["cache_key"],
+                recover_interrupted=True,
+            )
+            assert terminal["state"] == JobState.DONE.value
+            assert store.pending_dispatches() == []
+            ocr_ms, stitch_ms = manifest.ocr_ms, manifest.stitch_ms
+            assert (await front.create_job(request))["cache_hit"] is True
+            native_dispatch_queue.enqueue.assert_awaited_once()
+        else:
+            store.allocate_run(job_id=job_id, url=request.url, started_at=datetime.now())
+            markdown, ocr_ms, stitch_ms, _ = await jobs_module._run_ocr_pipeline(
+                job_id=job_id, capture_result=result, request=request, config=config
+            )
+            store.write_tiles(job_id=job_id, tiles=result.tiles)
+            store.write_manifest(job_id=job_id, manifest=manifest)
+            store.write_markdown(job_id=job_id, content=markdown, embed_model="hash-bucket-v1")
+        assert ocr_ms is not None and ocr_ms >= 0
+        assert stitch_ms is not None and stitch_ms >= 0
+        assert "# Read me" in store.read_markdown(job_id)
+        assert "Body." in store.read_markdown(job_id)
+        assert len(outgoing) == len(clients) == 1 and clients[0].is_closed
+        assert outgoing[0].url.path.endswith(suffix)
+        payload = json.loads(outgoing[0].content)
+        assert payload["model"] == model
+        if provider == "openai":
+            image_data = payload["input"][0]["content"][1]["image_url"].split(",", 1)[1]
+        elif provider == "anthropic":
+            image_data = payload["messages"][0]["content"][0]["source"]["data"]
+        else:
+            image_data = payload["input"][1]["data"]
+        assert base64.b64decode(image_data) == png
+
+        persisted = store.read_manifest(job_id)
+        assert persisted["requested_ocr_policy"] == policy
+        assert persisted["selected_ocr_policy"] == model
+        assert persisted["selected_ocr_model"] == persisted["ocr_model"] == model
+        assert persisted["ocr_use_fp8"] is False
+        assert persisted["ocr_prompt_template"] == "generic_ocr"
+        assert persisted["backend_id"] == f"{provider}-remote-native"
+        assert persisted["backend_mode"] == mode
+        assert persisted["served_ocr_model"] is None
+        assert persisted["served_ocr_models"] == []
+        batch = ManifestOCRBatch.model_validate(persisted["ocr_batches"][0])
+        assert batch.requested_model == model and batch.served_model is None
+        assert batch.request_id == "pipeline-response"
+        assert batch.usage["input_tokens"] == 10 and batch.usage["output_tokens"] == 20
+        assert batch.usage["reasoning_tokens"] == 7 and batch.usage["cached_input_tokens"] == 4
+        record = store.fetch_run(job_id)
+        assert record is not None and record.ocr_model == model
+        assert record.backend_id == f"{provider}-remote-native" and record.backend_mode == mode
+        assert jobs_module.global_settings.ocr.remote_provider is None
+    finally:
+        if front is not None:
+            await front.shutdown()
+        if worker is not None:
+            await worker.shutdown()
+        for client in clients:
+            await client.aclose()
+        store.engine.dispose()
 
 
 def test_refresh_manifest_cache_key_uses_runtime_backend_path() -> None:

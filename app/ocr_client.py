@@ -35,6 +35,15 @@ from app.ocr_policy import (
     should_reevaluate_policy,
 )
 from app.settings import Settings, get_settings, resolve_ocr_backend_defaults
+from app.remote_ocr import (
+    NATIVE_REMOTE_MODES,
+    RemoteOCRError,
+    remote_client,
+    remote_endpoint,
+    remote_headers,
+    remote_health_url,
+    submit_remote_tile,
+)
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_ENDPOINT_SUFFIX = "/chat/completions"  # OpenAI-compatible endpoint
@@ -298,6 +307,7 @@ class OCRBatchTelemetry:
     attempts: int
     requested_model: str | None = None
     served_model: str | None = None
+    usage: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -727,14 +737,19 @@ async def probe_ocr_backend(
             preferred_hardware_path=backend.hardware_path,
         )
         local_service = status.to_dict()
-    endpoint = _normalize_endpoint(
-        _select_server_url(cfg, backend=backend),
-        backend_mode=backend.backend_mode,
+    native_remote = backend.backend_mode in NATIVE_REMOTE_MODES
+    endpoint = (
+        remote_endpoint(settings=cfg.ocr, backend_mode=backend.backend_mode)
+        if native_remote
+        else _normalize_endpoint(
+            _select_server_url(cfg, backend=backend),
+            backend_mode=backend.backend_mode,
+        )
     )
     model_policy = _matching_model_policy(cfg.ocr.model)
     capabilities: dict[str, object] = {
         "supports_submit": backend.backend_mode
-        in {BACKEND_MODE_OPENAI_COMPATIBLE, BACKEND_MODE_MAAS},
+        in {BACKEND_MODE_OPENAI_COMPATIBLE, BACKEND_MODE_MAAS, *NATIVE_REMOTE_MODES},
         "supports_probe": True,
         "supports_health": True,
         "max_batch_tiles": cfg.ocr.max_batch_tiles,
@@ -742,7 +757,9 @@ async def probe_ocr_backend(
         "max_tiles_in_flight": (
             model_policy.max_tiles_in_flight if model_policy else cfg.ocr.max_concurrency
         ),
-        "prompt_template": resolve_prompt_template(cfg.ocr.model),
+        "prompt_template": (
+            PROMPT_TEMPLATE_GENERIC_OCR if native_remote else resolve_prompt_template(cfg.ocr.model)
+        ),
         "long_side_px": model_policy.long_side_px if model_policy else 1288,
         "reason_codes": list(backend.reason_codes),
         "reevaluate_after_s": backend.reevaluate_after_s,
@@ -756,6 +773,10 @@ async def probe_ocr_backend(
     capabilities["min_concurrency"] = min_concurrency
     capabilities["max_concurrency"] = max_concurrency
     capabilities["tuning_profile"] = tuning_profile
+    if native_remote:
+        capabilities["transport"] = cfg.ocr.remote.transport
+        capabilities["max_output_tokens"] = cfg.ocr.remote.max_output_tokens
+        capabilities["reasoning_effort"] = cfg.ocr.remote.reasoning_effort
     if backend.backend_id.endswith("-local-openai"):
         capabilities["model_aliases"] = list(
             _model_alias_candidates(cfg.ocr.model, backend_id=backend.backend_id)
@@ -822,15 +843,20 @@ async def healthcheck_ocr_backend(
             latency_ms=int((time.perf_counter() - started) * 1000),
             local_service={**result.diagnostics, "model_inference_verified": True},
         )
+    native_remote = probe.backend.backend_mode in NATIVE_REMOTE_MODES
     # The HTTP probe is the source of truth: a reachable endpoint (status < 500) wins
     # even when the local vLLM autostart failed. Only when both the probe failed AND
     # local service is unhealthy do we surface local-service-unhealthy so operators see
     # the actionable cause instead of a generic network-error.
     request_timeout = _resolve_request_timeout(backend=probe.backend)
     owns_client = client is None
-    http_client = client or httpx.AsyncClient(timeout=request_timeout, http2=True)
+    http_client = client or (
+        remote_client(settings=cfg.ocr)
+        if native_remote
+        else httpx.AsyncClient(timeout=request_timeout, http2=True)
+    )
     headers: dict[str, str] = {}
-    if cfg.ocr.api_key and not cfg.ocr.local_url:
+    if not native_remote and cfg.ocr.api_key and not cfg.ocr.local_url:
         headers["Authorization"] = f"Bearer {cfg.ocr.api_key}"
 
     status_code: int | None = None
@@ -838,20 +864,36 @@ async def healthcheck_ocr_backend(
     reason_code: str | None = None
     detail: str | None = None
     healthy = False
-    probe_url = _health_probe_url(probe.endpoint, backend_mode=probe.backend.backend_mode)
+    probe_url = (
+        remote_health_url(settings=cfg.ocr, backend_mode=probe.backend.backend_mode)
+        if native_remote
+        else _health_probe_url(probe.endpoint, backend_mode=probe.backend.backend_mode)
+    )
     try:
+        if native_remote:
+            headers = remote_headers(settings=cfg.ocr, backend_mode=probe.backend.backend_mode)
         started = time.perf_counter()
-        response = await http_client.get(probe_url, headers=headers)
+        if native_remote:
+            # Do not inherit another provider's auth/cookies from an injected
+            # client, follow redirects, or download an unneeded models body.
+            request = httpx.Request("GET", probe_url, headers=headers)
+            async with asyncio.timeout(cfg.ocr.remote.timeout_s):
+                response = await http_client.send(
+                    request, auth=None, follow_redirects=False, stream=True
+                )
+                await response.aclose()
+        else:
+            response = await http_client.get(probe_url, headers=headers)
         latency_ms = int((time.perf_counter() - started) * 1000)
         status_code = response.status_code
         # Treat auth/not-found/method-not-allowed as reachable in infra.
-        healthy = status_code < 500
+        healthy = 200 <= status_code < 300 if native_remote else status_code < 500
         if not healthy:
             reason_code = f"http-{status_code}"
             detail = f"Backend health probe to {probe_url} returned {status_code}."
     except Exception as exc:  # pragma: no cover - network dependent
         reason_code = "network-error"
-        detail = str(exc)
+        detail = type(exc).__name__ if native_remote else str(exc)
     finally:
         if owns_client:
             await http_client.aclose()
@@ -894,7 +936,7 @@ async def submit_tiles(
     client: httpx.AsyncClient | None = None,
     on_progress: Callable[..., None] | None = None,
 ) -> SubmitTilesResult:
-    """Submit tiles to the configured olmOCR endpoint and return Markdown + telemetry.
+    """Submit tiles to the selected OCR/vision API and return Markdown + telemetry.
 
     Progress is a monotonic high-water mark across backend attempts. The optional
     third callback argument reports the current backend's actual ``attempt_done``
@@ -916,9 +958,15 @@ async def submit_tiles(
             backend=backend,
             host_capabilities=capabilities_snapshot.to_dict(),
             local_service=None,
-            served_model=None if backend.backend_id == "focr" else cfg.ocr.model,
+            served_model=(
+                None if backend.backend_id == "focr" or backend.backend_mode in NATIVE_REMOTE_MODES
+                else cfg.ocr.model
+            ),
             prompt_template=(
-                None if backend.backend_id == "focr" else resolve_prompt_template(cfg.ocr.model)
+                None if backend.backend_id == "focr"
+                else PROMPT_TEMPLATE_GENERIC_OCR
+                if backend.backend_mode in NATIVE_REMOTE_MODES
+                else resolve_prompt_template(cfg.ocr.model)
             ),
         )
 
@@ -1120,6 +1168,10 @@ async def submit_tiles(
 
     if last_error is None:
         last_error = RuntimeError("No OCR backend candidates available")
+    if isinstance(last_error, RemoteOCRError):
+        # Native policies have a single provider and already expose a sanitized,
+        # actionable error. Preserve it after all sibling requests have drained.
+        raise last_error
     raise RuntimeError(
         "OCR failover exhausted all backend candidates: " + ", ".join(chain)
     ) from last_error
@@ -1135,17 +1187,25 @@ async def _submit_tiles_single_backend(
     client: httpx.AsyncClient | None,
     on_progress: Callable[..., None] | None = None,
 ) -> SubmitTilesResult:
-    if backend.backend_mode not in {BACKEND_MODE_OPENAI_COMPATIBLE, BACKEND_MODE_MAAS}:
+    native_remote = backend.backend_mode in NATIVE_REMOTE_MODES
+    if backend.backend_mode not in {
+        BACKEND_MODE_OPENAI_COMPATIBLE, BACKEND_MODE_MAAS, *NATIVE_REMOTE_MODES
+    }:
         raise NotImplementedError(
             "Configured OCR backend mode is not wired for tile submission yet: "
             f"{backend.backend_mode}"
         )
 
-    server_url = _select_server_url(settings, backend=backend)
-    endpoint = _normalize_endpoint(server_url, backend_mode=backend.backend_mode)
+    endpoint = (
+        remote_endpoint(settings=settings.ocr, backend_mode=backend.backend_mode)
+        if native_remote
+        else _normalize_endpoint(
+            _select_server_url(settings, backend=backend), backend_mode=backend.backend_mode
+        )
+    )
 
     headers = {"Content-Type": "application/json"}
-    if settings.ocr.api_key and not backend.backend_id.endswith("-local-openai"):
+    if not native_remote and settings.ocr.api_key and not backend.backend_id.endswith("-local-openai"):
         headers["Authorization"] = f"Bearer {settings.ocr.api_key}"
 
     min_limit, max_limit, _ = _resolve_runtime_concurrency_limits(
@@ -1161,19 +1221,46 @@ async def _submit_tiles_single_backend(
     pending = enumerate(requests)
 
     async def submit_worker(http_client: httpx.AsyncClient) -> None:
-        # Both protocols accept one tile per response. Only encode after a
+        # Every protocol produces one tile per response. Only encode after a
         # slot opens, including while the adaptive limiter is shrinking.
         for index, request in pending:
             async with limiter.slot():
-                batch = await _submit_batch(
-                    [_encode_request(request, settings)],
-                    endpoint=endpoint,
-                    headers=headers,
-                    http_client=http_client,
-                    use_fp8=settings.ocr.use_fp8,
-                    backend_mode=backend.backend_mode,
-                    backend_id=backend.backend_id,
-                )
+                if native_remote:
+                    response = await submit_remote_tile(
+                        tile_bytes=request.tile_bytes,
+                        model=request.model or settings.ocr.model,
+                        settings=settings.ocr,
+                        backend_mode=backend.backend_mode,
+                        client=http_client,
+                    )
+                    tile_ids = (request.tile_id,)
+                    batch = _BatchResult(
+                        tile_ids=tile_ids,
+                        markdown=[response.markdown],
+                        telemetry=OCRBatchTelemetry(
+                            tile_ids=tile_ids,
+                            latency_ms=response.latency_ms,
+                            status_code=response.status_code,
+                            request_id=response.request_id,
+                            payload_bytes=response.payload_bytes,
+                            attempts=response.attempts,
+                            requested_model=response.requested_model,
+                            served_model=response.served_model,
+                            usage=response.usage,
+                        ),
+                        served_model=response.served_model,
+                        prompt_template=PROMPT_TEMPLATE_GENERIC_OCR,
+                    )
+                else:
+                    batch = await _submit_batch(
+                        [_encode_request(request, settings)],
+                        endpoint=endpoint,
+                        headers=headers,
+                        http_client=http_client,
+                        use_fp8=settings.ocr.use_fp8,
+                        backend_mode=backend.backend_mode,
+                        backend_id=backend.backend_id,
+                    )
                 await limiter.record(batch.telemetry)
             (markdown_chunks[index],) = batch.markdown
             telemetry.append(batch.telemetry)
@@ -1194,6 +1281,8 @@ async def _submit_tiles_single_backend(
     client_context = (
         nullcontext(client)
         if client is not None
+        else remote_client(settings=settings.ocr)
+        if native_remote
         else httpx.AsyncClient(timeout=_resolve_request_timeout(backend=backend), http2=True)
     )
     async with client_context as http_client:
@@ -1226,7 +1315,11 @@ async def _submit_tiles_single_backend(
         autotune_snapshot.policy_flap_suppression_count = policy_state.flap_suppression_count
         autotune_snapshot.policy_switch_count_window = len(policy_state.switch_timestamps)
     default_model = requests[0].model or settings.ocr.model
-    served_model = observed_served_models[0] if observed_served_models else default_model
+    served_model = (
+        observed_served_models[0]
+        if observed_served_models
+        else None if native_remote else default_model
+    )
     prompt_template = (
         observed_prompt_templates[0]
         if observed_prompt_templates
@@ -1541,6 +1634,8 @@ def _extract_request_id(response: httpx.Response, payload: dict) -> str | None:
 def _status_code_from_exception(exc: Exception) -> int | None:
     if isinstance(exc, httpx.HTTPStatusError):
         return exc.response.status_code
+    if isinstance(exc, RemoteOCRError):
+        return exc.status_code
     cause = getattr(exc, "__cause__", None)
     if isinstance(cause, Exception):
         return _status_code_from_exception(cause)

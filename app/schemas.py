@@ -286,6 +286,11 @@ class ManifestOCRBatch(BaseModel):
     request_id: str | None = Field(default=None)
     payload_bytes: int | None = Field(default=None, ge=0)
     attempts: int = Field(default=1, ge=1)
+    requested_model: str | None = None
+    served_model: str | None = None
+    usage: dict[str, int] = Field(
+        default_factory=dict, description="Provider-reported token counts; absent counters stay absent"
+    )
 
 
 class ManifestOCRQuota(BaseModel):

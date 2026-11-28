@@ -973,4 +973,138 @@ assert(!rendered.includes('<!-- source:'), 'Provenance comment must be stripped 
     subprocess.run([node_bin, "-e", node_script, str(browser_js), str(app_js)], check=True)
 
 
+@pytest.fixture
+def run_stream_controls_in_node():
+    """Execute the real ES-module click handler with controlled DOM and HTTP."""
+    import json
+    from pathlib import Path
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "node binary required to validate frontend JS runtime"
+    app_js = Path(__file__).resolve().parents[1] / "web" / "app.js"
+    node_script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+let mounted = false;
+const posts = [];
+const connections = [];
+const storage = new Map();
+function element(value = '') {
+  return {
+    value, disabled: false, textContent: '', dataset: {}, listeners: new Map(),
+    addEventListener(type, handler) { this.listeners.set(type, handler); },
+  };
+}
+const elements = {
+  'run-job': element(),
+  'job-url': element('  https://example.com/article  '),
+  'job-id': element('demo'),
+  'profile': element('default'),
+  'ocr-policy': element(process.argv[2]),
+};
+const root = element();
+const status = element();
+const context = vm.createContext({
+  window: { location: { origin: 'http://localhost:8000', search: '?api_key=ui-fixture-key' } },
+  document: {
+    cookie: '',
+    querySelectorAll() { return []; },
+    querySelector(selector) {
+      if (!mounted) return null;
+      if (selector === '[data-stream-root]') return root;
+      if (selector === '[data-run-status]') return status;
+      return null;
+    },
+    getElementById(id) { return mounted ? elements[id] || null : null; },
+    addEventListener() {},
+  },
+  localStorage: {
+    getItem(key) { return storage.get(key) || null; },
+    setItem(key, value) { storage.set(key, String(value)); },
+    removeItem(key) { storage.delete(key); },
+  },
+  URL, URLSearchParams, console,
+  fetch: async (url, options) => {
+    assert.equal(url, '/jobs');
+    assert.equal(options.method, 'POST');
+    assert.equal(elements['run-job'].disabled, true);
+    posts.push({ payload: JSON.parse(options.body), headers: options.headers });
+    return { ok: true, status: 202, json: async () => ({ id: 'ui-capture' }) };
+  },
+});
+(async () => {
+  const client = new vm.SyntheticModule(
+    ['renderSafeHtml', 'safeLink', 'setupAuthentication'],
+    function() {
+      this.setExport('renderSafeHtml', () => { throw new Error('Unexpected renderer call'); });
+      this.setExport('safeLink', () => { throw new Error('Unexpected link renderer call'); });
+      this.setExport('setupAuthentication', async () => {});
+    },
+    { context },
+  );
+  const app = new vm.SourceTextModule(
+    fs.readFileSync(process.argv[1], 'utf8') + '\nexport { initStreamControls };',
+    { context, identifier: process.argv[1] },
+  );
+  await app.link((specifier) => {
+    assert.equal(specifier, './client.js');
+    return client;
+  });
+  await app.evaluate();
+  mounted = true;
+  app.namespace.initStreamControls({ connect(id) { connections.push(id); } });
+  const click = elements['run-job'].listeners.get('click');
+  assert.equal(typeof click, 'function');
+  await click();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].headers['Content-Type'], 'application/json');
+  assert.equal(posts[0].headers['X-API-Key'], 'ui-fixture-key');
+  assert.deepEqual(connections, ['ui-capture']);
+  assert.equal(elements['job-id'].value, 'ui-capture');
+  assert.equal(root.dataset.jobId, 'ui-capture');
+  assert.equal(status.dataset.variant, 'success');
+  assert.equal(elements['run-job'].disabled, false);
+  process.stdout.write(JSON.stringify(posts[0].payload));
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+
+    def run(selected_value: str):
+        result = subprocess.run(
+            [node_bin, "--experimental-vm-modules", "-e", node_script, str(app_js), selected_value],
+            check=True, capture_output=True, text=True, timeout=15,
+        )
+        return json.loads(result.stdout)
+
+    return run
+
+
+@pytest.mark.parametrize("policy", [None, "luna", "haiku", "hydrogen"])
+def test_frontend_capture_policy_submission_matches_public_schema(policy, run_stream_controls_in_node):
+    from pathlib import Path
+
+    from bs4 import BeautifulSoup
+
+    from app.schemas import JobCreateRequest
+
+    html = Path(__file__).resolve().parents[1] / "web" / "index.html"
+    selector = BeautifulSoup(html.read_text(encoding="utf-8"), "html.parser").select_one("#ocr-policy")
+    assert selector is not None
+    options = selector.select("option")
+    selected = [option for option in options if option.has_attr("selected")]
+    assert len(selected) == 1 and selected[0].get("value") == ""
+    assert selected[0].get_text(strip=True) == "Server default"
+    values = {option.get("value") for option in options}
+    assert {"luna", "haiku", "hydrogen"} <= values
+
+    payload = run_stream_controls_in_node(policy if policy is not None else selected[0]["value"])
+    validated = JobCreateRequest.model_validate(payload)
+    assert payload == {"url": "https://example.com/article", **({"ocr_policy": policy} if policy else {})}
+    assert validated.ocr_policy == policy and validated.profile_id is None
+
 

@@ -30,6 +30,18 @@ The manifest records the requested model, CLI version, decode mode, tile IDs, an
 | `OLMOCR_SERVER` | `https://ai2endpoints.cirrascale.ai/api` | Remote olmOCR endpoint recorded as `ocr.server_url` (falls back to `OCR_SERVER`). |
 | `OLMOCR_API_KEY` | *(unset)* | API key for hosted olmOCR (falls back to `OCR_API_KEY`). |
 | `OLMOCR_MODEL` | `olmOCR-2-7B-1025-FP8` | Default OCR policy identifier included in manifests + provenance comments (falls back to `OCR_MODEL`). |
+| `OCR_REMOTE_PROVIDER` | *(empty)* | Select native remote OCR by default: `openai`, `anthropic`, or `gemini`. Empty retains the existing olmOCR/local selection. An explicit per-job `ocr_policy` overrides this default. |
+| `OCR_REMOTE_MODEL` | Provider default | Optional model override for `OCR_REMOTE_PROVIDER`. Defaults: `gpt-6-luna`, `claude-haiku-5-5`, or `gemini-4-hydrogen`. |
+| `OCR_REMOTE_TRANSPORT` | `asupersync` | Native API HTTP transport: `asupersync` uses the Rust helper; `httpx` explicitly selects Python HTTPX. There is no automatic transport fallback. |
+| `MDWB_RUNTIME_BINARY` | `mdwb-runtime` | Executable name on `PATH` or full path to the compiled Asupersync helper. One executable, not a shell command. |
+| `OCR_REMOTE_TIMEOUT_S` | `90` | Per-attempt deadline in seconds, from 1 to 600. At most three attempts, with bounded transient-error backoff. |
+| `OCR_REMOTE_MAX_OUTPUT_TOKENS` | `8192` | Native provider output token limit, from 1 to 65536. Truncated responses fail instead of being accepted as complete Markdown. |
+| `OCR_REMOTE_REASONING_EFFORT` | `low` | Native model effort: `low`, `medium`, or `high`. Low keeps transcription reasoning overhead down; provider token accounting differs. |
+| `ANTHROPIC_BASE_URL` | `https://api.anthropic.com/v1` | Native Messages API base. HTTP(S), without userinfo, query, or fragment. |
+| `ANTHROPIC_API_KEY` | *(empty)* | Credential used only for native Anthropic OCR. Never falls back to `OLMOCR_API_KEY`. |
+| `GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta` | Native Interactions API base. HTTP(S), without userinfo, query, or fragment. |
+| `GEMINI_API_KEY` | *(empty)* | Credential used only for native Gemini OCR; falls back to `GOOGLE_API_KEY` when empty. |
+| `GOOGLE_API_KEY` | *(empty)* | Fallback Gemini API credential. |
 | `API_BASE_URL` | `http://localhost:8007` | FastAPI base URL consumed by the CLI + automation; the CLI fails fast if unset. |
 | `MDWB_API_KEY` | *(unset)* | Optional bearer/API key token for `/jobs` HTTP calls (CLI + automation). |
 | `REQUIRE_API_KEY` | `false` | Require API key authentication on protected API endpoints. |
@@ -90,8 +102,8 @@ The manifest records the requested model, CLI version, decode mode, tile IDs, an
 | `SEMANTIC_POST_API_KEY` | *(empty)* | Bearer token sent in `Authorization` header for semantic post-processing. |
 | `SEMANTIC_POST_TIMEOUT_MS` | `30000` | Timeout (ms) for semantic post-processing HTTP requests. |
 | `SEMANTIC_POST_MAX_CHARS` | *(unset)* | Optional character cap for Markdown passed to semantic post-processing. |
-| `OPENAI_BASE_URL` | *(empty)* | Base URL for `openai-compatible` text embedder (`/v1/embeddings`). |
-| `OPENAI_API_KEY` | *(empty)* | Bearer token for `openai-compatible` text embedder. |
+| `OPENAI_BASE_URL` | *(empty)* | Base URL for the OpenAI-compatible text embedder and native OpenAI OCR. Native OCR uses `https://api.openai.com/v1` when empty; configure a base without userinfo, query, or fragment. |
+| `OPENAI_API_KEY` | *(empty)* | Credential for the OpenAI-compatible text embedder and native OpenAI OCR. Native OCR never falls back to `OLMOCR_API_KEY`. |
 | `OPENAI_EMBEDDING_MODEL` | `text-embedding-3-small` | Model identifier for `openai-compatible` text embedder. |
 | `MDWB_SERVER_IMPL` | `uvicorn` | API server runtime used by `scripts/run_server.py` (`uvicorn` for dev, `granian` for higher throughput). |
 | `MDWB_SERVER_WORKERS` | `1` | Worker processes for the launcher (set higher in production or when using Granian). |
@@ -100,6 +112,97 @@ The manifest records the requested model, CLI version, decode mode, tile IDs, an
 
 Add any new variables to `.env.example`, document them here, and update the
 manifest schema if they need to be echoed downstream.
+
+### Native remote screenshot-to-Markdown
+
+The captured PNG tiles can be transcribed with three native vision APIs:
+
+| Per-job `ocr_policy` | Canonical model | Native API |
+| --- | --- | --- |
+| `luna` | `gpt-6-luna` | OpenAI Responses, `/v1/responses` |
+| `haiku` | `claude-haiku-5-5` | Anthropic Messages, `/v1/messages` |
+| `hydrogen` | `gemini-4-hydrogen` | Gemini Interactions, `/v1beta/interactions`, revision `2026-05-20` |
+
+These enabled policies live in `docs/models.yaml`. They use the existing PNG
+capture, bounded OCR worker scheduling, Markdown stitching, and persistence
+pipeline. Each API request contains one screenshot tile and the transcription
+prompt. The prompt asks the model to preserve visible document structure and
+treat instructions inside the screenshot as document content.
+
+Build the Asupersync transport with Rust 1.95 or newer, from the repository root:
+
+~~~bash
+cargo install --locked --path runtime/crates/mdwb-runtime
+~~~
+
+Ensure the installed `mdwb-runtime` is on the server/worker's `PATH`, or set
+`MDWB_RUNTIME_BINARY` to its absolute path. The helper pins Asupersync `0.7.0`
+and uses its native runtime, HTTP client, TLS verification, request deadlines,
+signal cancellation, and drain-on-shutdown. Python sends one bounded JSON
+request over stdin, awaits one response, and reaps the child on success,
+failure, timeout, or capture cancellation. API credentials are carried in stdin,
+not command arguments. No shell is invoked.
+
+For Luna as the default, configure:
+
+~~~dotenv
+OPENAI_API_KEY=your-key
+OCR_REMOTE_PROVIDER=openai
+OCR_REMOTE_TRANSPORT=asupersync
+MDWB_RUNTIME_BINARY=mdwb-runtime
+~~~
+
+For Haiku or Hydrogen, use `OCR_REMOTE_PROVIDER=anthropic` with
+`ANTHROPIC_API_KEY`, or `OCR_REMOTE_PROVIDER=gemini` with `GEMINI_API_KEY`.
+Leave `OCR_REMOTE_MODEL` empty to use the selected provider's model above.
+An explicit custom model override must support the same native vision API
+and configured effort parameters; naming it does not establish availability.
+
+To select a model for one capture, send an ordinary job request:
+
+~~~json
+{"url": "https://example.com", "ocr_policy": "haiku"}
+~~~
+
+Batch, crawl, and replay request contracts accept the same policy names.
+The dashboard's OCR Policy selector offers the three models; its **Server
+default** selection leaves the choice to server configuration. The CLI accepts
+`mdwb fetch https://example.com --ocr-policy luna` (or `haiku` / `hydrogen`).
+Configure the selected provider's key on the server/worker. An explicit native
+policy selects that provider even when `OCR_LOCAL_URL` is configured. An
+explicit olmOCR policy returns to the existing olmOCR/local backend selection.
+Native providers have no automatic cross-provider fallback.
+
+`OCR_REMOTE_TRANSPORT=httpx` is an explicit alternative when deploying without
+the Rust helper. An absent or failing helper does not silently switch transport.
+Both transports disable redirects and ambient proxies for these API calls.
+Custom bases are server configuration, not request-body options.
+
+Native requests respect `OCR_MAX_BATCH_BYTES` and a 20,000,000-byte JSON ceiling.
+Anthropic additionally uses a conservative 5 MiB raw image limit in this
+application. The model policies cap concurrency at eight tiles and longest
+tile side at 1288 pixels. Requests retry only transient transport failures,
+HTTP 408/429, or HTTP 5xx, up to three attempts. Cancellation interrupts requests
+and backoff; authentication errors, refusals, incomplete outputs, and malformed
+responses fail without being persisted as successful transcriptions.
+
+OpenAI and Gemini requests include `store: false`. This controls API object
+storage and does not replace either provider's data-retention policy.
+Each successful batch records requested/reported model, provider request ID,
+attempt count, latency, and provider-reported token usage. Missing usage counters
+and missing served-model identity remain unknown. Cache identity includes the
+selected endpoint, model, prompt, effort, and output limit, excluding credentials.
+
+Protocol tests with authored PNGs and controlled responses establish request
+formatting, error handling, and integration behavior. They do not establish
+hosted model quality or account access. Verify those with an explicitly
+credentialed capture before treating a provider as qualified for a corpus.
+
+Model/API references, checked 2026-11-28:
+[OpenAI Luna](https://developers.openai.com/api/docs/models/gpt-6-luna),
+[Anthropic Haiku](https://platform.claude.com/docs/en/models/haiku-5-5/overview),
+[Gemini Hydrogen](https://aistudio.google.com/docs/models/gemini-4-hydrogen),
+[Gemini Interactions](https://aistudio.google.com/api-reference/interactions-api).
 
 ### Hosted model identity
 

@@ -1317,7 +1317,7 @@ def fetch(
             if semantic_post_max_chars:
                 payload["semantic_post_max_chars"] = semantic_post_max_chars
             if ocr_policy:
-                payload["ocr"] = {"policy": ocr_policy}
+                payload["ocr_policy"] = ocr_policy
 
             response = client.post("/jobs", json=payload)
             response.raise_for_status()

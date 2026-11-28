@@ -2300,7 +2300,7 @@ async def _run_ocr_pipeline(
     request: JobCreateRequest | None = None,
     config: CaptureConfig | None = None,
 ) -> tuple[str, int | None, int | None, Sequence[LinkRecord]]:
-    """Submit tiles to olmOCR and stitch the resulting Markdown."""
+    """Submit tiles to the selected OCR/vision API and stitch the Markdown."""
 
     tiles = capture_result.tiles
     if not tiles:
@@ -2327,6 +2327,12 @@ async def _run_ocr_pipeline(
     )
     capture_result.manifest.requested_ocr_policy = request.ocr_policy if request else None
     capture_result.manifest.selected_ocr_model = effective_settings.ocr.model
+    capture_result.manifest.selected_ocr_policy = (
+        "focr" if effective_settings.ocr.backend == "focr" else effective_settings.ocr.model
+    )
+    capture_result.manifest.ocr_model = effective_settings.ocr.model
+    capture_result.manifest.ocr_use_fp8 = effective_settings.ocr.use_fp8
+    capture_result.manifest.ocr_prompt_template = ocr_output.prompt_template
     capture_result.manifest.served_ocr_models = sorted(
         {batch.served_model for batch in ocr_output.batches if batch.served_model}
     )
@@ -2450,6 +2456,7 @@ def _apply_ocr_metadata(manifest: CaptureManifest, result: SubmitTilesResult) ->
             "attempts": batch.attempts,
             "requested_model": batch.requested_model,
             "served_model": batch.served_model,
+            "usage": dict(batch.usage),
         }
         for batch in result.batches
     ]
@@ -2481,9 +2488,7 @@ def _apply_ocr_metadata(manifest: CaptureManifest, result: SubmitTilesResult) ->
     manifest.hardware_capabilities = result.host_capabilities
     manifest.ocr_local_service = result.local_service
     manifest.ocr_failover_events = [event.to_dict() for event in result.failover_events]
-    served_name = getattr(result, "served_model", None)
-    if served_name and hasattr(manifest, "served_ocr_model") and not getattr(manifest, "served_ocr_model", None):
-        manifest.served_ocr_model = served_name
+    manifest.served_ocr_model = result.served_model
     manifest.ocr_quota = {
         "limit": result.quota.limit,
         "used": result.quota.used,
@@ -2571,6 +2576,15 @@ def _effective_settings_for_config(
 
 def _build_capture_config(request: JobCreateRequest, settings: Settings) -> CaptureConfig:
     resolve_browser_transport(settings.browser.browser_transport)
+    if settings.ocr.remote_provider:
+        from app.remote_ocr import remote_endpoint, remote_headers
+        from app.settings import resolve_ocr_backend_defaults
+
+        _, backend_mode, _, _, _ = resolve_ocr_backend_defaults(settings.ocr)
+        # Configuration failures must be reported before scheduling a browser.
+        # The runtime binary is resolved on the eventual execution host.
+        remote_endpoint(settings=settings.ocr, backend_mode=backend_mode)
+        remote_headers(settings=settings.ocr, backend_mode=backend_mode)
     viewport_width = request.viewport_width or settings.browser.viewport_width
     viewport_height = request.viewport_height or settings.browser.viewport_height
     device_scale_factor = request.device_scale_factor or settings.browser.device_scale_factor
@@ -2595,11 +2609,12 @@ def _build_capture_config(request: JobCreateRequest, settings: Settings) -> Capt
         reduced_motion=True,
         profile_id=request.profile_id,
         long_side_px=long_side_px,
-        semantic_post_enabled=request.semantic_post_enabled,
-        semantic_post_max_chars=request.semantic_post_max_chars,
-        ocr_policy=policy_name,
+        ocr_policy=policy_name or settings.ocr.model,
         ocr_model=settings.ocr.model,
         ocr_use_fp8=settings.ocr.use_fp8,
+        ocr_max_tiles_in_flight=settings.ocr.max_concurrency,
+        semantic_post_enabled=request.semantic_post_enabled,
+        semantic_post_max_chars=request.semantic_post_max_chars,
     )
 
 
@@ -2608,7 +2623,7 @@ _OCR_PROMPT_VERSION = "v8_plain_text_accepted"
 
 
 def _build_cache_seed(*, config: CaptureConfig, settings: Settings) -> str:
-    """Build backend-agnostic cache seed for this capture request."""
+    """Build the capture and requested OCR configuration identity."""
 
     normalized_url = _normalize_url(config.url)
     payload: dict[str, Any] = {
@@ -2647,6 +2662,20 @@ def _build_cache_seed(*, config: CaptureConfig, settings: Settings) -> str:
     if settings.ocr.backend == "focr":
         payload["focr_executable"] = settings.ocr.focr_executable
         payload["focr_model"] = settings.ocr.focr_model
+    if settings.ocr.remote_provider:
+        from app.remote_ocr import OCR_PROMPT, remote_endpoint
+        from app.settings import resolve_ocr_backend_defaults
+
+        _, backend_mode, _, _, provider = resolve_ocr_backend_defaults(settings.ocr)
+        payload["native_ocr"] = {
+            "provider": provider,
+            "protocol": backend_mode,
+            "endpoint": remote_endpoint(settings=settings.ocr, backend_mode=backend_mode),
+            "prompt_sha256": hashlib.sha256(OCR_PROMPT.encode("utf-8")).hexdigest(),
+            "max_output_tokens": settings.ocr.remote.max_output_tokens,
+            "reasoning_effort": settings.ocr.remote.reasoning_effort,
+            "transport": settings.ocr.remote.transport,
+        }
     try:
         from app.blocklist import cached_blocklist
 

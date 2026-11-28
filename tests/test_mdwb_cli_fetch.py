@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import json
 from pathlib import Path
 from typing import Any
 
+import httpx
+import pytest
 from typer.testing import CliRunner
 import zstandard as zstd
 
+from app.schemas import JobCreateRequest
 from scripts import mdwb_cli
 
 runner = CliRunner()
@@ -152,6 +156,39 @@ def test_fetch_cache_flag(monkeypatch):
 
     assert result.exit_code == 0
     assert calls and calls[0]["reuse_cache"] is False
+
+
+@pytest.mark.parametrize("policy", [None, "luna", "haiku", "hydrogen"])
+def test_fetch_native_policy_payload_matches_public_job_schema(monkeypatch, policy):
+    observed = []
+
+    def handle(request):
+        assert request.method == "POST" and request.url.path == "/jobs"
+        payload = json.loads(request.content)
+        validated = JobCreateRequest.model_validate(payload)
+        observed.append((payload, validated))
+        return httpx.Response(202, json={"id": "native-policy-job"})
+
+    client = httpx.Client(base_url="http://localhost", transport=httpx.MockTransport(handle))
+    monkeypatch.setattr(mdwb_cli, "_client", lambda *_, **__: client)
+    monkeypatch.setattr(mdwb_cli, "_resolve_settings", lambda _: _fake_settings())
+    args = [
+        "fetch", "https://example.com/article", "--profile", "research", "--no-cache",
+        "--semantic-post", "--semantic-post-max-chars", "12345",
+    ]
+    if policy is not None:
+        args.extend(["--ocr-policy", policy])
+    result = runner.invoke(mdwb_cli.cli, args)
+
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert len(observed) == 1
+    payload, validated = observed[0]
+    assert "ocr" not in payload and ("ocr_policy" in payload) is (policy is not None)
+    assert validated.ocr_policy == policy
+    assert validated.url == "https://example.com/article" and validated.profile_id == "research"
+    assert validated.reuse_cache is False and validated.semantic_post_enabled is True
+    assert validated.semantic_post_max_chars == 12345
+    assert client.is_closed
 
 
 def test_fetch_resume_skips_completed_url(monkeypatch, tmp_path):

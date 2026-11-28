@@ -21,6 +21,43 @@ olmOCR-2-7B-1025:
   max_tiles_in_flight: 6
   prompt_template: "olmocr_v4"
 
+# Native remote vision APIs, verified against official provider catalogs.
+gpt-6-luna:
+  provider: "openai"
+  display_name: "OpenAI GPT-6 Luna"
+  aliases: ["luna", "openai-luna"]
+  long_side_px: 1288
+  fp8_preferred: false
+  max_tiles_in_flight: 8
+  prompt_template: "generic_ocr"
+  notes: "Native Responses API; image tiles, low reasoning effort, bounded output. Requires OPENAI_API_KEY."
+  refs:
+    - "https://developers.openai.com/api/docs/models/gpt-6-luna"
+
+claude-haiku-5-5:
+  provider: "anthropic"
+  display_name: "Anthropic Claude Haiku 5.5"
+  aliases: ["haiku", "anthropic-haiku"]
+  long_side_px: 1288
+  fp8_preferred: false
+  max_tiles_in_flight: 8
+  prompt_template: "generic_ocr"
+  notes: "Native Messages API; low effort, no sampling parameters. Requires ANTHROPIC_API_KEY."
+  refs:
+    - "https://platform.claude.com/docs/en/models/haiku-5-5/overview"
+
+gemini-4-hydrogen:
+  provider: "gemini"
+  display_name: "Google Gemini 4 Hydrogen"
+  aliases: ["hydrogen", "gemini-hydrogen"]
+  long_side_px: 1288
+  fp8_preferred: false
+  max_tiles_in_flight: 8
+  prompt_template: "generic_ocr"
+  notes: "Native Interactions API; stateless image conversion with low thinking level. Requires GEMINI_API_KEY."
+  refs:
+    - "https://aistudio.google.com/docs/models/gemini-4-hydrogen"
+
 focr:
   provider: "franken_ocr"
   display_name: "FrankenOCR local batch"
