@@ -8,8 +8,12 @@ curl -fsSL https://raw.githubusercontent.com/yourusername/markdown_web_browser/m
 ```
 
 ### Deploy with Docker Compose
+
+From the checkout, with the storage directories and OCR credentials configured as described below, start the API and check its readiness.
+
 ```bash
-./deploy.sh --compose deploy
+docker compose up --build -d web
+curl -fsS http://127.0.0.1:8000/health/ready
 ```
 
 ### Deploy to Kubernetes
@@ -68,13 +72,18 @@ docker pull yourusername/markdown-web-browser:latest
 ```
 
 #### Run container:
+
+The image targets Linux amd64 and includes the verified Chrome for Testing build. For bind mounts, create the storage directories before startup and grant UID 1000 write access. SQLite creates `data/runs.db` on first launch.
+
 ```bash
+mkdir -p data .cache ops
 docker run -d \
   --name mdwb \
   -p 8000:8000 \
   -p 9000:9000 \
   -v $(pwd)/data:/app/data \
   -v $(pwd)/.cache:/app/.cache \
+  -v $(pwd)/ops:/app/ops \
   -e OLMOCR_API_KEY=your-api-key \
   markdown-web-browser:latest
 ```
@@ -83,7 +92,7 @@ docker run -d \
 
 #### Development:
 ```bash
-docker-compose --profile dev up -d
+docker compose up --build -d web
 ```
 
 #### Production with monitoring:
@@ -131,7 +140,7 @@ MDWB_API_KEY=your-internal-api-key
 ```env
 # Server Configuration
 MDWB_SERVER_IMPL=granian  # Use Granian for production
-MDWB_SERVER_WORKERS=4      # Number of worker processes
+MDWB_SERVER_WORKERS=1      # Capture admission and cancellation are per process
 MDWB_GRANIAN_RUNTIME_THREADS=2  # Threads per worker
 
 # Performance Tuning

@@ -22,7 +22,9 @@ services:
       - WARNING_LOG_PATH=/app/ops/warnings.jsonl
       - PROMETHEUS_PORT=9000
       - MDWB_SERVER_IMPL=${MDWB_SERVER_IMPL:-granian}
-      - MDWB_SERVER_WORKERS=${MDWB_SERVER_WORKERS:-4}
+      - MDWB_SERVER_WORKERS=${MDWB_SERVER_WORKERS:-1}
+      - REQUIRE_API_KEY=${REQUIRE_API_KEY:-false}
+      - QUEUE_MAX_JOBS=${QUEUE_MAX_JOBS:-10}
       - MDWB_GRANIAN_RUNTIME_THREADS=${MDWB_GRANIAN_RUNTIME_THREADS:-2}
       - MDWB_SERVER_LOG_LEVEL=${MDWB_SERVER_LOG_LEVEL:-info}
     volumes:
@@ -32,12 +34,6 @@ services:
       - ./config:/app/config:ro
     networks:
       - mdwb-network
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 10s
 
   # Optional: Mock OCR server for development/testing
   mock-ocr:
