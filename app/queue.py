@@ -197,42 +197,32 @@ async def process_crawl_job(
     seed_url: str,
     max_depth: int = 1,
     domain_allowlist: Optional[list[str]] = None,
+    *,
+    max_pages: int = 100,
+    owner: str | None = None,
 ) -> Dict[str, Any]:
-    """Process a crawl job (depth-1 link expansion).
-
-    Args:
-        ctx: Arq worker context
-        job_id: Unique job identifier
-        seed_url: Starting URL
-        max_depth: Maximum crawl depth
-        domain_allowlist: Allowed domains for crawling
-
-    Returns:
-        dict: Crawl results with captured URLs
-    """
+    """Capture the seed and its allowed descendants inside the worker's slot."""
+    from app.auth import queued_owner
     from app.crawler import run_crawl
+    from app.jobs import JobManager
 
-    LOGGER.info(f"Starting crawl job {job_id} from {seed_url}")
-
-    try:
-        result = await run_crawl(
-            seed_url=seed_url,
-            max_depth=max_depth,
-            domain_allowlist=domain_allowlist or [],
-        )
-
-        LOGGER.info(f"Completed crawl job {job_id}, captured {result['completed']} pages")
-
-        return {
-            "status": "success",
-            "job_id": job_id,
-            "seed_url": seed_url,
-            "result": result,
-        }
-
-    except Exception as e:
-        LOGGER.error(f"Failed crawl job {job_id}: {e}", exc_info=True)
-        raise
+    if ctx["job_id"] != job_id:
+        raise ValueError("Arq identity does not match the crawl job ID")
+    with queued_owner(owner):
+        manager = JobManager(store=ctx["capture_store"], job_timeout_seconds=ctx["capture_timeout"])
+        try:
+            result = await run_crawl(
+                seed_url=seed_url,
+                max_depth=max_depth,
+                domain_allowlist=domain_allowlist,
+                max_pages=max_pages,
+                job_manager=manager,
+            )
+        finally:
+            await manager.shutdown()
+    if result["status"] == "failed" or (result["failed"] and not result["completed"]):
+        raise RuntimeError(f"Crawl {job_id} failed after {result['failed']} failed captures")
+    return {"status": "success", "job_id": job_id, "seed_url": seed_url, "result": result}
 
 
 # Arq worker function registry
@@ -301,7 +291,7 @@ class JobQueue:
         job_id = kwargs.get("job_id") or (args[0] if args else None)
         if not isinstance(job_id, str) or not job_id:
             raise ValueError("A capture or crawl job requires a nonempty job_id")
-        if function == "capture":
+        if function in {"capture", "crawl"}:
             from app.auth import current_owner
 
             kwargs["owner"] = current_owner()
@@ -459,7 +449,7 @@ def create_arq_worker(
             "capture_retry_delay": config.retry_delay,
             "capture_timeout": config.job_timeout,
             "handles_capture": any(
-                getattr(fn, "coroutine", fn) is process_capture_job for fn in functions
+                getattr(fn, "coroutine", fn) in (process_capture_job, process_crawl_job) for fn in functions
             ),
         },
         **worker_options,

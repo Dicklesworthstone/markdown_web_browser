@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from collections.abc import Callable
-from typing import Any, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
 from urllib.parse import urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 
@@ -26,6 +26,9 @@ from app.egress import (
     validate_network_url,
 )
 from app.settings import get_settings
+
+if TYPE_CHECKING:
+    from app.jobs import JobManager
 
 LOGGER = logging.getLogger(__name__)
 _ROBOTS_TIMEOUT_S = 5.0
@@ -470,6 +473,16 @@ class CrawlOrchestrator:
         finally:
             self._tasks.pop(crawl_id, None)
 
+    async def wait_for_crawl(self, crawl_id: str) -> Dict:
+        """Wait for this crawl and propagate caller cancellation to its traversal."""
+        task = self._tasks.get(crawl_id)
+        if task is not None:
+            await task
+        result = self.get_crawl_status(crawl_id)
+        if result is None:
+            raise KeyError(crawl_id)
+        return result
+
     def get_crawl_status(self, crawl_id: str) -> Optional[Dict]:
         """Get status of a crawl job."""
         state = self._active_crawls.get(crawl_id)
@@ -577,7 +590,11 @@ async def submit_and_wait_for_job(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_s
     while True:
-        snap = job_manager.get_snapshot(job_id)
+        if getattr(job_manager, "dispatch_queue", None) is not None:
+            await job_manager.restore_job_history(job_id)
+            snap = await asyncio.to_thread(job_manager.get_snapshot, job_id)
+        else:
+            snap = job_manager.get_snapshot(job_id)
         if snap is None:
             err = RuntimeError(f"Capture job {job_id} disappeared before completion")
             setattr(err, "job_id", job_id)
@@ -617,6 +634,8 @@ async def run_crawl(
     max_depth: int = 1,
     domain_allowlist: List[str] | None = None,
     max_pages: int = 100,
+    *,
+    job_manager: JobManager | None = None,
 ) -> Dict:
     """Run a simple crawl and wait for completion.
 
@@ -645,13 +664,20 @@ async def run_crawl(
         max_pages=max_pages,
     )
 
-    crawler = get_crawler()
-    crawl_id = await crawler.start_crawl(config)
+    from app.jobs import JobManager
 
-    # Wait for completion
-    while True:
-        status = crawler.get_crawl_status(crawl_id)
-        if status and status["status"] in ["completed", "failed"]:
-            return status
+    manager = job_manager or JobManager()
+    crawler = CrawlOrchestrator(store=manager.store)
 
-        await asyncio.sleep(1.0)
+    async def capture(url: str) -> str:
+        return await submit_and_wait_for_job(manager, url=url, owner=current_owner())
+
+    try:
+        crawl_id = await crawler.start_crawl(config, capture_fn=capture)
+        return await crawler.wait_for_crawl(crawl_id)
+    finally:
+        if job_manager is None:
+            try:
+                await manager.shutdown()
+            finally:
+                await manager.store.aclose()

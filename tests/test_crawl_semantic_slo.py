@@ -372,3 +372,46 @@ def test_unknown_job_endpoints_return_404(client: TestClient) -> None:
     assert client.post(f"/jobs/{missing_id}/tags", json={"tags": ["x"]}).status_code == 404
     assert client.delete(f"/jobs/{missing_id}/tag/x").status_code == 404
     assert client.post(f"/jobs/{missing_id}/share").status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_registered_crawl_captures_owned_child_jobs(tmp_path, monkeypatch):
+    from app import jobs
+    from app.auth import current_owner, queued_owner
+    from app.crawler import RobotsChecker
+    from app.queue import process_crawl_job
+    from app.store import StorageConfig, Store
+    from tests.test_job_manager import _fake_runner
+
+    seed = "https://example.com/seed"
+    child = "https://example.com/article"
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    captured = []
+
+    async def robots(self, url):
+        assert current_owner() == "owner:reader"
+        return True
+
+    async def capture(*, job_id, url, store, config=None, request=None):
+        captured.append((url, current_owner()))
+        result = await _fake_runner(job_id=job_id, url=url, store=store, config=config, request=request)
+        links = [{"href": "/article#notes"}, {"href": "https://other.example/skip"}] if url == seed else []
+        store.write_links(job_id=job_id, links=links)
+        return result
+
+    monkeypatch.setattr(RobotsChecker, "can_fetch", robots)
+    monkeypatch.setattr(jobs, "execute_capture_job", capture)
+    ctx = {"job_id": "crawl-reader", "capture_store": store, "capture_timeout": 30}
+    try:
+        receipt = await process_crawl_job(ctx, "crawl-reader", seed, owner="owner:reader")
+        assert receipt["result"]["completed"] == 2
+        assert receipt["result"]["failed"] == 0
+        assert captured == [(seed, "owner:reader"), (child, "owner:reader")]
+        with queued_owner("owner:reader"):
+            for page in receipt["result"]["results"]:
+                record = store.fetch_run(page["job_id"])
+                assert record and (record.status, record.owner_key) == ("DONE", "owner:reader")
+                assert store.read_manifest(page["job_id"])["url"] == page["url"]
+                assert store.read_artifacts(page["job_id"])
+    finally:
+        await store.aclose()
