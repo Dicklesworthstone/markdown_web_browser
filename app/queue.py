@@ -178,7 +178,7 @@ async def process_capture_job(
     ):
         manager = JobManager(store=store, job_timeout_seconds=ctx["capture_timeout"])
         snapshot = await manager.run_queued_capture(
-            job_id, request, retry=ctx["job_try"] > 1, cache_key=cache_key
+            job_id, request, retry=ctx["job_try"] > 1, cache_key=cache_key, recover_interrupted=True
         )
         if snapshot["state"] != "DONE":
             raise RuntimeError(snapshot.get("error") or f"Capture ended in {snapshot['state']}")
@@ -236,6 +236,15 @@ WORKER_FUNCTIONS = [
 class JobQueue:
     """High-level interface for job queue operations."""
 
+    @classmethod
+    def for_api(cls, settings: Settings) -> JobQueue | None:
+        mode = load_config(settings.env_path)("MDWB_JOB_BACKEND", default="local").strip().lower()
+        if mode == "redis":
+            return cls(QueueConfig.from_env(settings))
+        if mode != "local":
+            raise ValueError("MDWB_JOB_BACKEND must be local or redis")
+        return None
+
     def __init__(self, config: QueueConfig | None = None):
         """Initialize job queue.
 
@@ -260,6 +269,7 @@ class JobQueue:
         function: str,
         *args,
         priority: JobPriority = JobPriority.NORMAL,
+        existing_ok: bool = False,
         **kwargs,
     ) -> Job:
         """Enqueue a job for processing.
@@ -304,6 +314,8 @@ class JobQueue:
         )
 
         if job is None:
+            if existing_ok:
+                return Job(job_id, pool, _queue_name=queue_name)
             raise ValueError(f"Job ID already enqueued: {job_id}")
 
         LOGGER.info(f"Enqueued job {job.job_id} to {queue_name} (function={function})")

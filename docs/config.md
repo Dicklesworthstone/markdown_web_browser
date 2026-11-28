@@ -411,7 +411,16 @@ Queue configuration reads `REDIS_URL` and `QUEUE_MAX_JOBS` (10),
 `QUEUE_JOB_TIMEOUT` (3600 seconds), `QUEUE_KEEP_RESULT` (3600 seconds),
 `QUEUE_MAX_RETRIES` (3), and `QUEUE_RETRY_DELAY` (60 seconds). Concurrency and
 timeout must be positive; retention/retry counts/delay must be nonnegative.
-Durable API-to-worker integration remains tracked separately from these settings.
+Set `MDWB_JOB_BACKEND=redis` on the API to submit uncached captures to the normal
+Arq queue. Run `uv run python scripts/run_worker.py` with the same Redis URL,
+SQLite database, cache root, capture settings and profile directory as the API.
+The default `local` backend runs captures in the API process.
+
+Redis mode acknowledges a job after SQLite atomically records the request, owner
+and initial QUEUED event. An interrupted Redis delivery remains queued; the API
+checks for undelivered requests on startup and every minute. Outstanding Redis
+captures across API processes share a limit of `QUEUE_MAX_JOBS + QUEUE_MAX_WAITING`.
+The worker's concurrency limit applies to each worker process.
 
 The built-in API dispatcher allows `QUEUE_MAX_JOBS` simultaneous captures per
 process and up to `QUEUE_MAX_WAITING` additional submissions (default 64).

@@ -262,3 +262,149 @@ async def test_registered_capture_persists_owned_results_and_failures(redis_queu
     finally:
         AUTH_CONTEXT.reset(foreign)
         await store.aclose()
+
+
+async def test_api_redis_dispatch_recovers_admission_and_enforces_shared_capacity(
+    redis_queue, tmp_path, monkeypatch
+):
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    import httpx
+    from app import main as api
+    from app.auth import create_api_key
+    from app.jobs import JobManager
+    from app.store import StorageConfig, Store
+
+    config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store = Store(config)
+    monkeypatch.setattr(api, "settings", replace(api.settings, REQUIRE_API_KEY=True))
+    with store.session() as session:
+        key, _ = create_api_key(session, name="owner", owner="worker-test")
+        foreign, _ = create_api_key(session, name="foreign", owner="other")
+
+    def manager(store):
+        return JobManager(
+            store=store, dispatch_queue=redis_queue, max_active_jobs=1, max_waiting_jobs=1
+        )
+
+    first = manager(store)
+    monkeypatch.setattr(api, "store", store)
+    monkeypatch.setattr(api, "JOB_MANAGER", first)
+    headers = {api.settings.API_KEY_HEADER: key}
+    payload = {
+        "url": "https://example.com/worker-test",
+        "profile_id": "reading",
+        "viewport_width": 704,
+        "semantic_post_enabled": True,
+        "tags": ["worker-test"],
+        "reuse_cache": False,
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        with patch.object(
+            redis_queue, "enqueue", AsyncMock(side_effect=ConnectionError("offline"))
+        ):
+            response = await client.post("/jobs", headers=headers, json=payload)
+            assert response.status_code == 202 and response.json()["state"] == "QUEUED", (
+                response.text
+            )
+        job_id = response.json()["id"]
+        assert not first._tasks
+        second_store = Store(config)
+        second = manager(second_store)
+        monkeypatch.setattr(api, "store", second_store)
+        monkeypatch.setattr(api, "JOB_MANAGER", second)
+        cold = await client.get(f"/jobs/{job_id}", headers=headers)
+        assert cold.status_code == 200 and cold.json()["state"] == "QUEUED"
+        assert (
+            await client.get(f"/jobs/{job_id}", headers={api.settings.API_KEY_HEADER: foreign})
+        ).status_code == 404
+        cancel_id = (await client.post("/jobs", headers=headers, json=payload)).json()["id"]
+        overflow = await client.post("/jobs", headers=headers, json=payload)
+        assert overflow.status_code == 503 and overflow.headers["Retry-After"] == "1"
+        cancelled = await client.post(f"/jobs/{cancel_id}/cancel", headers=headers)
+        assert cancelled.status_code == 200 and cancelled.json()["state"] == "CANCELLED"
+        await second.recover_dispatches()
+        await second.recover_dispatches()
+        child = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import asyncio,sys; from pathlib import Path; "
+            "from tests.test_worker_queue import _run_fixture_worker; "
+            "asyncio.run(_run_fixture_worker(int(sys.argv[1]), Path(sys.argv[2])))",
+            str(redis_queue.config.redis_port),
+            str(tmp_path),
+            cwd=Path(__file__).resolve().parents[1],
+        )
+        try:
+            assert await asyncio.wait_for(child.wait(), 60) == 0
+        finally:
+            if child.returncode is None:
+                child.kill()
+                await child.wait()
+        done = await client.get(f"/jobs/{job_id}", headers=headers)
+        assert done.status_code == 200 and done.json()["state"] == "DONE", done.text
+        assert "Invoice 7319." in second_store.read_markdown(job_id)
+        cancelled_run = second_store.fetch_run(cancel_id)
+        assert cancelled_run is not None and cancelled_run.status == "CANCELLED"
+        events = second_store.read_job_events(job_id, owner="owner:worker-test")
+        states = [e.get("snapshot", {}).get("state") for e in events]
+        assert states[0] == "QUEUED" and states.count("DONE") == 1
+    await second_store.aclose()
+    await store.aclose()
+
+
+async def test_redis_worker_setup_failure_and_fenced_interruption(
+    redis_queue, tmp_path, monkeypatch
+):
+    from app import jobs
+    from app.jobs import JobManager
+    from app.schemas import JobCreateRequest
+    from app.store import StorageConfig, Store
+    from tests.test_job_manager import _fake_runner
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    api = JobManager(store=store, dispatch_queue=redis_queue)
+    request = JobCreateRequest(url="https://example.com/worker-test", reuse_cache=False)
+    first = await api.create_job(request)
+    with monkeypatch.context() as m:
+        m.setattr(jobs, "_build_cache_key", lambda **kwargs: "different-worker-config")
+        with pytest.raises(ValueError, match="cache key"):
+            await JobManager(store=store).run_queued_capture(
+                first["id"], request, retry=False, cache_key=None
+            )
+    failed = store.fetch_run(first["id"])
+    assert failed is not None and failed.status == "FAILED"
+    events = store.read_job_events(first["id"], owner=None)
+    assert events[-1]["snapshot"]["state"] == "FAILED"
+    assert "cache key" in events[-1]["snapshot"]["error"]
+
+    second = await api.create_job(request)
+    started = asyncio.Event()
+
+    async def interrupted(**kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    manager = JobManager(store=store, runner=interrupted)
+    attempt = asyncio.create_task(
+        manager.run_queued_capture(second["id"], request, retry=False, cache_key=None)
+    )
+    await asyncio.wait_for(started.wait(), 5)
+    attempt.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await attempt
+    pending = store.fetch_run(second["id"])
+    assert pending is not None and pending.status == "CAPTURING"
+    with pytest.raises(RuntimeError, match="unfinished capture"):
+        await manager.run_queued_capture(second["id"], request, retry=True, cache_key=None)
+    reclaimed = JobManager(store=store, runner=_fake_runner)
+    done = await reclaimed.run_queued_capture(
+        second["id"], request, retry=True, cache_key=None, recover_interrupted=True
+    )
+    assert done["state"] == "DONE"
+    record = store.fetch_run(second["id"])
+    assert record is not None and record.cache_path != pending.cache_path
+    await store.aclose()

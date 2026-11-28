@@ -28,6 +28,7 @@ from app import metrics
 from app.citations import CitationError, SpanCitation, cite_span
 from app.auth import AUTH_CONTEXT, authenticate, claim_resource, current_owner, owns_resource
 from app.rate_limit import consume_shared
+from app.queue import JobQueue
 from app.crawler import CrawlConfig, get_crawler, submit_and_wait_for_job
 from app.dom_links import blend_dom_with_ocr, demo_dom_links, demo_ocr_links, serialize_links
 from app.jobs import (
@@ -172,7 +173,10 @@ try:
 except ValueError:  # pragma: no cover - already registered
     LOGGER.debug("Prometheus /metrics endpoint already exposed")
 
-JOB_MANAGER = JobManager(webhook_sender=build_signed_webhook_sender(settings.webhook_secret))
+JOB_MANAGER = JobManager(
+    webhook_sender=build_signed_webhook_sender(settings.webhook_secret),
+    dispatch_queue=JobQueue.for_api(settings),
+)
 store = build_store()
 _DEFAULT_STORE = store
 JOB_MANAGER.store = store

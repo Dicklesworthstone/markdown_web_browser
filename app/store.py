@@ -151,6 +151,20 @@ class EventCursorRecord(SQLModel, table=True):
     sequence: int = -1
 
 
+class CaptureDispatch(SQLModel, table=True):
+    """Validated request retained across API and Redis restarts."""
+
+    __tablename__ = "capture_dispatch"
+    job_id: str = Field(primary_key=True, foreign_key="runs.id")
+    request: dict[str, Any] = Field(sa_column=Column(SQLITE_JSON, nullable=False))
+    cancel_reason: str | None = None
+    cache_key: str
+
+
+class DispatchCapacityError(RuntimeError):
+    """The shared capture queue has reached its configured limit."""
+
+
 class JobEventRecord(SQLModel, table=True):
     """Append-only canonical events; initial admission can precede run allocation."""
 
@@ -461,6 +475,25 @@ class Store:
         tags: list[str] | None = None,
         purge_at: datetime | None = None,
     ) -> RunPaths:
+        record, paths = self._new_run(
+            job_id, url, started_at, profile_id, owner, cache_key, tags, purge_at
+        )
+        with self.session() as session:
+            session.add(record)
+            session.commit()
+        return paths
+
+    def _new_run(
+        self,
+        job_id: str,
+        url: str,
+        started_at: datetime,
+        profile_id: str | None,
+        owner: str | None,
+        cache_key: str | None,
+        tags: list[str] | None,
+        purge_at: datetime | None,
+    ) -> tuple[RunRecord, RunPaths]:
         paths = RunPaths.from_url(
             url=url, started_at=started_at, config=self.config, cache_key=cache_key
         )
@@ -490,10 +523,175 @@ class Store:
             tags=list(tags) if tags else None,
             purge_at=effective_purge_at,
         )
+        return record, paths
+
+    def reserve_dispatch(
+        self,
+        *,
+        job_id: str,
+        owner: str | None,
+        request: dict[str, Any],
+        cache_key: str,
+        snapshot: dict[str, Any],
+        limit: int,
+    ) -> None:
+        """Commit admission, ownership, replayable request and first event together."""
+        now = datetime.now(timezone.utc)
         with self.session() as session:
+            conn = session.connection()
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            count = conn.exec_driver_sql(
+                "SELECT count(*) FROM capture_dispatch d JOIN runs r ON r.id=d.job_id "
+                "WHERE r.status NOT IN ('DONE','FAILED','CANCELLED')"
+            ).scalar_one()
+            if count >= limit:
+                raise DispatchCapacityError("Capture queue unavailable, retry later")
+            record, paths = self._new_run(
+                job_id,
+                request["url"],
+                now,
+                request.get("profile_id"),
+                owner,
+                cache_key,
+                request["tags"],
+                None,
+            )
+            record.status = "QUEUED"
             session.add(record)
+            session.flush()
+            session.add(CaptureDispatch(job_id=job_id, request=request, cache_key=cache_key))
+            if owner:
+                session.add(ResourceOwner(resource=f"job:{job_id}", owner_key=owner))
+            session.flush()
+            snapshot["manifest_path"] = str(paths.manifest_path)
+            self._append_event_in_session(
+                session,
+                job_id=job_id,
+                owner=owner,
+                payload={
+                    "event": "snapshot",
+                    "snapshot": dict(snapshot),
+                    "timestamp": now.isoformat(),
+                },
+            )
             session.commit()
-        return paths
+
+    def pending_dispatches(self) -> list[tuple[str, str | None, dict[str, Any], str]]:
+        with self.session() as session:
+            rows = session.exec(
+                select(
+                    CaptureDispatch.job_id,
+                    RunRecord.owner_key,
+                    CaptureDispatch.request,
+                    CaptureDispatch.cache_key,
+                )
+                .join(RunRecord, col(RunRecord.id) == CaptureDispatch.job_id)
+                .where(RunRecord.status == "QUEUED")
+            )
+            return [(job_id, owner, options, key) for job_id, owner, options, key in rows]
+
+    def has_dispatch(self, job_id: str) -> bool:
+        with self.session() as session:
+            return session.get(CaptureDispatch, job_id) is not None
+
+    def request_dispatch_cancel(self, *, job_id: str, owner: str | None, reason: str) -> bool:
+        """Persist the user's intent before asking an active Arq worker to abort."""
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            run = session.get(RunRecord, job_id)
+            dispatch = session.get(CaptureDispatch, job_id)
+            if (
+                not run
+                or not dispatch
+                or run.owner_key != owner
+                or run.status in {"DONE", "FAILED", "CANCELLED"}
+            ):
+                return False
+            dispatch.cancel_reason = reason
+            session.add(dispatch)
+            waiting = run.status == "QUEUED"
+            if waiting:
+                self._finish_dispatch(session, run, "CANCELLED", reason)
+            session.commit()
+            return waiting
+
+    def dispatch_cancel_reason(self, job_id: str) -> str | None:
+        with self.session() as session:
+            dispatch = session.get(CaptureDispatch, job_id)
+            return dispatch.cancel_reason if dispatch is not None else None
+
+    def _finish_dispatch(self, session: Session, run: RunRecord, state: str, error: str) -> None:
+        previous = session.exec(
+            select(JobEventRecord)
+            .where(JobEventRecord.job_id == run.id)
+            .where(col(JobEventRecord.payload)["event"].as_string() == "snapshot")
+            .order_by(col(JobEventRecord.sequence).desc())
+            .limit(1)
+        ).one()
+        now = datetime.now(timezone.utc)
+        run.status = state
+        run.finished_at = now
+        session.add(run)
+        self._append_event_in_session(
+            session,
+            job_id=run.id,
+            owner=run.owner_key,
+            payload={
+                "event": "snapshot",
+                "timestamp": now.isoformat(),
+                "snapshot": {**previous.payload["snapshot"], "state": state, "error": error},
+            },
+        )
+
+    def fail_dispatch_setup(self, *, job_id: str, owner: str | None, error: str) -> None:
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            run = session.get(RunRecord, job_id)
+            if run and run.owner_key == owner and run.status == "CAPTURING":
+                self._finish_dispatch(session, run, "FAILED", error)
+                session.commit()
+
+    def claim_dispatch(
+        self, *, job_id: str, owner: str | None, request: dict[str, Any], recover_interrupted: bool
+    ) -> bool:
+        with self.session() as session:
+            conn = session.connection()
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            dispatch = session.get(CaptureDispatch, job_id)
+            if not dispatch:
+                return False
+            run = session.get(RunRecord, job_id)
+            if run is None or run.owner_key != owner or dispatch.request != request:
+                raise ValueError("Queued capture conflicts with its admission")
+            if run.status not in {"QUEUED", "CAPTURING"}:
+                return False
+            if dispatch.cancel_reason is not None:
+                self._finish_dispatch(session, run, "CANCELLED", dispatch.cancel_reason)
+                session.commit()
+                return False
+            if run.status == "CAPTURING" and recover_interrupted:
+                fresh, _ = self._new_run(
+                    job_id,
+                    run.url,
+                    datetime.now(timezone.utc),
+                    run.profile_id,
+                    owner,
+                    dispatch.cache_key,
+                    run.tags,
+                    run.purge_at,
+                )
+                for field in RunRecord.model_fields:
+                    if field not in {"id", "owner_key", "started_at"}:
+                        setattr(run, field, getattr(fresh, field))
+                for table in ("section_embeddings", "section_embedding_meta", "links"):
+                    conn.exec_driver_sql(f"DELETE FROM {table} WHERE run_id = ?", (job_id,))
+            elif run.status != "QUEUED":
+                return False
+            run.status = "CAPTURING"
+            run.cache_key = dispatch.cache_key
+            session.add(run)
+            session.commit()
+            return True
 
     def set_tags(self, *, job_id: str, tags: list[str]) -> None:
         """Replace the tag set on a run (idempotent)."""
@@ -1619,6 +1817,7 @@ class Store:
             )
             session.exec(_delete(LinkRecord).where(col(LinkRecord.run_id) == job_id))
             session.exec(_delete(WebhookRecord).where(col(WebhookRecord.job_id) == job_id))
+            session.exec(_delete(CaptureDispatch).where(col(CaptureDispatch.job_id) == job_id))
             session.exec(
                 _delete(ResourceOwner).where(col(ResourceOwner.resource) == f"job:{job_id}")
             )

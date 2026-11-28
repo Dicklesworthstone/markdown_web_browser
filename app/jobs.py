@@ -23,7 +23,7 @@ import httpx
 import httpcore
 
 from app import metrics
-from app.auth import claim_resource, current_owner, owns_resource
+from app.auth import claim_resource, current_owner, owns_resource, queued_owner
 from app.capture import (
     CAPTURE_PIPELINE_VERSION,
     CaptureConfig,
@@ -59,7 +59,8 @@ from app.ocr_client import OCRRequest, SubmitTilesResult, resolve_ocr_backend, s
 from app.ocr_policy import resolve_model_policy, settings_for_policy
 from app.schemas import JobCreateRequest, ManifestMetadata
 from app.settings import Settings, load_config, resolve_semantic_post_settings, settings as global_settings
-from app.store import Store, build_store
+from app.store import DispatchCapacityError, Store, build_store
+from app.queue import JobQueue
 from app.semantic_post import SemanticPostSettings, apply_semantic_post
 from app.stitch import stitch_markdown
 from app.warning_log import append_warning_log, summarize_dom_assists
@@ -321,6 +322,7 @@ class JobManager:
         shutdown_timeout_seconds: float = 10,
         max_active_jobs: int | None = None,
         max_waiting_jobs: int | None = None,
+        dispatch_queue: JobQueue | None = None,
     ) -> None:
         env = load_config(global_settings.env_path)
         if max_active_jobs is None:
@@ -331,6 +333,7 @@ class JobManager:
             raise ValueError("QUEUE_MAX_JOBS must be positive and QUEUE_MAX_WAITING nonnegative")
         self._capture_slots = asyncio.Semaphore(max_active_jobs)
         self._admission_limit = max_active_jobs + max_waiting_jobs
+        self.dispatch_queue = dispatch_queue
         self._submitting = 0
         self._capture_started: dict[str, float] = {}
         self.store = store or build_store()
@@ -597,6 +600,7 @@ class JobManager:
         owner: str | None,
         job_id: str | None = None,
         expected_cache_key: str | None = None,
+        preallocated: bool = False,
     ) -> JobSnapshot:
         active_settings = settings_for_policy(global_settings, request.ocr_policy)
         capture_config = _build_capture_config(request, active_settings)
@@ -606,6 +610,21 @@ class JobManager:
         if expected_cache_key is not None and expected_cache_key != cache_key:
             raise ValueError("Capture cache key disagrees with the request configuration")
         capture_config.cache_key = cache_key
+        # The CLI cannot attest to the loaded weights and tokenizer.
+        reuse_cache = request.reuse_cache and active_settings.ocr.backend != "focr"
+        is_remote = self.dispatch_queue is not None and job_id is None
+        remote_cache_hit = None
+        if is_remote:
+            if reuse_cache:
+                remote_cache_hit = await asyncio.to_thread(
+                    self.store.find_cache_hit, cache_key, owner=current_owner()
+                )
+            if remote_cache_hit is None or not await asyncio.to_thread(
+                self._cache_record_reusable, remote_cache_hit
+            ):
+                return await self._dispatch_capture(
+                    request, capture_config, cache_key, active_settings, tags
+                )
         if job_id is None:
             job_id = uuid4().hex
             claim_resource(self.store, f"job:{job_id}")
@@ -662,16 +681,17 @@ class JobManager:
             await self.flush_events()
             return self._snapshot_payload(job_id)
 
-        cache_record = None
-        # The batch CLI reports the requested model, but does not attest to
-        # the loaded weights or tokenizer. Keep each such capture independent.
-        reuse_cache = request.reuse_cache and active_settings.ocr.backend != "focr"
-        if reuse_cache:
+        cache_record = remote_cache_hit
+        if reuse_cache and not preallocated and not is_remote:
             try:
                 cache_record = self.store.find_cache_hit(cache_key, owner=owner)
             except TypeError:
                 cache_record = self.store.find_cache_hit(cache_key)
-        if cache_record is not None and not self._cache_record_reusable(cache_record):
+        if (
+            not is_remote
+            and cache_record is not None
+            and not self._cache_record_reusable(cache_record)
+        ):
             cache_record = None
         if cache_record:
             self._complete_as_cache_hit(
@@ -684,7 +704,7 @@ class JobManager:
             await self.flush_events()
             return self._snapshot_payload(job_id)
 
-        if reuse_cache and cache_key and getattr(self.store, "cache_ttl_hours", 24) > 0:
+        if reuse_cache and not preallocated and cache_key and getattr(self.store, "cache_ttl_hours", 24) > 0:
             inflight_job_id = None
             for existing_id, existing_task in list(self._tasks.items()):
                 if existing_id == job_id or existing_task is None or existing_task.done():
@@ -718,7 +738,13 @@ class JobManager:
                 return self._snapshot_payload(job_id)
 
         task = asyncio.create_task(
-            self._run_job(job_id=job_id, url=request.url, config=capture_config, request=request)
+            self._run_job(
+                job_id=job_id,
+                url=request.url,
+                config=capture_config,
+                request=request,
+                allocated=preallocated,
+            )
         )
         self._tasks[job_id] = task
         task.add_done_callback(self._job_finished)
@@ -731,18 +757,101 @@ class JobManager:
             if error is not None:
                 LOGGER.error("Capture job task failed: %s", error)
 
+    async def _dispatch_capture(
+        self,
+        request: JobCreateRequest,
+        config: CaptureConfig,
+        cache_key: str,
+        settings: Settings,
+        tags: list[str] | None,
+    ) -> JobSnapshot:
+        job_id = uuid4().hex
+        owner = current_owner()
+        options = request.model_dump(mode="json")
+        if settings.ocr.backend == "focr":
+            options["ocr_policy"] = "focr"
+            options["long_side_px"] = config.long_side_px
+        options["tags"] = list(dict.fromkeys([*request.tags, *(tags or [])]))
+        snapshot = build_initial_snapshot(
+            request.url,
+            job_id=job_id,
+            owner=owner,
+            settings=settings,
+            profile_id=config.profile_id,
+            capture_config=config,
+        )
+        snapshot.update(state=JobState.QUEUED.value, tags=options["tags"])
+        try:
+            await _await_thread_write(
+                self.store.reserve_dispatch,
+                job_id=job_id,
+                owner=owner,
+                request=options,
+                cache_key=cache_key,
+                snapshot=snapshot,
+                limit=self._admission_limit,
+            )
+        except DispatchCapacityError as exc:
+            raise JobCapacityError(str(exc)) from exc
+        # SQLite owns admission. A transport interruption leaves the validated
+        # request queued for the next dispatcher with the same Arq identity.
+        try:
+            async with asyncio.timeout(2):
+                await self._enqueue_reserved(job_id, options, cache_key)
+        except Exception:
+            LOGGER.warning("Capture %s awaits Redis delivery", job_id, exc_info=True)
+        return snapshot
+
+    async def _enqueue_reserved(self, job_id: str, options: dict[str, Any], cache_key: str) -> None:
+        assert self.dispatch_queue is not None
+        await self.dispatch_queue.enqueue(
+            "capture",
+            job_id=job_id,
+            url=options["url"],
+            request_options=options,
+            cache_key=cache_key,
+            existing_ok=True,
+        )
+
+    async def recover_dispatches(self) -> None:
+        if self.dispatch_queue is None:
+            return
+        for job_id, owner, options, cache_key in await asyncio.to_thread(
+            self.store.pending_dispatches
+        ):
+            with queued_owner(owner):
+                await self._enqueue_reserved(job_id, options, cache_key)
+
     async def run_queued_capture(
-        self, job_id: str, request: JobCreateRequest, *, retry: bool, cache_key: str | None
+        self,
+        job_id: str,
+        request: JobCreateRequest,
+        *,
+        retry: bool,
+        cache_key: str | None,
+        recover_interrupted: bool = False,
     ) -> JobSnapshot:
         """Run a claimed Arq capture and wait for its durable terminal result."""
         owner = current_owner()
         record = await asyncio.to_thread(self.store.fetch_queued_run, job_id, owner=owner)
+        preallocated = False
         if record is not None:
             if (record.owner_key, record.url, record.profile_id) != (
                 owner, request.url, request.profile_id
             ):
                 raise ValueError("Queued capture conflicts with the existing run")
-            if not retry:
+            preallocated = await _await_thread_write(
+                self.store.claim_dispatch,
+                job_id=job_id,
+                owner=owner,
+                request=request.model_dump(mode="json"),
+                recover_interrupted=retry and recover_interrupted,
+            )
+        if preallocated:
+            claimed = await asyncio.to_thread(self.store.fetch_run, job_id)
+            cache_key = claimed.cache_key if claimed else cache_key
+        if record is not None and not preallocated:
+            if not retry and not await asyncio.to_thread(self.store.has_dispatch, job_id):
                 raise ValueError("Run ID has already been used")
             await self.restore_job_history(job_id)
             previous = await asyncio.to_thread(self.get_snapshot, job_id)
@@ -762,12 +871,23 @@ class JobManager:
             # original artifacts. Leave the active run for explicit recovery.
             raise RuntimeError("Cannot resume an unfinished capture without an exclusive claim")
 
-        if retry:
+        if retry and not preallocated:
             raise RuntimeError("Cannot confirm the previous capture's allocation")
-        await self._submit_job(
-            request, job_id=job_id, owner=owner, tags=None,
-            expected_cache_key=cache_key,
-        )
+        try:
+            await self._submit_job(
+                request,
+                job_id=job_id,
+                owner=owner,
+                tags=None,
+                expected_cache_key=cache_key,
+                preallocated=preallocated,
+            )
+        except Exception as exc:
+            if preallocated:
+                await _await_thread_write(
+                    self.store.fail_dispatch_setup, job_id=job_id, owner=owner, error=str(exc)
+                )
+            raise
         task = self._tasks.get(job_id)
         if task is not None:
             await task
@@ -1052,6 +1172,30 @@ class JobManager:
         operations run in threads; the runner drains its admitted writes before
         persisting its terminal status.
         """
+        if self.dispatch_queue is not None and await asyncio.to_thread(
+            self.store.has_dispatch, job_id
+        ):
+            await self.restore_job_history(job_id)
+            snapshot = await asyncio.to_thread(self.get_snapshot, job_id)
+            if snapshot is None or self._is_terminal_value(snapshot.get("state")):
+                return False
+            if await _await_thread_write(
+                self.store.request_dispatch_cancel,
+                job_id=job_id,
+                owner=current_owner(),
+                reason=reason,
+            ):
+                await self.restore_job_history(job_id)
+                return True
+            try:
+                aborted = await self.dispatch_queue.cancel_job(job_id)
+            except Exception as exc:
+                raise EventPersistenceError("Worker cancellation could not be confirmed") from exc
+            await self.restore_job_history(job_id)
+            if self._is_terminal(job_id):
+                return aborted
+            if not aborted:
+                raise EventPersistenceError("Worker cancellation could not be confirmed")
         snapshot = await asyncio.to_thread(self.get_snapshot, job_id)
         if snapshot is None or self._is_terminal(job_id):
             return False
@@ -1330,6 +1474,8 @@ class JobManager:
                     "Timed out waiting for %d job tasks on shutdown", len(active_tasks)
                 )
         self._tasks.clear()
+        if self.dispatch_queue is not None:
+            await self.dispatch_queue.close()
 
     async def _cleanup_completed_jobs(self, now: datetime, retention_hours: int = 2) -> None:
         """Clean up in-memory data for completed jobs older than retention_hours.
@@ -1389,6 +1535,10 @@ class JobManager:
         last_cleanup = datetime.now(timezone.utc)
         while not self._shutdown:
             try:
+                try:
+                    await self.recover_dispatches()
+                except Exception:
+                    LOGGER.warning("Queued captures await Redis delivery", exc_info=True)
                 await asyncio.sleep(60)  # Check every minute
                 now = datetime.now(timezone.utc)
 
@@ -1474,24 +1624,26 @@ class JobManager:
         url: str,
         config: CaptureConfig | None = None,
         request: JobCreateRequest | None = None,
+        allocated: bool = False,
     ) -> None:
         storage = self.store
         started_at = datetime.now(timezone.utc)
         profile_id = getattr(config, "profile_id", None)
         cache_key = self._cache_keys.get(job_id)
-        allocated = False
+        durable_dispatch = allocated
         slot_acquired = False
         try:
             try:
-                await _await_thread_write(
-                    storage.allocate_run,
-                    job_id=job_id,
-                    url=url,
-                    started_at=started_at,
-                    profile_id=profile_id,
-                    cache_key=cache_key,
-                    tags=self._job_tags.get(job_id) or None,
-                )
+                if not allocated:
+                    await _await_thread_write(
+                        storage.allocate_run,
+                        job_id=job_id,
+                        url=url,
+                        started_at=started_at,
+                        profile_id=profile_id,
+                        cache_key=cache_key,
+                        tags=self._job_tags.get(job_id) or None,
+                    )
                 allocated = True
             except asyncio.CancelledError:
                 # The write helper drains allocation even on repeated cancellation.
@@ -1523,6 +1675,11 @@ class JobManager:
                 )
             else:
                 capture_result, tile_artifacts = await runner_coro
+            if durable_dispatch:
+                cancellation = await asyncio.to_thread(self.store.dispatch_cancel_reason, job_id)
+                if cancellation is not None:
+                    self._snapshots[job_id]["error"] = cancellation
+                    raise asyncio.CancelledError
             if self._shutdown or self._is_terminal(job_id):
                 if self._state_is(job_id, JobState.DONE):
                     return
@@ -1566,6 +1723,13 @@ class JobManager:
                 )
             self._set_state(job_id, JobState.FAILED)
         except asyncio.CancelledError:
+            if durable_dispatch:
+                reason = await asyncio.to_thread(self.store.dispatch_cancel_reason, job_id)
+                if reason is None:
+                    # Arq retries interrupted attempts after shutdown. The writer
+                    # lock and the original request fence the replacement attempt.
+                    raise
+                self._snapshots[job_id]["error"] = reason
             current = (self._snapshots.get(job_id) or {}).get("state")
             terminal = (
                 JobState.FAILED
@@ -2413,9 +2577,11 @@ def _build_capture_config(request: JobCreateRequest, settings: Settings) -> Capt
     color_scheme = (request.color_scheme or settings.browser.color_scheme or "light").lower()
     if color_scheme not in {"light", "dark"}:
         color_scheme = "light"
-    policy = resolve_model_policy(request.ocr_policy) if request.ocr_policy else None
+    policy_name = "focr" if settings.ocr.backend == "focr" else request.ocr_policy
+    policy = resolve_model_policy(policy_name) if policy_name else None
     limit = policy.long_side_px if policy else settings.browser.long_side_px
-    long_side_px = request.long_side_px or limit
+    default_size = min(settings.browser.long_side_px, limit) if policy_name == "focr" else limit
+    long_side_px = request.long_side_px or default_size
     if long_side_px > limit:
         raise ValueError(f"long_side_px exceeds selected model policy limit {limit}")
     if long_side_px <= settings.browser.tile_overlap_px:
@@ -2431,7 +2597,7 @@ def _build_capture_config(request: JobCreateRequest, settings: Settings) -> Capt
         long_side_px=long_side_px,
         semantic_post_enabled=request.semantic_post_enabled,
         semantic_post_max_chars=request.semantic_post_max_chars,
-        ocr_policy="focr" if settings.ocr.backend == "focr" else request.ocr_policy,
+        ocr_policy=policy_name,
         ocr_model=settings.ocr.model,
         ocr_use_fp8=settings.ocr.use_fp8,
     )
