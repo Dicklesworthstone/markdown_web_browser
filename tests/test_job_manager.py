@@ -365,15 +365,16 @@ async def test_job_manager_event_log_clamps_length(monkeypatch, tmp_path: Path):
     task = manager._tasks[job_id]
     await task
 
-    manager._set_state(job_id, JobState.NAVIGATING)
-    manager._set_state(job_id, JobState.CAPTURING)
-    manager._set_state(job_id, JobState.DONE)
+    # Completed captures cannot re-enter active stages. Exercise journal
+    # retention with permitted custom events after the terminal snapshot.
+    for number in range(4):
+        manager._record_custom_event(job_id, "retention_probe", {"number": number})
     await manager.flush_events()
 
     history = manager.get_events(job_id)
 
     assert len(history) == 3
-    assert history[0]["snapshot"]["state"] == JobState.NAVIGATING.value
+    assert [entry["data"]["number"] for entry in history] == [1, 2, 3]
 
 
 @pytest.mark.asyncio
@@ -408,7 +409,7 @@ async def test_job_manager_events_sequence_filter(tmp_path: Path):
 
     assert manager.get_events(job_id, min_sequence=last_seq) == []
 
-    manager._set_state(job_id, JobState.NAVIGATING)
+    manager._record_custom_event(job_id, "cursor_probe", {"after": last_seq})
 
     await manager.flush_events()
     new_events = manager.get_events(job_id, min_sequence=last_seq)
@@ -450,10 +451,11 @@ async def test_job_manager_subscribe_events_stream(tmp_path: Path):
         assert backlog, "Expected backlog events to replay"
         last_sequence = backlog[-1]["sequence"]
 
-        manager._set_state(job_id, JobState.NAVIGATING)
+        manager._record_custom_event(job_id, "subscription_probe", {"after": last_sequence})
         event = await asyncio.wait_for(queue.get(), timeout=1)
 
-        assert event["snapshot"]["state"] == JobState.NAVIGATING.value
+        assert event["event"] == "subscription_probe"
+        assert event["data"]["after"] == last_sequence
         assert event["sequence"] > last_sequence
     finally:
         manager.unsubscribe_events(job_id, queue)
@@ -2186,6 +2188,261 @@ async def test_capture_stage_callbacks_reach_global_and_job_streams(tmp_path: Pa
     assert not manager._global_subscribers and not manager._subscribers
 
 
+@pytest.mark.parametrize(
+    "operation",
+    ["extract_headings_from_html", "extract_dom_text_overlays", "stitch_markdown", "extract_links_from_markdown"],
+)
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_ocr_postprocessing_keeps_health_and_stream_live_and_drains_capacity(
+    tmp_path, monkeypatch, operation, cancel
+):
+    """Real DOM/stitch/store work with authored capture and inference fixtures."""
+    import copy
+    import json
+    from threading import get_ident
+
+    import httpx
+    from starlette.requests import Request
+    from app import main
+
+    fixture_store = Store(StorageConfig(tmp_path / "fixture-cache", tmp_path / "fixture.db"))
+    fixture_store.allocate_run(
+        job_id="fixture", url="https://example.com/article", started_at=datetime.now()
+    )
+    source, _ = await _fake_runner(
+        job_id="fixture", url="https://example.com/article", store=fixture_store
+    )
+    source.dom_snapshot = b'<h2>Invoice</h2><p>Invoice 7319: 42.</p><a href="/guide">Guide</a>'
+    await fixture_store.aclose()
+    entered, release, finished = Event(), Event(), Event()
+    loop_thread = get_ident()
+    work_threads = []
+    capture_calls = []
+    stage_threads = []
+    original = getattr(jobs_module, operation)
+
+    def gated_operation(*args, **kwargs):
+        if not entered.is_set():
+            work_threads.append(get_ident())
+            entered.set()
+            try:
+                assert release.wait(5), "postprocessing barrier was not released"
+                return original(*args, **kwargs)
+            finally:
+                finished.set()
+        return original(*args, **kwargs)
+
+    async def fixture_capture(config):
+        capture_calls.append(config.url)
+        return copy.deepcopy(source)
+
+    async def fixture_ocr(*, requests, settings, on_progress):
+        on_progress(1, 1)
+        return SubmitTilesResult(
+            markdown_chunks=["# Invoice\n\nInvoice 7319: 42.\n\n[Guide](/guide)"],
+            batches=[],
+            quota=OCRQuotaStatus(limit=None, used=1, threshold_ratio=0.7, warning_triggered=False),
+        )
+
+    monkeypatch.setattr(jobs_module, operation, gated_operation)
+    monkeypatch.setattr(jobs_module, "capture_tiles", fixture_capture)
+    monkeypatch.setattr(jobs_module, "submit_tiles", fixture_ocr)
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store, max_active_jobs=1, max_waiting_jobs=1)
+    original_record = manager._record_event
+
+    def record_event(job_id, payload):
+        stage_threads.append(get_ident())
+        original_record(job_id, payload)
+
+    monkeypatch.setattr(manager, "_record_event", record_event)
+    monkeypatch.setattr(main, "JOB_MANAGER", manager)
+    monkeypatch.setattr(main, "store", store)
+    monkeypatch.setattr(main, "settings", replace(main.settings, REQUIRE_API_KEY=False))
+    snapshot = await manager.create_job(
+        JobCreateRequest(url="https://example.com/article", reuse_cache=False)
+    )
+    job_id = snapshot["id"]
+    task = manager._tasks[job_id]
+    second = None
+    iterator = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        assert len(work_threads) == 1 and work_threads[0] != loop_thread
+        assert not task.done() and not finished.is_set()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+        ) as client:
+            health = await asyncio.wait_for(client.get("/health/live"), 0.2)
+            assert health.status_code == 200
+        await manager.flush_events()
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        request = Request({"type": "http", "method": "GET", "path": "/", "headers": []}, receive)
+        stream = await asyncio.wait_for(main.job_stream(job_id, request), 0.2)
+        iterator = aiter(stream.body_iterator)
+        assert isinstance(iterator, AsyncGenerator)
+        async with asyncio.timeout(0.5):
+            async for frame in iterator:
+                if isinstance(frame, str) and frame.startswith("event: job-event\n"):
+                    event = json.loads(frame.split("data: ", 1)[1])
+                    if event.get("snapshot", {}).get("state") == "STITCHING":
+                        assert event["snapshot"]["progress"] == {"done": 1, "total": 1}
+                        break
+            else:
+                pytest.fail("SSE ended before publishing the live stitching stage")
+        assert not finished.is_set()
+
+        if cancel:
+            assert await manager.cancel_job(job_id)
+            task.cancel()  # Repeated cancellation must not abandon the CPU thread.
+            await asyncio.sleep(0)
+            assert not task.done() and manager._capture_slots.locked()
+            waiting = await manager.create_job(
+                JobCreateRequest(url="https://example.com/next", reuse_cache=False)
+            )
+            second = manager._tasks[waiting["id"]]
+            await asyncio.sleep(0)
+            assert len(capture_calls) == 1 and not second.done()
+        release.set()
+        if cancel:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 3)
+            assert second is not None
+            await asyncio.wait_for(second, 3)
+            assert len(capture_calls) == 2
+        else:
+            await asyncio.wait_for(task, 3)
+            markdown = store.read_markdown(job_id)
+            assert "## Invoice" in markdown
+            assert "Invoice 7319: 42." in markdown
+            assert "[Guide](https://example.com/guide)" in markdown
+            assert "<!-- source: tile_0000," in markdown and "sha256=sha0" in markdown
+            manifest = store.read_manifest(job_id)
+            assert manifest["tiles_total"] == 1 and manifest["sections_embedded"] >= 1
+            assert manifest["stitch_ms"] >= 0
+        assert finished.is_set()
+        states = [
+            event["snapshot"]["state"]
+            for event in manager.get_events(job_id)
+            if event["event"] == "snapshot"
+        ]
+        if cancel:
+            assert states[-1] == "CANCELLED" and "PERSISTING" not in states and "DONE" not in states
+        else:
+            assert states.index("OCR_WAITING") < states.index("STITCHING")
+            assert states.index("STITCHING") < states.index("PERSISTING") < states.index("DONE")
+        assert set(stage_threads) == {loop_thread}
+    finally:
+        release.set()
+        if iterator is not None:
+            await iterator.aclose()
+        await asyncio.gather(task, *([second] if second is not None else []), return_exceptions=True)
+        await manager.shutdown()
+        await store.aclose()
+
+
+async def test_stage_publication_uses_hydrated_seam_counts_without_storage_reads(tmp_path, monkeypatch):
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store, runner=_fake_runner)
+    job = await manager.create_job(JobCreateRequest(url="https://example.com/seams", reuse_cache=False))
+    await manager._tasks[job["id"]]
+    reads = []
+
+    def unexpected_read(job_id):
+        reads.append(job_id)
+        raise RuntimeError("stage publication cannot acquire a database connection")
+
+    monkeypatch.setattr(store, "fetch_run", unexpected_read)
+    try:
+        manager._broadcast(job["id"])
+        assert reads == []
+        await manager.flush_events()
+        snapshot = manager._snapshot_payload(job["id"])
+        assert snapshot["seam_marker_count"] == snapshot["seam_hash_count"] == 2
+        assert reads == []
+    finally:
+        await manager.shutdown()
+        await store.aclose()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_pending_webhook_persistence_stays_off_loop_and_drains_before_cancellation(
+    tmp_path, monkeypatch, cancel
+):
+    from threading import get_ident
+    from app import main
+
+    allocating, allocate_release = Event(), Event()
+    writing, write_release, finished = Event(), Event(), Event()
+    loop_thread = get_ident()
+    write_threads = []
+
+    class GatedStore(Store):
+        def allocate_run(self, **kwargs):
+            allocating.set()
+            assert allocate_release.wait(5), "allocation barrier was not released"
+            return super().allocate_run(**kwargs)
+
+        def register_webhook(self, *, job_id, url, events):
+            if self.fetch_run(job_id) is not None:
+                write_threads.append(get_ident())
+                writing.set()
+                try:
+                    assert write_release.wait(5), "webhook barrier was not released"
+                    return super().register_webhook(job_id=job_id, url=url, events=events)
+                finally:
+                    finished.set()
+            return super().register_webhook(job_id=job_id, url=url, events=events)
+
+    async def sender(url, payload):
+        pass  # Controlled callback transport; no external request is sent.
+
+    store = GatedStore(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store, runner=_fake_runner, webhook_sender=sender)
+    monkeypatch.setattr(main, "JOB_MANAGER", manager)
+    snapshot = await manager.create_job(
+        JobCreateRequest(url="https://example.com/pending-hook", reuse_cache=False)
+    )
+    job_id = snapshot["id"]
+    task = manager._tasks[job_id]
+    try:
+        assert await asyncio.to_thread(allocating.wait, 2)
+        manager.register_webhook(job_id, url="https://example.com/hook", events=["DONE"])
+        assert manager._pending_webhooks[job_id]
+        allocate_release.set()
+        assert await asyncio.to_thread(writing.wait, 2)
+        assert not finished.is_set() and write_threads[0] != loop_thread
+        health = await asyncio.wait_for(main.health_live(), 0.2)
+        assert health["status"] == "ok"
+        if cancel:
+            assert await manager.cancel_job(job_id)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done() and not finished.is_set()
+        write_release.set()
+        if cancel:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 3)
+        else:
+            await asyncio.wait_for(task, 3)
+        assert finished.is_set()
+        records = store.list_webhooks(job_id)
+        assert len(records) == 1
+        assert manager._webhooks[job_id][0]["id"] == records[0].id
+        terminal = manager.get_snapshot(job_id)
+        assert terminal is not None
+        assert terminal["state"] == ("CANCELLED" if cancel else "DONE")
+    finally:
+        allocate_release.set()
+        write_release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await manager.shutdown()
+        await store.aclose()
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 @pytest.mark.parametrize("write_fails", [False, True])
 async def test_capture_artifact_write_keeps_api_responsive_and_drains_before_cancel(
@@ -2897,7 +3154,7 @@ async def test_global_cursors_survive_restart_and_refuse_foreign_and_future(tmp_
         future = cursors[1].split(":")[0] + ":999999"
         with pytest.raises(jobs_module.GlobalEventHistoryGap):
             manager.subscribe_global_events(after=future)
-        reopened = JobManager(store=store)
+        reopened = JobManager(store=store, runner=_fake_runner)
         await reopened.restore_global_history()
         assert reopened.global_cursor() == cursors[1]
         backlog, queue, cursor = reopened.subscribe_global_events(after=cursors[1])

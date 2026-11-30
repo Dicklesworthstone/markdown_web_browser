@@ -62,7 +62,7 @@ from app.settings import Settings, load_config, resolve_semantic_post_settings, 
 from app.store import DispatchCapacityError, Store, build_store
 from app.queue import JobQueue
 from app.semantic_post import SemanticPostSettings, apply_semantic_post
-from app.stitch import stitch_markdown
+from app.stitch import StitchResult, stitch_markdown
 from app.warning_log import append_warning_log, summarize_dom_assists
 
 LOGGER = logging.getLogger(__name__)
@@ -336,6 +336,7 @@ class JobManager:
         self._admission_limit = max_active_jobs + max_waiting_jobs
         self.dispatch_queue = dispatch_queue
         self._submitting = 0
+        self._admission_tasks: set[asyncio.Task[JobSnapshot]] = set()
         self._capture_started: dict[str, float] = {}
         self.store = store or build_store()
         self._runner = runner or execute_capture_job
@@ -454,7 +455,36 @@ class JobManager:
             return False
         return True
 
-    def _complete_as_cache_hit(
+    def _find_reusable_cache(self, *, cache_key: str, owner: str | None) -> Any:
+        """Read cache records and their manifests on the calling storage thread."""
+        try:
+            record = self.store.find_cache_hit(cache_key, owner=owner)
+        except TypeError:
+            record = self.store.find_cache_hit(cache_key)
+        return record if record is not None and self._cache_record_reusable(record) else None
+
+    async def _finish_local_admission_error(
+        self, job_id: str, state: JobState, message: str
+    ) -> None:
+        """Finish an interrupted local admission after its storage work drains."""
+        async def finish() -> None:
+            snapshot = self._snapshots.get(job_id)
+            if snapshot is None:
+                return
+            snapshot["error"] = snapshot.get("error") or message
+            terminal = state
+            try:
+                terminal = await self._persist_terminal_state(job_id, state)
+            except KeyError:
+                # Initial admission can own a journal without a RunRecord yet.
+                pass
+            self._set_state(job_id, terminal)
+            self._cache_keys.pop(job_id, None)
+            await self.flush_events()
+
+        await _await_admitted_task(asyncio.create_task(finish()))
+
+    async def _complete_as_cache_hit(
         self,
         *,
         job_id: str,
@@ -462,18 +492,39 @@ class JobManager:
         owner: str | None = None,
         tags: list[str] | None = None,
     ) -> None:
-        """Populate snapshot and persist RunRecord for a job resolved via cache hit."""
+        """Commit a cached clone off-loop before publishing its completed snapshot."""
+        def persist() -> tuple[dict[str, Any], list[dict[str, object]]]:
+            # Load source artifacts before writing the clone, so corrupt source
+            # data cannot leave a successful RunRecord with no usable snapshot.
+            manifest = self.store.read_manifest(cache_record.id)
+            artifacts = self.store.read_artifacts(cache_record.id)
+            try:
+                self.store.register_cached_run(
+                    job_id=job_id,
+                    source=cache_record,
+                    owner=owner,
+                    tags=list(tags) if tags else None,
+                )
+            except TypeError:
+                self.store.register_cached_run(job_id=job_id, source=cache_record)
+            return manifest, artifacts
+
         try:
-            self.store.register_cached_run(
-                job_id=job_id,
-                source=cache_record,
-                owner=owner,
-                tags=list(tags) if tags else None,
+            manifest, artifacts = await _await_thread_write(persist)
+            if self._shutdown or (
+                self._is_terminal(job_id) and not self._state_is(job_id, JobState.DONE)
+            ):
+                raise asyncio.CancelledError
+        except asyncio.CancelledError:
+            await self._finish_local_admission_error(
+                job_id, JobState.CANCELLED, "cancelled during cache admission"
             )
-        except TypeError:
-            self.store.register_cached_run(job_id=job_id, source=cache_record)
+            raise
+        except Exception as exc:
+            await self._finish_local_admission_error(job_id, JobState.FAILED, str(exc))
+            raise
+
         snapshot = self._snapshots[job_id]
-        manifest = self.store.read_manifest(cache_record.id)
         manifest["cache_hit"] = True
         manifest["cache_source_job_id"] = cache_record.id
         snapshot["cache_hit"] = True
@@ -482,7 +533,9 @@ class JobManager:
         snapshot["manifest_path"] = cache_record.manifest_path
         total_tiles = cache_record.tiles_total or manifest.get("tiles_total") or 0
         snapshot["progress"] = {"done": total_tiles, "total": total_tiles}
-        snapshot["artifacts"] = self.store.read_artifacts(cache_record.id)
+        snapshot["artifacts"] = artifacts
+        snapshot["seam_marker_count"] = getattr(cache_record, "seam_marker_count", None)
+        snapshot["seam_hash_count"] = getattr(cache_record, "seam_hash_count", None)
         self._snapshots[job_id] = snapshot.copy()
         self._record_custom_event(
             job_id,
@@ -527,24 +580,22 @@ class JobManager:
             ):
                 return
 
-            cache_record = None
-            source_record = None
-            try:
-                source_record = self.store.fetch_run(source_job_id)
-            except Exception:
-                source_record = None
-            target_key = (
-                getattr(source_record, "cache_key", None)
-                or self._cache_keys.get(job_id)
-                or config.cache_key
-            )
-            if target_key:
+            fallback_key = self._cache_keys.get(job_id) or config.cache_key
+
+            def find_source() -> Any:
                 try:
-                    cache_record = self.store.find_cache_hit(target_key, owner=owner)
-                except TypeError:
-                    cache_record = self.store.find_cache_hit(target_key)
-            if cache_record is not None and self._cache_record_reusable(cache_record):
-                self._complete_as_cache_hit(
+                    source_record = self.store.fetch_run(source_job_id)
+                except Exception:
+                    source_record = None
+                target_key = getattr(source_record, "cache_key", None) or fallback_key
+                return (
+                    self._find_reusable_cache(cache_key=target_key, owner=owner)
+                    if target_key else None
+                )
+
+            cache_record = await _await_thread_write(find_source)
+            if cache_record is not None:
+                await self._complete_as_cache_hit(
                     job_id=job_id,
                     cache_record=cache_record,
                     owner=owner,
@@ -568,8 +619,11 @@ class JobManager:
                 self._set_state(job_id, JobState.CANCELLED)
             raise
         finally:
-            self._tasks.pop(job_id, None)
-            self._cache_keys.pop(job_id, None)
+            try:
+                await self.flush_events()
+            finally:
+                self._tasks.pop(job_id, None)
+                self._cache_keys.pop(job_id, None)
 
     async def create_job(
         self,
@@ -588,9 +642,16 @@ class JobManager:
         if self._shutdown or self._submitting + len(self._tasks) >= self._admission_limit:
             raise JobCapacityError("Capture queue unavailable, retry later")
         self._submitting += 1
+        admission: asyncio.Task[JobSnapshot] | None = None
         try:
-            return await self._submit_job(request, tags=tags, owner=owner)
+            admission = asyncio.create_task(self._submit_job(request, tags=tags, owner=owner))
+            self._admission_tasks.add(admission)
+            # Cancellation reaches the child, whose admitted storage work drains
+            # before it finishes. Shutdown also owns these pre-capture tasks.
+            return await admission
         finally:
+            if admission is not None:
+                self._admission_tasks.discard(admission)
             self._submitting -= 1
 
     async def _submit_job(
@@ -603,34 +664,44 @@ class JobManager:
         expected_cache_key: str | None = None,
         preallocated: bool = False,
     ) -> JobSnapshot:
-        active_settings = settings_for_policy(global_settings, request.ocr_policy)
-        capture_config = _build_capture_config(request, active_settings)
-        cache_seed = _build_cache_seed(config=capture_config, settings=active_settings)
-        capture_config.cache_seed = cache_seed
-        cache_key = _build_cache_key(config=capture_config, settings=active_settings)
+        def prepare() -> tuple[Settings, CaptureConfig, str]:
+            active_settings = settings_for_policy(global_settings, request.ocr_policy)
+            capture_config = _build_capture_config(request, active_settings)
+            capture_config.cache_seed = _build_cache_seed(
+                config=capture_config, settings=active_settings
+            )
+            cache_key = _build_cache_key(config=capture_config, settings=active_settings)
+            return active_settings, capture_config, cache_key
+
+        # Profile hashing, policy files and cache manifests are blocking IO too.
+        # Keep admission reserved until these workers finish even if callers cancel.
+        active_settings, capture_config, cache_key = await _await_thread_write(prepare)
         if expected_cache_key is not None and expected_cache_key != cache_key:
             raise ValueError("Capture cache key disagrees with the request configuration")
         capture_config.cache_key = cache_key
         # The CLI cannot attest to the loaded weights and tokenizer.
         reuse_cache = request.reuse_cache and active_settings.ocr.backend != "focr"
         is_remote = self.dispatch_queue is not None and job_id is None
-        remote_cache_hit = None
-        if is_remote:
-            if reuse_cache:
-                remote_cache_hit = await asyncio.to_thread(
-                    self.store.find_cache_hit, cache_key, owner=current_owner()
-                )
-            if remote_cache_hit is None or not await asyncio.to_thread(
-                self._cache_record_reusable, remote_cache_hit
-            ):
-                return await self._dispatch_capture(
-                    request, capture_config, cache_key, active_settings, tags
-                )
+        cache_record = None
+        if reuse_cache and not preallocated:
+            cache_record = await _await_thread_write(
+                self._find_reusable_cache, cache_key=cache_key, owner=owner
+            )
+        if is_remote and cache_record is None:
+            return await self._dispatch_capture(
+                request, capture_config, cache_key, active_settings, tags
+            )
         if job_id is None:
             job_id = uuid4().hex
-            claim_resource(self.store, f"job:{job_id}")
-        elif owner and not owns_resource(self.store, f"job:{job_id}", owner):
-            claim_resource(self.store, f"job:{job_id}")
+            await _await_thread_write(
+                claim_resource, store=self.store, resource=f"job:{job_id}"
+            )
+        elif owner and not await _await_thread_write(
+            owns_resource, store=self.store, resource=f"job:{job_id}", owner=owner
+        ):
+            await _await_thread_write(
+                claim_resource, store=self.store, resource=f"job:{job_id}"
+            )
         self._job_owners[job_id] = current_owner()
         tags = tags if tags is not None else list(getattr(request, "tags", None) or [])
         snapshot = build_initial_snapshot(
@@ -675,27 +746,22 @@ class JobManager:
             self._job_tags[job_id] = list(combined_tags)
             snapshot["tags"] = list(combined_tags)
         self._broadcast(job_id)
-        await self.flush_events()
+        try:
+            await self.flush_events()
+        except asyncio.CancelledError:
+            if not preallocated:
+                await self._finish_local_admission_error(
+                    job_id, JobState.CANCELLED, "cancelled during job admission"
+                )
+            raise
 
         if self._shutdown:
             self._set_state(job_id, JobState.CANCELLED)
             await self.flush_events()
             return self._snapshot_payload(job_id)
 
-        cache_record = remote_cache_hit
-        if reuse_cache and not preallocated and not is_remote:
-            try:
-                cache_record = self.store.find_cache_hit(cache_key, owner=owner)
-            except TypeError:
-                cache_record = self.store.find_cache_hit(cache_key)
-        if (
-            not is_remote
-            and cache_record is not None
-            and not self._cache_record_reusable(cache_record)
-        ):
-            cache_record = None
         if cache_record:
-            self._complete_as_cache_hit(
+            await self._complete_as_cache_hit(
                 job_id=job_id,
                 cache_record=cache_record,
                 owner=owner,
@@ -980,6 +1046,8 @@ class JobManager:
                 "profile_id": record.profile_id,
                 "tags": list(record.tags or []),
                 "manifest_path": record.manifest_path,
+                "seam_marker_count": record.seam_marker_count,
+                "seam_hash_count": record.seam_hash_count,
                 "progress": {
                     "done": record.tiles_total or 0 if record.status == "DONE" else 0,
                     "total": record.tiles_total or 0,
@@ -1068,6 +1136,8 @@ class JobManager:
                     record = await asyncio.to_thread(self.store.fetch_run, job_id)
                     if record is not None:
                         self._snapshots[job_id] = cast(JobSnapshot, latest.copy())
+                        self._snapshots[job_id]["seam_marker_count"] = record.seam_marker_count
+                        self._snapshots[job_id]["seam_hash_count"] = record.seam_hash_count
                         self._job_owners[job_id] = record.owner_key
         return events
 
@@ -1498,7 +1568,7 @@ class JobManager:
         """Stop the watchdog task gracefully."""
         self._shutdown = True
         deadline = asyncio.get_running_loop().time() + self._shutdown_timeout_seconds
-        active: list[asyncio.Future[None]] = []
+        active: list[asyncio.Future[Any]] = []
         if self._watchdog_task and not self._watchdog_task.done():
             active.append(self._watchdog_task)
         for job_id, task in list(self._tasks.items()):
@@ -1507,6 +1577,7 @@ class JobManager:
                     self._set_state(job_id, JobState.CANCELLED)
                 active.append(task)
         active.extend(task for task in self._webhook_tasks if not task.done())
+        active.extend(task for task in self._admission_tasks if not task.done())
         for task in active:
             task.cancel()
         if active:
@@ -1525,7 +1596,9 @@ class JobManager:
     async def shutdown(self, *, timeout_s: float = 5.0) -> None:
         """Stop watchdog and cancel all in-flight job tasks with bounded wait."""
         await self.stop_watchdog()
-        active_tasks = [task for task in self._tasks.values() if not task.done()]
+        active_tasks = [
+            task for task in {*self._tasks.values(), *self._admission_tasks} if not task.done()
+        ]
         for job_id in list(self._tasks.keys()):
             await self.cancel_job(job_id, reason="server shutdown")
         if active_tasks:
@@ -1736,9 +1809,7 @@ class JobManager:
                 if cancellation is not None:
                     self._snapshots[job_id]["error"] = cancellation
                     raise asyncio.CancelledError
-            pending = self._pending_webhooks.pop(job_id, [])
-            if pending:
-                _persist_pending_webhooks(storage, pending, job_id)
+            await self._persist_pending_webhooks(job_id)
             self._set_state(job_id, JobState.CAPTURING)
             runner_coro = self._runner(
                 job_id=job_id,
@@ -1769,6 +1840,9 @@ class JobManager:
             snapshot["manifest_path"] = manifest_path
             snapshot["progress"] = {"done": total_tiles, "total": total_tiles}
             snapshot["manifest"] = asdict(capture_result.manifest)
+            if run_record is not None:
+                snapshot["seam_marker_count"] = run_record.seam_marker_count
+                snapshot["seam_hash_count"] = run_record.seam_hash_count
             if capture_result.manifest.seam_markers:
                 snapshot["seam_markers"] = capture_result.manifest.seam_markers
             snapshot["artifacts"] = tile_artifacts
@@ -2008,11 +2082,21 @@ class JobManager:
             source.pop(job_id, None)
         return removed
 
-    def _persist_pending_webhooks(self, job_id: str) -> None:
+    async def _persist_pending_webhooks(self, job_id: str) -> None:
         pending = self._pending_webhooks.pop(job_id, [])
         if not pending:
             return
-        _persist_pending_webhooks(self.store, pending, job_id)
+
+        async def persist() -> None:
+            registered = await asyncio.to_thread(
+                _persist_pending_webhooks, self.store, pending, job_id
+            )
+            # The database operation owns its session; only the event-loop task
+            # updates the registrations shared with this manager's callbacks.
+            for entry, webhook_id in registered:
+                entry["id"] = webhook_id
+
+        await _await_admitted_task(asyncio.create_task(persist()))
 
     def _broadcast(self, job_id: str) -> None:
         payload = self._snapshot_payload(job_id)
@@ -2021,23 +2105,12 @@ class JobManager:
 
     def _snapshot_payload(self, job_id: str) -> JobSnapshot:
         snapshot = self._snapshots.get(job_id)
-        try:
-            record = self.store.fetch_run(job_id)
-        except Exception:
-            record = None
         if snapshot is None:
             raise KeyError(f"Job {job_id} not found")
         payload = snapshot.copy()
         payload["sequence"] = max(0, self._event_sequences.get(job_id, 1) - 1)
-        if record:
-            if record.seam_marker_count is not None:
-                payload["seam_marker_count"] = record.seam_marker_count
-            else:
-                payload.pop("seam_marker_count", None)
-            if record.seam_hash_count is not None:
-                payload["seam_hash_count"] = record.seam_hash_count
-            else:
-                payload.pop("seam_hash_count", None)
+        # Completion, cache reuse and cold restoration hydrate persisted
+        # metadata. Stage callbacks must never acquire a SQLite connection.
         state = payload.get("state")
         if isinstance(state, JobState):
             payload["state"] = state.value
@@ -2466,6 +2539,41 @@ def build_signed_webhook_sender(secret: str, *, version: str = "v1") -> WebhookS
     return _sender
 
 
+def _stitch_capture_markdown(
+    *, capture_result: CaptureResult, chunks: Sequence[str], job_id: str
+) -> StitchResult:
+    """Prepare DOM evidence and stitch OCR output without mutating job state."""
+    dom_headings = None
+    dom_overlays = None
+    dom_snapshot = capture_result.dom_snapshot
+    if dom_snapshot:
+        try:
+            dom_headings = extract_headings_from_html(dom_snapshot)
+        except Exception as exc:  # pragma: no cover - defensive logging
+            LOGGER.warning("Failed to parse DOM headings for %s: %s", job_id, exc)
+        try:
+            dom_overlays = list(extract_dom_text_overlays(dom_snapshot))
+        except Exception as exc:  # pragma: no cover - defensive logging
+            LOGGER.warning("Failed to parse DOM overlays for %s: %s", job_id, exc)
+    raw_dom_boxes = getattr(capture_result, "dom_overlay", None)
+    if raw_dom_boxes:
+        try:
+            box_overlays = overlays_from_dom_boxes(raw_dom_boxes)
+            if dom_overlays:
+                dom_overlays = box_overlays + list(dom_overlays)
+            else:
+                dom_overlays = box_overlays
+        except Exception as exc:  # pragma: no cover - defensive logging
+            LOGGER.warning("Failed to parse DOM overlay boxes for %s: %s", job_id, exc)
+    return stitch_markdown(
+        chunks,
+        capture_result.tiles,
+        dom_headings=dom_headings,
+        dom_overlays=dom_overlays,
+        job_id=job_id,
+    )
+
+
 async def _run_ocr_pipeline(
     *,
     job_id: str,
@@ -2512,38 +2620,21 @@ async def _run_ocr_pipeline(
     ocr_ms = int((time.perf_counter() - ocr_start) * 1000)
     _apply_ocr_metadata(capture_result.manifest, ocr_output)
 
-    dom_headings = None
-    dom_overlays = None
-    dom_snapshot = capture_result.dom_snapshot
-    if dom_snapshot:
-        try:
-            dom_headings = extract_headings_from_html(dom_snapshot)
-        except Exception as exc:  # pragma: no cover - defensive logging
-            LOGGER.warning("Failed to parse DOM headings for %s: %s", job_id, exc)
-        try:
-            dom_overlays = list(extract_dom_text_overlays(dom_snapshot))
-        except Exception as exc:  # pragma: no cover - defensive logging
-            LOGGER.warning("Failed to parse DOM overlays for %s: %s", job_id, exc)
-    raw_dom_boxes = getattr(capture_result, "dom_overlay", None)
-    if raw_dom_boxes:
-        try:
-            box_overlays = overlays_from_dom_boxes(raw_dom_boxes)
-            if dom_overlays:
-                dom_overlays = box_overlays + list(dom_overlays)
-            else:
-                dom_overlays = box_overlays
-        except Exception as exc:  # pragma: no cover - defensive logging
-            LOGGER.warning("Failed to parse DOM overlay boxes for %s: %s", job_id, exc)
-
     stitch_start = time.perf_counter()
     if config:
         config.report_stage("STITCHING")
-    stitch_result = stitch_markdown(
-        ocr_output.markdown_chunks,
-        tiles,
-        dom_headings=dom_headings,
-        dom_overlays=dom_overlays,
-        job_id=job_id,
+    # Drain the CPU task before propagating cancellation. The owning capture
+    # retains its admission slot until the thread exits, so repeated cancels
+    # cannot accumulate untracked DOM parsers or stitchers in the executor.
+    stitch_result = await _await_admitted_task(
+        asyncio.create_task(
+            asyncio.to_thread(
+                _stitch_capture_markdown,
+                capture_result=capture_result,
+                chunks=ocr_output.markdown_chunks,
+                job_id=job_id,
+            )
+        )
     )
     markdown = stitch_result.markdown
     dom_assists = stitch_result.dom_assists
@@ -2612,7 +2703,11 @@ async def _run_ocr_pipeline(
         capture_result.manifest.semantic_post_ms = int((time.perf_counter() - sem_start) * 1000)
 
     base_url = getattr(capture_result.manifest, "url", None)
-    ocr_links = extract_links_from_markdown(markdown, base_url=base_url)
+    ocr_links = await _await_admitted_task(
+        asyncio.create_task(
+            asyncio.to_thread(extract_links_from_markdown, markdown, base_url=base_url)
+        )
+    )
     return markdown, ocr_ms, stitch_ms, ocr_links
 
 
@@ -3065,13 +3160,17 @@ def _summarize_ocr_batches(manifest: CaptureManifest) -> dict[str, Any] | None:
     return summary
 
 
-def _persist_pending_webhooks(store: Store, pending: Sequence[dict[str, Any]], job_id: str) -> None:
+def _persist_pending_webhooks(
+    store: Store, pending: Sequence[dict[str, Any]], job_id: str
+) -> list[tuple[dict[str, Any], int | None]]:
+    registered = []
     for entry in pending:
         try:
             record = store.register_webhook(job_id=job_id, url=entry["url"], events=entry["events"])
-            entry["id"] = record.id
+            registered.append((entry, record.id))
         except KeyError:  # pragma: no cover - should not happen after allocation
             LOGGER.warning("Skipping webhook persistence for %s; run missing", job_id)
+    return registered
 
 
 def _webhook_matches(entry: dict[str, Any], webhook_id: int | None, url: str | None) -> bool:

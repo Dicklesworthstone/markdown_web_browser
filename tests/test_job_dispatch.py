@@ -1,12 +1,16 @@
 """Capture dispatch limits across submission, cancellation, and retries."""
 
 import asyncio
+import sqlite3
+from collections.abc import AsyncGenerator
+from dataclasses import replace
 from datetime import datetime, timezone
-from threading import Event
+from threading import Event, Timer
 from typing import cast
 
 import httpx
 import pytest
+from starlette.requests import Request
 
 from app.jobs import JobCapacityError, JobManager, JobState
 from app.queue import JobQueue
@@ -327,5 +331,343 @@ async def test_concurrent_submissions_reserve_capacity_before_journal_flush(tmp_
         await asyncio.gather(*manager._tasks.values())
     finally:
         release.set()
+        await manager.shutdown()
+        await store.aclose()
+
+
+async def test_owned_admission_waits_off_loop_and_retains_capacity_on_cancel(tmp_path, monkeypatch):
+    import app.jobs as jobs
+    import app.main as api
+    from app.auth import queued_owner
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store, runner=_fake_runner, max_active_jobs=1, max_waiting_jobs=0)
+    monkeypatch.setattr(api, "JOB_MANAGER", manager)
+    monkeypatch.setattr(api, "store", store)
+    entered, unlocked = Event(), Event()
+    claim = jobs.claim_resource
+    connection = sqlite3.connect(store.db_path, check_same_thread=False)
+    connection.execute("BEGIN IMMEDIATE")
+
+    def claim_while_locked(**kwargs):
+        entered.set()
+        claim(**kwargs)
+
+    def unlock():
+        connection.rollback()
+        unlocked.set()
+
+    # A regression blocks the loop. Release from another thread so the assertion
+    # fails rather than hanging the suite behind SQLite's full busy timeout.
+    failsafe = Timer(4, unlock)
+    failsafe.start()
+    monkeypatch.setattr(jobs, "claim_resource", claim_while_locked)
+    request = JobCreateRequest(url="https://example.com/owned-admission", reuse_cache=False)
+    with queued_owner("owner:admission"):
+        attempt = asyncio.create_task(manager.create_job(request, owner="owner:admission"))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+        ) as client:
+            health = await asyncio.wait_for(client.get("/health/live"), 0.5)
+            assert health.status_code == 200
+        assert not unlocked.is_set(), "ownership writes must not block the event loop"
+        for _ in range(2):
+            attempt.cancel()
+            await asyncio.sleep(0)
+            assert not attempt.done()
+            assert manager._submitting == 1
+            with pytest.raises(JobCapacityError):
+                await manager.create_job(request)
+        assert not manager._tasks and not manager._snapshots
+        unlock()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(attempt, 3)
+        assert manager._submitting == 0 and not manager._tasks and not manager._snapshots
+        with queued_owner("owner:admission"):
+            accepted = await manager.create_job(request, owner="owner:admission")
+            await manager._tasks[accepted["id"]]
+            record = store.fetch_run(accepted["id"])
+            assert record is not None and record.owner_key == "owner:admission"
+            assert record.status == "DONE"
+    finally:
+        failsafe.cancel()
+        unlock()
+        attempt.cancel()
+        await asyncio.gather(attempt, return_exceptions=True)
+        connection.close()
+        await manager.shutdown()
+        await store.aclose()
+
+
+async def test_cancelled_cache_lookup_keeps_admission_until_io_finishes(tmp_path, monkeypatch):
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store, runner=_fake_runner, max_active_jobs=1, max_waiting_jobs=0)
+    entered, release = Event(), Event()
+    find = store.find_cache_hit
+
+    def slow_find(*args, **kwargs):
+        entered.set()
+        assert release.wait(4), "test must release the cache read"
+        return find(*args, **kwargs)
+
+    monkeypatch.setattr(store, "find_cache_hit", slow_find)
+    request = JobCreateRequest(url="https://example.com/cache-read")
+    attempt = asyncio.create_task(manager.create_job(request))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        for _ in range(2):
+            attempt.cancel()
+            await asyncio.sleep(0)
+            assert not attempt.done()
+            assert manager._submitting == 1
+            with pytest.raises(JobCapacityError):
+                await manager.create_job(request)
+        assert not manager._snapshots and not manager._tasks
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(attempt, 3)
+        assert manager._submitting == 0 and not manager._snapshots
+        accepted = await manager.create_job(request)
+        await manager._tasks[accepted["id"]]
+        snapshot = manager.get_snapshot(accepted["id"])
+        assert snapshot is not None and snapshot["state"] == "DONE"
+    finally:
+        release.set()
+        attempt.cancel()
+        await asyncio.gather(attempt, return_exceptions=True)
+        await manager.shutdown()
+        await store.aclose()
+
+
+async def test_shutdown_cancels_and_drains_pending_admission(tmp_path, monkeypatch):
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store, runner=_fake_runner, max_active_jobs=1, max_waiting_jobs=0)
+    entered, release = Event(), Event()
+    find = store.find_cache_hit
+
+    def slow_find(*args, **kwargs):
+        entered.set()
+        assert release.wait(4), "test must release the admission read"
+        return find(*args, **kwargs)
+
+    monkeypatch.setattr(store, "find_cache_hit", slow_find)
+    attempt = asyncio.create_task(
+        manager.create_job(JobCreateRequest(url="https://example.com/shutdown-admission"))
+    )
+    shutdown = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        assert len(manager._admission_tasks) == 1
+        shutdown = asyncio.create_task(manager.shutdown())
+        await asyncio.sleep(0.05)
+        assert manager._shutdown
+        assert not shutdown.done(), "shutdown must retain admitted storage work until it drains"
+        assert not attempt.done()
+        release.set()
+        await asyncio.wait_for(shutdown, 3)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(attempt, 3)
+        assert not manager._admission_tasks and manager._submitting == 0
+        assert not manager._tasks and not manager._snapshots
+    finally:
+        release.set()
+        attempt.cancel()
+        await asyncio.gather(attempt, return_exceptions=True)
+        if shutdown is not None:
+            await asyncio.gather(shutdown, return_exceptions=True)
+        await manager.shutdown()
+        await store.aclose()
+
+
+@pytest.mark.parametrize("cancelled", [False, True], ids=["complete", "cancel"])
+async def test_cache_clone_writer_keeps_health_and_existing_events_responsive(
+    tmp_path, monkeypatch, cancelled
+):
+    import app.jobs as jobs
+    import app.main as api
+
+    base = jobs.global_settings
+    monkeypatch.setattr(jobs, "global_settings", replace(base, ocr=replace(base.ocr, local_url="")))
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store, runner=_fake_runner, max_active_jobs=1, max_waiting_jobs=0)
+    monkeypatch.setattr(api, "JOB_MANAGER", manager)
+    monkeypatch.setattr(api, "store", store)
+    url = "https://example.com/cache-clone"
+    source = await manager.create_job(JobCreateRequest(url=url, reuse_cache=False))
+    source_id = source["id"]
+    await manager._tasks[source_id]
+    source_record = store.fetch_run(source_id)
+    assert source_record is not None
+    store.write_markdown(job_id=source_id, content="# Captured source\n\nKeep this content.\n")
+    source_markdown = store.read_markdown(source_id)
+    entered, begin_write, unlocked = Event(), Event(), Event()
+    register = store.register_cached_run
+
+    def gated_clone(**kwargs):
+        entered.set()
+        assert begin_write.wait(4), "test must permit the cached clone write"
+        register(**kwargs)
+
+    monkeypatch.setattr(store, "register_cached_run", gated_clone)
+    connection = sqlite3.connect(store.db_path, check_same_thread=False)
+
+    def unlock():
+        connection.rollback()
+        unlocked.set()
+
+    failsafe = Timer(4, unlock)
+    attempt = asyncio.create_task(manager.create_job(JobCreateRequest(url=url)))
+
+    async def completed_event():
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        request = Request({"type": "http", "method": "GET", "path": "/", "headers": []}, receive)
+        response = await api.job_stream(source_id, request)
+        iterator = aiter(response.body_iterator)
+        assert isinstance(iterator, AsyncGenerator)
+        try:
+            async for frame in iterator:
+                if isinstance(frame, str) and (
+                    '"state":"DONE"' in frame or '"state": "DONE"' in frame
+                ):
+                    return frame
+        finally:
+            await iterator.aclose()
+        pytest.fail("Source SSE ended without its committed completion")
+
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        clone_id = next(job_id for job_id in manager._snapshots if job_id != source_id)
+        connection.execute("BEGIN IMMEDIATE")
+        failsafe.start()
+        begin_write.set()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+        ) as client:
+            health, event = await asyncio.wait_for(
+                asyncio.gather(
+                    client.get("/health/live"),
+                    completed_event(),
+                ),
+                0.75,
+            )
+            assert health.status_code == 200
+            assert event is not None and "event: job-event" in event
+        assert not unlocked.is_set(), "a cached clone must not block health or event readers"
+        assert not attempt.done()
+        snapshot = manager.get_snapshot(clone_id)
+        assert snapshot is not None and snapshot["state"] != "DONE"
+        assert not any(
+            entry.get("snapshot", {}).get("state") == "DONE"
+            for entry in store.read_job_events(clone_id, owner=None)
+        )
+        if cancelled:
+            for _ in range(2):
+                attempt.cancel()
+                await asyncio.sleep(0)
+                assert not attempt.done()
+                assert manager._submitting == 1
+                with pytest.raises(JobCapacityError):
+                    await manager.create_job(JobCreateRequest(url=url))
+        unlock()
+        if cancelled:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(attempt, 3)
+            expected = "CANCELLED"
+        else:
+            completed = await asyncio.wait_for(attempt, 3)
+            assert completed["cache_hit"]
+            assert completed["cache_source_job_id"] == source_id
+            assert completed["seam_marker_count"] == source_record.seam_marker_count
+            assert completed["seam_hash_count"] == source_record.seam_hash_count
+            expected = "DONE"
+        assert manager._submitting == 0
+        clone = store.fetch_run(clone_id)
+        assert clone is not None and clone.status == expected
+        snapshot = manager.get_snapshot(clone_id)
+        assert snapshot is not None and snapshot["state"] == expected
+        states = [
+            event.get("snapshot", {}).get("state")
+            for event in store.read_job_events(clone_id, owner=None)
+        ]
+        assert states[-1] == expected
+        if cancelled:
+            assert "DONE" not in states
+        source_record = store.fetch_run(source_id)
+        assert source_record is not None and source_record.status == "DONE"
+        assert store.read_markdown(source_id) == source_markdown
+    finally:
+        failsafe.cancel()
+        begin_write.set()
+        unlock()
+        attempt.cancel()
+        await asyncio.gather(attempt, return_exceptions=True)
+        connection.close()
+        await manager.shutdown()
+        await store.aclose()
+
+
+async def test_cancelled_inflight_cache_clone_cannot_publish_late_done(tmp_path, monkeypatch):
+    import app.jobs as jobs
+
+    base = jobs.global_settings
+    monkeypatch.setattr(jobs, "global_settings", replace(base, ocr=replace(base.ocr, local_url="")))
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    source_started, source_release = asyncio.Event(), asyncio.Event()
+    clone_entered, clone_release = Event(), Event()
+
+    async def runner(**kwargs):
+        source_started.set()
+        await source_release.wait()
+        return await _fake_runner(**kwargs)
+
+    manager = JobManager(store=store, runner=runner)
+    register = store.register_cached_run
+
+    def gated_clone(**kwargs):
+        clone_entered.set()
+        assert clone_release.wait(4), "test must release the follower clone"
+        register(**kwargs)
+
+    monkeypatch.setattr(store, "register_cached_run", gated_clone)
+    request = JobCreateRequest(url="https://example.com/follower-clone")
+    source = await manager.create_job(request)
+    await asyncio.wait_for(source_started.wait(), 3)
+    follower = await manager.create_job(request)
+    follower_id = follower["id"]
+    task = manager._tasks[follower_id]
+    source_task = manager._tasks[source["id"]]
+    try:
+        assert follower["cache_source_job_id"] == source["id"]
+        source_release.set()
+        assert await asyncio.to_thread(clone_entered.wait, 3)
+        assert await manager.cancel_job(follower_id, reason="follower stopped")
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        clone_release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+        await source_task
+        record = store.fetch_run(follower_id)
+        assert record is not None and record.status == "CANCELLED"
+        snapshot = manager.get_snapshot(follower_id)
+        assert snapshot is not None and snapshot["state"] == "CANCELLED"
+        assert snapshot["error"] == "follower stopped"
+        states = [
+            event.get("snapshot", {}).get("state")
+            for event in store.read_job_events(follower_id, owner=None)
+        ]
+        assert states[-1] == "CANCELLED" and "DONE" not in states
+        record = store.fetch_run(source["id"])
+        assert record is not None and record.status == "DONE"
+    finally:
+        source_release.set()
+        clone_release.set()
+        task.cancel()
+        await asyncio.gather(task, source_task, return_exceptions=True)
         await manager.shutdown()
         await store.aclose()

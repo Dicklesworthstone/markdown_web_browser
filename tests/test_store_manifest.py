@@ -1794,7 +1794,9 @@ def test_links_roundtrip_shapes_survive_store_reopen(tmp_path, payload):
     assert reopened.read_links(job_id) == payload
     path.rename(path.with_suffix(".saved.json"))
     anchors = payload["anchors"] if isinstance(payload, dict) else payload
-    assert [(link["href"], link["text"]) for link in reopened.read_links(job_id)] == [
+    fallback = reopened.read_links(job_id)
+    assert isinstance(fallback, list)
+    assert [(link["href"], link["text"]) for link in fallback] == [
         (link["href"], link["text"]) for link in anchors
     ]
     reopened.engine.dispose()
