@@ -930,7 +930,7 @@ class CitationRequest(BaseModel):
 
 
 class JobSearchRequest(BaseModel):
-    """Case-insensitive text search across all stored, owned Markdown.
+    """Lexical, vector, or hybrid search across stored, owned Markdown.
 
     Whitespace-separated terms are AND-combined; quoted phrases match literal
     substrings. Results are ranked by matching-term density. Provenance comments,
@@ -938,12 +938,24 @@ class JobSearchRequest(BaseModel):
     """
 
     query: str = Field(..., min_length=1, max_length=512)
+    mode: Literal["lexical", "vector", "hybrid"] = "lexical"
+    model: str = Field(default="hash-bucket-v1", min_length=1, max_length=128)
     job_id: str | None = Field(default=None, description="Search one owned capture only")
-    state: str | None = Field(default=None, description="Restrict to a given state (default: any)")
+    state: str | None = Field(
+        default=None, description="State filter; defaults to DONE for vector/hybrid, any for lexical"
+    )
     limit: int = Field(default=25, ge=1, le=200)
     url_contains: str | None = None
     tag: str | None = None
     context_chars: int = Field(default=80, ge=0, le=400)
+
+    @field_validator("query")
+    @classmethod
+    def validate_query(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Search query must contain text")
+        return value
 
 
 class JobSearchHit(BaseModel):
@@ -1145,8 +1157,8 @@ class EmbeddingStoreRequest(BaseModel):
     sections: list[str] | None = Field(
         default=None,
         description=(
-            "Override the section list to embed (default: re-derive from "
-            "result.json). Useful for incremental re-embedding."
+            "Override embedding inputs without captured-source bindings. By default, "
+            "reindex canonical result.md with exact revision and section offsets."
         ),
     )
     replace: bool = Field(

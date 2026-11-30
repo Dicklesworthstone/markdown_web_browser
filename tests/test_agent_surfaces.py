@@ -201,6 +201,22 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     assert cited["data"]["tile_sha256"] == tile.sha256
     assert cited["data"]["support"] == "dom_element"
 
+    for mode in ("vector", "hybrid"):
+        retrieved = agent([
+            "search", '"Revenue grew"', "--mode", mode, "--job-id", job_id,
+            "--context-chars", "0",
+        ])
+        assert retrieved["data"]["mode"] == mode
+        assert retrieved["data"]["backend"] == "sqlite-vec"
+        hit = retrieved["data"]["matches"][0]
+        assert hit["vector_rank"] == 1 and hit["section_id"]
+        assert markdown[hit["match_start"]:hit["match_end"]] == hit["quote"]
+        continuation = shlex.split(retrieved["next_actions"][0])
+        supported = agent(continuation[2:])
+        assert supported["data"]["span"] == hit["quote"]
+        assert supported["data"]["markdown_sha256"] == hit["markdown_sha256"]
+        assert supported["data"]["tile_sha256"] == tile.sha256
+
     summarized = agent(["summarize", job_id, "--sentences", "2"])
     assert quote in summarized["data"]["summary"]
     assert "source:" not in summarized["data"]["summary"]
@@ -2082,3 +2098,74 @@ exercisePreviewUi(
         check=True, capture_output=True, text=True, timeout=15,
     )
     assert len(json.loads(result.stdout)) == 22
+
+
+def test_cli_retrieval_modes_and_partial_indexes_use_actual_api(
+    client, isolated_store, monkeypatch, secured_settings
+):
+    from contextlib import nullcontext
+    from datetime import datetime, timezone
+    import json
+
+    from typer.testing import CliRunner
+
+    from app.auth import create_api_key
+    from scripts import mdwb_cli
+
+    with isolated_store.session() as session:
+        key, _ = create_api_key(session, "researcher", owner="research", rate_limit=1000)
+    client.headers["X-API-Key"] = key
+    job_id = "billing-capture"
+    markdown = "# Pricing\nMonthly subscription cost, invoice billing and enterprise quota tiers.\n"
+    with grant_capture(isolated_store, secured_settings, key, job_id):
+        isolated_store.allocate_run(
+            job_id=job_id, url="https://example.com/billing", started_at=datetime.now(timezone.utc),
+            tags=["research"],
+        )
+        isolated_store.write_markdown(job_id=job_id, content=markdown)
+        isolated_store.update_status(job_id=job_id, status="DONE")
+
+    monkeypatch.setattr(mdwb_cli, "_client", lambda *args, **kwargs: nullcontext(client))
+    monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *args, **kwargs: nullcontext(client))
+    runner = CliRunner()
+    query = "tariff fee payment plan"
+    for mode in ("vector", "hybrid"):
+        output = runner.invoke(mdwb_cli.cli, [
+            "search", query, "--mode", mode, "--model", "hash-bucket-v1",
+            "--job-id", job_id, "--tag", "research", "--json",
+        ])
+        assert output.exit_code == 0, output.output
+        data = json.loads(output.stdout)
+        assert data["mode"] == mode and data["returned"] == 1
+        hit = data["matches"][0]
+        assert hit["job_id"] == job_id and hit["vector_rank"] == 1
+        assert markdown[hit["match_start"]:hit["match_end"]] == hit["quote"]
+    pretty = runner.invoke(mdwb_cli.cli, [
+        "search", query, "--mode", "vector", "--url-contains", "/billing",
+    ])
+    assert pretty.exit_code == 0 and "subscription" in pretty.output
+    unknown = runner.invoke(mdwb_cli.cli, ["search", query, "--mode", "unknown"])
+    assert unknown.exit_code == 2 and "Invalid search" in unknown.output
+
+    # A historical index with no source binding must not masquerade as a
+    # verified vector match. Hybrid can still return the exact lexical excerpt.
+    with isolated_store.session() as session:
+        session.connection().exec_driver_sql(
+            "DELETE FROM section_embedding_sources WHERE run_id = ?", (job_id,)
+        )
+        session.commit()
+    partial = runner.invoke(mdwb_cli.cli, [
+        "agent", "search", "subscription", "--mode", "hybrid", "--job-id", job_id,
+        "--url-contains", "/billing", "--json",
+    ])
+    assert partial.exit_code == 2, partial.output
+    result = json.loads(partial.stdout)
+    assert result["ok"] is True and result["status"] == "partial"
+    assert result["data"]["partial"] is True and result["data"]["unindexed"] == 1
+    assert result["data"]["matches"][0]["vector_rank"] is None
+    assert result["warnings"] and result["next_actions"]
+    invalid = runner.invoke(mdwb_cli.cli, [
+        "agent", "search", query, "--mode", "unknown", "--json",
+    ])
+    assert invalid.exit_code == 1
+    assert json.loads(invalid.stdout)["diagnostics"]["error"]["code"] == "invalid_request"

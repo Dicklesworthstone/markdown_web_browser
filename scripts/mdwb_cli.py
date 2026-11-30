@@ -1811,6 +1811,9 @@ def diff(
 @cli.command()
 def search(
     query: str = typer.Argument(..., help="Search query. Quoted phrases match literally."),
+    mode: str = typer.Option("lexical", "--mode", help="lexical, vector, or hybrid"),
+    model: str = typer.Option("hash-bucket-v1", "--model", help="Embedding backend for vector/hybrid"),
+    job_id: Optional[str] = typer.Option(None, "--job-id", help="Search one owned capture"),
     state: Optional[str] = typer.Option(None, "--state", help="Restrict to a job state"),
     url_contains: Optional[str] = typer.Option(
         None, "--url-contains", help="Substring match on URL"
@@ -1821,15 +1824,17 @@ def search(
     json_output: bool = typer.Option(False, "--json"),
     http2: bool = typer.Option(True, "--http2/--no-http2"),
 ) -> None:
-    """Full-text search across stored Markdown (POST /jobs/search)."""
+    """Search stored Markdown with lexical, vector, or fused ranks."""
+    from app.schemas import JobSearchRequest
+
     api_root = _resolve_settings(api_base).base_url
-    body = {"query": query, "limit": limit}
-    if state:
-        body["state"] = state
-    if url_contains:
-        body["url_contains"] = url_contains
-    if tag:
-        body["tag"] = tag
+    try:
+        body = JobSearchRequest.model_validate({
+            "query": query, "mode": mode, "model": model, "job_id": job_id,
+            "limit": limit, "state": state, "url_contains": url_contains, "tag": tag,
+        }).model_dump(mode="json")
+    except ValueError as exc:
+        raise typer.BadParameter("Invalid search query, mode, or filters.") from exc
     with _client(_resolve_settings(api_root), http2=http2, timeout=60.0) as client:
         response = client.post(f"{api_root}/jobs/search", json=body)
         response.raise_for_status()
@@ -1842,10 +1847,13 @@ def search(
         f"[bold]{query!r}[/]"
     )
     for hit in data.get("matches", []):
+        excerpt = hit.get("quote") or hit.get("matched_line") or ""
         console.print(
             f"  {hit['job_id'][:8]} [{hit['state']:>8s}] (score={hit['score']:.3f}) "
-            f"L{hit['line_number']:>4d}  {hit['matched_line'][:100]}"
+            f"L{hit['line_number']:>4d}  {excerpt[:100]}"
         )
+    for warning in data.get("warnings", []):
+        console.print(f"[yellow]{warning}[/]")
 
 
 agent_cli = typer.Typer(help="Agent commands with versioned JSON results.")
@@ -2152,11 +2160,14 @@ def agent_watch(
 @agent_cli.command("search")
 def agent_search(
     query: str = typer.Argument(..., help="Terms or quoted phrases to find in stored captures"),
+    mode: str = typer.Option("lexical", "--mode", help="lexical, vector, or hybrid"),
+    model: str = typer.Option("hash-bucket-v1", "--model", help="Embedding backend for vector/hybrid"),
     job_id: Optional[str] = typer.Option(None, "--job-id", help="Search one owned capture"),
     limit: int = typer.Option(25, "--limit", min=1, max=200),
     context_chars: int = typer.Option(80, "--context-chars", min=0, max=400),
     tag: Optional[str] = typer.Option(None, "--tag"),
     state: Optional[str] = typer.Option(None, "--state"),
+    url_contains: Optional[str] = typer.Option(None, "--url-contains"),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
@@ -2165,19 +2176,28 @@ def agent_search(
         from app.schemas import JobSearchRequest, JobSearchResponse
 
         try:
-            request = JobSearchRequest(
-                query=query, job_id=job_id, limit=limit, context_chars=context_chars, tag=tag, state=state
-            )
+            request = JobSearchRequest.model_validate({
+                "query": query, "mode": mode, "model": model, "job_id": job_id,
+                "limit": limit, "context_chars": context_chars, "tag": tag,
+                "state": state, "url_contains": url_contains,
+            })
         except ValueError as exc:
             raise _AgentFailure("invalid_request", "Invalid search query or filters.") from exc
+        response_model: Any = JobSearchResponse
+        if request.mode != "lexical":
+            from app.retrieval import RetrievalResponse
+
+            response_model = RetrievalResponse
         with _client_ctx(_resolve_settings(api_base)) as client:
             data = _agent_json(
-                client.post("/jobs/search", json=request.model_dump(mode="json")), JobSearchResponse
+                client.post("/jobs/search", json=request.model_dump(mode="json")), response_model
             )
         outcome["data"] = data
-        if data.get("unreadable", 0):
+        if data.get("partial") or data.get("unreadable", 0):
             outcome["status"] = "partial"
+        if data.get("unreadable", 0):
             outcome["warnings"].append("Some captures have absent or unreadable Markdown; see data.unreadable.")
+        outcome["warnings"].extend(data.get("warnings") or [])
         for match in data["matches"][:5]:
             span, digest = match.get("quote"), match.get("markdown_sha256")
             if isinstance(span, str) and span and isinstance(digest, str) and digest:

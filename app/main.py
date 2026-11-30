@@ -129,6 +129,7 @@ from app.schemas import (
 from app import bundled_path
 from app.settings import settings
 from app.store import BundleNotReadyError, RunPaths, build_store
+from app.retrieval import RetrievalRequest, RetrievalResponse, retrieve
 from app.warning_log import summarize_dom_assists
 
 WEB_ROOT = bundled_path("web")
@@ -1196,12 +1197,44 @@ async def diff_jobs(job_id: str, request: JobDiffRequest, http_request: Request)
     )
 
 
-@app.post("/jobs/search", response_model=JobSearchResponse)
+@app.post("/jobs/search", response_model=JobSearchResponse | RetrievalResponse)
 async def search_jobs(
     request: JobSearchRequest,
     http_request: Request,
-) -> JobSearchResponse:
+) -> JobSearchResponse | RetrievalResponse:
     """Search the complete owned corpus with exact, revision-bound excerpts."""
+    if request.mode != "lexical":
+        from app.embedders import get_embedder, list_embedders
+        from app.embeddings import embedding_space_id
+
+        if request.model not in list_embedders():
+            raise HTTPException(status_code=400, detail="Unknown embedding model")
+        try:
+            _, vectors = await _embed_texts(request.model, [request.query])
+            vector = vectors[0]
+            space = embedding_space_id(
+                request.model, get_embedder(request.model), dim=len(vector)
+            )
+        except Exception as exc:
+            LOGGER.warning("Search query embedding failed: %s", type(exc).__name__)
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "embedding-unavailable", "model": request.model},
+            ) from exc
+        options = request.model_dump()
+        options["state"] = request.state or "DONE"
+        try:
+            return await retrieve(
+                _active_store(),
+                RetrievalRequest.model_validate(options),
+                owner=get_request_owner(http_request),
+                query_vector=vector,
+                embedding_space=space,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400, detail={"code": "invalid-retrieval", "message": str(exc)}
+            ) from exc
     result = await _active_store().asearch_markdown(
         query=request.query,
         job_id=request.job_id,
@@ -1818,6 +1851,7 @@ async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> Embed
         )
     active_store = _active_store()
     section_specs: list[dict[str, Any]] = []
+    document_sha256: str | None = None
     if request.sections:
         for i, raw_text in enumerate(request.sections):
             if str(raw_text).strip():
@@ -1830,52 +1864,22 @@ async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> Embed
                     }
                 )
     else:
-        try:
-            structured = await _async_get_structured(job_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="Job not found") from exc
-        except Exception:
-            structured = {"sections": []}
-        seen_ids: dict[str, int] = {}
-        for i, s in enumerate(structured.get("sections", []) or []):
-            text = ((s.get("heading") or "") + " " + (s.get("body") or "")).strip()
-            if not text:
-                continue
-            base_id = str(s.get("anchor") or f"{job_id}-{i}").strip() or f"{job_id}-{i}"
-            count = seen_ids.get(base_id, 0)
-            seen_ids[base_id] = count + 1
-            sec_id = base_id if count == 0 else f"{base_id}-{count + 1}"
-            tiles = s.get("tile_indices") or []
-            if isinstance(tiles, list) and tiles:
-                t_start = int(min(tiles))
-                t_end = max(t_start, int(max(tiles)))
-            else:
-                t_start = i
-                t_end = i + 1
-            section_specs.append(
-                {
-                    "section_id": sec_id,
-                    "tile_start": t_start,
-                    "tile_end": t_end,
-                    "text": text,
-                }
-            )
-        if not section_specs:
-            try:
-                raw_md = await _async_read_markdown(active_store, job_id)
-            except Exception:
-                raw_md = ""
-            if raw_md and raw_md.strip():
-                section_specs.append(
-                    {
-                        "section_id": "document",
-                        "tile_start": 0,
-                        "tile_end": 0,
-                        "text": raw_md.strip(),
-                    }
-                )
+        from app.retrieval import read_index_source
 
-    from app.embeddings import SectionEmbedding
+        try:
+            document_sha256, section_specs = await active_store._run_file_io(
+                read_index_source, active_store, job_id,
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail="Capture Markdown not found") from exc
+        except UnicodeError as exc:
+            raise HTTPException(status_code=422, detail="Capture Markdown is not UTF-8") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+
+    import hashlib
+    from app.embedders import get_embedder
+    from app.embeddings import EmbeddingSource, SectionEmbedding, embedding_space_id
 
     try:
         dim, vectors = await _embed_texts(request.model, [spec["text"] for spec in section_specs])
@@ -1896,6 +1900,14 @@ async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> Embed
             vector=vector,
             model=request.model,
             dim=len(vector),
+            source=EmbeddingSource(
+                markdown_sha256=document_sha256,
+                start_char=spec["start_char"], end_char=spec["end_char"],
+                text_sha256=hashlib.sha256(spec["text"].encode("utf-8")).hexdigest(),
+                embedding_space=embedding_space_id(
+                    request.model, get_embedder(request.model), dim=len(vector),
+                ),
+            ) if document_sha256 is not None else None,
         )
         for spec, vector in zip(section_specs, vectors, strict=True)
     ]
@@ -2638,7 +2650,7 @@ async def search_jobs_text(
     from app.schemas import JobSearchRequest
 
     inner = JobSearchRequest(**request.model_dump())
-    return await search_jobs(inner, http_request=http_request)
+    return cast(JobSearchResponse, await search_jobs(inner, http_request=http_request))
 
 
 @app.post("/embeddings/text/batch", response_model=EmbeddingBatchResponse)

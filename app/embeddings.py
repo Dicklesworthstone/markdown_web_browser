@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from array import array
 from dataclasses import dataclass
+import hashlib
 import heapq
+import json
 import math
-from typing import Sequence
+import re
+from typing import Any, Iterator, Sequence
+from urllib.parse import urlsplit, urlunsplit
 
 import sqlite_vec
 from sqlalchemy.orm import Session
@@ -15,6 +19,69 @@ from sqlalchemy.orm import Session
 EMBEDDING_DIM = 1536
 SUPPORTED_EMBEDDING_DIMS: tuple[int, ...] = (384, 512, 768, 1024, 1536)
 DEFAULT_EMBEDDING_MODEL = "hash-bucket-v1"
+
+
+@dataclass(frozen=True)
+class EmbeddingSource:
+    """Bind an embedding input to one exact Markdown revision and section."""
+
+    markdown_sha256: str
+    start_char: int
+    end_char: int
+    text_sha256: str
+    embedding_space: str
+
+
+def embedding_space_id(model: str, embedder: object, *, dim: int) -> str:
+    """Identify the actual backend/model/endpoint/dimension, without credentials."""
+    endpoint = urlsplit(str(getattr(embedder, "base_url", "") or ""))
+    public_endpoint = urlunsplit(
+        (endpoint.scheme, endpoint.netloc.rsplit("@", 1)[-1], endpoint.path.rstrip("/"), "", "")
+    )
+    identity = {
+        "schema": "mdwb.embedding-space.v1",
+        "backend": model,
+        "model": str(
+            getattr(embedder, "model", None)
+            or getattr(embedder, "model_name", None)
+            or getattr(embedder, "name", model)
+        ),
+        "dimension": dim,
+        "endpoint": public_endpoint,
+    }
+    return hashlib.sha256(
+        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def ensure_embedding_sources(connection) -> None:  # noqa: ANN001
+    connection.exec_driver_sql(
+        """
+        CREATE TABLE IF NOT EXISTS section_embedding_sources (
+            run_id TEXT NOT NULL,
+            section_id TEXT NOT NULL,
+            markdown_sha256 TEXT NOT NULL,
+            start_char INTEGER NOT NULL,
+            end_char INTEGER NOT NULL,
+            text_sha256 TEXT NOT NULL,
+            embedding_space TEXT NOT NULL,
+            PRIMARY KEY (run_id, section_id)
+        )
+        """
+    )
+
+
+def _validate_source(source: EmbeddingSource | None) -> None:
+    if source is None:
+        return
+    for digest in (source.markdown_sha256, source.text_sha256, source.embedding_space):
+        if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise ValueError("Embedding source requires lowercase SHA256 digests")
+    if (
+        type(source.start_char) is not int or type(source.end_char) is not int
+        or not 0 <= source.start_char < source.end_char
+    ):
+        raise ValueError("Embedding source offsets must delimit a nonempty Markdown section")
 
 
 @dataclass(frozen=True)
@@ -27,6 +94,7 @@ class SectionEmbedding:
     vector: Sequence[float]
     model: str | None = None
     dim: int | None = None
+    source: EmbeddingSource | None = None
 
 
 @dataclass(frozen=True)
@@ -58,6 +126,7 @@ class EmbeddingMatch:
 
 
 def _ensure_meta_table(connection) -> None:  # noqa: ANN001
+    ensure_embedding_sources(connection)
     connection.exec_driver_sql(
         """
         CREATE TABLE IF NOT EXISTS section_embedding_meta (
@@ -159,6 +228,7 @@ def upsert_embeddings(
     batch_model: str | None = model
     prepared: list[tuple[SectionEmbedding, list[float], str, int]] = []
     for section in ordered_sections:
+        _validate_source(section.source)
         raw_dim = section.dim if section.dim is not None else len(section.vector)
         if raw_dim != len(section.vector):
             raise ValueError(
@@ -181,6 +251,10 @@ def upsert_embeddings(
         padded = _pad_to_storage_dim(normalized)
         prepared.append((section, padded, sec_model, raw_dim))
 
+    bound_sources = [section.source for section in ordered_sections if section.source is not None]
+    if len({(source.markdown_sha256, source.embedding_space) for source in bound_sources}) > 1:
+        raise ValueError("A bound embedding batch must use one Markdown revision and embedding space")
+
     connection = session.connection()
     if commit:
         connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -188,6 +262,16 @@ def upsert_embeddings(
 
     resolved_model, resolved_dim = prepared[0][2], prepared[0][3]
     if not replace_run:
+        if bound_sources:
+            stored_spaces = connection.exec_driver_sql(
+                "SELECT DISTINCT embedding_space FROM section_embedding_sources "
+                "WHERE run_id = :run_id", {"run_id": run_id},
+            ).fetchall()
+            if any(row[0] != bound_sources[0].embedding_space for row in stored_spaces):
+                raise ValueError(
+                    f"Incompatible embedding space for run {run_id!r}; "
+                    "use replace=True to rebuild"
+                )
         existing_spaces = connection.exec_driver_sql(
             "SELECT DISTINCT model, dim FROM section_embedding_meta WHERE run_id = :run_id",
             {"run_id": run_id},
@@ -222,6 +306,10 @@ def upsert_embeddings(
             "DELETE FROM section_embedding_meta WHERE run_id = :run_id",
             {"run_id": run_id},
         )
+        connection.exec_driver_sql(
+            "DELETE FROM section_embedding_sources WHERE run_id = :run_id",
+            {"run_id": run_id},
+        )
     else:
         for section, _, _, _ in prepared:
             connection.exec_driver_sql(
@@ -240,6 +328,28 @@ def upsert_embeddings(
         "VALUES (:run_id, :section_id, :model, :dim)"
     )
     for section, padded_vec, sec_model, raw_dim in prepared:
+        # An unbound replacement must remove any previous source claim too.
+        connection.exec_driver_sql(
+            "DELETE FROM section_embedding_sources "
+            "WHERE run_id = :run_id AND section_id = :section_id",
+            {"run_id": run_id, "section_id": section.section_id},
+        )
+        if section.source is not None:
+            source = section.source
+            connection.exec_driver_sql(
+                "INSERT INTO section_embedding_sources "
+                "(run_id, section_id, markdown_sha256, start_char, end_char, "
+                "text_sha256, embedding_space) VALUES "
+                "(:run_id, :section_id, :markdown_sha256, :start_char, :end_char, "
+                ":text_sha256, :embedding_space)",
+                {
+                    "run_id": run_id, "section_id": section.section_id,
+                    "markdown_sha256": source.markdown_sha256,
+                    "start_char": source.start_char, "end_char": source.end_char,
+                    "text_sha256": source.text_sha256,
+                    "embedding_space": source.embedding_space,
+                },
+            )
         payload = sqlite_vec.serialize_float32(padded_vec)
         connection.exec_driver_sql(
             insert_vec_sql,
@@ -292,6 +402,10 @@ def delete_embeddings(
     )
     connection.exec_driver_sql(
         "DELETE FROM section_embedding_meta WHERE run_id = :run_id",
+        {"run_id": run_id},
+    )
+    connection.exec_driver_sql(
+        "DELETE FROM section_embedding_sources WHERE run_id = :run_id",
         {"run_id": run_id},
     )
     session.commit()
@@ -556,6 +670,32 @@ def search_embeddings_across_runs(
     return total, [item[1] for item in best]
 
 
+def iter_retrieval_embeddings(
+    *, session: Session, run_id: str, query_vector: Sequence[float],
+) -> Iterator[dict[str, Any]]:
+    """Stream one authorized run's scores and source bindings, without truncation.
+
+    The caller scopes runs by owner first, validates the current source binding,
+    and only then admits candidates to its global ranking window. Historical
+    unbound embeddings remain usable by the older vector endpoint.
+    """
+    query = _pad_to_storage_dim(_validate_finite_nonzero(query_vector))
+    rows = session.connection().exec_driver_sql(
+        "SELECT e.section_id, m.model, m.dim, "
+        "s.markdown_sha256, s.start_char, s.end_char, s.text_sha256, s.embedding_space, "
+        "COALESCE(vec_distance_cosine(e.embedding, :query), 1.0) AS distance "
+        "FROM section_embeddings AS e "
+        "LEFT JOIN section_embedding_meta AS m "
+        "ON m.run_id = e.run_id AND m.section_id = e.section_id "
+        "LEFT JOIN section_embedding_sources AS s "
+        "ON s.run_id = e.run_id AND s.section_id = e.section_id "
+        "WHERE e.run_id = :run_id",
+        {"run_id": run_id, "query": sqlite_vec.serialize_float32(query)},
+    )
+    for row in rows.mappings():
+        yield dict(row)
+
+
 def _validate_query_vector(vector: Sequence[float], *, expected_dim: int = EMBEDDING_DIM) -> None:
     _validate_finite_nonzero(vector, expected_dim=expected_dim)
 
@@ -583,6 +723,10 @@ def _deserialize_float32(blob: bytes) -> list[float]:
 
 __all__ = [
     "SectionEmbedding",
+    "EmbeddingSource",
+    "embedding_space_id",
+    "ensure_embedding_sources",
+    "iter_retrieval_embeddings",
     "EmbeddingMatch",
     "EMBEDDING_DIM",
     "SUPPORTED_EMBEDDING_DIMS",

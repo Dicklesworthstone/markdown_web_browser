@@ -1,0 +1,630 @@
+"""Cross-capture retrieval with independently checked ranks, scope and provenance."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from datetime import datetime, timezone
+import hashlib
+import math
+from pathlib import Path
+import threading
+from types import SimpleNamespace
+from typing import Iterator
+
+from fastapi.testclient import TestClient
+import pytest
+from sqlalchemy import event
+
+from app.auth import queued_owner
+from app.embedders import get_embedder
+from app.embeddings import EMBEDDING_DIM, EmbeddingSource, SectionEmbedding, embedding_space_id
+import app.retrieval as retrieval
+from app.retrieval import RetrievalRequest, retrieve
+from app.store import RunRecord, StorageConfig, Store, _extract_sections_for_embedding
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Iterator[Store]:
+    instance = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    try:
+        yield instance
+    finally:
+        instance.engine.dispose()
+
+
+def _vector(x: float, y: float = 0.0, *, dim: int = EMBEDDING_DIM) -> list[float]:
+    return [x, y] + [0.0] * (dim - 2)
+
+
+def _space(*, dim: int = EMBEDDING_DIM) -> str:
+    return embedding_space_id("hash-bucket-v1", get_embedder(), dim=dim)
+
+
+def _capture(
+    store: Store, job_id: str, markdown: str, *, owner: str | None = None,
+    tags: list[str] | None = None, state: str = "DONE", index: bool = False,
+) -> None:
+    paths = store.allocate_run(
+        job_id=job_id, url=f"https://example.com/{job_id}",
+        started_at=datetime.now(timezone.utc), owner=owner, tags=tags,
+    )
+    paths.markdown_path.write_text(markdown, encoding="utf-8", newline="")
+    with store.session() as session:
+        record = session.get(RunRecord, job_id)
+        assert record is not None
+        record.status = state
+        session.add(record)
+        session.commit()
+    if index:
+        store.index_markdown(job_id=job_id, markdown=markdown)
+
+
+def _bind(store: Store, job_id: str, vector: list[float]) -> list[SectionEmbedding]:
+    markdown = store.read_markdown(job_id)
+    digest = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+    sections = [
+        SectionEmbedding(
+            section_id=section["section_id"], tile_start=section["tile_start"],
+            tile_end=section["tile_end"], vector=vector, model="hash-bucket-v1",
+            dim=len(vector),
+            source=EmbeddingSource(
+                digest, section["start_char"], section["end_char"],
+                hashlib.sha256(section["text"].encode("utf-8")).hexdigest(),
+                _space(dim=len(vector)),
+            ),
+        )
+        for section in _extract_sections_for_embedding(markdown, job_id=job_id)
+    ]
+    store.upsert_embeddings(run_id=job_id, sections=sections)
+    return sections
+
+
+async def _search(
+    store: Store, query: str, *, mode: str = "hybrid", owner: str | None = None,
+    vector: list[float] | None = None, space: str | None = None, **filters,
+):
+    request = RetrievalRequest.model_validate({"query": query, "mode": mode, **filters})
+    if mode == "lexical":
+        return await retrieve(store, request, owner=owner)
+    actual = vector if vector is not None else get_embedder().embed(query)
+    return await retrieve(
+        store, request, owner=owner, query_vector=actual,
+        embedding_space=space if space is not None else _space(dim=len(actual)),
+    )
+
+
+@pytest.mark.asyncio
+async def test_real_local_backend_finds_paraphrase_and_returns_exact_revision(store: Store) -> None:
+    pricing = (
+        "# Pricing and billing\n"
+        "Monthly subscription cost, invoice billing and enterprise quota tiers.\n"
+    )
+    _capture(store, "pricing", pricing, index=True)
+    _capture(
+        store, "browser",
+        "# Browser rendering\nPlaywright screenshots freeze CSS animations and lazy images.\n",
+        index=True,
+    )
+    query = "tariff fee payment plan"
+    lexical = await _search(store, query, mode="lexical")
+    assert lexical.matches == []
+    for mode in ("vector", "hybrid"):
+        result = await _search(store, query, mode=mode, limit=1)
+        assert not result.partial
+        assert result.backend == "sqlite-vec"
+        hit = result.matches[0]
+        assert hit.job_id == "pricing"
+        assert hit.vector_rank == 1 and hit.lexical_rank is None
+        assert hit.quote == pricing[hit.match_start:hit.match_end]
+        assert hit.markdown_sha256 == hashlib.sha256(pricing.encode()).hexdigest()
+        assert "subscription" in hit.quote
+
+
+@pytest.mark.asyncio
+async def test_rrf_combines_independently_known_lexical_and_vector_ranks(store: Store) -> None:
+    _capture(store, "a", "# A\nneedle needle needle\n")
+    _capture(store, "b", "# B\nneedle " + "long background " * 20 + "\n")
+    _capture(store, "c", "# C\nunrelated words\n")
+    _bind(store, "a", _vector(0.2, math.sqrt(0.96)))
+    _bind(store, "b", _vector(1))
+    _bind(store, "c", _vector(0.9, math.sqrt(0.19)))
+    result = await _search(store, "needle", vector=_vector(1))
+    assert [hit.job_id for hit in result.matches] == ["b", "a", "c"]
+    first = result.matches[0]
+    assert (first.lexical_rank, first.vector_rank) == (2, 1)
+    assert first.score == pytest.approx(1 / 62 + 1 / 61)
+    assert result.matches[1].score == pytest.approx(1 / 61 + 1 / 63)
+    assert result.matches[2].score == pytest.approx(1 / 62)
+    repeated = await _search(store, "needle", vector=_vector(1))
+    assert result == repeated
+
+
+@pytest.mark.asyncio
+async def test_owner_and_filters_apply_before_ranking_and_file_reads(
+    store: Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for job, owner, tags, state in (
+        ("a-foreign", "bob", ["docs"], "DONE"),
+        ("alice", "alice", ["docs"], "DONE"),
+        ("wrong-tag", "alice", ["other"], "DONE"),
+        ("wrong-state", "alice", ["docs"], "FAILED"),
+        ("anonymous", None, ["docs"], "DONE"),
+    ):
+        _capture(store, job, "# Guide\nneedle\n", owner=owner, tags=tags, state=state)
+        _bind(store, job, _vector(1))
+    seen: list[str] = []
+    original = retrieval._read_markdown
+
+    def observe(active_store: Store, job_id: str, **kwargs) -> str:
+        seen.append(job_id)
+        return original(active_store, job_id, **kwargs)
+
+    monkeypatch.setattr(retrieval, "_read_markdown", observe)
+    with queued_owner("alice"):
+        result = await _search(
+            store, "needle", owner="bob", vector=_vector(1),
+            tag="docs", state="DONE", url_contains="/alice", limit=1,
+        )
+        hidden = await _search(
+            store, "needle", owner="bob", vector=_vector(1), job_id="a-foreign",
+        )
+    assert [hit.job_id for hit in result.matches] == ["alice"]
+    assert result.total_scanned == 1
+    assert hidden.total_scanned == 0
+    assert seen == ["alice"]
+    anonymous = await _search(store, "needle", vector=_vector(1))
+    assert {hit.job_id for hit in anonymous.matches} == {"anonymous"}
+
+
+@pytest.mark.asyncio
+async def test_scan_has_no_500_capture_cutoff_and_ties_are_stable(store: Store) -> None:
+    for index in range(505):
+        _capture(store, f"run-{index:03d}", "# Empty\nordinary text\n")
+    _capture(store, "zz-first", "# Answer\nneedle\n")
+    _capture(store, "zz-second", "# Answer\nneedle\n")
+    result = await _search(store, "needle", mode="lexical", limit=1)
+    assert result.total_scanned == 507
+    assert result.total_matched == 2
+    assert [hit.job_id for hit in result.matches] == ["zz-first"]
+    assert result.model is None and result.dimension is None
+    assert result.candidate_limit == 100
+
+
+@pytest.mark.asyncio
+async def test_stale_vectors_never_attach_to_new_source_and_reindex_restores_them(store: Store) -> None:
+    _capture(store, "edited", "# Topic\nold fact\n", index=True)
+    current = "# Topic\nnew fact\n"
+    store._paths_for_job("edited").markdown_path.write_text(current, encoding="utf-8")
+    stale = await _search(store, "new fact", mode="vector")
+    assert stale.matches == []
+    assert stale.stale == 1 and stale.partial
+    hybrid = await _search(store, "new fact")
+    assert hybrid.matches[0].quote in current
+    assert hybrid.matches[0].vector_rank is None
+    assert hybrid.partial
+    store.index_markdown(job_id="edited", markdown=current)
+    fixed = await _search(store, "new fact", mode="vector")
+    assert not fixed.partial and fixed.matches[0].job_id == "edited"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["start_char", "end_char", "text_sha256"])
+async def test_changed_section_binding_is_rejected(store: Store, field: str) -> None:
+    _capture(store, "bound", "# Topic\nneedle\n")
+    _bind(store, "bound", _vector(1))
+    value = "0" * 64 if field == "text_sha256" else 999
+    with store.session() as session:
+        session.connection().exec_driver_sql(
+            f"UPDATE section_embedding_sources SET {field} = :value WHERE run_id = :id",
+            {"value": value, "id": "bound"},
+        )
+        session.commit()
+    result = await _search(store, "needle", vector=_vector(1), mode="vector")
+    assert result.matches == [] and result.stale == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("difference", ["model", "dimension", "provider_model"])
+async def test_incompatible_spaces_are_reported_and_never_ranked(store: Store, difference: str) -> None:
+    _capture(store, "bound", "# Topic\nneedle\n")
+    _bind(store, "bound", _vector(1))
+    options = {}
+    if difference == "model":
+        options["model"] = "sentence-transformers"
+    elif difference == "dimension":
+        options["vector"] = _vector(1, dim=384)
+    else:
+        options["space"] = embedding_space_id(
+            "hash-bucket-v1", SimpleNamespace(model="replacement-model"), dim=EMBEDDING_DIM,
+        )
+    result = await _search(store, "needle", mode="vector", **options)
+    assert result.matches == [] and result.incompatible == 1 and result.partial
+
+
+@pytest.mark.asyncio
+async def test_legacy_unbound_vectors_are_explicit_and_lexical_needs_no_model(store: Store) -> None:
+    _capture(store, "legacy", "# Topic\nneedle\n")
+    store.upsert_embeddings(
+        run_id="legacy", sections=[SectionEmbedding("topic", 0, 0, _vector(1))],
+    )
+    result = await _search(store, "needle", vector=_vector(1))
+    assert result.unindexed == 1 and result.partial
+    assert result.matches[0].vector_rank is None
+    lexical = await _search(store, "needle", mode="lexical", model="unavailable-model")
+    assert not lexical.partial and lexical.returned == 1
+
+
+@pytest.mark.asyncio
+async def test_excerpts_preserve_unicode_crlf_offsets_and_skip_generated_metadata(store: Store) -> None:
+    markdown = (
+        "<!-- source: tile_0000, sha256=" + "a" * 64 + " -->\r\n"
+        "# Café\r\nThe café serves tea.\r\n"
+        "<!-- secretmetadata -->\r\n"
+        "[visible](https://example.com/secrettarget)\r\n"
+        "~~~md\r\n<!-- literalcode -->\r\n~~~\r\n"
+        "## Links Appendix\r\n<!-- links-appendix: generated -->\r\n"
+        "secretappendix\r\n"
+    )
+    _capture(store, "unicode", markdown)
+    result = await _search(store, "café", mode="lexical", context_chars=0)
+    hit = result.matches[0]
+    assert hit.quote == markdown[hit.match_start:hit.match_end]
+    assert hit.markdown_sha256 == hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+    assert hit.line_number == markdown.count("\n", 0, hit.match_start) + 1
+    for query in ("secretmetadata", "secrettarget", "secretappendix"):
+        assert (await _search(store, query, mode="lexical")).matches == []
+    code = await _search(store, "literalcode", mode="lexical", context_chars=0)
+    assert code.matches[0].quote == "literalcode"
+
+
+@pytest.mark.asyncio
+async def test_input_bounds_and_invalid_utf8_are_explicit(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    _capture(store, "large", "x" * 129)
+    _capture(store, "invalid", "# Placeholder\n")
+    store._paths_for_job("invalid").markdown_path.write_bytes(b"\xff")
+    monkeypatch.setattr(retrieval, "MAX_MARKDOWN_BYTES", 128)
+    result = await _search(store, "x", mode="lexical")
+    assert result.matches == []
+    assert result.unreadable == 2 and result.oversized == 1 and result.partial
+
+
+def test_source_binding_rolls_back_with_failed_vector_write(store: Store) -> None:
+    _capture(store, "atomic", "# Topic\nneedle\n")
+    original = _bind(store, "atomic", _vector(1))
+    assert original[0].source is not None
+    altered = replace(
+        original[0], vector=_vector(0, 1),
+        source=replace(original[0].source, text_sha256="0" * 64),
+    )
+
+    def fail_insert(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("INSERT INTO section_embeddings "):
+            raise RuntimeError("injected vector persistence failure")
+
+    event.listen(store.engine, "before_cursor_execute", fail_insert)
+    try:
+        with pytest.raises(RuntimeError, match="injected vector"):
+            store.upsert_embeddings(run_id="atomic", sections=[altered])
+    finally:
+        event.remove(store.engine, "before_cursor_execute", fail_insert)
+    with store.session() as session:
+        row = session.connection().exec_driver_sql(
+            "SELECT text_sha256 FROM section_embedding_sources WHERE run_id = ?", ("atomic",),
+        ).one()
+    assert row[0] == original[0].source.text_sha256
+    _, matches = store.search_section_embeddings(job_id="atomic", vector=_vector(1), top_k=1)
+    assert matches[0].similarity == 1
+
+
+def test_invalid_source_and_changed_append_space_preserve_existing_index(store: Store) -> None:
+    _capture(store, "atomic", "# Topic\nneedle\n")
+    original = _bind(store, "atomic", _vector(1))[0]
+    assert original.source is not None
+    invalid = replace(original, source=replace(original.source, end_char=0))
+    with pytest.raises(ValueError, match="offsets"):
+        store.upsert_embeddings(run_id="atomic", sections=[invalid])
+    changed = replace(
+        original, section_id="other", source=replace(original.source, embedding_space="f" * 64),
+    )
+    with pytest.raises(ValueError, match="Incompatible embedding space"):
+        store.upsert_embeddings(run_id="atomic", sections=[changed], replace_run=False)
+    _, matches = store.search_section_embeddings(job_id="atomic", vector=_vector(1), top_k=5)
+    assert [match.section_id for match in matches] == ["topic"]
+
+
+@pytest.mark.asyncio
+async def test_cached_alias_keeps_binding_and_delete_cleans_it(store: Store) -> None:
+    _capture(store, "original", "# Topic\nneedle\n")
+    _bind(store, "original", _vector(1))
+    original = store.fetch_run("original")
+    assert original is not None
+    store.register_cached_run(job_id="alias", source=original)
+    result = await _search(store, "needle", vector=_vector(1), mode="vector")
+    assert {hit.job_id for hit in result.matches} == {"alias", "original"}
+    assert not result.partial
+    assert store.delete_run("alias")
+    with store.session() as session:
+        count = session.connection().exec_driver_sql(
+            "SELECT COUNT(*) FROM section_embedding_sources WHERE run_id = ?", ("alias",),
+        ).scalar_one()
+    assert count == 0
+    store.upsert_embeddings(
+        run_id="original", sections=[SectionEmbedding("topic", 0, 0, _vector(1))],
+        replace_run=False,
+    )
+    unbound = await _search(store, "needle", vector=_vector(1), mode="vector")
+    assert unbound.matches == [] and unbound.unindexed == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_scan_retains_io_slot_and_drains_worker(
+    store: Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _capture(store, "capture", "# Topic\nneedle\n")
+    started, release, second_started = threading.Event(), threading.Event(), threading.Event()
+    original = retrieval._read_markdown
+    reads = 0
+    store._io_semaphore = asyncio.Semaphore(1)
+
+    def blocked(active_store: Store, job_id: str, **kwargs) -> str:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            started.set()
+            assert release.wait(5)
+        else:
+            second_started.set()
+        return original(active_store, job_id, **kwargs)
+
+    monkeypatch.setattr(retrieval, "_read_markdown", blocked)
+    first = asyncio.create_task(_search(store, "needle", mode="lexical"))
+    second = None
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        first.cancel()
+        await asyncio.sleep(0)
+        first.cancel()
+        second = asyncio.create_task(_search(store, "needle", mode="lexical"))
+        await asyncio.sleep(0.03)
+        assert not first.done() and not second_started.is_set()
+        assert store._io_semaphore.locked()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert second is not None
+    result = await second
+    assert result.returned == 1 and second_started.is_set()
+    assert not store._io_semaphore.locked()
+
+
+def test_fingerprint_distinguishes_model_dimension_endpoint_but_never_credentials() -> None:
+    first = SimpleNamespace(
+        model="model-a", base_url="https://user:secret@example.com/v1?api_key=secret",
+        api_key="secret",
+    )
+    same = SimpleNamespace(model="model-a", base_url="https://example.com/v1", api_key="changed")
+    original = embedding_space_id("openai-compatible", first, dim=384)
+    assert original == embedding_space_id("openai-compatible", same, dim=384)
+    assert len(original) == 64
+    assert original != embedding_space_id("openai-compatible", same, dim=768)
+    assert original != embedding_space_id(
+        "openai-compatible", SimpleNamespace(model="model-b", base_url=same.base_url), dim=384,
+    )
+    assert original != embedding_space_id(
+        "openai-compatible", SimpleNamespace(model="model-a", base_url="https://other/v1"), dim=384,
+    )
+
+
+def test_default_http_reindex_binds_canonical_markdown_and_custom_sections_do_not(
+    store: Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.main as main
+
+    markdown = "# Café\r\nSource text with Unicode.\r\n"
+    _capture(store, "reindex", markdown)
+    monkeypatch.setattr(main, "store", store)
+    client = TestClient(main.app)
+    response = client.post("/jobs/reindex/embeddings/store", json={"replace": True})
+    assert response.status_code == 200, response.text
+    with store.session() as session:
+        row = session.connection().exec_driver_sql(
+            "SELECT markdown_sha256, start_char, end_char FROM section_embedding_sources "
+            "WHERE run_id = ?", ("reindex",),
+        ).one()
+    assert tuple(row) == (hashlib.sha256(markdown.encode()).hexdigest(), 0, len(markdown))
+    custom = client.post(
+        "/jobs/reindex/embeddings/store", json={"replace": True, "sections": ["Invented text"]},
+    )
+    assert custom.status_code == 200, custom.text
+    with store.session() as session:
+        assert session.connection().exec_driver_sql(
+            "SELECT COUNT(*) FROM section_embedding_sources WHERE run_id = ?", ("reindex",),
+        ).scalar_one() == 0
+
+
+@pytest.mark.asyncio
+async def test_retrieval_uses_one_database_connection_per_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Artifact lookup must not deadlock behind the scan's own read snapshot."""
+    import app.store as storage
+
+    create_engine = storage.create_engine
+
+    def one_connection(*args, **kwargs):
+        return create_engine(*args, pool_size=1, max_overflow=0, pool_timeout=0.1, **kwargs)
+
+    monkeypatch.setattr(storage, "create_engine", one_connection)
+    instance = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    try:
+        _capture(instance, "one", "# Topic\nneedle\n", index=True)
+        result = await _search(instance, "needle")
+        assert result.returned == 1 and not result.partial
+    finally:
+        instance.engine.dispose()
+        await instance.async_engine.dispose()
+
+
+def _search_client(store: Store, monkeypatch: pytest.MonkeyPatch, *, require_key: bool = False):
+    import app.main as main
+
+    monkeypatch.setattr(main, "store", store)
+    monkeypatch.setattr(main, "settings", replace(main.settings, REQUIRE_API_KEY=require_key))
+    return TestClient(main.app)
+
+
+def test_public_advanced_search_enforces_owners_and_default_done_state(
+    store: Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.main as main
+    from app.auth import create_api_key
+
+    client = _search_client(store, monkeypatch, require_key=True)
+    with store.session() as session:
+        alice, _ = create_api_key(session, "Alice", owner="alice", rate_limit=1000)
+        bob, _ = create_api_key(session, "Bob", owner="bob", rate_limit=1000)
+    for job_id, owner, state in (
+        ("a-done", "owner:alice", "DONE"),
+        ("a-failed", "owner:alice", "FAILED"),
+        ("b-done", "owner:bob", "DONE"),
+        ("anonymous", None, "DONE"),
+    ):
+        _capture(
+            store, job_id, "# Topic\nneedle source fact\n", owner=owner,
+            state=state, tags=["docs"], index=True,
+        )
+    assert client.post("/jobs/search", json={"query": "needle", "mode": "hybrid"}).status_code == 401
+    headers = {main.settings.API_KEY_HEADER: alice}
+    for mode in ("vector", "hybrid"):
+        response = client.post("/jobs/search", json={
+            "query": "needle", "mode": mode, "tag": "docs", "limit": 1,
+        }, headers=headers)
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert payload["mode"] == mode and payload["backend"] == "sqlite-vec"
+        assert payload["model"] == "hash-bucket-v1" and payload["dimension"] == EMBEDDING_DIM
+        assert payload["total_scanned"] == 1 and payload["returned"] == 1
+        hit = payload["matches"][0]
+        assert hit["job_id"] == "a-done" and hit["state"] == "DONE"
+        assert hit["vector_rank"] == 1 and hit["section_id"] == "topic"
+        assert hit["lexical_rank"] == (1 if mode == "hybrid" else None)
+        source = store.read_markdown("a-done")
+        assert hit["quote"] == source[hit["match_start"]:hit["match_end"]]
+        assert hit["markdown_sha256"] == hashlib.sha256(source.encode()).hexdigest()
+
+        failed = client.post("/jobs/search", json={
+            "query": "needle", "mode": mode, "state": "FAILED", "url_contains": "/a-failed",
+        }, headers=headers)
+        assert failed.status_code == 200, failed.text
+        assert [item["job_id"] for item in failed.json()["matches"]] == ["a-failed"]
+    foreign = client.post("/jobs/search", json={
+        "query": "needle", "mode": "hybrid", "job_id": "b-done",
+    }, headers=headers)
+    assert foreign.status_code == 200, foreign.text
+    assert foreign.json()["matches"] == [] and foreign.json()["total_scanned"] == 0
+    bob_response = client.post("/jobs/search", json={
+        "query": "needle", "mode": "vector",
+    }, headers={main.settings.API_KEY_HEADER: bob})
+    assert bob_response.status_code == 200, bob_response.text
+    assert [item["job_id"] for item in bob_response.json()["matches"]] == ["b-done"]
+
+
+def test_public_lexical_search_preserves_legacy_shape_without_loading_a_model(
+    store: Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.embedders as embedders
+    import app.main as main
+
+    _capture(store, "failed", "# Topic\nneedle\n", state="FAILED")
+    client = _search_client(store, monkeypatch)
+
+    def unexpected_model(*args, **kwargs):
+        raise AssertionError("Lexical search must not load an embedding model")
+
+    async def unexpected_embedding(*args, **kwargs):
+        raise AssertionError("Lexical search must not request a query vector")
+
+    monkeypatch.setattr(embedders, "get_embedder", unexpected_model)
+    monkeypatch.setattr(main, "_embed_texts", unexpected_embedding)
+    response = client.post("/jobs/search", json={
+        "query": "needle", "mode": "lexical", "model": "intentionally-unavailable",
+    })
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["returned"] == 1 and "mode" not in payload
+    assert payload["matches"][0]["job_id"] == "failed"
+    assert payload["matches"][0]["matched_line"] == "needle"
+
+
+def test_public_search_rejects_invalid_mode_and_model_before_embedding(
+    store: Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.main as main
+
+    client = _search_client(store, monkeypatch)
+    calls: list[str] = []
+
+    async def unexpected_embedding(model, texts):
+        calls.append(model)
+        raise AssertionError("Invalid input must be rejected before embedding")
+
+    monkeypatch.setattr(main, "_embed_texts", unexpected_embedding)
+    invalid_mode = client.post("/jobs/search", json={"query": "needle", "mode": "unknown"})
+    assert invalid_mode.status_code == 422
+    invalid_model = client.post("/jobs/search", json={
+        "query": "needle", "mode": "hybrid", "model": "unknown",
+    })
+    assert invalid_model.status_code == 400
+    assert calls == []
+
+
+def test_public_search_backend_failure_is_503_without_lexical_fallback(
+    store: Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.main as main
+
+    _capture(store, "match", "# Topic\nneedle\n")
+    client = _search_client(store, monkeypatch)
+    calls: list[tuple[str, list[str]]] = []
+
+    async def failed_embedding(model, texts):
+        calls.append((model, texts))
+        raise RuntimeError("provider response containing a secret")
+
+    async def forbidden_fallback(*args, **kwargs):
+        raise AssertionError("Failed requested backend must not fall back to lexical search")
+
+    monkeypatch.setattr(main, "_embed_texts", failed_embedding)
+    monkeypatch.setattr(store, "asearch_markdown", forbidden_fallback)
+    for mode in ("vector", "hybrid"):
+        response = client.post("/jobs/search", json={
+            "query": "needle", "mode": mode, "model": "openai-compatible",
+        })
+        assert response.status_code == 503, response.text
+        assert response.json() == {
+            "detail": {"code": "embedding-unavailable", "model": "openai-compatible"},
+        }
+        assert "secret" not in response.text
+    assert calls == [("openai-compatible", ["needle"])] * 2
+
+
+def test_public_search_preserves_partial_diagnostics_and_empty_vector_response(
+    store: Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _capture(store, "legacy", "# Topic\nneedle\n")
+    client = _search_client(store, monkeypatch)
+    for mode in ("vector", "hybrid"):
+        response = client.post("/jobs/search", json={"query": "needle", "mode": mode})
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert payload["mode"] == mode and payload["backend"] == "sqlite-vec"
+        assert payload["partial"] and payload["unindexed"] == 1
+        assert payload["warnings"] and payload["candidate_limit"] == 100
+        if mode == "vector":
+            assert payload["matches"] == [] and payload["returned"] == 0
+        else:
+            assert payload["returned"] == 1
+            assert payload["matches"][0]["lexical_rank"] == 1
+            assert payload["matches"][0]["vector_rank"] is None

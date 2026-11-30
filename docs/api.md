@@ -54,9 +54,9 @@ Retry-After: 30
 ## Endpoints
 
 
-### Text search across captured pages
+### Search across captured pages
 
-`POST /jobs/search` scans every capture belonging to the caller that matches the filters; it does not stop at the newest 500 jobs. Matching runs off the API event loop and retains only the best `limit` hits while streaming database rows.
+`POST /jobs/search` scans every capture belonging to the caller that matches the filters; it does not stop at the newest 500 jobs. Matching runs off the API event loop and retains bounded ranking windows while streaming database rows. The default `mode` is `lexical`.
 
 ```json
 {
@@ -74,7 +74,32 @@ Omit `job_id` to search the caller's corpus. Terms are AND-combined, quoted phra
 
 Each result includes `job_id`, `url`, `state`, `score`, `line_number`, `matched_line`, `quote`, `markdown_sha256`, `match_start`, and `match_end`. `quote` is an exact substring of the stored Markdown. Its character offsets are half-open: `markdown[match_start:match_end] == quote`. The SHA-256 identifies the full UTF-8 Markdown revision. Pass `quote` as `span`, `match_start` as `start_char`, and `markdown_sha256` to `POST /jobs/{id}/cite` to select that exact occurrence and require the same revision. `mdwb agent search` includes all three in its citation continuation command.
 
-`total_scanned` counts all owned/filter-matching runs examined, `total_matched` counts matching documents before the result limit, `returned` counts emitted hits, and `unreadable` counts runs whose Markdown is missing or cannot be read. Equal scores are ordered by job ID. This remains lexical search over stored files; it does not claim a semantic index or a fixed latency at arbitrary corpus size.
+In lexical mode, `total_scanned` counts all owned/filter-matching runs examined, `total_matched` counts matching documents before the result limit, `returned` counts emitted hits, and `unreadable` counts runs whose Markdown is missing or cannot be read. Equal scores are ordered by job ID.
+
+Set `mode` to `vector` to rank by embedding similarity, or `hybrid` to combine lexical and vector ranks with reciprocal rank fusion. Both use the same owner, job, tag, URL, and state filters; their default state is `DONE`. An explicit `state` selects that state. Advanced results rank sections and expose `section_id`, `lexical_rank`, `vector_rank`, `vector_similarity`, and exact quote/hash/offset fields. `total_matched` counts eligible sections, and `candidate_limit` reports the bounded rank window. Final ties are deterministic.
+
+```json
+{
+  "query": "tariff fee payment plan",
+  "mode": "hybrid",
+  "model": "hash-bucket-v1",
+  "tag": "research",
+  "limit": 10
+}
+```
+
+The default `hash-bucket-v1` embedder is a deterministic local projection with curated concept clusters; it has no learned model weights. Configured `openai-compatible` and `sentence-transformers` backends can also be selected. Query vectors must match the indexed backend, actual model, endpoint identity, and dimension. A requested backend failure returns HTTP 503 with `embedding-unavailable`; it does not silently change the search mode.
+
+Capture indexing now binds each vector to the full Markdown revision, original section offsets, and embedding input. Changed files, incompatible embedding spaces, and historical unbound indexes are excluded from vector ranking and reported by `stale`, `incompatible`, and `unindexed`. Hybrid search can retain exact lexical matches from those captures while reporting `partial: true`. Reads are limited to 4 MiB per capture; `oversized` and `unreadable` report skipped sources. These are SQLite-backed search results; tile evidence is still verified separately by `/cite`.
+
+Reindex an existing capture with `POST /jobs/{id}/embeddings/store` and `{"model":"hash-bucket-v1","replace":true}` to add current source bindings. Omitting `sections` uses canonical Markdown. Supplying arbitrary `sections` produces unbound vectors and cannot assert captured-source provenance.
+
+```bash
+mdwb search 'tariff fee payment plan' --mode hybrid --tag research
+mdwb agent search 'tariff fee payment plan' --mode vector --model hash-bucket-v1
+```
+
+The agent command retains revision-bound citation continuations. It exits with status 2 and a `partial` envelope when requested search coverage is incomplete; its diagnostics identify the omitted indexes or sources.
 
 ### Citations from exact captured occurrences
 

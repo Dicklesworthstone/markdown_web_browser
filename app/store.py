@@ -365,6 +365,9 @@ class Store:
         )
         with self.engine.begin() as conn:
             conn.exec_driver_sql(ddl.text)
+            from .embeddings import ensure_embedding_sources
+
+            ensure_embedding_sources(conn)
             conn.exec_driver_sql(
                 """
                 CREATE TABLE IF NOT EXISTS section_embedding_meta (
@@ -745,7 +748,7 @@ class Store:
                 for field in RunRecord.model_fields:
                     if field not in {"id", "owner_key", "started_at"}:
                         setattr(run, field, getattr(fresh, field))
-                for table in ("section_embeddings", "section_embedding_meta", "links"):
+                for table in ("section_embeddings", "section_embedding_meta", "section_embedding_sources", "links"):
                     conn.exec_driver_sql(f"DELETE FROM {table} WHERE run_id = ?", (job_id,))
             elif run.status != "QUEUED":
                 return False
@@ -978,6 +981,19 @@ class Store:
             conn.exec_driver_sql(
                 "DELETE FROM section_embedding_meta WHERE run_id = :job_id",
                 {"job_id": job_id},
+            )
+            conn.exec_driver_sql(
+                "DELETE FROM section_embedding_sources WHERE run_id = :job_id",
+                {"job_id": job_id},
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO section_embedding_sources "
+                "(run_id, section_id, markdown_sha256, start_char, end_char, "
+                "text_sha256, embedding_space) "
+                "SELECT :job_id, section_id, markdown_sha256, start_char, end_char, "
+                "text_sha256, embedding_space FROM section_embedding_sources "
+                "WHERE run_id = :source_id",
+                {"job_id": job_id, "source_id": source.id},
             )
             source_rows = conn.exec_driver_sql(
                 "SELECT section_id, tile_start, tile_end, embedding "
@@ -1389,7 +1405,9 @@ class Store:
     ) -> int:
         """Extract sections from ``markdown`` and persist their embeddings for ``job_id``."""
         from app.embedders import get_embedder
-        from .embeddings import DEFAULT_EMBEDDING_MODEL, SectionEmbedding
+        from .embeddings import (
+            DEFAULT_EMBEDDING_MODEL, EmbeddingSource, SectionEmbedding, embedding_space_id,
+        )
 
         if not markdown or not markdown.strip():
             return 0
@@ -1403,6 +1421,7 @@ class Store:
         if not sections:
             return 0
         section_embeddings: list[SectionEmbedding] = []
+        document_sha256 = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
         for entry in sections:
             vec = embedder.embed(entry["text"])
             section_embeddings.append(
@@ -1413,6 +1432,13 @@ class Store:
                     vector=vec,
                     model=target_model,
                     dim=len(vec),
+                    source=EmbeddingSource(
+                        markdown_sha256=document_sha256,
+                        start_char=entry["start_char"],
+                        end_char=entry["end_char"],
+                        text_sha256=hashlib.sha256(entry["text"].encode("utf-8")).hexdigest(),
+                        embedding_space=embedding_space_id(target_model, embedder, dim=len(vec)),
+                    ),
                 )
             )
         self.upsert_embeddings(
@@ -2114,6 +2140,10 @@ class Store:
                 "DELETE FROM section_embedding_meta WHERE run_id = :id",
                 {"id": job_id},
             )
+            session.connection().exec_driver_sql(
+                "DELETE FROM section_embedding_sources WHERE run_id = :id",
+                {"id": job_id},
+            )
             session.exec(_delete(LinkRecord).where(col(LinkRecord.run_id) == job_id))
             session.exec(_delete(WebhookRecord).where(col(WebhookRecord.job_id) == job_id))
             session.exec(_delete(CaptureDispatch).where(col(CaptureDispatch.job_id) == job_id))
@@ -2134,6 +2164,13 @@ class Store:
         record = self.fetch_run(job_id)
         if not record:
             raise KeyError(f"Run {job_id} not found")
+        return self._paths_for_record(record)
+
+    def _paths_for_record(self, record: RunRecord) -> RunPaths:
+        """Confine an already scoped run without acquiring another DB connection."""
+        owner = current_owner()
+        if owner is not None and record.owner_key != owner:
+            raise KeyError(f"Run {record.id} not found")
         paths = RunPaths.from_record(record)
         root = paths.root.resolve()
         if not root.is_relative_to(self.config.cache_root.resolve()):
@@ -3084,7 +3121,11 @@ def _extract_sections_for_embedding(
     preamble_lines: list[str] = []
     preamble_tiles: list[int] = []
 
-    for line in markdown.splitlines():
+    offset = 0
+    for raw_line in markdown.splitlines(keepends=True):
+        line_start = offset
+        offset += len(raw_line)
+        line = raw_line.rstrip("\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029")
         prov_match = _PROVENANCE_TILE_RE.search(line)
         if prov_match:
             try:
@@ -3101,6 +3142,7 @@ def _extract_sections_for_embedding(
         heading_match = _MD_HEADING_RE.match(line)
         if heading_match:
             if current is not None:
+                current["end_char"] = line_start
                 raw_sections.append(current)
             elif preamble_lines:
                 preamble_text = "\n".join(preamble_lines).strip()
@@ -3109,6 +3151,8 @@ def _extract_sections_for_embedding(
                         {
                             "heading": "Introduction",
                             "anchor": "introduction",
+                            "start_char": 0,
+                            "end_char": line_start,
                             "lines": list(preamble_lines),
                             "tiles": list(preamble_tiles) or ([current_tile] if seen_any_tile else [0]),
                         }
@@ -3118,6 +3162,7 @@ def _extract_sections_for_embedding(
             current = {
                 "heading": heading_text,
                 "anchor": _slugify_section(heading_text),
+                "start_char": line_start,
                 "lines": [],
                 "tiles": [current_tile] if seen_any_tile else [],
             }
@@ -3133,12 +3178,15 @@ def _extract_sections_for_embedding(
                     current["tiles"].append(current_tile)
 
     if current is not None:
+        current["end_char"] = len(markdown)
         raw_sections.append(current)
     elif preamble_lines:
         raw_sections.append(
             {
                 "heading": "",
                 "anchor": "document",
+                "start_char": 0,
+                "end_char": len(markdown),
                 "lines": list(preamble_lines),
                 "tiles": list(preamble_tiles) or ([current_tile] if seen_any_tile else [0]),
             }
@@ -3172,6 +3220,8 @@ def _extract_sections_for_embedding(
                 "section_id": section_id,
                 "heading": heading,
                 "text": combined,
+                "start_char": sec["start_char"],
+                "end_char": sec["end_char"],
                 "tile_start": tile_start,
                 "tile_end": max(tile_start, tile_end),
             }
