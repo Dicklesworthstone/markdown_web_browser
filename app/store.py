@@ -617,7 +617,12 @@ class Store:
             return False
 
     def request_dispatch_cancel(self, *, job_id: str, owner: str | None, reason: str) -> bool:
-        """Persist the user's intent before asking an active Arq worker to abort."""
+        """Accept durable cancellation atomically with terminal status changes.
+
+        Active workers observe this intent even when Redis abort delivery is
+        unavailable. Their run stays active until capture and admitted writes
+        drain; a waiting dispatch can finish immediately.
+        """
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             run = session.get(RunRecord, job_id)
@@ -629,13 +634,26 @@ class Store:
                 or run.status in {"DONE", "FAILED", "CANCELLED"}
             ):
                 return False
+            if dispatch.cancel_reason is not None:
+                return True
             dispatch.cancel_reason = reason
             session.add(dispatch)
             waiting = run.status == "QUEUED"
             if waiting:
                 self._finish_dispatch(session, run, "CANCELLED", reason)
+            else:
+                self._append_event_in_session(
+                    session,
+                    job_id=job_id,
+                    owner=owner,
+                    payload={
+                        "event": "cancellation_requested",
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "data": {"reason": reason},
+                    },
+                )
             session.commit()
-            return waiting
+            return True
 
     def dispatch_cancel_reason(self, job_id: str) -> str | None:
         with self.session() as session:
@@ -679,7 +697,12 @@ class Store:
                 and run.status in {"CAPTURING", "QUEUED"}
                 and (request is None or dispatch.request == request)
             ):
-                self._finish_dispatch(session, run, "FAILED", error)
+                self._finish_dispatch(
+                    session,
+                    run,
+                    "CANCELLED" if dispatch.cancel_reason is not None else "FAILED",
+                    dispatch.cancel_reason if dispatch.cancel_reason is not None else error,
+                )
                 session.commit()
 
     def claim_dispatch(
@@ -1167,16 +1190,29 @@ class Store:
         job_id: str,
         status: str | Enum,
         finished_at: datetime | None = None,
-    ) -> None:
+    ) -> str:
         with self.session() as session:
+            # Serialize with cancellation before reading either value. Checking
+            # intent outside this transaction can lose a cancellation between
+            # the last OCR result and the final DONE write.
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             record = session.get(RunRecord, job_id)
             if not record:
                 raise KeyError(f"Run {job_id} not found")
-            record.status = _coerce_state(status)
+            effective = _coerce_state(status)
+            dispatch = session.get(CaptureDispatch, job_id)
+            terminal = {"DONE", "FAILED", "CANCELLED"}
+            if dispatch is not None:
+                if record.status in terminal:
+                    return record.status
+                if effective in terminal and dispatch.cancel_reason is not None:
+                    effective = "CANCELLED"
+            record.status = effective
             if finished_at:
                 record.finished_at = finished_at
             session.add(record)
             session.commit()
+            return effective
 
     def write_manifest(self, *, job_id: str, manifest: Mapping[str, object] | Any) -> Path:
         with self.session() as session:

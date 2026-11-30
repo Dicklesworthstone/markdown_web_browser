@@ -399,16 +399,26 @@ List recent jobs (newest first).
 ### Cancel Job
 
 ```http
-DELETE /jobs/{job_id}
+POST /jobs/{job_id}/cancel
 ```
 
-Cancel a pending or running job.
+Request cancellation of a pending or running job. The response is the current
+job snapshot. A queued capture can become `CANCELLED` immediately; an active
+worker may still report `CAPTURING` while its capture and admitted writes drain.
+Poll the job or follow its event stream for the final state.
 
-**Response 200 OK**:
+Worker cancellation is stored durably before attempting Redis abort delivery.
+An accepted request survives a lost abort or Redis outage, emits a
+`cancellation_requested` journal entry for an active capture, and prevents a
+late result from changing that capture to `DONE`. Repeated requests preserve
+the original reason. Completed captures keep their terminal state.
+
+**Response 200 OK** (active capture; additional snapshot fields omitted):
 ```json
 {
   "id": "job_abc123",
-  "status": "cancelled"
+  "state": "CAPTURING",
+  "url": "https://example.com"
 }
 ```
 
