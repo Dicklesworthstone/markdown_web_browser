@@ -1400,7 +1400,7 @@ class Store:
         paths = self._paths_for_job(job_id)
         if not paths.markdown_path.exists():
             raise FileNotFoundError(paths.markdown_path)
-        return paths.markdown_path.read_text(encoding="utf-8")
+        return paths.markdown_path.read_text(encoding="utf-8", newline="")
 
     def search_markdown(
         self,
@@ -1465,7 +1465,7 @@ class Store:
                     response["total_scanned"] += 1
                     try:
                         markdown = RunPaths.from_record(record).markdown_path.read_text(
-                            encoding="utf-8"
+                            encoding="utf-8", newline=""
                         )
                     except (OSError, UnicodeError):
                         response["unreadable"] += 1

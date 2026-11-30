@@ -116,7 +116,7 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     )
     isolated_store.write_tiles(job_id=job_id, tiles=[tile])
     isolated_store.write_manifest(job_id=job_id, manifest={"url": url})
-    markdown = stitch_markdown([f"# Résultats\n\n{quote}"], [tile], job_id=job_id).markdown
+    markdown = stitch_markdown([f"# Résultats\n\n{quote}"], [tile], job_id=job_id).markdown.replace("\n", "\r\n")
     isolated_store.write_markdown(job_id=job_id, content=markdown)
     box = {
         "text": quote,
@@ -208,6 +208,12 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     assert agent(["todos", job_id])["data"]["todos"] == []
     extracted = agent(["extract", job_id])
     assert extracted["data"] == client.get(f"/jobs/{job_id}/extract").json()
+    value, = extracted["data"]["values"]
+    assert value["kind"] == "number" and value["text"] == "12%"
+    assert markdown[value["start_char"]:value["end_char"]] == value["text"]
+    value_citation = agent(["cite", "--markdown-sha256", extracted["data"]["markdown_sha256"],
+                            "--", job_id, value["text"]])
+    assert value_citation["data"]["tile_sha256"] == tile.sha256
 
     isolated_store.write_markdown(job_id=job_id, content=markdown + "\nRevised capture.\n")
     stale_revision = agent(command[2:], 1)
@@ -236,7 +242,7 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     assert metadata_only.status_code == 404
     assert metadata_only.json()["detail"]["code"] == "span_not_found"
     appendix = "\n\n## Links Appendix\n<!-- links-appendix: total=1 -->\n- [Help](/help)"
-    isolated_store.write_markdown(job_id=job_id, content=markdown + appendix)
+    isolated_store.write_markdown(job_id=job_id, content=markdown + appendix.replace("\n", "\r\n"))
     generated = client.post(f"/jobs/{job_id}/cite", json={"span": "Help"})
     assert generated.status_code == 404
     normalized_link = "\n\n[Read more](https://example.org/earnings/article)"

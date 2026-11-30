@@ -31,6 +31,7 @@ from app.rate_limit import consume_shared
 from app.queue import JobQueue
 from app.crawler import CrawlConfig, get_crawler, submit_and_wait_for_job
 from app.dom_links import blend_dom_with_ocr, demo_dom_links, demo_ocr_links, serialize_links
+from app.extraction import extract_markdown
 from app.jobs import (
     EventHistoryGap,
     EventPersistenceError,
@@ -87,8 +88,6 @@ from app.schemas import (
     JobDeleteResponse,
     JobSectionsResponse,
     ExtractedLink,
-    ExtractedTable,
-    ExtractedCodeBlock,
     ExtractResponse,
     LinkLookupResponse,
     AdminStatsResponse,
@@ -2296,15 +2295,11 @@ async def job_sections(job_id: str) -> JobSectionsResponse:
 
 @app.get("/jobs/{job_id}/extract", response_model=ExtractResponse)
 async def job_extract(job_id: str) -> ExtractResponse:
-    """Extract structured data: links, tables, code blocks.
-
-    Aggregates from multiple sources so an agent can answer "what tables are
-    on this page" / "what external links does it have" / "what code is shown"
-    with one call.
-    """
-    import re as _re
-
+    """Extract links, tables, code and literal numeric or date spans from one capture."""
     active_store = _active_store()
+    record = await _async_fetch_run(active_store, job_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Job not found")
     try:
         links_payload = await _async_read_links(active_store, job_id)
     except Exception:
@@ -2322,67 +2317,14 @@ async def job_extract(job_id: str) -> ExtractResponse:
     ]
 
     try:
-        md = (await _async_read_markdown(active_store, job_id)) or ""
-    except Exception:
-        md = ""
-    tables: list = []
-    code_blocks: list = []
-    if md:
-        in_table = False
-        current_table_lines: list = []
-        current_table_start: int | None = None
-        for line_no, line in enumerate(md.splitlines(), start=1):
-            stripped = line.strip()
-            if stripped.startswith("|") and stripped.endswith("|") and len(stripped) > 2:
-                if not in_table:
-                    in_table = True
-                    current_table_start = line_no
-                    current_table_lines = []
-                current_table_lines.append(stripped)
-            else:
-                if in_table:
-                    in_table = False
-                    if len(current_table_lines) >= 2:
-                        header = [c.strip() for c in current_table_lines[0].strip("|").split("|")]
-                        rows = [
-                            [c.strip() for c in row.strip("|").split("|")]
-                            for row in current_table_lines[2:]
-                        ]
-                        tables.append(
-                            ExtractedTable(
-                                headers=header,
-                                rows=rows,
-                                source_line=current_table_start,
-                            )
-                        )
-                    current_table_lines = []
-        if in_table and current_table_lines:
-            header = [c.strip() for c in current_table_lines[0].strip("|").split("|")]
-            tables.append(ExtractedTable(headers=header, rows=[], source_line=current_table_start))
-
-        for m in _re.finditer(r"```(\w*)\n(.*?)```", md, flags=_re.DOTALL):
-            lang, content = m.group(1) or None, m.group(2)
-            code_blocks.append(
-                ExtractedCodeBlock(
-                    language=lang,
-                    content=content[:2000],
-                    source_line=md[: m.start()].count("\n") + 1,
-                )
-            )
-
-    try:
-        structured = await _async_get_structured(job_id)
+        markdown = await _async_read_markdown(active_store, job_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Job not found") from exc
-    except Exception:
-        structured = {"url": ""}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Markdown not available yet") from exc
 
-    return ExtractResponse(
-        job_id=job_id,
-        url=structured.get("url", ""),
-        links=links[:200],
-        tables=tables[:50],
-        code_blocks=code_blocks[:50],
+    return await asyncio.to_thread(
+        extract_markdown, markdown, job_id=job_id, url=record.url, links=links[:200]
     )
 
 

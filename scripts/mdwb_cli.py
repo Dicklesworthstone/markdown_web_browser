@@ -2173,7 +2173,7 @@ def agent_extract(
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
-    """Return the public API's tables, links, and code blocks."""
+    """Extract tables, links, code and revision-bound numeric or date spans."""
     def operation(outcome: dict[str, Any]) -> None:
         from app.schemas import ExtractResponse
 
@@ -2194,6 +2194,9 @@ def agent_extract(
             outcome["data"] = data
             outcome["diagnostics"].update(_agent_observed_diagnostics(snapshot))
             _agent_capture_warnings(outcome, snapshot)
+            if data.get("values_truncated"):
+                outcome["status"] = "partial"
+                outcome["warnings"].append("Value extraction reached its limit; inspect result.md for additional values.")
             outcome["next_actions"] = []
     _run_agent("extract", operation, json_output=json_output, api_base=api_base)
 
@@ -4539,11 +4542,11 @@ def jobs_sections(
 def jobs_extract(
     job_id: str = typer.Argument(..., help="Job identifier"),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
-    only: Optional[str] = typer.Option(None, "--only", help="Restrict to: links|tables|code"),
+    only: Optional[str] = typer.Option(None, "--only", help="Restrict to: links|tables|code|values"),
     json_output: bool = typer.Option(False, "--json"),
     http2: bool = typer.Option(True, "--http2/--no-http2"),
 ) -> None:
-    """Extract structured data (links, tables, code blocks) from a job (GET /jobs/{id}/extract)."""
+    """Extract links, tables, code blocks, numbers and dates from a job."""
     api_root = _resolve_settings(api_base).base_url
     with _client(_resolve_settings(api_root), http2=http2, timeout=15.0) as client:
         response = client.get(f"{api_root}/jobs/{job_id}/extract")
@@ -4571,6 +4574,13 @@ def jobs_extract(
         codes = data.get("code_blocks", [])
         if codes:
             console.print(f"[bold]{len(codes)} code blocks[/]")
+    if not only or only == "values":
+        values = data.get("values", [])
+        if values:
+            console.print(f"[bold]{len(values)} numeric and date spans[/]")
+            for value in values[:20]:
+                console.print(f"  Line {value['source_line']}: {value['text']}", markup=False)
+
 
 
 @jobs_cli.command("tree")

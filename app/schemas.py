@@ -1300,6 +1300,16 @@ class ExtractedCodeBlock(BaseModel):
     source_line: int | None = None
 
 
+class ExtractedValue(BaseModel):
+    """Literal numeric or date expression in the captured Markdown."""
+
+    kind: Literal["number", "date"]
+    text: str
+    source_line: int
+    start_char: int = Field(ge=0, description="Inclusive Unicode character offset in result.md")
+    end_char: int = Field(gt=0, description="Exclusive Unicode character offset in result.md")
+
+
 class ExtractResponse(BaseModel):
     """Response for GET /jobs/{id}/extract."""
 
@@ -1308,6 +1318,10 @@ class ExtractResponse(BaseModel):
     links: list[ExtractedLink] = Field(default_factory=list)
     tables: list[ExtractedTable] = Field(default_factory=list)
     code_blocks: list[ExtractedCodeBlock] = Field(default_factory=list)
+    markdown_sha256: str | None = Field(default=None, description="Revision of result.md")
+    values: list[ExtractedValue] = Field(default_factory=list)
+    values_truncated: bool = False
+
 
 
 class LinkLookupResponse(BaseModel):

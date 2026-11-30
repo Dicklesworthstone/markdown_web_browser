@@ -42,7 +42,7 @@ class CitationError(ValueError):
 _COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 _SOURCE = re.compile(r"<!-- source: tile_(\d{1,10}),")
 _SOURCE_HASH = re.compile(r", sha256=([a-f0-9]{64})(?=,| )")
-_APPENDIX = re.compile(r"^## Links Appendix\n<!-- links-appendix:", re.MULTILINE)
+_APPENDIX = re.compile(r"^## Links Appendix\r?\n<!-- links-appendix:", re.MULTILINE)
 _LINK_DESTINATION = re.compile(r"\]\(([^)\n]*)\)")
 
 

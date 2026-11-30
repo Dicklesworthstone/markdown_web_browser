@@ -66,8 +66,10 @@ def test_sections_returns_sections_only(
 def test_extract_picks_up_tables_and_code(
     monkeypatch: pytest.MonkeyPatch, client: TestClient
 ) -> None:
-    def _structured(job_id):
-        return {"url": "https://example.com", "sections": []}
+    from types import SimpleNamespace
+
+    def _run(self, job_id):
+        return SimpleNamespace(url="https://example.com")
 
     def _links(self, jid):
         return {
@@ -83,9 +85,7 @@ def test_extract_picks_up_tables_and_code(
         "Some text.\n"
     )
 
-    fake_jm = main_mod.JobManager.__new__(main_mod.JobManager)
-    monkeypatch.setattr(fake_jm, "get_structured_result", _structured)
-    monkeypatch.setattr(main_mod, "JOB_MANAGER", fake_jm)
+    monkeypatch.setattr(type(main_mod.store), "fetch_run", _run)
     monkeypatch.setattr(type(main_mod.store), "read_links", _links)
     monkeypatch.setattr(type(main_mod.store), "read_markdown", lambda self, jid: md)
 
