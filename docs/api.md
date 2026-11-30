@@ -53,6 +53,29 @@ Retry-After: 30
 
 ## Endpoints
 
+
+### Text search across captured pages
+
+`POST /jobs/search` scans every capture belonging to the caller that matches the filters; it does not stop at the newest 500 jobs. Matching runs off the API event loop and retains only the best `limit` hits while streaming database rows.
+
+```json
+{
+  "query": "\"Revenue grew\" 12%",
+  "job_id": "optional-owned-job-id",
+  "state": "DONE",
+  "tag": "research",
+  "url_contains": "example.com",
+  "limit": 25,
+  "context_chars": 80
+}
+```
+
+Omit `job_id` to search the caller's corpus. Terms are AND-combined, quoted phrases match literally, and matching is case insensitive. Provenance comments, the generated Links Appendix, and Markdown link destinations are excluded. `context_chars` controls the context around the selected match; the excerpt stays within the same source segment and line.
+
+Each result includes `job_id`, `url`, `state`, `score`, `line_number`, `matched_line`, `quote`, `markdown_sha256`, `match_start`, and `match_end`. `quote` is an exact substring of the stored Markdown. Its character offsets are half-open: `markdown[match_start:match_end] == quote`. The SHA-256 identifies the full UTF-8 Markdown revision. Use the quote with `POST /jobs/{id}/cite`, and compare the returned document digest before treating the result as the same captured evidence. Citation can still refuse ambiguous spans or missing tile evidence.
+
+`total_scanned` counts all owned/filter-matching runs examined, `total_matched` counts matching documents before the result limit, `returned` counts emitted hits, and `unreadable` counts runs whose Markdown is missing or cannot be read. Equal scores are ordered by job ID. This remains lexical search over stored files; it does not claim a semantic index or a fixed latency at arbitrary corpus size.
+
 ### Job event cursors
 
 `GET /jobs/{id}/events` streams NDJSON entries with a per-job `sequence`.

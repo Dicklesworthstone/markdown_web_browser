@@ -869,15 +869,15 @@ class JobDiffResponse(BaseModel):
 
 
 class JobSearchRequest(BaseModel):
-    """Request for POST /jobs/search.
+    """Case-insensitive text search across all stored, owned Markdown.
 
-    Full-text search across stored Markdown. Case-insensitive substring + simple
-    boolean (split on whitespace; "word1 word2" matches both; quoted "exact
-    phrase" matches literal substring). Returns up to ``limit`` matches ranked
-    by word density.
+    Whitespace-separated terms are AND-combined; quoted phrases match literal
+    substrings. Results are ranked by matching-term density. Provenance comments,
+    generated link appendices and link destinations are excluded from matching.
     """
 
     query: str = Field(..., min_length=1, max_length=512)
+    job_id: str | None = Field(default=None, description="Search one owned capture only")
     state: str | None = Field(default=None, description="Restrict to a given state (default: any)")
     limit: int = Field(default=25, ge=1, le=200)
     url_contains: str | None = None
@@ -886,7 +886,7 @@ class JobSearchRequest(BaseModel):
 
 
 class JobSearchHit(BaseModel):
-    """A single search hit."""
+    """A verbatim excerpt and its offsets in a particular captured document."""
 
     job_id: str
     url: str
@@ -894,15 +894,21 @@ class JobSearchHit(BaseModel):
     matched_line: str
     line_number: int
     score: float = Field(ge=0.0, description="Higher is better; density-based")
+    quote: str = Field(default="", description="Exact excerpt from the captured Markdown")
+    markdown_sha256: str = Field(default="", description="SHA-256 of the captured UTF-8 Markdown")
+    match_start: int = Field(default=0, ge=0, description="Excerpt start character offset")
+    match_end: int = Field(default=0, ge=0, description="Excerpt end character offset (exclusive)")
 
 
 class JobSearchResponse(BaseModel):
-    """Response for POST /jobs/search."""
+    """Complete corpus scan counts and the highest-ranked requested results."""
 
     query: str
     matches: list[JobSearchHit]
     total_scanned: int
     returned: int
+    total_matched: int = Field(default=0, ge=0)
+    unreadable: int = Field(default=0, ge=0, description="Runs with absent or unreadable Markdown")
 
 
 class EmbeddingTextRequest(BaseModel):

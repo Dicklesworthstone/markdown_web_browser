@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import datetime, timedelta, timezone
@@ -1384,6 +1385,114 @@ class Store:
             raise FileNotFoundError(paths.markdown_path)
         return paths.markdown_path.read_text(encoding="utf-8")
 
+    def search_markdown(
+        self,
+        *,
+        query: str,
+        owner: str | None,
+        job_id: str | None = None,
+        state: str | None = None,
+        url_contains: str | None = None,
+        tag: str | None = None,
+        limit: int = 25,
+        context_chars: int = 80,
+        cancelled: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Search every owned capture, retaining only the best limit hits.
+
+        A single streaming SQL result avoids offset-pagination gaps while new
+        captures arrive. Disk reads and matching run off the event loop through
+        asearch_markdown. Cancellation stops the scan between documents.
+        """
+        raw = query.strip()
+        quoted = re.findall(r'"([^"]+)"', raw)
+        terms = re.sub(r'"[^"]+"', " ", raw).split() + quoted
+        patterns = [re.compile(re.escape(term), re.IGNORECASE) for term in terms if term.strip()]
+        response: dict[str, Any] = {
+            "query": raw,
+            "matches": [],
+            "total_scanned": 0,
+            "returned": 0,
+            "total_matched": 0,
+            "unreadable": 0,
+        }
+        if limit < 1 or context_chars < 0:
+            raise ValueError("Search limit must be positive and context nonnegative")
+        if not patterns:
+            return response
+
+        scoped_owner = current_owner()
+        if scoped_owner is None:
+            scoped_owner = owner
+        statement = select(RunRecord).where(col(RunRecord.owner_key) == scoped_owner)
+        if job_id is not None:
+            statement = statement.where(col(RunRecord.id) == job_id)
+        if state:
+            statement = statement.where(col(RunRecord.status) == state)
+        if url_contains:
+            statement = statement.where(col(RunRecord.url).contains(url_contains))
+        if tag:
+            statement = statement.where(
+                text(
+                    "EXISTS (SELECT 1 FROM json_each(runs.tags) WHERE json_each.value = :tag)"
+                ).bindparams(tag=tag)
+            )
+        statement = statement.order_by(col(RunRecord.id)).execution_options(yield_per=128)
+        best: list[tuple[float, str, dict[str, Any]]] = []
+        with self.session() as session:
+            rows = session.exec(statement)
+            try:
+                for record in rows:
+                    if cancelled is not None and cancelled.is_set():
+                        break
+                    response["total_scanned"] += 1
+                    try:
+                        markdown = RunPaths.from_record(record).markdown_path.read_text(
+                            encoding="utf-8"
+                        )
+                    except (OSError, UnicodeError):
+                        response["unreadable"] += 1
+                        continue
+                    hit = _markdown_search_hit(markdown, patterns, context_chars)
+                    if hit is None:
+                        continue
+                    response["total_matched"] += 1
+                    hit.update(
+                        job_id=record.id,
+                        url=record.url,
+                        state=record.status or "UNKNOWN",
+                    )
+                    bisect.insort(best, (-hit["score"], record.id, hit))
+                    if len(best) > limit:
+                        best.pop()
+            finally:
+                rows.close()
+        response["matches"] = [hit for _, _, hit in best]
+        response["returned"] = len(best)
+        return response
+
+    async def asearch_markdown(self, **options: Any) -> dict[str, Any]:
+        """Keep admission until a cancelled scan has actually stopped its worker."""
+        async with self._io_semaphore:
+            cancelled = threading.Event()
+            task = asyncio.create_task(
+                asyncio.to_thread(self.search_markdown, **options, cancelled=cancelled)
+            )
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled.set()
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if not task.cancelled():
+                    task.exception()
+                raise
+
     def read_links(self, job_id: str) -> list[dict[str, Any]] | dict[str, Any]:
         paths = self._paths_for_job(job_id)
         if not paths.links_path.exists():
@@ -2372,6 +2481,84 @@ def build_store(config: StorageConfig | None = None) -> Store:
     """Convenience wrapper used by FastAPI startup hooks."""
 
     return Store(config=config)
+
+
+_SEARCH_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
+_SEARCH_APPENDIX = re.compile(r"^## Links Appendix\r?\n<!-- links-appendix:", re.MULTILINE)
+_SEARCH_LINK_DESTINATION = re.compile(r"\]\(([^)\n]*)\)")
+
+
+def _markdown_search_hit(
+    markdown: str, patterns: Sequence[re.Pattern[str]], context_chars: int
+) -> dict[str, Any] | None:
+    """Match captured content without inventing spans across provenance metadata."""
+    appendix = _SEARCH_APPENDIX.search(markdown)
+    end = appendix.start() if appendix is not None else len(markdown)
+    excluded = [match.span() for match in _SEARCH_COMMENT.finditer(markdown, 0, end)]
+    excluded.extend(
+        match.span(1) for match in _SEARCH_LINK_DESTINATION.finditer(markdown, 0, end)
+    )
+    segments: list[tuple[int, int]] = []
+    cursor = 0
+    for left, right in sorted(excluded):
+        if cursor < left:
+            segments.append((cursor, left))
+        cursor = max(cursor, right)
+    if cursor < end:
+        segments.append((cursor, end))
+
+    first_matches: list[tuple[int, int, int, int]] = []
+    for pattern in patterns:
+        for left, right in segments:
+            match = pattern.search(markdown, left, right)
+            if match is not None:
+                first_matches.append((match.start(), match.end(), left, right))
+                break
+        else:
+            return None
+    if not first_matches:
+        return None
+
+    anchor_start, anchor_end, segment_start, segment_end = min(first_matches)
+    score = 0.0
+    # Prefer a dense matching line, with source order breaking equal-score ties.
+    for left, right in segments:
+        line_start = left
+        for line in markdown[left:right].splitlines(keepends=True):
+            line_matches = [
+                match for pattern in patterns if (match := pattern.search(line)) is not None
+            ]
+            density = len(line_matches) / max(1, len(line.split()))
+            if density > score:
+                score = density
+                earliest = min(line_matches, key=lambda match: match.start())
+                anchor_start = line_start + earliest.start()
+                anchor_end = line_start + earliest.end()
+                segment_start, segment_end = left, right
+            line_start += len(line)
+
+    # Keep the excerpt verbatim and inside the same visible source segment.
+    # Regex offsets refer to the original string even for Unicode case matches.
+    line_start = max(segment_start, markdown.rfind("\n", segment_start, anchor_start) + 1)
+    newline = markdown.find("\n", anchor_end, segment_end)
+    line_end = segment_end if newline == -1 else newline
+    start = max(line_start, anchor_start - context_chars)
+    finish = min(line_end, anchor_end + context_chars)
+    excerpt = markdown[start:finish]
+    start += len(excerpt) - len(excerpt.lstrip())
+    finish -= len(excerpt) - len(excerpt.rstrip())
+    quote = markdown[start:finish]
+    if not quote:
+        return None
+    return {
+        "matched_line": quote,
+        "line_number": markdown.count("\n", 0, start) + 1,
+        "score": score or float(len(patterns)),
+        "quote": quote,
+        "markdown_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+        "match_start": start,
+        "match_end": finish,
+    }
 
 
 def _split_url(url: str) -> tuple[str, str]:

@@ -62,7 +62,6 @@ from app.schemas import (
     JobListItem,
     JobListResponse,
     JobRerunResponse,
-    JobSearchHit,
     JobSearchRequest,
     JobSearchResponse,
     JobSnapshotResponse,
@@ -1176,88 +1175,18 @@ async def search_jobs(
     request: JobSearchRequest,
     http_request: Request,
 ) -> JobSearchResponse:
-    """Full-text search across all stored job Markdown.
-
-    Cheap O(n) over disk; the agent wins because it doesn't need to load any
-    model or service. Quoted phrases match literally; otherwise terms are
-    AND-combined (case-insensitive substring).
-    """
-    import re as _re
-
-    raw = request.query.strip()
-    quoted = _re.findall(r"\"([^\"]+)\"", raw)
-    rest = _re.sub(r"\"[^\"]+\"", " ", raw).split()
-    terms = [t.lower() for t in rest if t]
-    quoted = [q.lower() for q in quoted]
-    if not terms and not quoted:
-        return JobSearchResponse(query=raw, matches=[], total_scanned=0, returned=0)
-
-    owner = get_request_owner(http_request)
-    # Pre-filter: only scan runs matching filters. Use the store listing.
-    rows, _ = await _async_list_jobs(
+    """Search the complete owned corpus with exact, revision-bound excerpts."""
+    result = await _active_store().asearch_markdown(
+        query=request.query,
+        job_id=request.job_id,
         state=request.state,
-        owner=owner,
-        enforce_owner=True,
+        owner=get_request_owner(http_request),
         url_contains=request.url_contains,
         tag=request.tag,
-        limit=500,  # hard cap so a misconfigured query doesn't walk the whole DB
+        limit=request.limit,
+        context_chars=request.context_chars,
     )
-    active_store = _active_store()
-    matches: list[JobSearchHit] = []
-    total_scanned = 0
-    for row in rows:
-        rid = row["id"]
-        total_scanned += 1
-        try:
-            md = await _async_read_markdown(active_store, rid)
-        except Exception:
-            continue
-        if not md:
-            continue
-        md_lower = md.lower()
-        # ALL quoted phrases must match; ALL terms must match
-        if quoted and not all(q in md_lower for q in quoted):
-            continue
-        if terms and not all(t in md_lower for t in terms):
-            continue
-        # Find first matching line for snippet
-        line_number = 0
-        matched_line = ""
-        score = 0.0
-        for ln, line in enumerate(md.splitlines(), start=1):
-            line_lower = line.lower()
-            line_hits = sum(1 for t in terms + quoted if t in line_lower)
-            if line_hits == 0:
-                continue
-            score = max(score, line_hits / max(1, len(line.split())))
-            if not matched_line:
-                matched_line = line
-                line_number = ln
-        if score == 0:
-            score = float(len(terms) + len(quoted))  # phrase-only match fallback
-            for ln, line in enumerate(md.splitlines(), start=1):
-                if any(q in line.lower() for q in quoted):
-                    matched_line = line
-                    line_number = ln
-                    break
-        matches.append(
-            JobSearchHit(
-                job_id=rid,
-                url=row.get("url", ""),
-                state=row.get("state", "UNKNOWN"),
-                matched_line=matched_line[:300],
-                line_number=line_number,
-                score=score,
-            )
-        )
-    # Sort by score desc, then job_id asc for stable order
-    matches.sort(key=lambda h: (-h.score, h.job_id))
-    return JobSearchResponse(
-        query=raw,
-        matches=matches[: request.limit],
-        total_scanned=total_scanned,
-        returned=min(len(matches), request.limit),
-    )
+    return JobSearchResponse.model_validate(result)
 
 
 @app.post("/embeddings/text", response_model=EmbeddingTextResponse)
