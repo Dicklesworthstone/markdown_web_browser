@@ -820,8 +820,9 @@ class JobManager:
         for job_id, owner, options, cache_key in await asyncio.to_thread(
             self.store.pending_dispatches
         ):
-            with queued_owner(owner):
-                await self._enqueue_reserved(job_id, options, cache_key)
+            if await self.dispatch_queue.needs_redelivery(self.store, job_id):
+                with queued_owner(owner):
+                    await self._enqueue_reserved(job_id, options, cache_key)
 
     async def run_queued_capture(
         self,
@@ -846,7 +847,9 @@ class JobManager:
                 job_id=job_id,
                 owner=owner,
                 request=request.model_dump(mode="json"),
-                recover_interrupted=retry and recover_interrupted,
+                # The worker holds the per-capture writer lock. A reconstructed
+                # Redis queue starts at try 1 even for an interrupted SQLite run.
+                recover_interrupted=recover_interrupted,
             )
         if preallocated:
             claimed = await asyncio.to_thread(self.store.fetch_run, job_id)

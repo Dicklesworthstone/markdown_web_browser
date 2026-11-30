@@ -587,13 +587,30 @@ class Store:
                     CaptureDispatch.cache_key,
                 )
                 .join(RunRecord, col(RunRecord.id) == CaptureDispatch.job_id)
-                .where(RunRecord.status == "QUEUED")
+                .where(col(RunRecord.status).in_(("QUEUED", "CAPTURING")))
             )
             return [(job_id, owner, options, key) for job_id, owner, options, key in rows]
 
     def has_dispatch(self, job_id: str) -> bool:
         with self.session() as session:
             return session.get(CaptureDispatch, job_id) is not None
+
+    def reconcile_dispatch(self, job_id: str, *, delivery_error: str | None) -> bool:
+        """With the capture writer fenced, decide whether a missing delivery can resume."""
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            run = session.get(RunRecord, job_id)
+            dispatch = session.get(CaptureDispatch, job_id)
+            if not dispatch or not run or run.status not in {"QUEUED", "CAPTURING"}:
+                return False
+            if dispatch.cancel_reason is not None:
+                self._finish_dispatch(session, run, "CANCELLED", dispatch.cancel_reason)
+            elif delivery_error is not None:
+                self._finish_dispatch(session, run, "FAILED", delivery_error)
+            else:
+                return True
+            session.commit()
+            return False
 
     def request_dispatch_cancel(self, *, job_id: str, owner: str | None, reason: str) -> bool:
         """Persist the user's intent before asking an active Arq worker to abort."""

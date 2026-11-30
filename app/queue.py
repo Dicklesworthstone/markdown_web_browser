@@ -24,6 +24,7 @@ from app.worker_capacity import CapacityLease, SharedCaptureCapacity
 
 if TYPE_CHECKING:
     from app.jobs import JobManager
+    from app.store import Store
 
 LOGGER = logging.getLogger(__name__)
 
@@ -140,6 +141,16 @@ def capture_writer_lock(db_path: Path, job_id: str, *, retry_delay: int) -> Gene
                 raise
             raise Retry(defer=max(1, retry_delay)) from exc
         yield
+
+
+def _reconcile_idle_dispatch(store: Store, job_id: str, *, delivery_error: str | None) -> bool:
+    # Redis can restart while a worker still owns the browser and artifact tree.
+    # Its missing queue identity alone cannot establish that its writer has exited.
+    try:
+        with capture_writer_lock(store.db_path, job_id, retry_delay=1):
+            return store.reconcile_dispatch(job_id, delivery_error=delivery_error)
+    except Retry:
+        return False
 
 
 async def _finalize_job_manager(manager: JobManager) -> None:
@@ -399,6 +410,19 @@ class JobQueue:
             return await job.status()
         return None
 
+    async def needs_redelivery(self, store: Store, job_id: str) -> bool:
+        status = await self.get_job_status(job_id)
+        if status not in {None, JobStatus.not_found, JobStatus.complete}:
+            return False
+        error = (
+            "Queue delivery ended without a durable capture outcome"
+            if status == JobStatus.complete
+            else None
+        )
+        return await asyncio.to_thread(
+            _reconcile_idle_dispatch, store, job_id, delivery_error=error
+        )
+
     async def get_job_result(self, job_id: str, timeout: int = 60) -> Any:
         """Wait for job completion and get result.
 
@@ -505,6 +529,19 @@ class SharedCaptureWorker(Worker):
         self._priority_rotation = priority_rotation
         self._close_task: asyncio.Task[None] | None = None
         self.ctx["_capture_capacity_worker"] = True
+
+    async def finish_failed_job(self, job_id: str, result_data: bytes | None) -> None:
+        # Arq rejects expired payloads and exhausted retries before invoking our
+        # capture coroutine. Record that outcome even when Redis retains no results.
+        store = self.ctx.get("capture_store")
+        if store is not None and await asyncio.to_thread(store.has_dispatch, job_id):
+            await asyncio.to_thread(
+                _reconcile_idle_dispatch,
+                store,
+                job_id,
+                delivery_error="Queue rejected the capture before execution",
+            )
+        await super().finish_failed_job(job_id, result_data)
 
     def _try_capacity(self) -> CapacityLease | None:
         if self._capacity is None:
