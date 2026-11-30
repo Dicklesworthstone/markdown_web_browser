@@ -61,6 +61,37 @@ async def redis_queue(tmp_path):
         process.wait(timeout=5)
 
 
+async def test_worker_health_requires_a_consumer_for_each_selected_queue(redis_queue, tmp_path):
+    from scripts.run_worker import _check_queues
+
+    async def probe(ctx):
+        pass
+
+    priorities = list(JobPriority)
+    config = redis_queue.config
+    assert await _check_queues(config, priorities) == 1
+    workers = []
+    tasks = []
+    try:
+        for priority in priorities:
+            worker = create_arq_worker(
+                config, [probe], priority=priority, handle_signals=False,
+                capacity_db_path=tmp_path / "runs.db", poll_delay=0.02,
+            )
+            workers.append(worker)
+            tasks.append(asyncio.create_task(worker.async_run()))
+            async with asyncio.timeout(5):
+                while await _check_queues(config, [priority]):
+                    await asyncio.sleep(0.02)
+            expected = 0 if len(workers) == len(priorities) else 1
+            assert await _check_queues(config, priorities) == expected
+    finally:
+        for worker in workers:
+            await worker.close()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert await _check_queues(config, priorities) == 1
+
+
 async def test_named_queues_use_canonical_ids_and_worker_limits(redis_queue):
     queue = redis_queue
     started = []

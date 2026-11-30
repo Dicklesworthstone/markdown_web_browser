@@ -10,7 +10,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from app.queue import JobPriority, QueueConfig, create_arq_worker, run_arq_workers
+from arq.worker import async_check_health
+from app.queue import (
+    JobPriority, QueueConfig, create_arq_worker, get_redis_settings, run_arq_workers,
+)
 from rich.console import Console
 from rich.logging import RichHandler
 
@@ -43,9 +46,18 @@ async def _run_all(config: QueueConfig) -> None:
             loop.remove_signal_handler(signal.SIGTERM)
 
 
+async def _check_queues(config: QueueConfig, priorities: list[JobPriority]) -> int:
+    """Use Arq's expiring consumer heartbeats for the configured Redis database."""
+    redis = get_redis_settings(config)
+    checks = await asyncio.gather(*(
+        async_check_health(redis, queue_name=f"queue:{priority.name.lower()}")
+        for priority in priorities
+    ))
+    return int(any(checks))
+
+
 def main():
     """Run the supervisor, or one explicitly selected priority."""
-    console.print("\n🚀 [bold cyan]Starting Arq Worker for Markdown Web Browser[/bold cyan]\n")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--priority",
@@ -53,8 +65,18 @@ def main():
         default="all",
         help="Queues to consume (default: all, with fair admission across ready queues)",
     )
+    parser.add_argument(
+        "--check", action="store_true",
+        help="Check for a live Arq heartbeat on every selected queue and exit.",
+    )
     args = parser.parse_args()
     config = QueueConfig.from_env()
+    if args.check:
+        selected = (
+            list(JobPriority) if args.priority == "all" else [JobPriority[args.priority.upper()]]
+        )
+        sys.exit(asyncio.run(_check_queues(config, selected)))
+    console.print("\n🚀 [bold cyan]Starting Arq Worker for Markdown Web Browser[/bold cyan]\n")
     console.print(f"Redis: {config.redis_host}:{config.redis_port}, priority: {args.priority}")
     console.print(
         f"Shared capture limit: {min(config.max_jobs, config.max_browsers)}, "

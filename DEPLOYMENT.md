@@ -90,6 +90,31 @@ docker run -d \
 
 ### 3. Docker Compose Deployment
 
+#### Authenticated API with durable capture workers
+
+Use the standalone worker configuration on one Linux amd64 Docker host. It
+starts Redis and the all-priority Arq consumer before the API. The API and
+worker share the run database, file locks and capture artifacts on local named
+volumes. This creates a separate deployment with its own storage. Existing
+captures from the bind-mounted Compose deployment stay in their original paths.
+
+From the checkout, prepare a private `.env` from `.env.example` if needed.
+Set your OCR endpoint and credentials, and set `WEBHOOK_SECRET` to a private
+random value of at least 32 bytes if using signed sharing or callbacks.
+
+```bash
+docker compose -f compose.workers.yaml up --build --wait -d
+docker compose -f compose.workers.yaml exec web python -m scripts.manage_api_keys create "Capture client"
+curl -fsS http://127.0.0.1:8000/health/ready
+```
+
+Supply the generated key in the browser, or set `MDWB_API_KEY` for the CLI.
+The API listens on the host loopback address. Redis stays on the internal
+Compose network. Check the worker independently with
+`docker compose -f compose.workers.yaml exec worker python -m scripts.run_worker --check`.
+Use `docker compose -f compose.workers.yaml down` to stop the stack and retain
+the named volumes for the next start.
+
 #### Development:
 ```bash
 docker compose up --build -d web

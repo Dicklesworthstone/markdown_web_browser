@@ -1,0 +1,67 @@
+# Single-host deployment using the durable Arq capture backend.
+name: mdwb-workers
+
+x-app: &app
+  build: .
+  image: markdown-web-browser:workers
+  restart: unless-stopped
+  env_file: .env
+  environment:
+    REQUIRE_API_KEY: "true"
+    MDWB_JOB_BACKEND: redis
+    REDIS_URL: redis://redis:6379/0
+    MDWB_SERVER_WORKERS: "1"
+    CACHE_ROOT: /app/.cache
+    RUNS_DB_PATH: /app/data/runs.db
+    WARNING_LOG_PATH: /app/ops/warnings.jsonl
+    CFT_EXECUTABLE: /opt/cft/130.0.6723.69/chrome-linux64/chrome
+  volumes:
+    - runs:/app/data
+    - artifacts:/app/.cache
+    - ops:/app/ops
+  networks: [default, queue]
+
+services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    networks: [queue]
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "scripts.run_worker"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "scripts.run_worker", "--check"]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+  web:
+    <<: *app
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      worker:
+        condition: service_healthy
+
+networks:
+  queue:
+    internal: true
+
+volumes:
+  runs:
+  artifacts:
+  ops:
+  redis-data:
