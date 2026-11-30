@@ -13,6 +13,7 @@ import os
 import shutil
 import shlex
 import subprocess
+import tempfile
 import time
 from collections import Counter, deque
 from contextlib import contextmanager, nullcontext
@@ -3163,15 +3164,28 @@ def _write_binary_output(content: bytes, path: str | None, *, description: str) 
 
 
 def _download_bundle(job_id: str, api_base: Optional[str], out: Optional[str]) -> None:
+    from app.store import Store
+
     settings = _resolve_settings(api_base)
-    with _client_ctx(settings) as client:
-        response = client.get(f"/jobs/{job_id}/artifact/bundle.tar.zst")
-        if response.status_code == 404:
-            console.print(f"[red]Job {job_id} or bundle not found.[/]")
-            raise typer.Exit(code=1)
-        response.raise_for_status()
-        target = out or f"{job_id}-bundle.tar.zst"
-        _write_binary_output(response.content, target, description="bundle")
+    target = Path(out or f"{job_id}-bundle.tar.zst")
+    try:
+        with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+            staged = Path(staging) / "bundle.tar.zst"
+            with _client_ctx(settings) as client:
+                with client.stream("GET", f"/jobs/{job_id}/artifact/bundle.tar.zst") as response:
+                    if response.status_code == 404:
+                        console.print(f"[red]Job {job_id} or bundle not found.[/]")
+                        raise typer.Exit(code=1)
+                    response.raise_for_status()
+                    with staged.open("wb") as stream:
+                        for chunk in response.iter_bytes():
+                            stream.write(chunk)
+            Store.load_bundle(staged, require_tiles=True)
+            staged.replace(target)
+    except (OSError, ValueError, httpx.HTTPError) as exc:
+        typer.echo(f"Bundle download failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    console.print(f"[green]Saved bundle to {target}[/]")
 
 
 def _register_webhooks_for_job(

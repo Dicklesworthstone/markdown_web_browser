@@ -61,6 +61,10 @@ _TIMESTAMP_FORMAT = "%Y-%m-%d_%H%M%S"
 _SLUG_PATTERN = re.compile(r"[^a-z0-9]+")
 
 
+class BundleNotReadyError(RuntimeError):
+    """The capture can still change the files that would be archived."""
+
+
 class RunRecord(SQLModel, table=True):
     """Metadata for each capture run tracked in SQLite."""
 
@@ -1544,8 +1548,13 @@ class Store:
         paths = self._paths_for_job(job_id)
         root = paths.root.resolve()
         clean_rel = str(relative_path or "").lstrip("/")
-        if clean_rel == "bundle.tar.zst" and not (paths.root / "bundle.tar.zst").exists():
-            if paths.manifest_path.exists():
+        if clean_rel == "bundle.tar.zst":
+            record = self.fetch_run(job_id)
+            if record is None:
+                raise KeyError(job_id)
+            if record.status not in {"DONE", "FAILED", "CANCELLED"}:
+                raise BundleNotReadyError("The capture is still writing artifacts")
+            if paths.manifest_path.exists() and not paths.bundle_path().is_file():
                 return self.build_bundle(job_id=job_id)
         for base in (paths.root, paths.artifacts_dir):
             target = (base / clean_rel).resolve()
@@ -2018,16 +2027,17 @@ class Store:
         return bundle_path
 
     @staticmethod
-    def load_bundle(bundle_path: Path) -> dict[str, Any]:
+    def load_bundle(bundle_path: Path, *, require_tiles: bool = False) -> dict[str, Any]:
         """Inspect and verify a ``bundle.tar.zst`` archive for independent replay."""
         if not bundle_path.exists():
             raise FileNotFoundError(bundle_path)
-        files: dict[str, bytes] = {}
+        documents: dict[str, bytes] = {}
+        inventory: dict[str, dict[str, Any]] = {}
         try:
             dctx = zstd.ZstdDecompressor()
             with open(bundle_path, "rb") as fh:
                 with dctx.stream_reader(fh) as reader:
-                    with tarfile.open(mode="r|", fileobj=reader) as tar:
+                    with tarfile.open(mode="r|", fileobj=reader, stream=True) as tar:
                         for member in tar:
                             if not member.isfile():
                                 continue
@@ -2036,61 +2046,71 @@ class Store:
                                 continue
                             parts = Path(member.name).parts
                             rel = "/".join(parts[1:]) if len(parts) > 1 else member.name
-                            files[rel] = extracted.read()
+                            if rel in inventory:
+                                raise ValueError(f"Duplicate bundle member: {rel}")
+                            if rel in {"manifest.json", "out.md", "links.json", "artifact/artifacts.json"}:
+                                documents[rel] = extracted.read()
+                                digest = hashlib.sha256(documents[rel]).hexdigest()
+                            else:
+                                digest = hashlib.file_digest(extracted, "sha256").hexdigest()
+                            inventory[rel] = {"path": rel, "size": member.size, "sha256": digest}
         except Exception as exc:
             raise ValueError(f"Corrupt bundle archive {bundle_path}: {exc}") from exc
 
-        if "manifest.json" not in files:
+        if "manifest.json" not in documents:
             raise ValueError(f"Bundle {bundle_path} is missing manifest.json")
         try:
-            manifest = json.loads(files["manifest.json"].decode("utf-8"))
+            manifest = json.loads(documents["manifest.json"].decode("utf-8"))
         except Exception as exc:
             raise ValueError(f"Corrupt manifest.json inside bundle {bundle_path}: {exc}") from exc
         if not isinstance(manifest, Mapping):
             raise ValueError(f"Invalid manifest.json inside bundle {bundle_path}")
 
-        if "artifact/artifacts.json" in files:
+        declared: set[str] = set()
+        if "artifact/artifacts.json" in documents:
             try:
-                artifacts_list = json.loads(files["artifact/artifacts.json"].decode("utf-8"))
+                artifacts_list = json.loads(documents["artifact/artifacts.json"].decode("utf-8"))
             except Exception as exc:
                 raise ValueError(f"Corrupt artifacts.json inside bundle {bundle_path}: {exc}") from exc
-            if isinstance(artifacts_list, list):
-                for item in artifacts_list:
-                    if not isinstance(item, Mapping):
-                        continue
-                    rel = str(item.get("path") or "").replace("\\", "/").strip()
-                    expected_sha = str(item.get("sha256") or "").strip()
-                    if rel and rel in files and expected_sha:
-                        actual_sha = hashlib.sha256(files[rel]).hexdigest()
-                        if actual_sha != expected_sha:
-                            raise ValueError(
-                                f"Bundle tile SHA256 mismatch for {rel}: "
-                                f"expected {expected_sha}, got {actual_sha}"
-                            )
+            if not isinstance(artifacts_list, list):
+                raise ValueError("Invalid bundle tile inventory: expected a list")
+            for item in artifacts_list:
+                if not isinstance(item, Mapping):
+                    raise ValueError("Invalid bundle tile inventory entry")
+                rel = str(item.get("path") or "").replace("\\", "/").strip()
+                if not rel or rel in declared:
+                    raise ValueError(f"Empty or duplicate tile path in bundle inventory: {rel!r}")
+                declared.add(rel)
+                tile = inventory.get(rel)
+                if tile is None:
+                    if require_tiles:
+                        raise ValueError(f"Missing declared bundle tile: {rel}")
+                    continue
+                expected_sha = item.get("sha256")
+                if (require_tiles or expected_sha) and tile["sha256"] != expected_sha:
+                    raise ValueError(
+                        f"Bundle tile SHA256 mismatch for {rel}: "
+                        f"expected {expected_sha}, got {tile['sha256']}"
+                    )
 
-        markdown = files["out.md"].decode("utf-8") if "out.md" in files else ""
+        if require_tiles and "tiles_total" in manifest and manifest["tiles_total"] != len(declared):
+            raise ValueError("Bundle tile count does not match manifest.tiles_total")
+
+        markdown = documents.get("out.md", b"").decode("utf-8")
         links: list[dict[str, Any]] = []
-        if "links.json" in files:
+        if "links.json" in documents:
             try:
-                raw_links = json.loads(files["links.json"].decode("utf-8"))
+                raw_links = json.loads(documents["links.json"].decode("utf-8"))
                 if isinstance(raw_links, list):
                     links = [dict(x) for x in raw_links if isinstance(x, Mapping)]
             except Exception as exc:
                 raise ValueError(f"Corrupt links.json inside bundle {bundle_path}: {exc}") from exc
 
-        inventory = [
-            {
-                "path": rel,
-                "size": len(data),
-                "sha256": hashlib.sha256(data).hexdigest(),
-            }
-            for rel, data in sorted(files.items())
-        ]
         return {
             "manifest": dict(manifest),
             "markdown": markdown,
             "links": links,
-            "files": inventory,
+            "files": [inventory[rel] for rel in sorted(inventory)],
         }
 
     def upsert_embeddings(

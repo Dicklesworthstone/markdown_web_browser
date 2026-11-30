@@ -116,7 +116,7 @@ from app.schemas import (
 )
 from app import bundled_path
 from app.settings import settings
-from app.store import RunPaths, build_store
+from app.store import BundleNotReadyError, RunPaths, build_store
 from app.warning_log import summarize_dom_assists
 
 WEB_ROOT = bundled_path("web")
@@ -3043,6 +3043,8 @@ async def job_artifact(job_id: str, artifact_path: str) -> FileResponse:
             target = await active_store.aresolve_artifact(job_id, artifact_path)
         else:
             target = await asyncio.to_thread(active_store.resolve_artifact, job_id, artifact_path)
+    except BundleNotReadyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (KeyError, FileNotFoundError) as exc:
         raise HTTPException(status_code=404, detail="Artifact not found") from exc
     return FileResponse(

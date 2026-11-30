@@ -812,10 +812,32 @@ def test_build_bundle_excludes_tiles_when_requested(tmp_path: Path) -> None:
     assert not any("tiles" in name for name in names)
     assert any(name.endswith("out.md") for name in names)
 
+    store.update_status(job_id=job_id, status="DONE")
     full = store.resolve_artifact(job_id, "bundle.tar.zst")
     assert full != bundle
     assert any(name.endswith("tile_0000.png") for name in _tar_members(full))
     assert not any(name.endswith(".tar.zst") for name in _tar_members(full))
+
+
+def test_bundle_endpoint_waits_until_capture_has_finished_writing(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main
+
+    store = _storage(tmp_path)
+    job_id, root = _allocate_run(store, job_id="publishing")
+    monkeypatch.setattr(main, "store", store)
+    (root / "manifest.json").write_text("{}")
+    client = TestClient(main.app)
+    url = f"/jobs/{job_id}/artifact/bundle.tar.zst"
+    assert client.get(url).status_code == 409
+    assert not (root / "bundle.tar.zst").exists()
+    store.write_markdown(job_id=job_id, content="Final Markdown")
+    store.update_status(job_id=job_id, status="DONE")
+    response = client.get(url)
+    assert response.status_code == 200
+    downloaded = tmp_path / "downloaded.tar.zst"
+    downloaded.write_bytes(response.content)
+    assert Store.load_bundle(downloaded)["markdown"] == "Final Markdown"
 
 
 def test_failed_bundle_rebuild_preserves_last_download(tmp_path: Path, monkeypatch) -> None:
