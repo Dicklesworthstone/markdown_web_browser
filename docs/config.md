@@ -23,6 +23,45 @@ Run `mdwb ocr-doctor --ocr-policy focr` on the worker to verify the CLI version.
 
 The manifest records the requested model, CLI version, decode mode, tile IDs, and batch diagnostics. A successful local batch records the process exit status as `ocr_batches[].status_code=0`. The v0.10.0 batch protocol omits the loaded weights and tokenizer identity, so each capture runs OCR independently, including when `reuse_cache` is enabled.
 
+## HTML and PDF exports
+
+Install [fmd 0.9.0](https://github.com/Dicklesworthstone/franken_markdown/releases/tag/v0.9.0)
+on the API server and set `MDWB_FMD_EXECUTABLE` to its executable path when it is
+not on `PATH`, for example `MDWB_FMD_EXECUTABLE=/opt/fmd-0.9.0/fmd`.
+The verified Linux x86-64 release archive is
+[`fmd-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/Dicklesworthstone/franken_markdown/releases/download/v0.9.0/fmd-x86_64-unknown-linux-gnu.tar.gz),
+SHA-256 `e5b85f86b289c301ae12ff71795863636ee0863c03c43a65d8ae11da74b27be8`.
+Choose the corresponding v0.9.0 asset for other platforms. Captures and the
+existing Markdown views do not require fmd; unconfigured exports return 503.
+Export a completed job with
+`mdwb export JOB_ID --format html --out page.html` or
+`mdwb export JOB_ID --format pdf --out page.pdf`.
+
+The server passes captured Markdown on stdin with `--no-config`,
+`--no-remote-images`, and a fixed `SOURCE_DATE_EPOCH=0`. Native config, local
+includes, local images, and network image downloads are not available to the
+renderer. Missing image content remains alt text in PDF and is blocked by the
+HTML document's content security policy. Original Markdown and capture artifacts
+remain available. HTML preview is sandboxed with scripts disabled; the existing
+Markdown view retains its source navigation.
+
+The browser's **HTML preview** opens an isolated preview with a **Download HTML**
+button; **Download PDF** saves the document directly. Navigation and access
+changes clear the preview. Export errors leave the captured Markdown available.
+Browser exports require HTTPS or localhost for SHA-256 verification; the CLI
+can also export from other server addresses.
+
+Exports are limited to 4 MiB input, 32 MiB output, two concurrent renders and
+four concurrent downloads per API process, and the configured render
+deadline. Cancellation kills and reaps the renderer; admitted disk reads and
+publication finish before their capacity is released. Each document lives under
+`exports/<markdown-sha256>/fmd-0.9.0-v1/<html|pdf>/` in its capture, alongside `receipt.json`
+with renderer version, source/output hashes, sizes, policy, and warning codes.
+The document and receipt are published together atomically. Repeated requests
+reuse only hash-verified files. Downloads refuse a changed
+source or damaged export. Missing/wrong-version binaries return an actionable
+503 response; no alternative renderer is selected silently.
+
 ## Environment Variables
 
 | Name | Default | Purpose / Manifest Echo |
@@ -52,6 +91,8 @@ The manifest records the requested model, CLI version, decode mode, tile IDs, an
 | `MDWB_FOCR_MODEL` | *(unset)* | Installed model identifier or absolute artifact path on the worker. Setting this enables jobs to request `"ocr_policy": "focr"`. |
 | `MDWB_FOCR_EXECUTABLE` | `focr` | Operator-installed FrankenOCR v0.10.0 executable name or path. |
 | `MDWB_FOCR_TIMEOUT_SECONDS` | `300` | Positive wall-clock budget in seconds for the local batch. |
+| `MDWB_FMD_EXECUTABLE` | `fmd` | Optional fmd v0.9.0 executable name or absolute path on the API server; used only for requested HTML/PDF exports. |
+| `MDWB_EXPORT_TIMEOUT_SECONDS` | `30` | Export deadline in seconds, from 1 to 300, including version probing, rendering and publication. |
 | `OCR_LOCAL_AUTOSTART` | `true` | Enables automatic probe/reuse + local server autostart for local OpenAI-compatible OCR backends. |
 | `OCR_LOCAL_STARTUP_TIMEOUT_S` | `180` | Max seconds to wait for local OCR service readiness before deterministic failure/restart handling. |
 | `OCR_LOCAL_HEALTHCHECK_TIMEOUT_S` | `5` | Timeout (seconds) for each local OCR health probe attempt. |

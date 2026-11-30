@@ -117,6 +117,74 @@ def ocr_doctor(
         raise typer.Exit(1)
 
 
+@cli.command("export")
+def export_capture(
+    job_id: str = typer.Argument(..., help="Completed capture job identifier."),
+    out: Path = typer.Option(..., "--out", help="Save the verified document to this path."),
+    export_format: str = typer.Option("html", "--format", help="Document format: html or pdf."),
+    markdown_sha256: Optional[str] = typer.Option(None, "--markdown-sha256", help="Require this captured revision."),
+    api_base: Optional[str] = typer.Option(None, "--api-base", help="Override API base URL."),
+    timeout: float = typer.Option(65.0, "--timeout", min=1, max=600),
+    json_output: bool = typer.Option(False, "--json", help="Print the receipt and saved path as JSON."),
+) -> None:
+    """Export captured Markdown to standalone HTML or PDF using server-side fmd."""
+    from app.rendering import ExportRequest, ExportResponse
+
+    try:
+        request = ExportRequest(format=export_format, markdown_sha256=markdown_sha256)
+    except ValueError as exc:
+        raise typer.BadParameter("Use --format html or pdf and a valid SHA-256 revision.") from exc
+    try:
+        with _client_ctx(_resolve_settings(api_base), timeout=timeout) as client:
+            response = client.post(
+                f"/jobs/{quote(job_id, safe='')}/exports", json=request.model_dump(exclude_none=True)
+            )
+            response.raise_for_status()
+            receipt = ExportResponse.model_validate(response.json())
+            if receipt.job_id != job_id or receipt.format != export_format:
+                raise ValueError("Export receipt identifies a different capture or format.")
+            if markdown_sha256 is not None and receipt.source_sha256 != markdown_sha256:
+                raise ValueError("Export receipt identifies a different Markdown revision.")
+            # Construct the continuation locally; an API-supplied URL cannot
+            # redirect this download (or its credentials) to another host.
+            path = f"/jobs/{quote(job_id, safe='')}/exports/{export_format}"
+            target = out.expanduser()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix="mdwb-export-", dir=target.parent) as temporary:
+                staged = Path(temporary) / "document"
+                digest = hashlib.sha256()
+                size = 0
+                with client.stream("GET", path, params={
+                    "markdown_sha256": receipt.source_sha256, "download": "true",
+                }) as download:
+                    download.raise_for_status()
+                    with staged.open("wb") as handle:
+                        for chunk in download.iter_bytes():
+                            size += len(chunk)
+                            if size > receipt.size_bytes:
+                                raise ValueError("Downloaded export exceeds the receipt size.")
+                            digest.update(chunk)
+                            handle.write(chunk)
+                if size != receipt.size_bytes or digest.hexdigest() != receipt.sha256:
+                    raise ValueError("Downloaded export does not match its SHA-256 receipt.")
+                staged.replace(target)
+        if json_output:
+            typer.echo(json.dumps({**receipt.model_dump(), "saved_to": str(target)}, ensure_ascii=False))
+        else:
+            typer.echo(f"Saved {export_format.upper()} to {target} ({receipt.size_bytes} bytes)")
+            for warning in receipt.warnings:
+                typer.echo(f"Export warning: {warning}", err=True)
+    except httpx.HTTPStatusError as exc:
+        typer.echo(_agent_http_error(exc.response)["message"], err=True)
+        raise typer.Exit(1) from exc
+    except httpx.RequestError as exc:
+        typer.echo(f"Export request failed ({type(exc).__name__}).", err=True)
+        raise typer.Exit(1) from exc
+    except (ValueError, OSError) as exc:
+        typer.echo(f"Could not save a verified export: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+
 def _resolve_output_format(
     json_output: bool, format_option: Optional[str]
 ) -> Optional[OutputFormat]:

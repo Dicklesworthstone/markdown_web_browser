@@ -304,6 +304,83 @@ More content from first tile...
 
 ---
 
+### Export a captured page to HTML or PDF
+
+```http
+POST /jobs/{job_id}/exports
+Content-Type: application/json
+X-API-Key: mdwb_your_api_key
+
+{"format": "pdf"}
+```
+
+This opt-in endpoint renders a `DONE` capture with the configured **fmd 0.9.0**
+binary. `format` is `html` (the default) or `pdf`. Add `markdown_sha256` to require
+an exact captured revision; a mismatch returns 409. The same job ownership and
+authentication rules apply to rendering, downloading, and the receipt.
+Cookie-authenticated POST requests require the existing same-origin protection.
+See [configuration](config.md#html-and-pdf-exports) for the optional renderer.
+
+The 200 response contains `job_id`, `format`, `source_sha256`, `source_bytes`,
+`sha256` (the document digest), `size_bytes`, `renderer`, `renderer_version`,
+`schema_version: "mdwb.export.v1"`, `source_date_epoch: 0`,
+`remote_images: false`, warning codes, and `reused`. `artifact_url` downloads the
+document, `receipt_url` downloads its JSON receipt, and `preview_url` is provided
+for HTML. `artifact_path` locates the derived document inside the capture:
+`exports/<source_sha256>/fmd-0.9.0-v1/<format>/out.<format>`.
+
+```http
+GET /jobs/{job_id}/exports/html?markdown_sha256=<source_sha256>
+GET /jobs/{job_id}/exports/pdf?markdown_sha256=<source_sha256>&download=true
+```
+
+GET validates the current source and the stored document against its receipt.
+It returns 404 until an export exists; it never starts the renderer. HTML is
+inline unless `download=true`; PDF is always an attachment. Responses include
+`X-MDWB-Source-SHA256`, an output-digest ETag, `Cache-Control: private, no-store`,
+`X-Content-Type-Options: nosniff`, and a sandbox content security policy.
+Downloaded HTML also embeds its restrictive resource/script policy and source
+digest. The browser preview uses an empty-sandbox iframe, preserving the existing
+Markdown browsing view and its links.
+
+Native config, local file includes/assets, and remote image fetching are disabled.
+External HTML images are blocked by the document policy; missing PDF images use
+their alt text and produce `unresolved_image` warnings. The original Markdown,
+tiles, capture manifest, and provenance are retained. Derived files and receipts
+appear in artifact inventories and refreshed bundles.
+
+The server accepts at most two concurrent renders and four downloads
+per process, caps input at 4 MiB and output at 32 MiB, and enforces
+`MDWB_EXPORT_TIMEOUT_SECONDS` (default 30). Processes are killed and reaped on
+cancellation or timeout; admitted disk work drains before capacity is reused.
+The document and receipt are published atomically, and repeated requests reuse
+only hash-verified outputs. Errors use `{"detail": {"code": "...", "message": "..."}}`:
+
+| Status | Meaning |
+| --- | --- |
+| 404 | Job is unknown/not owned, or export has not been generated. |
+| 409 | Capture is unfinished, the source changed, or the export receipt/path is invalid. |
+| 413 | Captured Markdown exceeds the input limit. |
+| 422 | Invalid format/request, renderer failure, or output-limit violation. |
+| 429 | Render/download slots are busy; retry after the supplied `Retry-After`. |
+| 502 | The renderer returned an invalid document. |
+| 503 | fmd is missing, cannot start, has the wrong version, or export storage is unavailable. |
+| 504 | Rendering exceeded its deadline and the renderer was stopped. |
+
+The CLI verifies the downloaded byte count and SHA-256 before replacing `--out`:
+
+```bash
+mdwb export JOB_ID --format html --out article.html
+mdwb export JOB_ID --format pdf --out article.pdf --json
+mdwb export JOB_ID --format pdf --markdown-sha256 SHA256 --out article.pdf
+```
+
+`--json` prints the receipt metadata and saved path. A failed request or integrity
+check preserves an existing output file. `--timeout` controls the CLI HTTP budget
+(default 65 seconds); increase it if the server's export deadline is longer.
+
+---
+
 ### Get Links JSON
 
 ```http

@@ -18,6 +18,7 @@ from fastapi.responses import (
     HTMLResponse,
     JSONResponse,
     PlainTextResponse,
+    Response,
     StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
@@ -32,6 +33,16 @@ from app.queue import JobQueue
 from app.crawler import CrawlConfig, get_crawler, submit_and_wait_for_job
 from app.dom_links import blend_dom_with_ocr, demo_dom_links, demo_ocr_links, serialize_links
 from app.extraction import extract_markdown
+from app.rendering import (
+    HTML_CSP,
+    ExportDownload,
+    ExportError,
+    ExportFormat,
+    ExportRequest,
+    ExportResponse,
+    export_job,
+    download_export,
+)
 from app.jobs import (
     EventHistoryGap,
     EventPersistenceError,
@@ -3052,6 +3063,68 @@ async def job_artifact_highlight(
     end = max(start + 1, y1 if y1 is not None else start + 1)
     content = _render_highlight_page(job_id=job_id, tile=tile, y0=start, y1=end)
     return HTMLResponse(content)
+
+
+@app.exception_handler(ExportError)
+async def export_failed(request: Request, exc: ExportError) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status,
+        content={"detail": {"code": exc.code, "message": str(exc)}},
+        headers={"Retry-After": "1"} if exc.status == 429 else None,
+    )
+
+
+@app.post("/jobs/{job_id}/exports", response_model=ExportResponse)
+async def job_export(job_id: str, request: ExportRequest) -> ExportResponse:
+    """Render a completed capture into a verified HTML or PDF artifact."""
+    return await export_job(_active_store(), job_id, request, settings.rendering)
+
+
+class ExportDocumentResponse(StreamingResponse):
+    """Hold verified download capacity through success, disconnect and send errors."""
+
+    def __init__(self, document: ExportDownload, *, media_type: str, headers: dict[str, str]) -> None:
+        self.document = document
+        super().__init__(self.chunks(), media_type=media_type, headers=headers)
+
+    async def chunks(self):
+        for start in range(0, len(self.document.content), 64 * 1024):
+            yield self.document.content[start:start + 64 * 1024]
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.document.release()
+
+
+@app.get("/jobs/{job_id}/exports/{format}")
+async def job_export_document(
+    job_id: str,
+    format: ExportFormat,
+    markdown_sha256: str | None = Query(default=None, pattern=r"^[0-9a-f]{64}$"),
+    download: bool = False,
+) -> Response:
+    """Read a source-bound export after verifying its stored receipt and digest."""
+    document = await download_export(_active_store(), job_id, format, markdown_sha256)
+    try:
+        receipt = document.receipt
+        headers = {
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "ETag": f'"{receipt.sha256}"',
+            "X-MDWB-Source-SHA256": receipt.source_sha256,
+            "Content-Security-Policy": "sandbox; " + HTML_CSP,
+            "Content-Disposition": f'{"attachment" if download or format == "pdf" else "inline"}; filename="out.{format}"',
+            "Content-Length": str(receipt.size_bytes),
+        }
+        return ExportDocumentResponse(
+            document, media_type="text/html" if format == "html" else "application/pdf", headers=headers
+        )
+    except BaseException:
+        document.release()
+        raise
 
 
 @app.get("/jobs/{job_id}/artifact/{artifact_path:path}")

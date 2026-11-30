@@ -22,6 +22,7 @@ __all__ = [
     "RemoteOCRSettings",
     "TelemetrySettings",
     "StorageSettings",
+    "RenderingSettings",
     "WarningSettings",
     "DeduplicationSettings",
     "SemanticPostConfig",
@@ -137,6 +138,14 @@ class StorageSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class RenderingSettings:
+    """Optional fmd document exports; capture never requires this executable."""
+
+    executable: str = "fmd"
+    timeout_seconds: int = 30
+
+
+@dataclass(frozen=True, slots=True)
 class WarningSettings:
     """Thresholds that control capture warning heuristics."""
 
@@ -210,6 +219,7 @@ class Settings:
     api_base_url: str = "http://localhost:8007"
     semantic_post: SemanticPostConfig = SemanticPostConfig()
     embedders: EmbedderConfig = EmbedderConfig()
+    rendering: RenderingSettings = RenderingSettings()
     NETWORK_PRIVATE_CIDRS: tuple[str, ...] = ()
     NETWORK_TRUSTED_OWNERS: tuple[str, ...] = ()
     NETWORK_TRUST_LOCAL_OPERATOR: bool = False
@@ -618,6 +628,15 @@ def get_settings(env_path: str = ".env") -> Settings:
         if value.strip()
     )
 
+    rendering = RenderingSettings(
+        executable=str(cfg("MDWB_FMD_EXECUTABLE", default="fmd")).strip(),
+        timeout_seconds=_int(cfg, "MDWB_EXPORT_TIMEOUT_SECONDS", default=30),
+    )
+    if not rendering.executable or "\x00" in rendering.executable:
+        raise ValueError("MDWB_FMD_EXECUTABLE must be a program name or path")
+    if not 1 <= rendering.timeout_seconds <= 300:
+        raise ValueError("MDWB_EXPORT_TIMEOUT_SECONDS must be between 1 and 300")
+
     return Settings(
         env_path=env_path,
         browser=browser,
@@ -635,6 +654,7 @@ def get_settings(env_path: str = ".env") -> Settings:
         api_base_url=api_base_url,
         semantic_post=semantic_post_cfg,
         embedders=embedders_cfg,
+        rendering=rendering,
         NETWORK_PRIVATE_CIDRS=private_cidrs,
         NETWORK_TRUSTED_OWNERS=trusted_owners,
         NETWORK_TRUST_LOCAL_OPERATOR=_bool(cfg, "NETWORK_TRUST_LOCAL_OPERATOR", default=False),
