@@ -2,6 +2,88 @@
 
 > A condensed, example-first guide for AI agents using the `markdown_web_browser` API. Read `README.md` for marketing + setup; this file is the contract you program against.
 
+## Canonical agent workflow
+
+`mdwb agent` provides a common result contract for `capture`, `watch`, `search`,
+`summarize`, `todos`, `extract`, and `cite`. Each command defaults to one JSON
+object on stdout. Use `--text` for human-readable output.
+Set `API_BASE_URL` and `MDWB_API_KEY` in the environment, or pass `--api-base`
+to a command. Authentication and ownership checks are those of the public API.
+
+```bash
+# Submit, wait for completion, and include Markdown plus its SHA-256 digest.
+mdwb agent capture https://example.com/report --ocr-policy focr > capture.json
+JOB_ID=$(jq -r '.data.job_id' capture.json)
+
+# Resume a pending capture, or inspect it once without waiting.
+mdwb agent watch "$JOB_ID" --timeout 300
+mdwb agent watch "$JOB_ID" --once
+
+# Search all accessible captures, or scope the search to this capture.
+mdwb agent search '"revenue grew"' --job-id "$JOB_ID" > search.json
+jq -r '.next_actions[]' search.json
+
+# Cite the exact returned excerpt against the same Markdown revision.
+mdwb agent cite \
+  --markdown-sha256 "$(jq -r '.data.matches[0].markdown_sha256' search.json)" \
+  -- "$JOB_ID" "$(jq -r '.data.matches[0].quote' search.json)"
+
+mdwb agent summarize "$JOB_ID" --sentences 5
+mdwb agent todos "$JOB_ID" --limit 8
+mdwb agent extract "$JOB_ID"
+```
+
+`capture --no-wait` returns immediately after submission. `watch` polls until a
+terminal state or its wait budget expires; it emits one final result, rather
+than an event stream. A wait timeout does not cancel the remote capture.
+The returned job ID and `next_actions` let another process continue the work.
+An explicit API endpoint is carried into continuation commands. URL userinfo,
+query parameters, and fragments are omitted from those commands; keep
+authentication in `MDWB_API_KEY` when following them.
+
+### Envelope and exit codes
+
+The Pydantic contract is `app.schemas.AgentEnvelope`. Its `schema` field is
+`mdwb.agent.v1`; every result includes `verb`, `ok`, `status`, `started_at`,
+`finished_at`, `elapsed_ms`, `data`, `diagnostics`, `warnings`, and `next_actions`.
+`AgentEnvelope.model_json_schema(by_alias=True)` provides its JSON Schema.
+
+| Exit | Status | Meaning |
+|---|---|---|
+| `0` | `complete` | The requested operation completed. |
+| `2` | `partial` | Useful data or a continuation exists; inspect warnings. `ok` remains true. |
+| `1` | `error` | The operation failed or refused the request. `ok` is false and `diagnostics.error` gives a code and message. |
+
+Handle exit `2` explicitly in shell scripts using `set -e`. Examples include a
+pending capture, a wait timeout, an incomplete capture manifest, unreadable
+search artifacts, or a citation with tile support only. Invalid CLI syntax
+is reported by the command parser before an operation begins.
+
+### Evidence and limits
+
+Search forwards the complete public search response, including `total_scanned`,
+`total_matched`, `returned`, and `unreadable`. Each match carries the literal
+`quote`, half-open character offsets `match_start` and `match_end`, and the
+SHA-256 of the captured Markdown. Generated cite commands quote arguments for
+a POSIX shell, protect option-like excerpts with `--`, and require that digest.
+A changed capture produces `stale_capture`; search it again before citing.
+
+A citation verifies its source tile and reports tile and Markdown digests.
+Unique DOM support adds a pixel band and highlight URL. Tile-only support
+returns a partial result and does not claim a precise DOM band.
+
+`summarize` extracts the first requested sentences; it does not perform model
+synthesis or fact checking. `todos` extracts unfinished checkboxes, explicit
+task lines, and bullets under actionable headings. It does not invent tasks
+from ordinary navigation or background bullets. Both skip generated source
+comments, fenced code, and the marked Links Appendix. They return the source
+Markdown digest so downstream consumers can track their input.
+
+`extract` forwards the public endpoint's links, tables, and code blocks.
+Backend/browser diagnostics are included only when the capture manifest
+actually records them. These commands do not establish production OCR quality,
+provider availability, or a successful live browser capture by themselves.
+
 ## 1. Get oriented in one HTTP call
 
 ```bash

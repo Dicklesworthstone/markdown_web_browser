@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
 from pydantic import (
@@ -18,6 +18,48 @@ from pydantic import (
 )
 
 from app.ocr_policy import validate_ocr_policy
+
+
+class AgentError(BaseModel):
+    """Stable failure details shared by every canonical agent command."""
+
+    code: str = Field(min_length=1)
+    message: str = Field(min_length=1)
+    http_status: int | None = Field(default=None, ge=100, le=599)
+
+
+class AgentDiagnostics(BaseModel):
+    """Only observed backend details are added by a command."""
+
+    model_config = ConfigDict(extra="allow")
+    error: AgentError | None = None
+
+
+class AgentEnvelope(BaseModel):
+    """Versioned agent result; partial success uses exit 2, errors use exit 1."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    schema_name: Literal["mdwb.agent.v1"] = Field(default="mdwb.agent.v1", alias="schema")
+    verb: Literal["capture", "watch", "search", "summarize", "todos", "extract", "cite"]
+    ok: bool
+    status: Literal["complete", "partial", "error"]
+    started_at: datetime
+    finished_at: datetime
+    elapsed_ms: int = Field(ge=0)
+    data: dict[str, Any] = Field(default_factory=dict)
+    diagnostics: AgentDiagnostics = Field(default_factory=AgentDiagnostics)
+    warnings: list[str] = Field(default_factory=list)
+    next_actions: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _consistent_outcome(self) -> AgentEnvelope:
+        failed = self.status == "error"
+        if self.ok == failed:
+            raise ValueError("ok must be false exactly when status is error")
+        if failed != (self.diagnostics.error is not None):
+            raise ValueError("only errors must include diagnostics.error")
+        return self
 
 
 def validate_profile_id(value: str) -> str:

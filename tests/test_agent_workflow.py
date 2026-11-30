@@ -1,0 +1,337 @@
+"""Canonical CLI contract checks with controlled HTTP, not live OCR/provider evidence."""
+
+from __future__ import annotations
+
+from contextlib import nullcontext
+from datetime import datetime, timezone
+import hashlib
+import json
+import shlex
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from pydantic import ValidationError
+from typer.testing import CliRunner
+
+from app.schemas import AgentEnvelope, JobCreateRequest, JobSearchRequest
+from scripts import mdwb_cli
+
+
+def invoke_agent(monkeypatch, handler, arguments):
+    with httpx.Client(
+        base_url="https://api.example",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *a, **kw: nullcontext(client))
+        result = CliRunner().invoke(mdwb_cli.cli, ["agent", *arguments])
+    # Parsing all stdout rejects progress text before/after the result, and
+    # Pydantic validates the same envelope users can generate JSON Schema for.
+    AgentEnvelope.model_validate_json(result.stdout)
+    assert len(result.stdout.splitlines()) == 1
+    return result, json.loads(result.stdout)
+
+
+def deterministic_clock(monkeypatch):
+    now = [0.0]
+
+    def sleep(seconds):
+        assert seconds >= 0
+        now[0] += seconds
+
+    monkeypatch.setattr(
+        mdwb_cli, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep)
+    )
+    return now
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        {"ok": False, "status": "complete"},
+        {"ok": True, "status": "error"},
+        {"ok": False, "status": "error"},
+        {"ok": True, "status": "partial", "diagnostics": {"error": {"code": "x", "message": "x"}}},
+        {"ok": False, "status": "partial", "diagnostics": {"error": {"code": "x", "message": "x"}}},
+    ],
+)
+def test_agent_envelope_rejects_contradictory_outcomes(outcome):
+    now = datetime.now(timezone.utc)
+    with pytest.raises(ValidationError):
+        AgentEnvelope(
+            verb="watch", started_at=now, finished_at=now, elapsed_ms=0, **outcome
+        )
+
+
+def test_capture_polls_for_public_markdown_and_reports_observed_provenance(monkeypatch):
+    deterministic_clock(monkeypatch)
+    markdown = "# Résultats\n\nRevenue grew 12%.\n"
+    requests = []
+
+    def handler(request):
+        requests.append((request.method, request.url.path))
+        if request.method == "POST":
+            submitted = JobCreateRequest.model_validate_json(request.content)
+            assert submitted.ocr_policy == "focr"
+            assert submitted.profile_id == "research"
+            assert submitted.reuse_cache is False
+            return httpx.Response(202, json={"id": "job", "state": "QUEUED", "url": submitted.url})
+        if request.url.path == "/jobs/job":
+            return httpx.Response(200, json={
+                "id": "job", "state": "DONE", "url": "https://example.org",
+                "manifest": {
+                    "backend_id": "recorded-backend",
+                    "environment": {"browser_transport": "cdp", "cft_version": "recorded-build"},
+                },
+            })
+        assert request.url.path == "/jobs/job/result.md"
+        assert request.extensions["timeout"]["read"] > 0
+        return httpx.Response(200, text=markdown)
+
+    result, payload = invoke_agent(monkeypatch, handler, [
+        "capture", "https://example.org", "--ocr-policy", "focr", "--profile", "research",
+        "--no-cache", "--poll-interval", "0.01",
+    ])
+    assert result.exit_code == 0, result.output
+    assert payload["status"] == "complete" and payload["ok"]
+    assert payload["data"]["markdown"] == markdown
+    assert payload["data"]["markdown_sha256"] == hashlib.sha256(markdown.encode()).hexdigest()
+    assert payload["diagnostics"] == {
+        "backend_id": "recorded-backend", "browser_transport": "cdp", "cft_version": "recorded-build",
+    }
+    assert requests == [("POST", "/jobs"), ("GET", "/jobs/job"), ("GET", "/jobs/job/result.md")]
+
+
+@pytest.mark.parametrize(
+    ("state", "expected_exit", "code"),
+    [("QUEUED", 2, None), ("FAILED", 1, "capture_failed"), ("CANCELLED", 1, "capture_cancelled")],
+)
+def test_watch_once_distinguishes_pending_failed_and_cancelled(monkeypatch, state, expected_exit, code):
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(200, json={"id": "job", "state": state, "url": "https://example.org"})
+
+    result, payload = invoke_agent(monkeypatch, handler, ["watch", "job", "--once"])
+    assert result.exit_code == expected_exit
+    assert payload["data"]["job_id"] == "job"
+    assert calls == ["/jobs/job"]
+    assert payload["next_actions"] == ["mdwb agent watch job"]
+    if code:
+        assert not payload["ok"] and payload["diagnostics"]["error"]["code"] == code
+    else:
+        assert payload["status"] == "partial" and payload["ok"] and payload["warnings"]
+
+
+def test_watch_budget_returns_resumable_partial_without_cancelling(monkeypatch):
+    clock = deterministic_clock(monkeypatch)
+    calls = []
+
+    def handler(request):
+        calls.append((request.method, request.url.path))
+        return httpx.Response(200, json={
+            "id": "job", "state": "CAPTURING", "url": "https://example.org",
+        })
+
+    result, payload = invoke_agent(monkeypatch, handler, [
+        "watch", "job", "--timeout", "0.02", "--poll-interval", "0.01",
+    ])
+    assert result.exit_code == 2 and payload["status"] == "partial"
+    assert payload["next_actions"] == ["mdwb agent watch job"]
+    assert clock[0] == pytest.approx(0.02)
+    assert calls == [("GET", "/jobs/job"), ("GET", "/jobs/job")]
+
+
+def test_watch_read_timeout_preserves_job_and_clean_stdout(monkeypatch):
+    deterministic_clock(monkeypatch)
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        if len(calls) == 1:
+            return httpx.Response(200, json={
+                "id": "job", "state": "CAPTURING", "url": "https://example.org",
+            })
+        raise httpx.ReadTimeout("https://user:private-token@api.example", request=request)
+
+    result, payload = invoke_agent(monkeypatch, handler, ["watch", "job", "--poll-interval", "0.01"])
+    assert result.exit_code == 2 and payload["ok"]
+    assert payload["data"]["job_id"] == "job" and payload["warnings"]
+    assert "private-token" not in result.output
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "[]",
+        '{"id": "job", "state": "DONE"}',
+        '{"id": "different-job", "state": "DONE", "url": "https://example.org"}',
+        '{"id": "job", "state": "DONE", "url": "https://example.org", "manifest": {"score": NaN}}',
+        '{"id": "job", "state": "DONE", "url": "https://example.org", "manifest": {"score": 1e400}}',
+    ],
+)
+def test_agent_rejects_malformed_success_and_capture_identity_changes(monkeypatch, body):
+    result, payload = invoke_agent(
+        monkeypatch, lambda request: httpx.Response(200, content=body), ["watch", "job", "--once"]
+    )
+    assert result.exit_code == 1 and not payload["ok"]
+    assert payload["diagnostics"]["error"]["code"] == "invalid_response"
+    assert "markdown" not in payload["data"]
+
+
+def test_agent_reports_missing_capture_as_structured_error(monkeypatch):
+    result, payload = invoke_agent(
+        monkeypatch,
+        lambda request: httpx.Response(404, json={"detail": "Resource not found"}),
+        ["watch", "missing", "--once"],
+    )
+    assert result.exit_code == 1
+    assert payload["diagnostics"]["error"] == {
+        "code": "not_found", "message": "Resource not found", "http_status": 404,
+    }
+
+
+def test_agent_transport_error_does_not_echo_request_credentials(monkeypatch):
+    def handler(request):
+        raise httpx.ConnectError("https://user:private-token@api.example", request=request)
+
+    result, payload = invoke_agent(monkeypatch, handler, ["capture", "https://example.org"])
+    assert result.exit_code == 1
+    assert payload["diagnostics"]["error"]["code"] == "transport_error"
+    assert "private-token" not in result.output
+
+
+@pytest.mark.parametrize("option", [["--timeout", "nan"], ["--timeout", "inf"], ["--poll-interval", "nan"]])
+def test_agent_rejects_nonfinite_wait_options_before_submitting(monkeypatch, option):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(500)
+
+    result, payload = invoke_agent(monkeypatch, handler, ["capture", "https://example.org", *option])
+    assert result.exit_code == 1
+    assert payload["diagnostics"]["error"]["code"] == "invalid_request"
+    assert calls == []
+
+
+def test_agent_search_preserves_complete_response_and_builds_safe_revision_bound_cite(monkeypatch):
+    span = '--revenue "12%" costs $5; $(echo unsafe) — déjà vu'
+    digest = "a" * 64
+    response = {
+        "query": "revenue", "total_scanned": 301, "total_matched": 1, "returned": 1, "unreadable": 2,
+        "cursor_extension": {"value": "preserve-me"},
+        "matches": [{
+            "job_id": "job", "url": "https://example.org", "state": "DONE",
+            "matched_line": span, "line_number": 7, "score": 0.25, "quote": span,
+            "markdown_sha256": digest, "match_start": 100, "match_end": 100 + len(span),
+            "evidence_extension": {"value": 12},
+        }],
+    }
+
+    def handler(request):
+        assert request.method == "POST" and request.url.path == "/jobs/search"
+        query = JobSearchRequest.model_validate_json(request.content)
+        assert query.query == "revenue" and query.job_id == "job" and query.context_chars == 40
+        return httpx.Response(200, json=response)
+
+    result, payload = invoke_agent(
+        monkeypatch, handler, ["search", "revenue", "--job-id", "job", "--context-chars", "40"]
+    )
+    assert result.exit_code == 2 and payload["ok"] and payload["warnings"]
+    assert payload["data"] == response
+    assert shlex.split(payload["next_actions"][0]) == [
+        "mdwb", "agent", "cite", "--markdown-sha256", digest, "--", "job", span,
+    ]
+
+
+@pytest.mark.parametrize("truncated", [True, False])
+@pytest.mark.parametrize("verb", ["watch", "extract"])
+def test_watch_and_extract_flag_incomplete_capture_evidence(monkeypatch, truncated, verb):
+    def handler(request):
+        if request.url.path.endswith("/result.md"):
+            return httpx.Response(200, text="Captured portion.")
+        if request.url.path.endswith("/extract"):
+            return httpx.Response(200, json={
+                "job_id": "job", "url": "https://example.org",
+                "links": [], "tables": [], "code_blocks": [],
+            })
+        return httpx.Response(200, json={
+            "id": "job", "state": "DONE", "url": "https://example.org",
+            "manifest": {
+                "sweep_stats": {"truncated_by_max_steps": truncated},
+                "validation_failures": [] if truncated else ["missing required tile"],
+            },
+        })
+
+    arguments = [verb, "job", *(["--once"] if verb == "watch" else [])]
+    result, payload = invoke_agent(monkeypatch, handler, arguments)
+    assert result.exit_code == 2 and payload["status"] == "partial" and payload["warnings"]
+    assert payload["data"]["job_id"] == "job"
+    if verb == "watch":
+        assert payload["data"]["markdown"] == "Captured portion."
+    else:
+        assert payload["data"]["links"] == []
+
+
+def test_continuation_retains_custom_api_endpoint_and_its_path(monkeypatch):
+    endpoint = "https://api.example/custom/v1"
+    span = "--Growth was 12%."
+    digest = "a" * 64
+    used_endpoints = []
+
+    def handler(request):
+        assert request.url.path.startswith("/custom/v1/jobs/")
+        if request.url.path.endswith("/search"):
+            return httpx.Response(200, json={
+                "query": "Growth", "total_scanned": 1, "total_matched": 1, "returned": 1,
+                "matches": [{
+                    "job_id": "job", "url": "https://example.org", "state": "DONE",
+                    "matched_line": span, "line_number": 1, "score": 1.0, "quote": span,
+                    "markdown_sha256": digest, "match_start": 0, "match_end": len(span),
+                }],
+            })
+        assert request.url.path.endswith("/job/cite")
+        assert json.loads(request.content)["span"] == span
+        return httpx.Response(200, json={
+            "job_id": "job", "url": "https://example.org", "span": span,
+            "markdown_sha256": digest, "start_char": 0, "end_char": len(span),
+            "tile_index": 0, "tile_sha256": "b" * 64, "source_y_offset": 0.0,
+            "path": "artifact/tiles/tile_0000.png", "support": "tile",
+        })
+
+    def client_context(settings, **kwargs):
+        used_endpoints.append(settings.base_url)
+        return httpx.Client(base_url=settings.base_url, transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(mdwb_cli, "_client_ctx", client_context)
+    runner = CliRunner()
+    search = runner.invoke(mdwb_cli.cli, ["agent", "search", "Growth", "--api-base", endpoint])
+    assert search.exit_code == 0, search.output
+    payload = json.loads(search.stdout)
+    command = shlex.split(payload["next_actions"][0])
+    assert command[:5] == ["mdwb", "agent", "cite", "--api-base", endpoint]
+    assert command[-2:] == ["job", span]
+    cited = runner.invoke(mdwb_cli.cli, command[1:])
+    assert cited.exit_code == 2, cited.output
+    assert json.loads(cited.stdout)["data"]["markdown_sha256"] == digest
+    assert used_endpoints == [endpoint, endpoint]
+
+
+def test_continuation_omits_api_url_credentials_and_query_tokens(monkeypatch):
+    result, payload = invoke_agent(
+        monkeypatch,
+        lambda request: httpx.Response(202, json={
+            "id": "job", "state": "QUEUED", "url": "https://example.org",
+        }),
+        [
+            "capture", "https://example.org", "--no-wait", "--api-base",
+            "https://alice:private-password@api.example/v1?key=private-key#private-fragment",
+        ],
+    )
+    assert result.exit_code == 2
+    assert shlex.split(payload["next_actions"][0]) == [
+        "mdwb", "agent", "watch", "--api-base", "https://api.example/v1", "job",
+    ]
+    assert "private-" not in result.output and "alice" not in result.output

@@ -1782,53 +1782,459 @@ agent_cli = typer.Typer(help="Agent commands with versioned JSON results.")
 cli.add_typer(agent_cli, name="agent")
 
 
+class _AgentFailure(Exception):
+    def __init__(self, code: str, message: str, *, http_status: int | None = None) -> None:
+        super().__init__(message)
+        self.detail: dict[str, Any] = {"code": code, "message": message}
+        if http_status is not None:
+            self.detail["http_status"] = http_status
+
+
+def _agent_http_error(response: httpx.Response) -> dict[str, Any]:
+    detail: Any = None
+    try:
+        detail = response.json().get("detail")
+    except (ValueError, AttributeError):
+        pass
+    error: dict[str, Any] = {
+        "code": "not_found" if response.status_code == 404 else "http_error",
+        "message": f"Capture API returned HTTP {response.status_code}",
+        "http_status": response.status_code,
+    }
+    if isinstance(detail, str) and detail:
+        error["message"] = detail
+    elif isinstance(detail, dict):
+        for name in ("code", "message"):
+            if isinstance(detail.get(name), str) and detail[name]:
+                error[name] = detail[name]
+    return error
+
+
+def _run_agent(
+    verb: str,
+    operation: Callable[[dict[str, Any]], None],
+    *,
+    json_output: bool = True,
+    api_base: str | None = None,
+) -> None:
+    """Emit exactly one validated result, including refusal and partial outcomes."""
+    from app.schemas import AgentEnvelope
+
+    started_at = datetime.now(timezone.utc)
+    clock = time.monotonic()
+    outcome: dict[str, Any] = {
+        "status": "complete", "data": {}, "diagnostics": {}, "warnings": [], "next_actions": []
+    }
+    error: dict[str, Any] | None = None
+    safe_api_base: str | None = None
+    try:
+        if api_base:
+            from urllib.parse import urlsplit, urlunsplit
+
+            endpoint = urlsplit(api_base)
+            if endpoint.scheme not in {"http", "https"} or not endpoint.netloc:
+                raise _AgentFailure("invalid_request", "API base must be an absolute HTTP or HTTPS URL.")
+            # Continuations retain the endpoint and path without exposing
+            # userinfo, query tokens, or fragments in machine-readable output.
+            safe_api_base = urlunsplit(
+                (endpoint.scheme, endpoint.netloc.rsplit("@", 1)[-1], endpoint.path, "", "")
+            )
+        operation(outcome)
+    except _AgentFailure as exc:
+        error = exc.detail
+    except httpx.HTTPStatusError as exc:
+        error = _agent_http_error(exc.response)
+    except httpx.TimeoutException as exc:
+        if outcome["data"].get("job_id"):
+            outcome["status"] = "partial"
+            outcome["warnings"].append(
+                "Timed out reading the capture. Use agent watch to resume; the remote job was not cancelled."
+            )
+        else:
+            error = {"code": "transport_error", "message": f"Capture API request timed out ({type(exc).__name__})"}
+    except httpx.RequestError as exc:
+        # Request exceptions can contain credential-bearing URLs; report the
+        # failure category without copying the request or authentication data.
+        error = {"code": "transport_error", "message": f"Capture API request failed ({type(exc).__name__})"}
+    except (ValueError, KeyError, TypeError) as exc:
+        error = {"code": "invalid_response", "message": f"Capture API returned an invalid result ({type(exc).__name__})"}
+    except OSError as exc:
+        error = {"code": "configuration_error", "message": f"Cannot read the local client configuration ({type(exc).__name__})"}
+    except KeyboardInterrupt:
+        if outcome["data"].get("job_id"):
+            outcome["status"] = "partial"
+            outcome["warnings"].append("Stopped waiting. The remote capture was not cancelled.")
+        else:
+            error = {"code": "interrupted", "message": "Command interrupted before a job was acknowledged."}
+    except Exception as exc:
+        error = {"code": "command_error", "message": f"Agent command failed ({type(exc).__name__})"}
+    if error is not None:
+        outcome["status"] = "error"
+        outcome["diagnostics"]["error"] = error
+    if safe_api_base:
+        actions = []
+        for action in outcome["next_actions"]:
+            arguments = shlex.split(action)
+            actions.append(shlex.join([
+                *arguments[:3], "--api-base", safe_api_base, *arguments[3:],
+            ]))
+        outcome["next_actions"] = actions
+    envelope = AgentEnvelope.model_validate({
+        "verb": verb,
+        "ok": error is None,
+        "started_at": started_at,
+        "finished_at": datetime.now(timezone.utc),
+        "elapsed_ms": max(0, round((time.monotonic() - clock) * 1000)),
+        **outcome,
+    })
+    payload = envelope.model_dump(mode="json", by_alias=True, exclude_none=True)
+    if json_output:
+        typer.echo(json.dumps(payload, ensure_ascii=False, allow_nan=False))
+    elif error is not None:
+        typer.echo(error["message"], err=True)
+    else:
+        typer.echo(json.dumps(payload["data"], ensure_ascii=False, indent=2, allow_nan=False))
+        for warning in envelope.warnings:
+            typer.echo(warning, err=True)
+        for action in envelope.next_actions:
+            typer.echo(f"Next: {action}", err=True)
+    if envelope.status != "complete":
+        raise typer.Exit(1 if envelope.status == "error" else 2)
+
+
+def _agent_reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON number: {value}")
+
+
+def _agent_parse_json_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("JSON number exceeds the finite float range")
+    return number
+
+
+def _agent_json(response: httpx.Response, model: Any) -> dict[str, Any]:
+    response.raise_for_status()
+    payload = response.json(
+        parse_constant=_agent_reject_json_constant, parse_float=_agent_parse_json_float
+    )
+    model.model_validate(payload)
+    if not isinstance(payload, dict):
+        raise ValueError("Expected a JSON object")
+    return payload
+
+
+def _agent_snapshot(response: httpx.Response, job_id: str | None = None) -> dict[str, Any]:
+    from app.schemas import JobSnapshotResponse
+
+    snapshot = _agent_json(response, JobSnapshotResponse)
+    if not snapshot["id"].strip() or not snapshot["state"].strip():
+        raise ValueError("Empty capture identity or state")
+    if job_id is not None and snapshot["id"] != job_id:
+        raise ValueError("Capture identity changed")
+    return snapshot
+
+
+def _agent_command(*arguments: str) -> str:
+    return shlex.join(["mdwb", "agent", *arguments])
+
+
+def _agent_observed_diagnostics(snapshot: dict[str, Any]) -> dict[str, Any]:
+    manifest = snapshot.get("manifest")
+    if not isinstance(manifest, dict):
+        return {}
+    observed = {
+        key: manifest[key]
+        for key in ("backend_id", "backend_mode", "ocr_model", "requested_ocr_policy")
+        if manifest.get(key) is not None
+    }
+    environment = manifest.get("environment")
+    if not isinstance(environment, dict):
+        environment = {}
+    for key in ("cft_version", "cft_label", "playwright_version", "browser_transport", "screenshot_style_hash"):
+        value = environment.get(key, manifest.get(key))
+        if value is not None:
+            observed[key] = value
+    return observed
+
+
+def _agent_capture_warnings(outcome: dict[str, Any], snapshot: dict[str, Any]) -> None:
+    manifest = snapshot.get("manifest")
+    if isinstance(manifest, dict):
+        sweeps = manifest.get("sweep_stats")
+        if isinstance(sweeps, dict) and sweeps.get("truncated_by_max_steps"):
+            outcome["status"] = "partial"
+            outcome["warnings"].append("Capture reached its viewport-sweep limit; the document may be incomplete.")
+        if manifest.get("validation_failures"):
+            outcome["status"] = "partial"
+            outcome["warnings"].append("Capture completed with validation failures; inspect its manifest.")
+
+def _agent_validate_wait_options(timeout: float, poll_interval: float) -> None:
+    if not math.isfinite(timeout) or timeout <= 0 or not math.isfinite(poll_interval) or poll_interval <= 0:
+        raise _AgentFailure("invalid_request", "Timeout and poll interval must be finite and positive.")
+
+
+def _agent_capture_result(
+    client: httpx.Client,
+    outcome: dict[str, Any],
+    snapshot: dict[str, Any],
+    *,
+    follow: bool,
+    timeout: float,
+    poll_interval: float,
+) -> None:
+    _agent_validate_wait_options(timeout, poll_interval)
+    job_id = snapshot["id"]
+    path = f"/jobs/{quote(job_id, safe='')}"
+    outcome["data"] = {"job_id": job_id, "snapshot": snapshot}
+    outcome["next_actions"] = [_agent_command("watch", job_id)]
+    deadline = time.monotonic() + timeout
+    while snapshot["state"] not in {"DONE", "FAILED", "CANCELLED"}:
+        remaining = deadline - time.monotonic()
+        if not follow or remaining <= 0:
+            outcome["status"] = "partial"
+            outcome["warnings"].append("Capture is still active. Use agent watch to retrieve its result.")
+            return
+        time.sleep(min(poll_interval, remaining))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            continue
+        snapshot = _agent_snapshot(client.get(path, timeout=remaining), job_id)
+        outcome["data"]["snapshot"] = snapshot
+    outcome["diagnostics"].update(_agent_observed_diagnostics(snapshot))
+    if snapshot["state"] != "DONE":
+        raise _AgentFailure(
+            "capture_failed" if snapshot["state"] == "FAILED" else "capture_cancelled",
+            snapshot.get("error") or f"Capture ended in {snapshot['state']}",
+        )
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        outcome["status"] = "partial"
+        outcome["warnings"].append("Capture finished; the wait budget expired before reading its artifact.")
+        return
+    response = client.get(f"{path}/result.md", timeout=remaining)
+    response.raise_for_status()
+    markdown = response.text
+    outcome["data"].update(
+        markdown=markdown, markdown_sha256=hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+    )
+    outcome["next_actions"] = [
+        _agent_command("extract", job_id),
+        _agent_command("summarize", job_id),
+        _agent_command("todos", job_id),
+    ]
+    _agent_capture_warnings(outcome, snapshot)
+
+
+@agent_cli.command("capture")
+def agent_capture(
+    url: str = typer.Argument(..., help="URL to capture"),
+    api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
+    profile: Optional[str] = typer.Option(None, "--profile"),
+    ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy"),
+    reuse_cache: bool = typer.Option(True, "--cache/--no-cache"),
+    follow: bool = typer.Option(True, "--wait/--no-wait"),
+    timeout: float = typer.Option(300.0, min=0.01, help="Seconds to wait for the capture result."),
+    poll_interval: float = typer.Option(1.0, "--poll-interval", min=0.01),
+    json_output: bool = typer.Option(True, "--json/--text"),
+) -> None:
+    """Capture a page and return Markdown, a source digest, and continuation commands."""
+    def operation(outcome: dict[str, Any]) -> None:
+        from app.schemas import JobCreateRequest
+
+        _agent_validate_wait_options(timeout, poll_interval)
+        try:
+            request = JobCreateRequest(
+                url=url, profile_id=profile, ocr_policy=ocr_policy, reuse_cache=reuse_cache
+            )
+        except ValueError as exc:
+            raise _AgentFailure("invalid_request", "Invalid capture URL, profile, or OCR policy.") from exc
+        with _client_ctx(_resolve_settings(api_base), timeout=timeout) as client:
+            snapshot = _agent_snapshot(client.post("/jobs", json=request.model_dump(mode="json")))
+            _agent_capture_result(
+                client, outcome, snapshot, follow=follow, timeout=timeout, poll_interval=poll_interval
+            )
+    _run_agent("capture", operation, json_output=json_output, api_base=api_base)
+
+
+@agent_cli.command("watch")
+def agent_watch(
+    job_id: str = typer.Argument(..., help="Capture to wait for or inspect"),
+    api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
+    follow: bool = typer.Option(True, "--follow/--once"),
+    timeout: float = typer.Option(300.0, min=0.01),
+    poll_interval: float = typer.Option(1.0, "--poll-interval", min=0.01),
+    json_output: bool = typer.Option(True, "--json/--text"),
+) -> None:
+    """Wait for a capture or inspect it once; stdout contains one final envelope."""
+    def operation(outcome: dict[str, Any]) -> None:
+        _agent_validate_wait_options(timeout, poll_interval)
+        outcome["data"] = {"job_id": job_id}
+        outcome["next_actions"] = [_agent_command("watch", job_id)]
+        with _client_ctx(_resolve_settings(api_base), timeout=timeout) as client:
+            snapshot = _agent_snapshot(client.get(f"/jobs/{quote(job_id, safe='')}"), job_id)
+            _agent_capture_result(
+                client, outcome, snapshot, follow=follow, timeout=timeout, poll_interval=poll_interval
+            )
+    _run_agent("watch", operation, json_output=json_output, api_base=api_base)
+
+
+@agent_cli.command("search")
+def agent_search(
+    query: str = typer.Argument(..., help="Terms or quoted phrases to find in stored captures"),
+    job_id: Optional[str] = typer.Option(None, "--job-id", help="Search one owned capture"),
+    limit: int = typer.Option(25, "--limit", min=1, max=200),
+    context_chars: int = typer.Option(80, "--context-chars", min=0, max=400),
+    tag: Optional[str] = typer.Option(None, "--tag"),
+    state: Optional[str] = typer.Option(None, "--state"),
+    api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
+    json_output: bool = typer.Option(True, "--json/--text"),
+) -> None:
+    """Search owned captures and return exact excerpts with revision-bound cite commands."""
+    def operation(outcome: dict[str, Any]) -> None:
+        from app.schemas import JobSearchRequest, JobSearchResponse
+
+        try:
+            request = JobSearchRequest(
+                query=query, job_id=job_id, limit=limit, context_chars=context_chars, tag=tag, state=state
+            )
+        except ValueError as exc:
+            raise _AgentFailure("invalid_request", "Invalid search query or filters.") from exc
+        with _client_ctx(_resolve_settings(api_base)) as client:
+            data = _agent_json(
+                client.post("/jobs/search", json=request.model_dump(mode="json")), JobSearchResponse
+            )
+        outcome["data"] = data
+        if data.get("unreadable", 0):
+            outcome["status"] = "partial"
+            outcome["warnings"].append("Some captures have absent or unreadable Markdown; see data.unreadable.")
+        for match in data["matches"][:5]:
+            span, digest = match.get("quote"), match.get("markdown_sha256")
+            if isinstance(span, str) and span and isinstance(digest, str) and digest:
+                outcome["next_actions"].append(
+                    _agent_command("cite", "--markdown-sha256", digest, "--", match["job_id"], span)
+                )
+    _run_agent("search", operation, json_output=json_output, api_base=api_base)
+
+
+def _agent_read_article(
+    client: httpx.Client, outcome: dict[str, Any], job_id: str
+) -> str | None:
+    snapshot = _agent_snapshot(client.get(f"/jobs/{quote(job_id, safe='')}"), job_id)
+    _agent_capture_result(client, outcome, snapshot, follow=False, timeout=60.0, poll_interval=1.0)
+    markdown = outcome["data"].pop("markdown", None)
+    if markdown is not None:
+        outcome["data"].update(url=snapshot["url"])
+    return markdown
+
+
+@agent_cli.command("summarize")
+def agent_summarize(
+    job_id: str = typer.Argument(..., help="Completed capture to summarize"),
+    sentences: int = typer.Option(5, min=1, max=12),
+    api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
+    json_output: bool = typer.Option(True, "--json/--text"),
+) -> None:
+    """Return an extractive first-sentences summary of captured article text."""
+    def operation(outcome: dict[str, Any]) -> None:
+        from scripts.agents.shared import summarize_markdown
+
+        with _client_ctx(_resolve_settings(api_base)) as client:
+            markdown = _agent_read_article(client, outcome, job_id)
+        if markdown is not None:
+            outcome["data"].update(
+                summary=summarize_markdown(markdown, sentences=sentences),
+                method="extractive-first-sentences",
+            )
+    _run_agent("summarize", operation, json_output=json_output, api_base=api_base)
+
+
+@agent_cli.command("todos")
+def agent_todos(
+    job_id: str = typer.Argument(..., help="Completed capture containing tasks"),
+    limit: int = typer.Option(8, min=1, max=200),
+    api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
+    json_output: bool = typer.Option(True, "--json/--text"),
+) -> None:
+    """Extract unfinished source tasks without inventing additional actions."""
+    def operation(outcome: dict[str, Any]) -> None:
+        from scripts.agents.shared import extract_todos
+
+        with _client_ctx(_resolve_settings(api_base)) as client:
+            markdown = _agent_read_article(client, outcome, job_id)
+        if markdown is not None:
+            outcome["data"].update(todos=extract_todos(markdown, max_tasks=limit), method="source-task-extraction")
+    _run_agent("todos", operation, json_output=json_output, api_base=api_base)
+
+
+@agent_cli.command("extract")
+def agent_extract(
+    job_id: str = typer.Argument(..., help="Completed capture to inspect"),
+    api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
+    json_output: bool = typer.Option(True, "--json/--text"),
+) -> None:
+    """Return the public API's tables, links, and code blocks."""
+    def operation(outcome: dict[str, Any]) -> None:
+        from app.schemas import ExtractResponse
+
+        path = f"/jobs/{quote(job_id, safe='')}"
+        with _client_ctx(_resolve_settings(api_base)) as client:
+            snapshot = _agent_snapshot(client.get(path), job_id)
+            outcome["data"] = {"job_id": job_id, "snapshot": snapshot}
+            outcome["next_actions"] = [_agent_command("watch", job_id)]
+            if snapshot["state"] in {"FAILED", "CANCELLED"}:
+                raise _AgentFailure("capture_unavailable", snapshot.get("error") or snapshot["state"])
+            if snapshot["state"] != "DONE":
+                outcome["status"] = "partial"
+                outcome["warnings"].append("Capture is still active; extraction is not ready.")
+                return
+            data = _agent_json(client.get(f"{path}/extract"), ExtractResponse)
+            if data["job_id"] != job_id:
+                raise ValueError("Extraction identity changed")
+            outcome["data"] = data
+            outcome["diagnostics"].update(_agent_observed_diagnostics(snapshot))
+            _agent_capture_warnings(outcome, snapshot)
+            outcome["next_actions"] = []
+    _run_agent("extract", operation, json_output=json_output, api_base=api_base)
+
+
 @agent_cli.command("cite")
 def agent_cite(
     job_id: str = typer.Argument(..., help="Job containing the quotation"),
     span: str = typer.Argument(..., help="Exact text in the stitched Markdown"),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
+    markdown_sha256: Optional[str] = typer.Option(
+        None, "--markdown-sha256", help="Require the captured revision returned by agent search."
+    ),
     json_output: bool = typer.Option(True, "--json/--text", help="Select JSON or human output."),
 ) -> None:
-    """Resolve a quotation to a source tile, with a DOM highlight when available."""
-    started_at = datetime.now(timezone.utc)
-    clock = time.monotonic()
-    data: dict[str, Any] = {}
-    error: dict[str, Any] | None = None
-    warnings: list[str] = []
-    try:
+    """Verify a quotation's source tile and optional DOM band against its captured revision."""
+    def operation(outcome: dict[str, Any]) -> None:
+        from app.citations import SpanCitation
+
+        if markdown_sha256 is not None and (
+            len(markdown_sha256) != 64
+            or any(char not in "0123456789abcdefABCDEF" for char in markdown_sha256)
+        ):
+            raise _AgentFailure("invalid_request", "Expected a 64-character hexadecimal Markdown digest.")
+        if not span or len(span) > 8192:
+            raise _AgentFailure("invalid_request", "Citation span must contain between 1 and 8192 characters.")
         with _client_ctx(_resolve_settings(api_base)) as client:
-            response = client.post(f"/jobs/{quote(job_id, safe='')}/cite", json={"span": span})
-            if response.is_success:
-                data = response.json()
-                if data["support"] == "tile":
-                    warnings.append("Tile verified. A unique DOM element band is unavailable.")
-            else:
-                try:
-                    detail = response.json()["detail"]
-                except (ValueError, KeyError, TypeError):
-                    detail = f"HTTP {response.status_code}"
-                error = detail if isinstance(detail, dict) else {"message": detail}
-                error["http_status"] = response.status_code
-    except httpx.RequestError as exc:
-        error = {"code": "transport_error", "message": str(exc)}
-    envelope = {
-        "schema": "mdwb.agent.v1", "verb": "cite", "ok": error is None,
-        "started_at": started_at.isoformat(), "finished_at": datetime.now(timezone.utc).isoformat(),
-        "elapsed_ms": round((time.monotonic() - clock) * 1000), "data": data,
-        "diagnostics": {"error": error} if error else {}, "warnings": warnings,
-        "next_actions": [],
-    }
-    if json_output:
-        typer.echo(json.dumps(envelope, ensure_ascii=False))
-    elif error:
-        typer.echo(error.get("message") or error)
-    else:
-        typer.echo(f"{data['url']} — tile {data['tile_index']} ({data['tile_sha256']})")
-        typer.echo(data["highlight"] or warnings[0])
-    if error:
-        raise typer.Exit(1)
-    if warnings:
-        raise typer.Exit(2)
+            data = _agent_json(
+                client.post(f"/jobs/{quote(job_id, safe='')}/cite", json={"span": span}), SpanCitation
+            )
+        if data["job_id"] != job_id or data["span"] != span:
+            raise ValueError("Citation identity changed")
+        if markdown_sha256 is not None and data["markdown_sha256"] != markdown_sha256.lower():
+            raise _AgentFailure(
+                "stale_capture", "Captured Markdown changed since search; repeat the search before citing.",
+                http_status=409,
+            )
+        outcome["data"] = data
+        if data["support"] == "tile":
+            outcome["status"] = "partial"
+            outcome["warnings"].append("Tile verified. A unique DOM element band is unavailable.")
+    _run_agent("cite", operation, json_output=json_output, api_base=api_base)
 
 
 @cli.command()

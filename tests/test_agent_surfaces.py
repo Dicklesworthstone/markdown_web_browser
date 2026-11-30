@@ -157,6 +157,65 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     assert client.get(citation["highlight"]).status_code == 200
     assert client.get(f"/jobs/{job_id}/artifact/{citation['path']}").content == png.getvalue()
 
+    # Exercise capture submission and continuation through the real HTTP
+    # handlers. Only browser execution is replaced by this persisted fixture.
+    from app import main
+    from app.schemas import AgentEnvelope
+    import shlex
+
+    submitted = []
+
+    async def submit_fixture(request):
+        submitted.append(request)
+        return {"id": job_id, "state": "QUEUED", "url": url}
+
+    monkeypatch.setattr(main.JOB_MANAGER, "create_job", submit_fixture)
+
+    def agent(arguments, expected_exit=0):
+        run = runner.invoke(mdwb_cli.cli, ["agent", *arguments])
+        assert run.exit_code == expected_exit, run.output
+        AgentEnvelope.model_validate_json(run.stdout)
+        return json.loads(run.stdout)
+
+    submitted_result = agent(
+        ["capture", url, "--no-wait", "--ocr-policy", "focr", "--no-cache"], 2
+    )
+    assert submitted_result["status"] == "partial"
+    assert submitted_result["data"]["job_id"] == job_id
+    assert submitted[0].ocr_policy == "focr" and submitted[0].reuse_cache is False
+
+    watched = agent(["watch", job_id, "--once"])
+    assert watched["data"]["markdown"] == markdown
+    assert watched["data"]["markdown_sha256"] == citation["markdown_sha256"]
+
+    searched = agent(["search", '"Revenue grew"', "--job-id", job_id])
+    assert searched["data"]["returned"] == searched["data"]["total_matched"] == 1
+    match = searched["data"]["matches"][0]
+    assert markdown[match["match_start"]:match["match_end"]] == match["quote"]
+    command = shlex.split(searched["next_actions"][0])
+    assert command[:3] == ["mdwb", "agent", "cite"]
+    cited = agent(command[2:])
+    assert cited["data"]["span"] == match["quote"]
+    assert cited["data"]["markdown_sha256"] == watched["data"]["markdown_sha256"]
+    assert cited["data"]["tile_sha256"] == tile.sha256
+    assert cited["data"]["support"] == "dom_element"
+
+    summarized = agent(["summarize", job_id, "--sentences", "2"])
+    assert quote in summarized["data"]["summary"]
+    assert "source:" not in summarized["data"]["summary"]
+    assert summarized["data"]["markdown_sha256"] == citation["markdown_sha256"]
+    assert "markdown" not in summarized["data"]
+    assert agent(["todos", job_id])["data"]["todos"] == []
+    extracted = agent(["extract", job_id])
+    assert extracted["data"] == client.get(f"/jobs/{job_id}/extract").json()
+
+    isolated_store.write_markdown(job_id=job_id, content=markdown + "\nRevised capture.\n")
+    stale_revision = agent(command[2:], 1)
+    assert stale_revision["diagnostics"]["error"]["code"] == "stale_capture"
+    assert stale_revision["data"] == {}
+    isolated_store.write_markdown(job_id=job_id, content=markdown)
+
+
     for overlay in (
         [], [{**box, "viewport_y_offset": 42}],
         [box, {**box, "css_box": {**box["css_box"], "y": 145}}],
