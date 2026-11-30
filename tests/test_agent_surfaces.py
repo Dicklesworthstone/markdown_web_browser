@@ -194,6 +194,7 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     assert markdown[match["match_start"]:match["match_end"]] == match["quote"]
     command = shlex.split(searched["next_actions"][0])
     assert command[:3] == ["mdwb", "agent", "cite"]
+    assert command[command.index("--start-char") + 1] == str(match["match_start"])
     cited = agent(command[2:])
     assert cited["data"]["span"] == match["quote"]
     assert cited["data"]["markdown_sha256"] == watched["data"]["markdown_sha256"]
@@ -212,6 +213,7 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     assert value["kind"] == "number" and value["text"] == "12%"
     assert markdown[value["start_char"]:value["end_char"]] == value["text"]
     value_citation = agent(["cite", "--markdown-sha256", extracted["data"]["markdown_sha256"],
+                            "--start-char", str(value["start_char"]),
                             "--", job_id, value["text"]])
     assert value_citation["data"]["tile_sha256"] == tile.sha256
 
@@ -276,6 +278,190 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     isolated_store.resolve_artifact(job_id, citation["path"]).write_bytes(b"changed")
     stale = client.post(f"/jobs/{job_id}/cite", json={"span": quote})
     assert stale.status_code == 409 and stale.json()["detail"]["code"] == "source_mismatch"
+
+
+def test_cite_repeated_occurrences_are_revision_bound(
+    client, isolated_store, monkeypatch, secured_settings,
+):
+    from contextlib import nullcontext
+    from datetime import datetime, timezone
+    import hashlib
+    import io
+    import json
+    import shlex
+
+    from PIL import Image
+    from typer.testing import CliRunner
+
+    from app.auth import create_api_key
+    from app.stitch import stitch_markdown
+    from app.tiler import TileSlice
+    from scripts import mdwb_cli
+
+    job_id, quote = "repeated-citation", "Revenue grew 12%."
+    url = "https://example.org/repeated"
+    with isolated_store.session() as session:
+        key, _ = create_api_key(session, "author", owner="alice", rate_limit=1000)
+    with grant_capture(isolated_store, secured_settings, key, job_id):
+        isolated_store.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
+    client.headers["X-API-Key"] = key
+    tiles = []
+    for index, color in enumerate(("white", "blue")):
+        png = io.BytesIO()
+        Image.new("RGB", (160, 200), color).save(png, "PNG")
+        tiles.append(TileSlice(
+            index=index, png_bytes=png.getvalue(), sha256=hashlib.sha256(png.getvalue()).hexdigest(),
+            width=160, height=200, scale=1, scale_y=1, device_scale_factor=1,
+            viewport_y_offset=index * 200, source_y_offset=index * 200, overlap_px=0,
+            top_overlap_sha256=None, bottom_overlap_sha256=None,
+        ))
+    markdown = stitch_markdown(
+        [f"# Résultats 🌍\n\nFirst quarter. {quote}", f"# Second quarter\n\n{quote}"],
+        tiles, job_id=job_id,
+    ).markdown.replace("\n", "\r\n")
+    first, second = markdown.index(quote), markdown.rindex(quote)
+    assert first < second
+    assert len(markdown[:first].encode("utf-8")) > first
+    digest = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+    isolated_store.write_tiles(job_id=job_id, tiles=tiles)
+    isolated_store.write_manifest(job_id=job_id, manifest={"url": url})
+    isolated_store.write_markdown(job_id=job_id, content=markdown)
+    isolated_store.write_dom_overlay(job_id=job_id, overlay=[{
+        "text": quote, "viewport_y_offset": index * 200,
+        "css_box": {"x": 5, "y": index * 200 + 20, "width": 100, "height": 12},
+    } for index in range(2)])
+    isolated_store.update_status(job_id=job_id, status="DONE")
+    endpoint = f"/jobs/{job_id}/cite"
+
+    ambiguous = client.post(endpoint, json={"span": quote})
+    assert ambiguous.status_code == 409
+    assert ambiguous.json()["detail"]["code"] == "ambiguous_span"
+    for index, offset in enumerate((first, second)):
+        response = client.post(endpoint, json={
+            "span": quote, "start_char": offset, "markdown_sha256": digest.upper(),
+        })
+        assert response.status_code == 200, response.text
+        citation = response.json()
+        assert (citation["start_char"], citation["end_char"]) == (offset, offset + len(quote))
+        assert citation["tile_index"] == index
+        assert citation["tile_sha256"] == tiles[index].sha256
+        assert citation["markdown_sha256"] == digest
+        assert citation["support"] == "dom_element"
+
+    for offset in (first + 1, len(markdown), len(markdown[:first].encode("utf-8"))):
+        invalid = client.post(endpoint, json={"span": quote, "start_char": offset})
+        assert invalid.status_code == 409
+        assert invalid.json()["detail"]["code"] == "span_mismatch"
+    for offset in (-1, True, 1.5, str(first)):
+        assert client.post(endpoint, json={"span": quote, "start_char": offset}).status_code == 422
+    for revision in ("z" * 64, "a" * 63, 1):
+        assert client.post(endpoint, json={"span": quote, "markdown_sha256": revision}).status_code == 422
+
+    metadata = client.post(endpoint, json={
+        "span": tiles[1].sha256, "start_char": markdown.index(tiles[1].sha256),
+    })
+    assert metadata.status_code == 409 and metadata.json()["detail"]["code"] == "source_unavailable"
+    cross_boundary = client.post(endpoint, json={
+        "span": markdown[first:second + len(quote)], "start_char": first,
+    })
+    assert cross_boundary.status_code == 409
+    assert cross_boundary.json()["detail"]["code"] == "source_unavailable"
+
+    # Search and extraction already know which occurrence they selected. Their
+    # public CLI/API continuation must retain that selection through citation.
+    monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *a, **kw: nullcontext(client))
+    runner = CliRunner()
+    search = runner.invoke(mdwb_cli.cli, [
+        "agent", "search", '"Revenue grew"', "--job-id", job_id, "--context-chars", "0",
+    ])
+    assert search.exit_code == 0, search.output
+    found = json.loads(search.stdout)
+    match = found["data"]["matches"][0]
+    assert markdown.count(match["quote"]) == 2
+    command = shlex.split(found["next_actions"][0])
+    continuation = runner.invoke(mdwb_cli.cli, command[1:])
+    assert continuation.exit_code == 0, continuation.output
+    selected = json.loads(continuation.stdout)["data"]
+    assert selected["start_char"] == match["match_start"]
+    assert selected["tile_index"] == (0 if match["match_start"] < second else 1)
+    values = client.get(f"/jobs/{job_id}/extract").json()
+    repeated_values = [value for value in values["values"] if value["text"] == "12%"]
+    assert len(repeated_values) == 2
+    for index, value in enumerate(repeated_values):
+        response = client.post(endpoint, json={
+            "span": value["text"], "start_char": value["start_char"],
+            "markdown_sha256": values["markdown_sha256"],
+        })
+        assert response.status_code == 200
+        assert response.json()["tile_index"] == index
+
+    # Stitching inserts real provenance even when an OCR chunk leaves code
+    # open. The next tile's marker is then lexically inside code; refusing is
+    # safer than falsely assigning that tile's quotation to its predecessor.
+    for opening, closing in (("```html", "```"), ("`", "`")):
+        crossed = stitch_markdown([
+            f"# First tile\n\n{opening}\nAn unfinished code example.",
+            f"Captured on second tile.\n{closing}\n\nAfter the example.\n"
+            "<!-- ordinary annotation -->\nAfter another comment.",
+        ], tiles, job_id=job_id).markdown
+        isolated_store.write_markdown(job_id=job_id, content=crossed)
+        for span in ("Captured on second tile.", "After the example.", "After another comment."):
+            refused = client.post(endpoint, json={
+                "span": span, "start_char": crossed.index(span),
+                "markdown_sha256": hashlib.sha256(crossed.encode()).hexdigest(),
+            })
+            assert refused.status_code == 409, refused.text
+            assert refused.json()["detail"]["code"] == "source_unavailable"
+
+    isolated_store.write_markdown(job_id=job_id, content="A revised introduction.\r\n" + markdown)
+    stale = client.post(endpoint, json={
+        "span": quote, "start_char": first, "markdown_sha256": digest,
+    })
+    assert stale.status_code == 409 and stale.json()["detail"]["code"] == "stale_capture"
+    stale_cli = runner.invoke(mdwb_cli.cli, command[1:])
+    assert stale_cli.exit_code == 1
+    assert json.loads(stale_cli.stdout)["diagnostics"]["error"]["code"] == "stale_capture"
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("fence,close", [
+    ("```html", "```"), ("~~~html", "~~~~"), ("   ````html", "   ````"),
+])
+def test_citation_ignores_literal_source_and_appendix_markers_in_fences(newline, fence, close):
+    from app.citations import CitationError, _locate_span
+
+    digest = "a" * 64
+    real = f"<!-- source: tile_0, sha256={digest} -->"
+    fake = f"<!-- source: tile_99, sha256={'b' * 64} -->"
+    markdown = newline.join([
+        real, "", fence, fake, "## Links Appendix", "<!-- links-appendix: example -->",
+        "[example](https://example.org/code)", close, "", "Actual captured prose.",
+        "## Links Appendix", "<!-- links-appendix: total=1 -->", "Generated only.",
+    ])
+    for text in (fake, "https://example.org/code", "Actual captured prose."):
+        assert _locate_span(markdown, text)[:3] == (markdown.index(text), 0, digest)
+        assert _locate_span(markdown, text, start_char=markdown.index(text))[:3] == (
+            markdown.index(text), 0, digest,
+        )
+    with pytest.raises(CitationError) as absent:
+        _locate_span(markdown, "Generated only.")
+    assert absent.value.code == "span_not_found"
+
+
+@pytest.mark.parametrize("body", [
+    "```html\n{fake}\n~~~\nStill literal.\n",
+    "````html\n```\n{fake}\nStill literal.\n",
+    "`{fake}`\n\nStill literal.\n",
+    "    {fake}\n\nStill literal.\n",
+])
+def test_citation_code_examples_do_not_replace_real_provenance(body):
+    from app.citations import _locate_span
+
+    digest = "a" * 64
+    fake = f"<!-- source: tile_99, sha256={'b' * 64} -->"
+    markdown = f"<!-- source: tile_0, sha256={digest} -->\n\n" + body.format(fake=fake)
+    assert _locate_span(markdown, "Still literal.")[1:3] == (0, digest)
+    assert _locate_span(markdown, fake)[1:3] == (0, digest)
 
 
 def test_batch_job_request_minimum() -> None:

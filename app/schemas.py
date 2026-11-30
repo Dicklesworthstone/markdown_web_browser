@@ -912,6 +912,23 @@ class JobDiffResponse(BaseModel):
     links_common: list[str] = Field(default_factory=list)
 
 
+class CitationRequest(BaseModel):
+    """Select literal evidence, optionally pinned to its revision and occurrence."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    span: str = Field(min_length=1, max_length=8192, strict=True)
+    start_char: int | None = Field(
+        default=None, ge=0, strict=True,
+        description="Zero-based Unicode character offset in the original Markdown, not a byte offset",
+    )
+    markdown_sha256: str | None = Field(
+        default=None, strict=True, min_length=64, max_length=64,
+        pattern=r"^[a-fA-F0-9]{64}$",
+        description="Expected SHA-256 of the original UTF-8 Markdown; a mismatch returns 409",
+    )
+
+
 class JobSearchRequest(BaseModel):
     """Case-insensitive text search across all stored, owned Markdown.
 

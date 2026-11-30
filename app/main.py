@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Mapping, cast
 
-from fastapi import Body, FastAPI, HTTPException, Query, Request, status
+from fastapi import FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
@@ -48,6 +48,7 @@ from app.schemas import (
     BatchJobItem,
     BatchJobRequest,
     BatchJobResponse,
+    CitationRequest,
     CrawlRequest,
     CrawlResponse,
     CrawlStatusResponse,
@@ -2995,11 +2996,14 @@ async def job_result_json(job_id: str) -> StructuredResult:
 
 @app.post("/jobs/{job_id}/cite", response_model=SpanCitation)
 async def job_citation(
-    job_id: str, span: str = Body(embed=True, min_length=1, max_length=8192)
+    job_id: str, request: CitationRequest
 ) -> SpanCitation:
-    """Cite a unique literal span. Character offsets and tile pixel bands are half-open."""
+    """Cite literal evidence, with optional revision and exact occurrence checks."""
     try:
-        return await asyncio.to_thread(cite_span, _active_store(), job_id, span)
+        return await asyncio.to_thread(
+            cite_span, _active_store(), job_id, request.span,
+            start_char=request.start_char, markdown_sha256=request.markdown_sha256,
+        )
     except CitationError as exc:
         raise HTTPException(exc.status, detail={"code": exc.code, "message": str(exc)}) from exc
 

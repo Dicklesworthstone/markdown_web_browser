@@ -242,7 +242,8 @@ def test_agent_search_preserves_complete_response_and_builds_safe_revision_bound
     assert result.exit_code == 2 and payload["ok"] and payload["warnings"]
     assert payload["data"] == response
     assert shlex.split(payload["next_actions"][0]) == [
-        "mdwb", "agent", "cite", "--markdown-sha256", digest, "--", "job", span,
+        "mdwb", "agent", "cite", "--markdown-sha256", digest,
+        "--start-char", "100", "--", "job", span,
     ]
 
 
@@ -293,7 +294,9 @@ def test_continuation_retains_custom_api_endpoint_and_its_path(monkeypatch):
                 }],
             })
         assert request.url.path.endswith("/job/cite")
-        assert json.loads(request.content)["span"] == span
+        assert json.loads(request.content) == {
+            "span": span, "start_char": 0, "markdown_sha256": digest,
+        }
         return httpx.Response(200, json={
             "job_id": "job", "url": "https://example.org", "span": span,
             "markdown_sha256": digest, "start_char": 0, "end_char": len(span),

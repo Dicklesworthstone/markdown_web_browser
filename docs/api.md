@@ -72,9 +72,31 @@ Retry-After: 30
 
 Omit `job_id` to search the caller's corpus. Terms are AND-combined, quoted phrases match literally, and matching is case insensitive. Provenance comments, the generated Links Appendix, and Markdown link destinations are excluded. `context_chars` controls the context around the selected match; the excerpt stays within the same source segment and line.
 
-Each result includes `job_id`, `url`, `state`, `score`, `line_number`, `matched_line`, `quote`, `markdown_sha256`, `match_start`, and `match_end`. `quote` is an exact substring of the stored Markdown. Its character offsets are half-open: `markdown[match_start:match_end] == quote`. The SHA-256 identifies the full UTF-8 Markdown revision. Use the quote with `POST /jobs/{id}/cite`, and compare the returned document digest before treating the result as the same captured evidence. Citation can still refuse ambiguous spans or missing tile evidence.
+Each result includes `job_id`, `url`, `state`, `score`, `line_number`, `matched_line`, `quote`, `markdown_sha256`, `match_start`, and `match_end`. `quote` is an exact substring of the stored Markdown. Its character offsets are half-open: `markdown[match_start:match_end] == quote`. The SHA-256 identifies the full UTF-8 Markdown revision. Pass `quote` as `span`, `match_start` as `start_char`, and `markdown_sha256` to `POST /jobs/{id}/cite` to select that exact occurrence and require the same revision. `mdwb agent search` includes all three in its citation continuation command.
 
 `total_scanned` counts all owned/filter-matching runs examined, `total_matched` counts matching documents before the result limit, `returned` counts emitted hits, and `unreadable` counts runs whose Markdown is missing or cannot be read. Equal scores are ordered by job ID. This remains lexical search over stored files; it does not claim a semantic index or a fixed latency at arbitrary corpus size.
+
+### Citations from exact captured occurrences
+
+`POST /jobs/{id}/cite` accepts a literal span and optional occurrence and revision checks:
+
+```json
+{
+  "span": "Revenue grew 12%.",
+  "start_char": 184,
+  "markdown_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+```
+
+`start_char` is a zero-based Unicode character offset in the original stored Markdown, including source comments and original line endings. It is not a UTF-8 byte offset or an offset in `?raw=true` output. The server verifies `markdown[start_char:start_char + len(span)] == span`; a mismatch returns HTTP 409 with `code: span_mismatch`. Supplying the SHA-256 rejects a changed document with HTTP 409 and `code: stale_capture` before resolving any evidence. Search returns the matching offset as `match_start`; numeric/date extraction returns it as `start_char`. Both return the document digest.
+
+The fields remain optional. Without `start_char`, the span must occur exactly once in eligible captured content; repeated text returns HTTP 409 and `code: ambiguous_span`. With an offset, repeated text can resolve to its particular source tile. Selecting generated provenance comments, crossing a provenance boundary, or selecting a generated link destination still fails with `source_unavailable`. Source-like comments and appendix headings inside fenced code are literal captured examples and do not change provenance. When code contains a marker matching an actual captured tile, the server refuses uncertain attribution with `source_unavailable` rather than assigning text to the preceding tile.
+
+Successful responses include the verified document/tile SHA-256 values, the selected half-open `start_char`/`end_char` range, the tile path, and `support`. `dom_element` support includes a corroborated pixel band and highlight URL; `tile` support verifies the whole source tile without claiming an exact visual text box. Tile bytes and geometry must agree with stored provenance. The CLI preserves the same checks:
+
+```bash
+mdwb agent cite --start-char 184 --markdown-sha256 <sha256> -- <job-id> 'Revenue grew 12%.'
+```
 
 ### Job event cursors
 

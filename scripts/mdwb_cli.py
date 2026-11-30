@@ -2113,8 +2113,14 @@ def agent_search(
         for match in data["matches"][:5]:
             span, digest = match.get("quote"), match.get("markdown_sha256")
             if isinstance(span, str) and span and isinstance(digest, str) and digest:
+                position = match.get("match_start")
+                if type(position) is not int or position < 0:
+                    raise ValueError("Search match has no valid character offset")
                 outcome["next_actions"].append(
-                    _agent_command("cite", "--markdown-sha256", digest, "--", match["job_id"], span)
+                    _agent_command(
+                        "cite", "--markdown-sha256", digest,
+                        "--start-char", str(position), "--", match["job_id"], span,
+                    )
                 )
     _run_agent("search", operation, json_output=json_output, api_base=api_base)
 
@@ -2211,11 +2217,16 @@ def agent_cite(
     markdown_sha256: Optional[str] = typer.Option(
         None, "--markdown-sha256", help="Require the captured revision returned by agent search."
     ),
+    start_char: Optional[int] = typer.Option(
+        None, "--start-char", min=0,
+        help="Select this zero-based Unicode character offset in the original Markdown.",
+    ),
     json_output: bool = typer.Option(True, "--json/--text", help="Select JSON or human output."),
 ) -> None:
     """Verify a quotation's source tile and optional DOM band against its captured revision."""
     def operation(outcome: dict[str, Any]) -> None:
         from app.citations import SpanCitation
+        from app.schemas import CitationRequest
 
         if markdown_sha256 is not None and (
             len(markdown_sha256) != 64
@@ -2224,12 +2235,21 @@ def agent_cite(
             raise _AgentFailure("invalid_request", "Expected a 64-character hexadecimal Markdown digest.")
         if not span or len(span) > 8192:
             raise _AgentFailure("invalid_request", "Citation span must contain between 1 and 8192 characters.")
+        request = CitationRequest(
+            span=span, start_char=start_char, markdown_sha256=markdown_sha256,
+        )
         with _client_ctx(_resolve_settings(api_base)) as client:
             data = _agent_json(
-                client.post(f"/jobs/{quote(job_id, safe='')}/cite", json={"span": span}), SpanCitation
+                client.post(
+                    f"/jobs/{quote(job_id, safe='')}/cite",
+                    json=request.model_dump(exclude_none=True),
+                ),
+                SpanCitation,
             )
         if data["job_id"] != job_id or data["span"] != span:
             raise ValueError("Citation identity changed")
+        if start_char is not None and data["start_char"] != start_char:
+            raise ValueError("Citation occurrence changed")
         if markdown_sha256 is not None and data["markdown_sha256"] != markdown_sha256.lower():
             raise _AgentFailure(
                 "stale_capture", "Captured Markdown changed since search; repeat the search before citing.",
