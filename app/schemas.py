@@ -840,7 +840,7 @@ class CrawlUrlResult(BaseModel):
 
 
 class CrawlStatusResponse(BaseModel):
-    """Live status of a crawl, including per-URL outcomes as they complete."""
+    """Persisted crawl status and per-URL outcomes, available across restarts."""
 
     crawl_id: str
     seed_url: str
@@ -848,6 +848,7 @@ class CrawlStatusResponse(BaseModel):
     started_at: str
     finished_at: str | None
     error: str | None = None
+    cancel_requested: bool = False
     max_pages: int
     max_depth: int
     visited: int

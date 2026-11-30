@@ -671,3 +671,237 @@ async def test_cancelled_inflight_cache_clone_cannot_publish_late_done(tmp_path,
         await asyncio.gather(task, source_task, return_exceptions=True)
         await manager.shutdown()
         await store.aclose()
+
+
+async def test_cancelled_before_durable_execution_starts_releases_writer_and_can_resume(
+    tmp_path, monkeypatch
+):
+    """Cancelling a newly created task must not strand its already acquired OS fence."""
+    from app.jobs import _await_thread_write, _try_capture_lease
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    calls = []
+
+    async def runner(**kwargs):
+        calls.append(kwargs["job_id"])
+        return await _fake_runner(**kwargs)
+
+    manager = JobManager(store=store, runner=runner)
+    request = JobCreateRequest(url="https://example.com/interrupted-admission", reuse_cache=False)
+    create_task = asyncio.create_task
+    interrupted = []
+
+    def cancel_new_execution(coro, *args, **kwargs):
+        task = create_task(coro, *args, **kwargs)
+        name = getattr(getattr(coro, "cr_code", None), "co_qualname", "")
+        if name == "JobManager._ensure_crawl_child.<locals>.execute":
+            interrupted.append(task)
+            task.cancel()
+        return task
+
+    monkeypatch.setattr(asyncio, "create_task", cancel_new_execution)
+    try:
+        snapshot = await manager.ensure_crawl_child("stable-before-first-step", request)
+        assert snapshot["state"] == "QUEUED"
+        assert len(interrupted) == 1
+        await asyncio.gather(*interrupted, return_exceptions=True)
+        assert interrupted[0].cancelled() and calls == []
+        assert not manager._durable_crawl_children
+        # Acquiring the same real lock proves the pre-start callback closed it.
+        lease = await _try_capture_lease(store.db_path, snapshot["id"])
+        assert lease is not None
+        await _await_thread_write(lambda: lease.__exit__(None, None, None))
+        record = store.fetch_run(snapshot["id"])
+        assert record is not None and record.status == "QUEUED"
+        assert store.dispatch_cancel_reason(snapshot["id"]) is None
+
+        monkeypatch.setattr(asyncio, "create_task", create_task)
+        resumed = await manager.ensure_crawl_child(snapshot["id"], request)
+        assert resumed["id"] == snapshot["id"]
+        async with asyncio.timeout(4):
+            while True:
+                current = await asyncio.to_thread(manager.get_snapshot, snapshot["id"])
+                if current is not None and current["state"] == "DONE":
+                    break
+                await asyncio.sleep(0.01)
+        assert calls == [snapshot["id"]]
+        await manager.flush_events()
+        assert all(
+            entry.get("snapshot", {}).get("state") != "CANCELLED"
+            for entry in store.read_job_events(snapshot["id"], owner=None)
+        )
+    finally:
+        monkeypatch.setattr(asyncio, "create_task", create_task)
+        await manager.shutdown()
+        await store.aclose()
+
+
+async def test_durable_child_admission_is_bounded_and_existing_local_work_is_reusable(
+    tmp_path, monkeypatch
+):
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    lookup_started, lookup_release = Event(), Event()
+    runner_started, runner_release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def runner(**kwargs):
+        calls.append(kwargs["job_id"])
+        if kwargs["job_id"] == "first-child":
+            runner_started.set()
+            await runner_release.wait()
+        return await _fake_runner(**kwargs)
+
+    manager = JobManager(store=store, runner=runner, max_active_jobs=1, max_waiting_jobs=0)
+    reservation_api = JobManager(
+        store=store, dispatch_queue=cast(JobQueue, UndeliveredAbortQueue())
+    )
+    first_request = JobCreateRequest(url="https://example.com/first", reuse_cache=False)
+    second_request = JobCreateRequest(url="https://example.com/second", reuse_cache=False)
+    original_lookup = store.fetch_queued_run
+
+    def blocked_lookup(job_id, *, owner):
+        if job_id == "first-child" and not lookup_release.is_set():
+            lookup_started.set()
+            assert lookup_release.wait(4), "test must release the admission lookup"
+        return original_lookup(job_id, owner=owner)
+
+    monkeypatch.setattr(store, "fetch_queued_run", blocked_lookup)
+    first = asyncio.create_task(manager.ensure_crawl_child("first-child", first_request))
+    try:
+        assert await asyncio.to_thread(lookup_started.wait, 2)
+        with pytest.raises(JobCapacityError):
+            await manager.ensure_crawl_child("second-child", second_request)
+        assert manager._submitting == 1
+        assert store.fetch_run("second-child") is None
+        lookup_release.set()
+        await asyncio.wait_for(first, 3)
+        await asyncio.wait_for(runner_started.wait(), 3)
+
+        # Polling an already admitted child is allowed while its capture slot is full.
+        same = await manager.ensure_crawl_child("first-child", first_request)
+        assert same["id"] == "first-child" and calls == ["first-child"]
+
+        # A reservation accepted elsewhere still waits for this process's capacity.
+        queued = await reservation_api.ensure_crawl_child("second-child", second_request)
+        assert queued["state"] == "QUEUED"
+        with pytest.raises(JobCapacityError):
+            await manager.ensure_crawl_child("second-child", second_request)
+        assert calls == ["first-child"]
+        record = store.fetch_run("second-child")
+        assert record is not None and record.status == "QUEUED"
+
+        runner_release.set()
+        await manager.wait_for_job_cleanup("first-child")
+        await manager.ensure_crawl_child("second-child", second_request)
+        async with asyncio.timeout(4):
+            while True:
+                snapshot = await asyncio.to_thread(manager.get_snapshot, "second-child")
+                if snapshot is not None and snapshot["state"] == "DONE":
+                    break
+                await asyncio.sleep(0.01)
+        assert calls == ["first-child", "second-child"]
+    finally:
+        lookup_release.set()
+        runner_release.set()
+        await asyncio.gather(first, return_exceptions=True)
+        await manager.shutdown()
+        await reservation_api.shutdown()
+        await store.aclose()
+
+
+async def test_local_durable_cancel_finalizes_abandoned_child_only_after_writer_releases(tmp_path):
+    from app.queue import capture_writer_lock
+
+    config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store, peer_store = Store(config), Store(config)
+    api = JobManager(store=store, dispatch_queue=cast(JobQueue, UndeliveredAbortQueue()))
+    peer = JobManager(store=peer_store)
+    request = JobCreateRequest(url="https://example.com/abandoned-cancel", reuse_cache=False)
+    try:
+        job_id = (await api.create_job(request))["id"]
+        with capture_writer_lock(store.db_path, job_id, retry_delay=1):
+            assert store.claim_dispatch(
+                job_id=job_id, owner=None, request=request.model_dump(mode="json"),
+                recover_interrupted=False,
+            )
+            assert await peer.cancel_job(job_id, reason="stop abandoned capture")
+            record = store.fetch_run(job_id)
+            assert record is not None and record.status == "CAPTURING"
+            assert store.dispatch_cancel_reason(job_id) == "stop abandoned capture"
+        # Losing the process releases the writer fence, but leaves its persisted
+        # active status and accepted cancellation. A cold API must finish it.
+        assert await peer.cancel_job(job_id, reason="repeat cancellation")
+        record = store.fetch_run(job_id)
+        assert record is not None and record.status == "CANCELLED"
+        assert store.dispatch_cancel_reason(job_id) == "stop abandoned capture"
+        snapshot = peer.get_snapshot(job_id)
+        assert snapshot is not None and snapshot["state"] == "CANCELLED"
+        assert snapshot["error"] == "stop abandoned capture"
+        events = store.read_job_events(job_id, owner=None)
+        assert events[-1]["snapshot"]["state"] == "CANCELLED"
+        assert sum(event["event"] == "cancellation_requested" for event in events) == 1
+    finally:
+        await peer.shutdown()
+        await api.shutdown()
+        await peer_store.aclose()
+        await store.aclose()
+
+
+async def test_repeated_durable_cancellation_drains_reason_read_and_publishes_terminal(
+    tmp_path, monkeypatch
+):
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    runner_started = asyncio.Event()
+    runner_stopped, read_started, release_read = Event(), Event(), Event()
+
+    async def runner(**kwargs):
+        runner_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            runner_stopped.set()
+
+    manager = JobManager(store=store, runner=runner)
+    read_reason = store.dispatch_cancel_reason
+
+    def blocked_reason(job_id):
+        reason = read_reason(job_id)
+        if reason is not None and runner_stopped.is_set():
+            read_started.set()
+            assert release_read.wait(5), "test must release cancellation finalization"
+        return reason
+
+    monkeypatch.setattr(store, "dispatch_cancel_reason", blocked_reason)
+    request = JobCreateRequest(url="https://example.com/repeated-durable-cancel", reuse_cache=False)
+    try:
+        await manager.ensure_crawl_child("repeat-cancel-child", request)
+        await asyncio.wait_for(runner_started.wait(), 3)
+        task = manager._tasks["repeat-cancel-child"]
+        assert await manager.cancel_job("repeat-cancel-child", reason="first cancellation")
+        assert await asyncio.to_thread(read_started.wait, 2)
+        cancellations = task.cancelling()
+        assert await manager.cancel_job("repeat-cancel-child", reason="duplicate cancellation")
+        assert task.cancelling() == cancellations
+        # Other lifecycle cancellation sources can still interrupt the task.
+        # Its complete terminal read/write/publication must remain owned.
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release_read.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+        await manager.flush_events()
+        record = store.fetch_run("repeat-cancel-child")
+        assert record is not None and record.status == "CANCELLED"
+        snapshot = manager.get_snapshot("repeat-cancel-child")
+        assert snapshot is not None and snapshot["state"] == "CANCELLED"
+        assert snapshot["error"] == "first cancellation"
+        events = store.read_job_events("repeat-cancel-child", owner=None)
+        assert events[-1]["snapshot"]["state"] == "CANCELLED"
+        assert "repeat-cancel-child" not in manager._tasks
+    finally:
+        release_read.set()
+        await manager.shutdown()
+        await store.aclose()

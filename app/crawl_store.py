@@ -1,0 +1,392 @@
+"""Transactional crawl frontiers, results and cancellation in the run database."""
+
+from __future__ import annotations
+
+import json
+import threading
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
+
+from app.auth import ResourceOwner
+
+if TYPE_CHECKING:
+    from sqlalchemy.engine import Connection, RowMapping
+    from app.store import Store
+
+
+class CrawlCapacityError(RuntimeError):
+    """The shared crawl admission limit has been reached."""
+
+
+@dataclass(frozen=True)
+class PersistedCrawl:
+    crawl_id: str
+    owner: str | None
+    config: dict[str, Any]
+    options: dict[str, Any]
+    status: str
+    started_at: str
+    finished_at: str | None
+    error: str | None
+    cancel_requested: bool
+
+
+@dataclass(frozen=True)
+class PersistedPage:
+    url: str
+    depth: int
+    status: str
+    job_id: str | None
+    started_at: str | None
+    error: str | None
+    discovered_links: int
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _crawl(row: RowMapping) -> PersistedCrawl:
+    return PersistedCrawl(
+        crawl_id=row["crawl_id"],
+        owner=row["owner_key"],
+        config=json.loads(row["config"]),
+        options=json.loads(row["options"]),
+        status=row["status"],
+        started_at=row["started_at"],
+        finished_at=row["finished_at"],
+        error=row["error"],
+        cancel_requested=bool(row["cancel_requested"]),
+    )
+
+
+def _page(row: RowMapping) -> PersistedPage:
+    return PersistedPage(
+        url=row["url"],
+        depth=row["depth"],
+        status=row["status"],
+        job_id=row["job_id"],
+        started_at=row["started_at"],
+        error=row["error"],
+        discovered_links=row["discovered_links"],
+    )
+
+
+class CrawlStore:
+    """Persist traversal decisions independently of any API process or worker."""
+
+    def __init__(self, store: Store) -> None:
+        self.store = store
+        self._schema_ready = False
+        self._schema_lock = threading.Lock()
+
+    def _ready(self) -> None:
+        if self._schema_ready:
+            return
+        with self._schema_lock:
+            if self._schema_ready:
+                return
+            with self.store.engine.begin() as connection:
+                connection.exec_driver_sql(
+                    "CREATE TABLE IF NOT EXISTS crawl_runs ("
+                    "crawl_id TEXT PRIMARY KEY, owner_key TEXT, config TEXT NOT NULL, "
+                    "options TEXT NOT NULL, status TEXT NOT NULL, started_at TEXT NOT NULL, "
+                    "finished_at TEXT, error TEXT, cancel_requested INTEGER NOT NULL DEFAULT 0)"
+                )
+                connection.exec_driver_sql(
+                    "CREATE TABLE IF NOT EXISTS crawl_pages ("
+                    "crawl_id TEXT NOT NULL REFERENCES crawl_runs(crawl_id), "
+                    "url TEXT NOT NULL, depth INTEGER NOT NULL, status TEXT NOT NULL, "
+                    "job_id TEXT UNIQUE, started_at TEXT, error TEXT, "
+                    "discovered_links INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(crawl_id,url))"
+                )
+                connection.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS crawl_runs_active ON crawl_runs(status,started_at)"
+                )
+                connection.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS crawl_pages_frontier "
+                    "ON crawl_pages(crawl_id,status,depth,url)"
+                )
+                connection.exec_driver_sql(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS crawl_one_active_page "
+                    "ON crawl_pages(crawl_id) WHERE status='active'"
+                )
+            self._schema_ready = True
+
+    @staticmethod
+    def _owned(connection: Connection, crawl_id: str, owner: str | None) -> PersistedCrawl | None:
+        row = connection.exec_driver_sql(
+            "SELECT * FROM crawl_runs WHERE crawl_id=? AND owner_key IS ?",
+            (crawl_id, owner),
+        ).mappings().first()
+        return _crawl(row) if row is not None else None
+
+    def create(
+        self,
+        *,
+        crawl_id: str,
+        owner: str | None,
+        config: dict[str, Any],
+        options: dict[str, Any],
+        limit: int,
+    ) -> PersistedCrawl:
+        self._ready()
+        with self.store.session() as session:
+            connection = session.connection()
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            active = connection.exec_driver_sql(
+                "SELECT count(*) FROM crawl_runs WHERE status IN ('pending','running')"
+            ).scalar_one()
+            if active >= limit:
+                raise CrawlCapacityError("Crawl queue unavailable, retry later")
+            connection.exec_driver_sql(
+                "INSERT INTO crawl_runs "
+                "(crawl_id,owner_key,config,options,status,started_at) VALUES (?,?,?,?,?,?)",
+                (crawl_id, owner, json.dumps(config), json.dumps(options), "running", _now()),
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO crawl_pages(crawl_id,url,depth,status) VALUES (?,?,0,'pending')",
+                (crawl_id, config["seed_url"]),
+            )
+            if owner is not None:
+                session.add(ResourceOwner(resource=f"crawl:{crawl_id}", owner_key=owner))
+            result = self._owned(connection, crawl_id, owner)
+            assert result is not None
+            session.commit()
+            return result
+
+    def get(self, crawl_id: str, *, owner: str | None) -> PersistedCrawl | None:
+        self._ready()
+        with self.store.engine.connect() as connection:
+            return self._owned(connection, crawl_id, owner)
+
+    def recoverable(self, *, limit: int) -> list[PersistedCrawl]:
+        """Service-only scan; each resumed traversal adopts its persisted owner."""
+        self._ready()
+        with self.store.engine.connect() as connection:
+            rows = connection.exec_driver_sql(
+                "SELECT * FROM crawl_runs WHERE status IN ('pending','running') "
+                "ORDER BY started_at,crawl_id LIMIT ?", (limit,),
+            ).mappings()
+            return [_crawl(row) for row in rows]
+
+    def next_page(self, crawl_id: str, *, owner: str | None) -> PersistedPage | None:
+        self._ready()
+        with self.store.engine.connect() as connection:
+            crawl = self._owned(connection, crawl_id, owner)
+            if crawl is None or crawl.status not in {"pending", "running"}:
+                return None
+            row = connection.exec_driver_sql(
+                "SELECT * FROM crawl_pages WHERE crawl_id=? AND status IN ('active','pending') "
+                "ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END,depth,url LIMIT 1",
+                (crawl_id,),
+            ).mappings().first()
+            return _page(row) if row is not None else None
+
+    def activate_page(
+        self, crawl_id: str, url: str, *, owner: str | None
+    ) -> PersistedPage | None:
+        """Commit the child identity before any capture admission can begin."""
+        self._ready()
+        with self.store.session() as session:
+            connection = session.connection()
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            crawl = self._owned(connection, crawl_id, owner)
+            if crawl is None or crawl.cancel_requested or crawl.status not in {"pending", "running"}:
+                return None
+            row = connection.exec_driver_sql(
+                "SELECT * FROM crawl_pages WHERE crawl_id=? AND url=?", (crawl_id, url),
+            ).mappings().first()
+            if row is None:
+                return None
+            if row["status"] == "active":
+                return _page(row)
+            if row["status"] != "pending":
+                return None
+            visited = connection.exec_driver_sql(
+                "SELECT count(*) FROM crawl_pages WHERE crawl_id=? "
+                "AND status NOT IN ('pending','skipped')", (crawl_id,),
+            ).scalar_one()
+            if visited >= int(crawl.config["max_pages"]):
+                return None
+            child_id = uuid4().hex
+            started_at = _now()
+            connection.exec_driver_sql(
+                "UPDATE crawl_pages SET status='active',job_id=?,started_at=? "
+                "WHERE crawl_id=? AND url=?",
+                (child_id, started_at, crawl_id, url),
+            )
+            session.commit()
+            return PersistedPage(url, row["depth"], "active", child_id, started_at, None, 0)
+
+    def skip_page(self, crawl_id: str, url: str, *, owner: str | None) -> None:
+        self._ready()
+        with self.store.session() as session:
+            connection = session.connection()
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            crawl = self._owned(connection, crawl_id, owner)
+            if crawl is not None and crawl.status in {"pending", "running"}:
+                connection.exec_driver_sql(
+                    "UPDATE crawl_pages SET status='skipped' "
+                    "WHERE crawl_id=? AND url=? AND status='pending'", (crawl_id, url),
+                )
+                session.commit()
+
+    def complete_page(
+        self,
+        crawl_id: str,
+        page: PersistedPage,
+        *,
+        owner: str | None,
+        status: str,
+        error: str | None = None,
+        discovered_links: int = 0,
+        frontier: list[str] | None = None,
+    ) -> None:
+        """A page outcome and its newly discovered URLs become visible together."""
+        if status not in {"success", "failed", "cancelled"}:
+            raise ValueError("Invalid crawl page outcome")
+        self._ready()
+        with self.store.session() as session:
+            connection = session.connection()
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            crawl = self._owned(connection, crawl_id, owner)
+            if crawl is None:
+                raise KeyError(crawl_id)
+            row = connection.exec_driver_sql(
+                "SELECT * FROM crawl_pages WHERE crawl_id=? AND url=?", (crawl_id, page.url),
+            ).mappings().first()
+            if row is None or row["job_id"] != page.job_id:
+                raise ValueError("Crawl child identity changed")
+            if row["status"] != "active":
+                # A replacement process may observe an already committed page.
+                return
+            connection.exec_driver_sql(
+                "UPDATE crawl_pages SET status=?,error=?,discovered_links=? "
+                "WHERE crawl_id=? AND url=?",
+                (status, error, discovered_links, crawl_id, page.url),
+            )
+            if (
+                status == "success"
+                and not crawl.cancel_requested
+                and crawl.status in {"pending", "running"}
+                and page.depth < int(crawl.config["max_depth"])
+            ):
+                for url in dict.fromkeys(frontier or []):
+                    connection.exec_driver_sql(
+                        "INSERT OR IGNORE INTO crawl_pages(crawl_id,url,depth,status) "
+                        "VALUES (?,?,?,'pending')", (crawl_id, url, page.depth + 1),
+                    )
+            session.commit()
+
+    def finish_if_idle(self, crawl_id: str, *, owner: str | None) -> bool:
+        self._ready()
+        with self.store.session() as session:
+            connection = session.connection()
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            crawl = self._owned(connection, crawl_id, owner)
+            if crawl is None or crawl.status not in {"pending", "running"}:
+                return True
+            counts = {
+                str(row[0]): int(row[1]) for row in connection.exec_driver_sql(
+                    "SELECT status,count(*) FROM crawl_pages WHERE crawl_id=? GROUP BY status",
+                    (crawl_id,),
+                )
+            }
+            if counts.get("active", 0):
+                return False
+            visited = sum(count for state, count in counts.items() if state not in {"pending", "skipped"})
+            if crawl.cancel_requested:
+                status = "cancelled"
+            elif counts.get("pending", 0) and visited < int(crawl.config["max_pages"]):
+                return False
+            else:
+                status = "completed"
+            connection.exec_driver_sql(
+                "UPDATE crawl_runs SET status=?,finished_at=?,error=NULL WHERE crawl_id=?",
+                (status, _now(), crawl_id),
+            )
+            session.commit()
+            return True
+
+    def request_cancel(self, crawl_id: str, *, owner: str | None) -> bool:
+        self._ready()
+        with self.store.session() as session:
+            connection = session.connection()
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            crawl = self._owned(connection, crawl_id, owner)
+            if crawl is None or crawl.status not in {"pending", "running"}:
+                return False
+            connection.exec_driver_sql(
+                "UPDATE crawl_runs SET cancel_requested=1 WHERE crawl_id=?", (crawl_id,),
+            )
+            active = connection.exec_driver_sql(
+                "SELECT 1 FROM crawl_pages WHERE crawl_id=? AND status='active' LIMIT 1",
+                (crawl_id,),
+            ).first()
+            if active is None:
+                connection.exec_driver_sql(
+                    "UPDATE crawl_runs SET status='cancelled',finished_at=? WHERE crawl_id=?",
+                    (_now(), crawl_id),
+                )
+            session.commit()
+            return True
+
+    def fail(self, crawl_id: str, *, owner: str | None, error: str) -> None:
+        self._ready()
+        with self.store.session() as session:
+            connection = session.connection()
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            crawl = self._owned(connection, crawl_id, owner)
+            if crawl is None or crawl.status not in {"pending", "running"}:
+                return
+            connection.exec_driver_sql(
+                "UPDATE crawl_runs SET status='failed',finished_at=?,error=? WHERE crawl_id=?",
+                (_now(), error, crawl_id),
+            )
+            session.commit()
+
+    def snapshot(self, crawl_id: str, *, owner: str | None) -> dict[str, Any] | None:
+        self._ready()
+        with self.store.engine.connect() as connection:
+            connection.exec_driver_sql("BEGIN")
+            crawl = self._owned(connection, crawl_id, owner)
+            if crawl is None:
+                return None
+            rows = [
+                _page(row) for row in connection.exec_driver_sql(
+                    "SELECT * FROM crawl_pages WHERE crawl_id=? ORDER BY depth,url", (crawl_id,),
+                ).mappings()
+            ]
+        attempted = [page for page in rows if page.status not in {"pending", "skipped"}]
+        pending = [page.url for page in rows if page.status == "pending"]
+        return {
+            "crawl_id": crawl.crawl_id,
+            "seed_url": crawl.config["seed_url"],
+            "status": crawl.status,
+            "started_at": crawl.started_at,
+            "finished_at": crawl.finished_at,
+            "error": crawl.error,
+            "cancel_requested": crawl.cancel_requested,
+            "max_pages": crawl.config["max_pages"],
+            "max_depth": crawl.config["max_depth"],
+            "visited": len(attempted),
+            "discovered": len(attempted) + len(pending),
+            "completed": sum(page.status == "success" for page in attempted),
+            "failed": sum(page.status == "failed" for page in attempted),
+            "pending": len(pending),
+            "queued_urls": pending,
+            "results": [
+                {
+                    "url": page.url,
+                    "status": "pending" if page.status == "active" else page.status,
+                    "job_id": page.job_id,
+                    "error": page.error,
+                    "depth": page.depth,
+                    "discovered_links": page.discovered_links,
+                }
+                for page in attempted
+            ],
+        }

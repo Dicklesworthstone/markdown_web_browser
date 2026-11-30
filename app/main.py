@@ -27,10 +27,10 @@ from prometheus_fastapi_instrumentator import Instrumentator
 
 from app import metrics
 from app.citations import CitationError, SpanCitation, cite_span
-from app.auth import AUTH_CONTEXT, authenticate, claim_resource, current_owner, owns_resource
+from app.auth import AUTH_CONTEXT, authenticate, current_owner, owns_resource
 from app.rate_limit import consume_shared
 from app.queue import JobQueue
-from app.crawler import CrawlConfig, get_crawler, submit_and_wait_for_job
+from app.crawler import CrawlConfig, get_crawler
 from app.dom_links import blend_dom_with_ocr, demo_dom_links, demo_ocr_links, serialize_links
 from app.extraction import extract_markdown
 from app.rendering import (
@@ -160,9 +160,10 @@ async def _start_prometheus_exporter() -> None:
 async def _lifespan(_: FastAPI):
     await _start_prometheus_exporter()
     _crawler.startup()
-    # Start the job watchdog to monitor for stuck jobs
-    JOB_MANAGER.start_watchdog()
     try:
+        await _crawler.recover_pending()
+        # Start the job watchdog to monitor for stuck jobs
+        JOB_MANAGER.start_watchdog()
         yield
     finally:
         # Traversals own child admission, so stop them before closing the manager
@@ -197,8 +198,7 @@ JOB_MANAGER = JobManager(
 store = build_store()
 _DEFAULT_STORE = store
 JOB_MANAGER.store = store
-_crawler = get_crawler(store=store)
-_crawl_owners: dict[str, str | None] = {}
+_crawler = get_crawler(store=store, job_manager=JOB_MANAGER)
 _EMBEDDER_SEMAPHORE = asyncio.Semaphore(8)
 _EMBEDDER_TASKS: set[asyncio.Task[tuple[int, list[list[float]]]]] = set()
 
@@ -988,7 +988,6 @@ async def batch_create_jobs(request: BatchJobRequest, http_request: Request) -> 
 @app.post("/jobs/crawl", response_model=CrawlResponse, status_code=status.HTTP_202_ACCEPTED)
 async def start_crawl(request: CrawlRequest, http_request: Request) -> CrawlResponse:
     """Kick off a multi-URL crawl that reuses the capture pipeline."""
-    owner = get_request_owner(http_request)
     config = CrawlConfig(
         seed_url=str(request.url),
         max_pages=request.max_pages,
@@ -998,22 +997,13 @@ async def start_crawl(request: CrawlRequest, http_request: Request) -> CrawlResp
         crawl_delay_ms=request.crawl_delay_ms,
     )
 
-    async def _capture(url: str) -> str:
-        return await submit_and_wait_for_job(
-            JOB_MANAGER,
-            url=url,
-            profile_id=request.profile_id,
-            ocr_policy=request.ocr_policy,
-            reuse_cache=request.reuse_cache,
-            owner=owner,
-        )
-
-    crawl_id = await _crawler.start_crawl(config, capture_fn=_capture)
-    claim_resource(store, f"crawl:{crawl_id}")
-    import asyncio
-
-    await asyncio.sleep(0)
-    snapshot = _crawler.get_crawl_status(crawl_id) or {}
+    crawl_id = await _crawler.start_crawl(
+        config,
+        profile_id=request.profile_id,
+        ocr_policy=request.ocr_policy,
+        reuse_cache=request.reuse_cache,
+    )
+    snapshot = await _crawler.aget_crawl_status(crawl_id) or {}
     return CrawlResponse(
         crawl_id=crawl_id,
         seed_url=config.seed_url,
@@ -1026,11 +1016,9 @@ async def start_crawl(request: CrawlRequest, http_request: Request) -> CrawlResp
 
 @app.get("/crawl/{crawl_id}", response_model=CrawlStatusResponse)
 async def get_crawl_status(crawl_id: str, http_request: Request) -> CrawlStatusResponse:
-    snapshot = _crawler.get_crawl_status(crawl_id)
+    snapshot = await _crawler.aget_crawl_status(crawl_id)
     if snapshot is None:
         raise HTTPException(status_code=404, detail="Crawl not found")
-    if crawl_id in _crawl_owners:
-        ensure_owner_access(http_request, _crawl_owners.get(crawl_id))
     return CrawlStatusResponse(
         crawl_id=snapshot["crawl_id"],
         seed_url=snapshot["seed_url"],
@@ -1038,6 +1026,7 @@ async def get_crawl_status(crawl_id: str, http_request: Request) -> CrawlStatusR
         started_at=snapshot["started_at"],
         finished_at=snapshot["finished_at"],
         error=snapshot.get("error"),
+        cancel_requested=snapshot.get("cancel_requested", False),
         max_pages=snapshot["max_pages"],
         max_depth=snapshot["max_depth"],
         visited=snapshot["visited"],

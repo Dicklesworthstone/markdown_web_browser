@@ -49,11 +49,12 @@ def test_crawl_endpoint_returns_crawl_id(
     fake_state: dict[str, object] = {}
 
     class _FakeOrchestrator:
-        async def start_crawl(self, config, capture_fn=None):  # noqa: ANN001
+        async def start_crawl(self, config, *, profile_id=None, ocr_policy=None, reuse_cache=True):  # noqa: ANN001
             fake_state["seed"] = config.seed_url
+            fake_state["options"] = (profile_id, ocr_policy, reuse_cache)
             return "crawl_test123"
 
-        def get_crawl_status(self, crawl_id: str):  # noqa: ANN001
+        async def aget_crawl_status(self, crawl_id: str):  # noqa: ANN001
             return {
                 "crawl_id": crawl_id,
                 "seed_url": fake_state.get("seed", ""),
@@ -86,6 +87,7 @@ def test_crawl_endpoint_returns_crawl_id(
     body = response.json()
     assert body["crawl_id"] == "crawl_test123"
     assert body["seed_url"].rstrip("/") == "https://example.com"
+    assert fake_state["options"] == (None, None, True)
 
 
 def test_crawl_status_endpoint_returns_not_found(client: TestClient) -> None:
@@ -667,7 +669,7 @@ async def test_crawl_cancel_api_enforces_owner_and_cancels_child(tmp_path, monke
         await asyncio.Event().wait()
 
     manager = JobManager(store=store, runner=runner)
-    crawler = CrawlOrchestrator(store=store)
+    crawler = CrawlOrchestrator(job_manager=manager)
     monkeypatch.setattr(api, "store", store)
     monkeypatch.setattr(api, "JOB_MANAGER", manager)
     monkeypatch.setattr(api, "_crawler", crawler)
@@ -693,12 +695,20 @@ async def test_crawl_cancel_api_enforces_owner_and_cancels_child(tmp_path, monke
                 headers={api.settings.API_KEY_HEADER: foreign},
             )
             assert refused.status_code == 404
-            current = crawler.get_crawl_status(crawl_id)
-            assert current is not None and current["status"] == "running"
+            assert (await client.get(
+                f"/crawl/{crawl_id}", headers={api.settings.API_KEY_HEADER: foreign}
+            )).status_code == 404
+            current = await client.get(f"/crawl/{crawl_id}", headers=headers)
+            assert current.status_code == 200 and current.json()["status"] == "running"
             stopped = await client.post(f"/crawl/{crawl_id}/cancel", headers=headers)
             assert stopped.status_code == 200, stopped.text
-            assert stopped.json()["status"] == "cancelled"
+            assert stopped.json()["cancel_requested"]
+            async with asyncio.timeout(3):
+                while stopped.json()["status"] != "cancelled":
+                    await asyncio.sleep(0.02)
+                    stopped = await client.get(f"/crawl/{crawl_id}", headers=headers)
             assert stopped.json()["results"][0]["job_id"]
+            assert store.fetch_run(stopped.json()["results"][0]["job_id"]).status == "CANCELLED"
             assert (await client.post("/crawl/unknown/cancel", headers=headers)).status_code == 404
     finally:
         await crawler.shutdown()
@@ -715,6 +725,9 @@ async def test_application_shutdown_drains_crawler_before_manager_and_store(monk
     class Crawler:
         def startup(self):
             order.append("crawler-start")
+
+        async def recover_pending(self):
+            order.append("crawler-recover")
 
         async def shutdown(self):
             order.append("crawler-stop")
@@ -742,6 +755,7 @@ async def test_application_shutdown_drains_crawler_before_manager_and_store(monk
             raise RuntimeError("controlled lifespan error")
     assert order == [
         "crawler-start",
+        "crawler-recover",
         "manager-start",
         "crawler-stop",
         "manager-stop",

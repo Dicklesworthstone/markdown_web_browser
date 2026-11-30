@@ -7,6 +7,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from importlib import metadata
+from pathlib import Path
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Sequence, TypedDict, cast
 from uuid import uuid4
@@ -130,6 +131,35 @@ async def _await_admitted_task[T](task: asyncio.Task[T]) -> T:
     if cancelled:
         raise asyncio.CancelledError
     return result
+
+
+async def _try_capture_lease(db_path: Path, identity: str) -> Any:
+    """Acquire a nonblocking writer fence without losing it to caller cancellation."""
+    from arq import Retry
+    from app.queue import capture_writer_lock
+
+    lease = None
+
+    def acquire() -> Any:
+        candidate = capture_writer_lock(db_path, identity, retry_delay=1)
+        try:
+            candidate.__enter__()
+        except Retry:
+            return None
+        return candidate
+
+    async def assign() -> None:
+        nonlocal lease
+        lease = await asyncio.to_thread(acquire)
+
+    try:
+        await _await_admitted_task(asyncio.create_task(assign()))
+        return lease
+    except asyncio.CancelledError:
+        if lease is not None:
+            release = lease.__exit__
+            await _await_thread_write(lambda: release(None, None, None))
+        raise
 
 
 try:  # Playwright may be missing in some CI environments
@@ -337,6 +367,7 @@ class JobManager:
         self.dispatch_queue = dispatch_queue
         self._submitting = 0
         self._admission_tasks: set[asyncio.Task[JobSnapshot]] = set()
+        self._durable_crawl_children: set[str] = set()
         self._capture_started: dict[str, float] = {}
         self.store = store or build_store()
         self._runner = runner or execute_capture_job
@@ -663,6 +694,7 @@ class JobManager:
         job_id: str | None = None,
         expected_cache_key: str | None = None,
         preallocated: bool = False,
+        stable_dispatch_id: str | None = None,
     ) -> JobSnapshot:
         def prepare() -> tuple[Settings, CaptureConfig, str]:
             active_settings = settings_for_policy(global_settings, request.ocr_policy)
@@ -687,15 +719,19 @@ class JobManager:
             cache_record = await _await_thread_write(
                 self._find_reusable_cache, cache_key=cache_key, owner=owner
             )
-        if is_remote and cache_record is None:
+        if (is_remote or stable_dispatch_id is not None) and cache_record is None:
             return await self._dispatch_capture(
-                request, capture_config, cache_key, active_settings, tags
+                request, capture_config, cache_key, active_settings, tags,
+                job_id=stable_dispatch_id,
             )
         if job_id is None:
-            job_id = uuid4().hex
-            await _await_thread_write(
-                claim_resource, store=self.store, resource=f"job:{job_id}"
-            )
+            job_id = stable_dispatch_id or uuid4().hex
+            if not owner or not await _await_thread_write(
+                owns_resource, store=self.store, resource=f"job:{job_id}", owner=owner
+            ):
+                await _await_thread_write(
+                    claim_resource, store=self.store, resource=f"job:{job_id}"
+                )
         elif owner and not await _await_thread_write(
             owns_resource, store=self.store, resource=f"job:{job_id}", owner=owner
         ):
@@ -832,8 +868,10 @@ class JobManager:
         cache_key: str,
         settings: Settings,
         tags: list[str] | None,
+        *,
+        job_id: str | None = None,
     ) -> JobSnapshot:
-        job_id = uuid4().hex
+        job_id = job_id or uuid4().hex
         owner = current_owner()
         options = request.model_dump(mode="json")
         if settings.ocr.backend == "focr":
@@ -863,12 +901,127 @@ class JobManager:
             raise JobCapacityError(str(exc)) from exc
         # SQLite owns admission. A transport interruption leaves the validated
         # request queued for the next dispatcher with the same Arq identity.
-        try:
-            async with asyncio.timeout(2):
-                await self._enqueue_reserved(job_id, options, cache_key)
-        except Exception:
-            LOGGER.warning("Capture %s awaits Redis delivery", job_id, exc_info=True)
+        if self.dispatch_queue is not None:
+            try:
+                async with asyncio.timeout(2):
+                    await self._enqueue_reserved(job_id, options, cache_key)
+            except Exception:
+                LOGGER.warning("Capture %s awaits Redis delivery", job_id, exc_info=True)
         return snapshot
+
+    async def ensure_crawl_child(
+        self, job_id: str, request: JobCreateRequest, *, owner: str | None = None
+    ) -> JobSnapshot:
+        """Admit a persisted child identity once and resume an interrupted local writer."""
+        if self._shutdown or self._submitting >= self._admission_limit:
+            raise JobCapacityError("Capture queue unavailable, retry later")
+        if owner != current_owner():
+            raise ValueError("Crawl child owner does not match the active owner context")
+        self._submitting += 1
+        admission = asyncio.create_task(self._ensure_crawl_child(job_id, request, owner=owner))
+        self._admission_tasks.add(admission)
+        try:
+            return await admission
+        finally:
+            self._admission_tasks.discard(admission)
+            self._submitting -= 1
+
+    async def _ensure_crawl_child(
+        self, job_id: str, request: JobCreateRequest, *, owner: str | None
+    ) -> JobSnapshot:
+        # Admission and execution use separate fences. Holding the execution
+        # fence while enqueueing Redis would force a fast worker into a retry.
+        lease = None
+        while lease is None:
+            lease = await _try_capture_lease(self.store.db_path, f"admission:{job_id}")
+            if lease is None:
+                await asyncio.sleep(0.05)
+        writer = None
+        try:
+            record = await _await_thread_write(
+                self.store.fetch_queued_run, job_id=job_id, owner=owner
+            )
+            saved = await _await_thread_write(
+                self.store.fetch_dispatch, job_id=job_id, owner=owner
+            )
+            if record is not None:
+                if (record.owner_key, record.url, record.profile_id) != (
+                    owner, request.url, request.profile_id
+                ):
+                    raise ValueError("Crawl child conflicts with the existing run")
+                if saved is not None:
+                    requested = request.model_dump(mode="json", exclude={"reuse_cache", "tags"})
+                    if any(
+                        value is not None and saved[0].get(key) != value
+                        for key, value in requested.items()
+                    ):
+                        raise ValueError("Crawl child options conflict with the existing run")
+                await self.restore_job_history(job_id)
+                snapshot = await _await_thread_write(self.get_snapshot, job_id=job_id)
+                if snapshot is None:
+                    raise ValueError("Crawl child ownership grant is missing")
+                if self._is_terminal_value(snapshot.get("state")):
+                    return snapshot
+            else:
+                if self._submitting + len(self._tasks) > self._admission_limit:
+                    raise JobCapacityError("Capture queue unavailable, retry later")
+                snapshot = await self._submit_job(
+                    request, tags=None, owner=owner, stable_dispatch_id=job_id
+                )
+                if self._is_terminal_value(snapshot.get("state")):
+                    return snapshot
+                saved = await _await_thread_write(
+                    self.store.fetch_dispatch, job_id=job_id, owner=owner
+                )
+            if self.dispatch_queue is not None:
+                return snapshot
+            running = self._tasks.get(job_id)
+            if running is not None and not running.done():
+                return snapshot
+            if self._submitting + len(self._tasks) > self._admission_limit:
+                raise JobCapacityError("Capture queue unavailable, retry later")
+            if saved is None:
+                raise RuntimeError("Unfinished crawl child has no durable request")
+            writer = await _try_capture_lease(self.store.db_path, job_id)
+            if writer is None:
+                return snapshot
+            saved_options, saved_key = saved
+            saved_request = JobCreateRequest.model_validate(saved_options)
+            child_writer = writer
+            execution_started = False
+
+            async def execute() -> JobSnapshot:
+                nonlocal execution_started
+                execution_started = True
+                try:
+                    return await self.run_queued_capture(
+                        job_id, saved_request, retry=True, cache_key=saved_key,
+                        recover_interrupted=True,
+                    )
+                finally:
+                    await _await_thread_write(lambda: child_writer.__exit__(None, None, None))
+
+            execution = asyncio.create_task(execute())
+            self._durable_crawl_children.add(job_id)
+            self._admission_tasks.add(execution)
+            execution.add_done_callback(self._admission_tasks.discard)
+
+            def observe(task: asyncio.Task[JobSnapshot]) -> None:
+                if not execution_started:
+                    # A task cancelled before its first instruction never enters
+                    # its finally block. This fence exit only closes its FD.
+                    child_writer.__exit__(None, None, None)
+                self._durable_crawl_children.discard(job_id)
+                if not task.cancelled() and task.exception() is not None:
+                    LOGGER.error("Durable crawl child %s failed: %s", job_id, task.exception())
+
+            execution.add_done_callback(observe)
+            writer = None
+            return snapshot
+        finally:
+            if writer is not None:
+                await _await_thread_write(lambda: writer.__exit__(None, None, None))
+            await _await_thread_write(lambda: lease.__exit__(None, None, None))
 
     async def _enqueue_reserved(self, job_id: str, options: dict[str, Any], cache_key: str) -> None:
         assert self.dispatch_queue is not None
@@ -983,7 +1136,8 @@ class JobManager:
                 snapshot = self._snapshots.get(job_id)
                 if snapshot is not None:
                     snapshot["error"] = reason
-                task.cancel()
+                if not task.cancelling():
+                    task.cancel()
                 return
             await asyncio.sleep(0.25)
 
@@ -1285,9 +1439,7 @@ class JobManager:
         operations run in threads; the runner drains its admitted writes before
         persisting its terminal status.
         """
-        if self.dispatch_queue is not None and await asyncio.to_thread(
-            self.store.has_dispatch, job_id
-        ):
+        if await asyncio.to_thread(self.store.has_dispatch, job_id):
             await self.restore_job_history(job_id)
             snapshot = await asyncio.to_thread(self.get_snapshot, job_id)
             if snapshot is None or self._is_terminal_value(snapshot.get("state")):
@@ -1301,15 +1453,29 @@ class JobManager:
             await self.restore_job_history(job_id)
             if not accepted or self._is_terminal(job_id):
                 return accepted
-            try:
-                async with asyncio.timeout(1):
-                    await self.dispatch_queue.cancel_job(job_id)
-            except Exception:
-                LOGGER.warning(
-                    "Capture %s will observe its durable cancellation without Redis abort",
-                    job_id,
-                    exc_info=True,
+            local_task = self._tasks.get(job_id)
+            if local_task is not None and not local_task.done():
+                if not local_task.cancelling():
+                    local_task.cancel()
+            elif self.dispatch_queue is None:
+                from app.queue import _reconcile_idle_dispatch
+
+                # A local writer may have died after cancellation was accepted.
+                # Only its real OS fence proves it no longer owns artifact writes.
+                await _await_thread_write(
+                    _reconcile_idle_dispatch, store=self.store, job_id=job_id,
+                    delivery_error=None,
                 )
+            if self.dispatch_queue is not None:
+                try:
+                    async with asyncio.timeout(1):
+                        await self.dispatch_queue.cancel_job(job_id)
+                except Exception:
+                    LOGGER.warning(
+                        "Capture %s will observe its durable cancellation without Redis abort",
+                        job_id,
+                        exc_info=True,
+                    )
             await self.restore_job_history(job_id)
             return True
         snapshot = await asyncio.to_thread(self.get_snapshot, job_id)
@@ -1574,7 +1740,10 @@ class JobManager:
             active.append(self._watchdog_task)
         for job_id, task in list(self._tasks.items()):
             if not task.done():
-                if self._snapshots[job_id].get("state") != JobState.FAILED:
+                if (
+                    job_id not in self._durable_crawl_children
+                    and self._snapshots[job_id].get("state") != JobState.FAILED
+                ):
                     self._set_state(job_id, JobState.CANCELLED)
                 active.append(task)
         active.extend(task for task in self._webhook_tasks if not task.done())
@@ -1585,7 +1754,7 @@ class JobManager:
             _, pending = await asyncio.wait(active, timeout=self._shutdown_timeout_seconds)
             if pending:
                 LOGGER.error(
-                    "Shutdown deadline exceeded with %s unfinished tasks; terminal state remains cancelled",
+                    "Shutdown deadline exceeded with %s unfinished tasks",
                     len(pending),
                 )
         if self._event_writer is not None and not self._event_writer.done():
@@ -1595,13 +1764,14 @@ class JobManager:
                 LOGGER.error("Shutdown deadline exceeded with pending event commits")
 
     async def shutdown(self, *, timeout_s: float = 5.0) -> None:
-        """Stop watchdog and cancel all in-flight job tasks with bounded wait."""
+        """Pause durable crawl children and cancel other jobs with bounded wait."""
         await self.stop_watchdog()
         active_tasks = [
             task for task in {*self._tasks.values(), *self._admission_tasks} if not task.done()
         ]
         for job_id in list(self._tasks.keys()):
-            await self.cancel_job(job_id, reason="server shutdown")
+            if job_id not in self._durable_crawl_children:
+                await self.cancel_job(job_id, reason="server shutdown")
         if active_tasks:
             try:
                 await asyncio.wait_for(
@@ -1881,24 +2051,27 @@ class JobManager:
                 terminal = await self._persist_terminal_state(job_id, terminal)
             self._set_state(job_id, terminal)
         except asyncio.CancelledError:
-            if durable_dispatch:
-                reason = await asyncio.to_thread(self.store.dispatch_cancel_reason, job_id)
-                if reason is None:
-                    # Arq retries interrupted attempts after shutdown. The writer
-                    # lock and the original request fence the replacement attempt.
-                    raise
-                self._snapshots[job_id]["error"] = reason
-            current = (self._snapshots.get(job_id) or {}).get("state")
-            terminal = (
-                JobState.FAILED
-                if current in {JobState.FAILED, JobState.FAILED.value}
-                else JobState.CANCELLED
-            )
-            if allocated:
-                terminal = await self._persist_terminal_state(job_id, terminal)
-            # A late success must not replace an acknowledged cancellation/failure.
-            if not self._state_is(job_id, JobState.DONE):
-                self._set_state(job_id, terminal)
+            async def finalize_cancellation() -> None:
+                if durable_dispatch:
+                    reason = await asyncio.to_thread(self.store.dispatch_cancel_reason, job_id)
+                    if reason is None:
+                        # Interruption without accepted cancellation remains
+                        # resumable under the persisted request and writer fence.
+                        return
+                    self._snapshots[job_id]["error"] = reason
+                current = (self._snapshots.get(job_id) or {}).get("state")
+                terminal = (
+                    JobState.FAILED
+                    if current in {JobState.FAILED, JobState.FAILED.value}
+                    else JobState.CANCELLED
+                )
+                if allocated:
+                    terminal = await self._persist_terminal_state(job_id, terminal)
+                # Repeated cancellation must not interrupt terminal publication.
+                if not self._state_is(job_id, JobState.DONE):
+                    self._set_state(job_id, terminal)
+
+            await _await_admitted_task(asyncio.create_task(finalize_cancellation()))
             raise
         except Exception as exc:  # pragma: no cover - surfaced to API callers
             terminal = JobState.FAILED

@@ -550,12 +550,25 @@ class Store:
         cache_key: str,
         snapshot: dict[str, Any],
         limit: int,
-    ) -> None:
-        """Commit admission, ownership, replayable request and first event together."""
+    ) -> bool:
+        """Commit admission once, or reuse an identical stable child reservation."""
         now = datetime.now(timezone.utc)
         with self.session() as session:
             conn = session.connection()
             conn.exec_driver_sql("BEGIN IMMEDIATE")
+            existing = session.get(RunRecord, job_id)
+            dispatch = session.get(CaptureDispatch, job_id)
+            if existing is not None or dispatch is not None:
+                if (
+                    existing is None
+                    or dispatch is None
+                    or existing.owner_key != owner
+                    or dispatch.request != request
+                ):
+                    raise ValueError("Stable capture ID conflicts with an existing run")
+                snapshot["manifest_path"] = existing.manifest_path
+                snapshot["state"] = existing.status
+                return False
             count = conn.exec_driver_sql(
                 "SELECT count(*) FROM capture_dispatch d JOIN runs r ON r.id=d.job_id "
                 "WHERE r.status NOT IN ('DONE','FAILED','CANCELLED')"
@@ -592,6 +605,8 @@ class Store:
             )
             session.commit()
 
+        return True
+
     def pending_dispatches(self) -> list[tuple[str, str | None, dict[str, Any], str]]:
         with self.session() as session:
             rows = session.exec(
@@ -609,6 +624,17 @@ class Store:
     def has_dispatch(self, job_id: str) -> bool:
         with self.session() as session:
             return session.get(CaptureDispatch, job_id) is not None
+
+    def fetch_dispatch(
+        self, job_id: str, *, owner: str | None
+    ) -> tuple[dict[str, Any], str] | None:
+        """Load the normalized request only for the exact durable run owner."""
+        with self.session() as session:
+            record = session.get(RunRecord, job_id)
+            dispatch = session.get(CaptureDispatch, job_id)
+            if record is None or record.owner_key != owner or dispatch is None:
+                return None
+            return dict(dispatch.request), dispatch.cache_key
 
     def reconcile_dispatch(self, job_id: str, *, delivery_error: str | None) -> bool:
         """With the capture writer fenced, decide whether a missing delivery can resume."""

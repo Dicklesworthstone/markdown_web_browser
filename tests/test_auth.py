@@ -48,6 +48,8 @@ from app.egress import (
 
 @pytest.fixture
 def secured_api(tmp_path, monkeypatch):
+    from app.crawler import CrawlOrchestrator
+
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     settings = replace(
         main.settings,
@@ -64,6 +66,7 @@ def secured_api(tmp_path, monkeypatch):
     monkeypatch.setattr(manager, "_run_job", wait_for_cancel)
     monkeypatch.setattr(main, "store", store)
     monkeypatch.setattr(main, "JOB_MANAGER", manager)
+    monkeypatch.setattr(main, "_crawler", CrawlOrchestrator(job_manager=manager))
     monkeypatch.setattr(main, "settings", settings)
     with store.session() as session:
         alice, _ = create_api_key(session, "Alice", owner="alice", rate_limit=1000)
@@ -1500,6 +1503,7 @@ async def test_crawl_api_carries_owner_policy_into_robots_fetch(
     import httpx
     from app import crawler
     from app.auth import current_owner
+    from tests.test_job_manager import _fake_runner
 
     settings = replace(
         operator_network_settings,
@@ -1510,17 +1514,20 @@ async def test_crawl_api_carries_owner_policy_into_robots_fetch(
     with store.session() as session:
         alice, _ = create_api_key(session, "Alice", owner="alice", rate_limit=1000)
         bob, _ = create_api_key(session, "Bob", owner="bob", rate_limit=1000)
-    orchestrator = crawler.CrawlOrchestrator(store=store)
     captures = []
 
-    async def record_capture(manager, **options):
-        captures.append((options["url"], options["owner"], current_owner()))
-        return "controlled-capture"
+    async def record_capture(**options):
+        record = store.fetch_run(options["job_id"])
+        assert record is not None
+        captures.append((options["url"], record.owner_key, current_owner()))
+        return await _fake_runner(**options)
 
+    manager = JobManager(store=store, runner=record_capture)
+    orchestrator = crawler.CrawlOrchestrator(job_manager=manager)
     monkeypatch.setattr(main, "settings", settings)
     monkeypatch.setattr(main, "store", store)
+    monkeypatch.setattr(main, "JOB_MANAGER", manager)
     monkeypatch.setattr(main, "_crawler", orchestrator)
-    monkeypatch.setattr(main, "submit_and_wait_for_job", record_capture)
     monkeypatch.setattr(crawler, "get_settings", lambda: settings)
     try:
         async with (
@@ -1541,6 +1548,7 @@ async def test_crawl_api_carries_owner_policy_into_robots_fetch(
                         "max_pages": 1,
                         "crawl_delay_ms": 0,
                         "respect_robots_txt": True,
+                        "reuse_cache": False,
                     },
                 )
                 assert response.status_code == 202
@@ -1554,11 +1562,9 @@ async def test_crawl_api_carries_owner_policy_into_robots_fetch(
             assert len(received) == 1
             assert captures == [(f"{url}/public", "owner:alice", "owner:alice")]
     finally:
-        tasks = tuple(orchestrator._tasks.values())
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        store.engine.dispose()
+        await orchestrator.shutdown()
+        await manager.shutdown()
+        await store.aclose()
 
 
 async def test_robots_concurrent_crawls_keep_their_configured_user_agent(

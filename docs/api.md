@@ -575,6 +575,12 @@ Start a crawl from a seed URL. Each page uses the normal capture pipeline and
 the requesting API key's owner. Discovered links expand breadth-first, subject
 to the page limit, depth limit, domain allowlist, and robots policy.
 
+The parent, frontier, owner, child IDs, and capture options are committed to the
+runs database. Admission reserves each child's ID before capture starts, and
+commits a page outcome together with its discovered URLs. The capture profile,
+OCR policy, and cache preference are retained for recovery. Active crawls count
+toward a shared admission limit; a full queue returns HTTP 503 with `Retry-After`.
+
 **Request Body**:
 ```json
 {
@@ -608,9 +614,18 @@ to the page limit, depth limit, domain allowlist, and robots policy.
 GET /crawl/{crawl_id}
 ```
 
-Get the traversal status and its per-page outcomes. Crawl state currently lives
-in the API process that started it; it is not restored or resumed after an API
-restart. Child captures retain their normal persisted job records.
+Get persisted traversal status and per-page outcomes from any API process using
+the same runs database. Startup and periodic reconciliation resume unfinished
+crawls. A completed child is reused even when its parent stopped before recording
+the result; an interrupted local child resumes with the same ID. Redis workers
+retain their separate execution lifetime while the API recovers its traversal.
+Processes must share the runs database, artifact storage, and capture lock paths;
+Redis alone does not replicate those files.
+
+Graceful service shutdown pauses durable crawls and locally owned durable child
+captures without requesting user cancellation. Completed results and unvisited
+URLs remain available after restart. Profile access and owner-scoped capture
+policy still apply to resumed work.
 
 **Response 200 OK**:
 ```json
@@ -621,6 +636,7 @@ restart. Child captures retain their normal persisted job records.
   "started_at": "2026-01-01T12:00:00+00:00",
   "finished_at": "2026-01-01T12:00:05+00:00",
   "error": null,
+  "cancel_requested": false,
   "max_pages": 10,
   "max_depth": 1,
   "visited": 1,
@@ -654,19 +670,17 @@ endpoint requires the same owner as the crawl and returns the same response
 shape as `GET /crawl/{crawl_id}`. Unknown and other owners' crawl IDs return 404.
 An already completed crawl remains completed.
 
-A successfully stopped traversal reports `status: "cancelled"`, retains completed
-page results, and includes the active child's job ID when admission acknowledged
-it. Local capture cleanup and admitted writes drain before cancellation returns.
-For a child running on another worker, cancellation intent is persisted and that
-worker owns cleanup. Its per-page status is `cancellation_requested` while its
-last observed job state is still active; a child that completed during cancellation
-retains `success`. Poll `GET /jobs/{job_id}` for the child's current terminal state.
-The traversal's cancelled status does not assert that a remote worker has already
-released its resources, and retained crawl results do not keep polling that worker.
+Cancellation intent is committed before the response. A crawl with an active
+child may still report `status: "running"` with `cancel_requested: true` while
+its writer drains. Poll the parent until it reports `cancelled`; the active
+child's reserved ID is included in `results` and can also be polled through
+`GET /jobs/{job_id}`. Cancellation works from a different API process and survives
+restart. A completed child keeps its successful result if it wins the cancellation
+race, and the cancelled parent does not admit further pages.
 
-If cancellation cannot finish within its cleanup deadline, the crawl reports
-`status: "failed"` with an `error` instead of claiming successful cleanup. Service
-shutdown stops crawls before closing the job manager and database.
+A child that exceeds the capture wait deadline is cancelled and counted as a
+failed page with a timeout error. This does not set the parent's user-cancellation
+flag. Completed pages remain available in both timeout and cancellation cases.
 
 ---
 
