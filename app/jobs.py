@@ -72,6 +72,7 @@ _EVENT_HISTORY_LIMIT = 500
 _SUBSCRIBER_QUEUE_MAXSIZE = 256
 _SUBSCRIBER_BACKLOG = _SUBSCRIBER_QUEUE_MAXSIZE
 _PENDING_EVENT_LIMIT = 1024
+_WEBHOOK_DELIVERY_TIMEOUT_SECONDS = 10.0
 _WEBHOOK_NETWORK_POLICY: ContextVar[NetworkPolicy | None] = ContextVar(
     "webhook_network_policy", default=None
 )
@@ -1015,7 +1016,7 @@ class JobManager:
             if recovered is not None:
                 self._snapshots[job_id] = cast(JobSnapshot, recovered["snapshot"].copy())
                 self._job_owners[job_id] = owner
-                self._publish_event(job_id, owner, recovered)
+                await self._publish_event(job_id, owner, recovered)
         try:
             events = await asyncio.to_thread(
                 self.store.read_job_events, job_id, owner=owner, limit=_EVENT_HISTORY_LIMIT
@@ -1827,8 +1828,12 @@ class JobManager:
         return filtered
 
     def register_webhook(self, job_id: str, *, url: str, events: list[str] | None = None) -> None:
-        if job_id not in self._snapshots:
+        owner = current_owner()
+        if owner is not None and not owns_resource(self.store, f"job:{job_id}", owner):
             raise KeyError(f"Job {job_id} not found")
+        validate_network_url(url)
+        if urlparse(url).scheme not in {"http", "https"}:
+            raise ValueError("Webhook URL scheme must be http or https")
         valid_states = {member.value for member in JobState}
         normalized: list[str] = []
         for entry in events or [JobState.DONE.value, JobState.FAILED.value]:
@@ -1837,12 +1842,17 @@ class JobManager:
                 raise ValueError(msg)
             normalized.append(entry)
         entry = {"url": url, "events": normalized}
-        self._webhooks.setdefault(job_id, []).append(entry)
         try:
             record = self.store.register_webhook(job_id=job_id, url=url, events=normalized)
             entry["id"] = record.id
         except KeyError:
+            # A cold API can register against a persisted run without loading
+            # its snapshot. Only locally admitted, not-yet-allocated jobs need
+            # pending registrations; a missing run must not become a phantom job.
+            if job_id not in self._snapshots:
+                raise
             self._pending_webhooks.setdefault(job_id, []).append(entry)
+        self._webhooks.setdefault(job_id, []).append(entry)
 
     def delete_webhook(
         self, job_id: str, *, webhook_id: int | None = None, url: str | None = None
@@ -1967,14 +1977,16 @@ class JobManager:
                 persisted = await _await_thread_write(
                     self.store.append_job_event, job_id=job_id, owner=owner, entry=entry
                 )
-                self._publish_event(job_id, owner, persisted)
+                await self._publish_event(job_id, owner, persisted)
             except BaseException as exc:
                 self._event_error = exc
                 raise
             finally:
                 self._pending_events.task_done()
 
-    def _publish_event(self, job_id: str, owner: str | None, enriched: dict[str, Any]) -> None:
+    async def _publish_event(
+        self, job_id: str, owner: str | None, enriched: dict[str, Any]
+    ) -> None:
         epoch, raw_sequence = enriched["cursor"].split(":")
         global_sequence = int(raw_sequence)
         self._global_epochs[owner] = epoch
@@ -2003,7 +2015,7 @@ class JobManager:
             payload = enriched["snapshot"]
             for queue in list(self._subscribers.get(job_id, [])):
                 _put_bounded(queue, payload.copy())
-            self._maybe_trigger_webhooks(job_id, payload)
+            await self._maybe_trigger_webhooks(job_id, payload)
 
     def _parse_timestamp(self, raw: Any) -> datetime | None:
         if not isinstance(raw, str):
@@ -2040,25 +2052,39 @@ class JobManager:
         if summary:
             self._record_custom_event(job_id, "dom_assist", summary)
 
-    def _maybe_trigger_webhooks(self, job_id: str, payload: JobSnapshot) -> None:
+    async def _maybe_trigger_webhooks(self, job_id: str, payload: JobSnapshot) -> None:
         sender = self._webhook_sender
-        if sender is None:
-            return
-        hooks = self._webhooks.get(job_id)
-        if not hooks:
+        if sender is None or self._shutdown:
             return
         state = payload.get("state")
         if not isinstance(state, str):
             return
-        for hook in hooks:
-            allowed = hook.get("events") or []
+        hooks: list[tuple[str, Sequence[str] | None]]
+        try:
+            # Another API process can change subscriptions while this worker
+            # runs. Persistence, not the registering process's cache, is truth.
+            records = await self.store.alist_webhooks(job_id)
+            hooks = [(record.url, record.events) for record in records]
+        except KeyError:
+            hooks = [
+                (hook["url"], hook.get("events"))
+                for hook in self._pending_webhooks.get(job_id, [])
+            ]
+        except Exception as exc:
+            # Callback availability must not break durable job publication.
+            LOGGER.warning("Webhook subscription lookup failed: error=%s", type(exc).__name__)
+            return
+        if self._shutdown:
+            return
+        for url, events in hooks:
+            allowed = events or []
             if state not in allowed:
                 continue
             task = asyncio.ensure_future(
                 self._deliver_webhook(
                     sender,
                     job_id,
-                    hook["url"],
+                    url,
                     {
                         "job_id": job_id,
                         "state": state,
@@ -2073,25 +2099,66 @@ class JobManager:
     async def _deliver_webhook(
         self, sender: WebhookSender, job_id: str, url: str, payload: dict[str, Any]
     ) -> None:
-        owner = self._job_owners.get(job_id)
-        if job_id not in self._job_owners:
-            record = self.store.fetch_run(job_id)
-            owner = record.owner_key if record is not None else None
-        policy = network_policy(global_settings, owner=owner)
-        token = _WEBHOOK_NETWORK_POLICY.set(policy)
         try:
-            self._record_custom_event(job_id, "webhook_network_policy", policy.summary())
+            async with asyncio.timeout(_WEBHOOK_DELIVERY_TIMEOUT_SECONDS):
+                owner = self._job_owners.get(job_id)
+                if job_id not in self._job_owners:
+                    record = await self.store.afetch_run(job_id)
+                    if record is None:
+                        return
+                    owner = record.owner_key
+                policy = network_policy(global_settings, owner=owner)
+                token = _WEBHOOK_NETWORK_POLICY.set(policy)
+                try:
+                    self._record_custom_event(job_id, "webhook_network_policy", policy.summary())
+                    await self.flush_events()
+                    await sender(url, payload)
+                finally:
+                    _WEBHOOK_NETWORK_POLICY.reset(token)
+        except TimeoutError:
+            LOGGER.warning("Webhook delivery exceeded its total deadline")
+
+    async def wait_for_webhooks(self, *, timeout_s: float = 10.0) -> None:
+        """Drain admitted callbacks before a worker releases its manager.
+
+        First drain durable event writes, including writes admitted before
+        cancellation. Then bound delivery waiting by timeout_s. Subscriptions
+        are durable, but delivery is best effort without a crash-retry outbox.
+        """
+        try:
             await self.flush_events()
-            await sender(url, payload)
-        finally:
-            _WEBHOOK_NETWORK_POLICY.reset(token)
+            tasks = tuple(self._webhook_tasks)
+            if not tasks:
+                return
+            _, pending = await asyncio.wait(tasks, timeout=max(0.0, timeout_s))
+            if pending:
+                LOGGER.warning(
+                    "Webhook drain deadline exceeded with %s pending deliveries", len(pending)
+                )
+                await self._cancel_webhooks(tuple(pending))
+        except BaseException:
+            # Flushing can admit callbacks before propagating cancellation.
+            # Reap the current set, not just tasks observed before the flush.
+            await self._cancel_webhooks(tuple(self._webhook_tasks))
+            raise
+
+    async def _cancel_webhooks(self, tasks: Sequence[asyncio.Future[None]]) -> None:
+        if not tasks:
+            return
+        for task in tasks:
+            task.cancel()
+
+        async def reap() -> None:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        await _await_admitted_task(asyncio.create_task(reap()))
 
     def _webhook_finished(self, task: asyncio.Future[None]) -> None:
         self._webhook_tasks.discard(task)
         if not task.cancelled():
             error = task.exception()
             if error is not None:
-                LOGGER.error("Webhook task failed: %s", error)
+                LOGGER.error("Webhook task failed: error=%s", type(error).__name__)
 
 
 async def execute_capture_job(
@@ -2260,7 +2327,12 @@ async def _post_webhook(url: str, body: bytes, headers: dict[str, str]) -> None:
         headers = {**headers, "Host": normalized.netloc.decode("ascii")}
         # The original URL remains HTTP Host/TLS SNI; only the TCP destination
         # is pinned by the backend. No ambient proxy or redirect is consulted.
-        async with httpcore.AsyncConnectionPool(network_backend=backend, http2=True) as client:
+        # Per-read timeouts do not bound a peer trickling response headers.
+        # DNS, connection, request and response headers share one deadline.
+        async with (
+            asyncio.timeout(_WEBHOOK_DELIVERY_TIMEOUT_SECONDS),
+            httpcore.AsyncConnectionPool(network_backend=backend, http2=True) as client,
+        ):
             async with client.stream(
                 "POST",
                 str(normalized),

@@ -159,6 +159,45 @@ def test_valid_job_admission_and_owner_isolation(secured_api):
     assert client.post(f"/jobs/{job_id}/cancel", headers=headers).status_code == 200
 
 
+def test_cold_webhook_registration_preserves_owner_boundary(secured_api):
+    client, store, manager, settings, alice, bob, _ = secured_api
+    job_id = "cold-webhook-job"
+    token = AUTH_CONTEXT.set(authenticate(alice, store, settings))
+    try:
+        store.allocate_run(
+            job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc)
+        )
+        claim_resource(store, f"job:{job_id}")
+    finally:
+        AUTH_CONTEXT.reset(token)
+    assert manager._snapshots == {}
+
+    response = client.post(
+        f"/jobs/{job_id}/webhooks",
+        headers={settings.API_KEY_HEADER: alice},
+        json={"url": "https://example.com/callback", "events": ["DONE"]},
+    )
+    assert response.status_code == 202
+    assert manager._snapshots == {}
+    assert len(store.list_webhooks(job_id)) == 1
+    assert client.get(
+        f"/jobs/{job_id}/webhooks", headers={settings.API_KEY_HEADER: alice}
+    ).status_code == 200
+    assert client.post(
+        f"/jobs/{job_id}/webhooks",
+        headers={settings.API_KEY_HEADER: bob},
+        json={"url": "https://example.com/foreign"},
+    ).status_code == 404
+    # Direct manager access must enforce the same cold-registration boundary.
+    token = AUTH_CONTEXT.set(authenticate(bob, store, settings))
+    try:
+        with pytest.raises(KeyError):
+            manager.register_webhook(job_id, url="https://example.com/foreign")
+    finally:
+        AUTH_CONTEXT.reset(token)
+    assert len(store.list_webhooks(job_id)) == 1
+
+
 def test_browser_cookie_custom_header_csrf_and_revocation(secured_api):
     client, store, _, settings, alice, *_ = secured_api
     config = client.get("/auth/config").json()
@@ -868,6 +907,77 @@ async def test_actual_signed_webhook_obeys_job_owner_and_preserves_signature(
         )
         assert "authorization" not in request["headers"]
         assert "x-api-key" not in request["headers"]
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_webhook_total_deadline_and_cancellation_close_trickling_peer(
+    monkeypatch, operator_network_settings, cancel
+):
+    from app import jobs
+
+    monkeypatch.setattr(jobs, "global_settings", operator_network_settings)
+    monkeypatch.setattr(jobs, "_WEBHOOK_DELIVERY_TIMEOUT_SECONDS", 5.0 if cancel else 0.1)
+    received, closed = asyncio.Event(), asyncio.Event()
+    handlers = set()
+
+    async def handle(reader, writer):
+        task = asyncio.current_task()
+        assert task is not None
+        handlers.add(task)
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            headers = {}
+            for line in head.decode("ascii").split("\r\n")[1:]:
+                if line:
+                    name, value = line.split(":", 1)
+                    headers[name.lower()] = value.strip()
+            await reader.readexactly(int(headers.get("content-length", "0")))
+            received.set()
+            writer.write(b"HTTP/1.1 200 OK\r\n")
+            # Every individual read can succeed forever without a final header.
+            while not reader.at_eof():
+                writer.write(b"X-Progress: pending\r\n")
+                await writer.drain()
+                await asyncio.sleep(0.02)
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+            with suppress(ConnectionError):
+                await writer.wait_closed()
+            handlers.discard(task)
+            closed.set()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    sender = None
+    token = AUTH_CONTEXT.set(None)
+    try:
+        async with asyncio.timeout(3):
+            sender = asyncio.create_task(
+                jobs._default_webhook_sender(f"http://127.0.0.1:{port}/callback", {"marker": 7319})
+            )
+            await received.wait()
+            if cancel:
+                sender.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await sender
+            else:
+                # The best-effort sender absorbs its timeout, but must return
+                # without waiting for the peer's per-read deadline.
+                await sender
+            await asyncio.wait_for(closed.wait(), 1)
+    finally:
+        AUTH_CONTEXT.reset(token)
+        if sender is not None:
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
+        server.close()
+        active = tuple(handlers)
+        for task in active:
+            task.cancel()
+        await asyncio.gather(*active, return_exceptions=True)
+        await server.wait_closed()
 
 
 async def test_proxy_controls_actual_ipv6_and_mapped_destinations():

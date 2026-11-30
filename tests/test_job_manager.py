@@ -556,10 +556,145 @@ async def test_job_manager_webhook_delivery(tmp_path: Path):
         job_id, url="https://example.com/webhook", events=[JobState.DONE.value]
     )
     await manager._tasks[job_id]
-    await asyncio.sleep(0)
+    await manager.wait_for_webhooks()
 
     assert sent, "webhook sender should be invoked"
     assert sent[-1]["payload"]["state"] == JobState.DONE.value
+
+
+async def test_cold_manager_webhooks_follow_persisted_subscriptions(tmp_path: Path):
+    config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    api_store = Store(config)
+    worker_store = Store(config)
+    job_id = "persisted-hook-job"
+    api_store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    api = JobManager(store=api_store)
+    sent = []
+
+    async def sender(url, payload):
+        sent.append((url, payload["state"]))
+
+    worker = JobManager(store=worker_store, webhook_sender=sender)
+    try:
+        # Neither process has an in-memory registration or snapshot yet.
+        api.register_webhook(job_id, url="https://example.com/first", events=["DONE"])
+        assert api._snapshots == {} and worker._webhooks == {}
+        assert worker.get_snapshot(job_id) is not None
+        worker._set_state(job_id, JobState.DONE)
+        await worker.wait_for_webhooks()
+        assert sent == [("https://example.com/first", "DONE")]
+
+        # A running worker must observe remote additions and removals.
+        api.delete_webhook(job_id, url="https://example.com/first")
+        api.register_webhook(job_id, url="https://example.com/replacement", events=["FAILED"])
+        worker._set_state(job_id, JobState.DONE)
+        await worker.wait_for_webhooks()
+        assert sent == [("https://example.com/first", "DONE")]
+        worker._set_state(job_id, JobState.FAILED)
+        await worker.wait_for_webhooks()
+        assert sent == [
+            ("https://example.com/first", "DONE"),
+            ("https://example.com/replacement", "FAILED"),
+        ]
+        assert worker._webhook_tasks == set()
+        with pytest.raises(KeyError):
+            api.register_webhook("missing-hook-job", url="https://example.com/missing")
+        assert "missing-hook-job" not in api._webhooks
+    finally:
+        await api.shutdown()
+        await worker.shutdown()
+        await api_store.aclose()
+        await worker_store.aclose()
+
+
+async def test_webhook_drain_waits_for_delivery_and_cancels_on_deadline(tmp_path: Path):
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    job_id = "bounded-hook-job"
+    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    started, released, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def sender(url, payload):
+        started.set()
+        try:
+            await released.wait()
+        finally:
+            closed.set()
+
+    manager = JobManager(store=store, webhook_sender=sender)
+    try:
+        manager.register_webhook(job_id, url="https://example.com/hook", events=["DONE"])
+        assert manager.get_snapshot(job_id) is not None
+        manager._set_state(job_id, JobState.DONE)
+        drain = asyncio.create_task(manager.wait_for_webhooks(timeout_s=2))
+        await asyncio.wait_for(started.wait(), 2)
+        assert not drain.done() and not closed.is_set()
+        released.set()
+        await asyncio.wait_for(drain, 2)
+        assert closed.is_set() and manager._webhook_tasks == set()
+
+        started.clear()
+        released.clear()
+        closed.clear()
+        manager._set_state(job_id, JobState.DONE)
+        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.wait_for(manager.wait_for_webhooks(timeout_s=0.05), 2)
+        assert closed.is_set() and manager._webhook_tasks == set()
+    finally:
+        released.set()
+        await manager.shutdown()
+        await store.aclose()
+
+
+@pytest.mark.parametrize("during_flush", [False, True])
+async def test_webhook_drain_cancellation_reaps_delivery(tmp_path, during_flush):
+    entered, release = Event(), Event()
+
+    class GatedStore(Store):
+        def append_job_event(self, *, job_id, owner, entry):
+            if entry["event"] == "drain-barrier":
+                entered.set()
+                assert release.wait(3), "journal barrier was not released"
+            return super().append_job_event(job_id=job_id, owner=owner, entry=entry)
+
+    store = GatedStore(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    job_id = "cancel-hook-job"
+    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    started, closed = asyncio.Event(), asyncio.Event()
+
+    async def sender(url, payload):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    manager = JobManager(store=store, webhook_sender=sender)
+    drain = None
+    try:
+        manager.register_webhook(job_id, url="https://example.com/hook", events=["DONE"])
+        assert manager.get_snapshot(job_id) is not None
+        manager._set_state(job_id, JobState.DONE)
+        await asyncio.wait_for(started.wait(), 2)
+        if during_flush:
+            manager._record_custom_event(job_id, "drain-barrier", {})
+            assert await asyncio.to_thread(entered.wait, 2)
+        drain = asyncio.create_task(manager.wait_for_webhooks())
+        await asyncio.sleep(0)
+        drain.cancel()
+        if during_flush:
+            await asyncio.sleep(0)
+            assert not drain.done() and not closed.is_set()
+            drain.cancel()
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(drain, 2)
+        assert closed.is_set() and manager._webhook_tasks == set()
+    finally:
+        release.set()
+        if drain is not None:
+            await asyncio.gather(drain, return_exceptions=True)
+        await manager.shutdown()
+        await store.aclose()
 
 
 @pytest.mark.asyncio
