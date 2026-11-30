@@ -26,10 +26,11 @@ from typing import Any, AsyncIterator, Callable, Generator, Iterable, Mapping, S
 
 import sqlite_vec
 import zstandard as zstd
-from sqlalchemy import Column, UniqueConstraint, desc, event, or_, text
+from sqlalchemy import Column, UniqueConstraint, event, func, or_, text
 from sqlalchemy.dialects.sqlite import JSON as SQLITE_JSON
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlmodel import Field, Session, SQLModel, col, create_engine, select
+from sqlmodel.sql.expression import SelectOfScalar
 
 from app.tiler import TileSlice
 
@@ -770,6 +771,42 @@ class Store:
             session.add(run)
             session.commit()
 
+    @staticmethod
+    def _run_listing_statement(
+        *,
+        state: str | None,
+        profile_id: str | None,
+        owner: str | None,
+        enforce_owner: bool,
+        url_contains: str | None,
+        cache_hit: bool | None,
+        tag: str | None,
+    ) -> SelectOfScalar[RunRecord]:
+        """Keep synchronous and asynchronous listing filters identical."""
+        statement = select(RunRecord)
+        scoped_owner = current_owner()
+        if scoped_owner is None:
+            scoped_owner = owner
+        if scoped_owner is not None:
+            statement = statement.where(col(RunRecord.owner_key) == scoped_owner)
+        elif enforce_owner:
+            statement = statement.where(col(RunRecord.owner_key).is_(None))
+        if state:
+            statement = statement.where(col(RunRecord.status) == state)
+        if profile_id is not None:
+            statement = statement.where(col(RunRecord.profile_id) == profile_id)
+        if url_contains:
+            statement = statement.where(col(RunRecord.url).contains(url_contains, autoescape=True))
+        if tag:
+            statement = statement.where(
+                text(
+                    "EXISTS (SELECT 1 FROM json_each(runs.tags) WHERE json_each.value = :tag)"
+                ).bindparams(tag=tag)
+            )
+        if cache_hit is not None:
+            statement = statement.where(col(RunRecord.cache_hit) == cache_hit)
+        return statement
+
     def list_runs(
         self,
         *,
@@ -784,52 +821,23 @@ class Store:
         offset: int = 0,
     ) -> tuple[list[RunRecord], int]:
         """Filter runs by any combination of (state, profile, owner, url substring, tag)."""
+        statement = self._run_listing_statement(
+            state=state,
+            profile_id=profile_id,
+            owner=owner,
+            enforce_owner=enforce_owner,
+            url_contains=url_contains,
+            cache_hit=cache_hit,
+            tag=tag,
+        )
         with self.session() as session:
-            stmt = select(RunRecord)
-            count_stmt = select(RunRecord)
-            scoped_owner = current_owner()
-            if scoped_owner is None:
-                scoped_owner = owner
-            if scoped_owner is not None:
-                stmt = stmt.where(col(RunRecord.owner_key) == scoped_owner)
-                count_stmt = count_stmt.where(col(RunRecord.owner_key) == scoped_owner)
-            elif enforce_owner:
-                stmt = stmt.where(col(RunRecord.owner_key).is_(None))
-                count_stmt = count_stmt.where(col(RunRecord.owner_key).is_(None))
-            if state:
-                stmt = stmt.where(col(RunRecord.status) == state)
-                count_stmt = count_stmt.where(col(RunRecord.status) == state)
-            if profile_id:
-                stmt = stmt.where(col(RunRecord.profile_id) == profile_id)
-                count_stmt = count_stmt.where(col(RunRecord.profile_id) == profile_id)
-            if url_contains:
-                stmt = stmt.where(col(RunRecord.url).contains(url_contains))
-                count_stmt = count_stmt.where(col(RunRecord.url).contains(url_contains))
-            if tag:
-                try:
-                    stmt = stmt.where(
-                        text(
-                            "EXISTS (SELECT 1 FROM json_each(runs.tags) WHERE json_each.value = :tag)"
-                        ).bindparams(tag=tag)
-                    )
-                    count_stmt = count_stmt.where(
-                        text(
-                            "EXISTS (SELECT 1 FROM json_each(runs.tags) WHERE json_each.value = :tag)"
-                        ).bindparams(tag=tag)
-                    )
-                except Exception:
-                    pass
-            if cache_hit is not None:
-                stmt = stmt.where(col(RunRecord.cache_hit) == bool(cache_hit))
-                count_stmt = count_stmt.where(col(RunRecord.cache_hit) == bool(cache_hit))
-            stmt = (
-                stmt.order_by(col(RunRecord.started_at).desc())
+            total = session.exec(select(func.count()).select_from(statement.subquery())).one()
+            page = (
+                statement.order_by(col(RunRecord.started_at).desc(), col(RunRecord.id))
                 .offset(max(0, offset))
                 .limit(max(1, limit))
             )
-            rows = list(session.exec(stmt))
-            total = len(list(session.exec(count_stmt)))
-            return rows, total
+            return list(session.exec(page)), total
 
     def find_cache_hit(
         self,
@@ -1058,40 +1066,35 @@ class Store:
         cutoff_time = (
             datetime.now(timezone.utc) - timedelta(hours=max(0, self.cache_ttl_hours))
         ).replace(tzinfo=None)
-        hits = 0
-        misses = 0
-        invalidated = 0
         active_keys: set[str] = set()
         with self.session() as session:
-            rows = list(session.exec(select(RunRecord)))
-            for record in rows:
-                is_invalidated = bool(getattr(record, "cache_invalidated", False))
-                if is_invalidated:
-                    invalidated += 1
-                if record.status != "DONE":
-                    continue
-                if bool(record.cache_hit):
-                    hits += 1
-                else:
-                    misses += 1
-                if not enabled or is_invalidated or bool(record.cache_hit):
-                    continue
-                if not record.cache_key:
-                    continue
-                if record.validation_failure_count not in (None, 0):
-                    continue
-                finished = record.finished_at
-                if finished is None:
-                    continue
-                finished_naive = finished.replace(tzinfo=None) if finished.tzinfo else finished
-                if finished_naive < cutoff_time:
-                    continue
-                try:
-                    if not Path(record.manifest_path).exists():
-                        continue
-                except TypeError:
-                    continue
-                active_keys.add(record.cache_key)
+            hits, misses, invalidated = session.exec(
+                select(
+                    func.count().filter(
+                        col(RunRecord.status) == "DONE", col(RunRecord.cache_hit).is_(True)
+                    ),
+                    func.count().filter(
+                        col(RunRecord.status) == "DONE", col(RunRecord.cache_hit).is_not(True)
+                    ),
+                    func.count().filter(col(RunRecord.cache_invalidated).is_(True)),
+                ).select_from(RunRecord)
+            ).one()
+            if enabled:
+                candidates = select(RunRecord.cache_key, RunRecord.manifest_path).where(
+                    col(RunRecord.status) == "DONE",
+                    col(RunRecord.cache_hit).is_not(True),
+                    col(RunRecord.cache_invalidated).is_not(True),
+                    col(RunRecord.cache_key).is_not(None),
+                    col(RunRecord.cache_key) != "",
+                    or_(
+                        col(RunRecord.validation_failure_count).is_(None),
+                        col(RunRecord.validation_failure_count) == 0,
+                    ),
+                    col(RunRecord.finished_at) >= cutoff_time,
+                ).execution_options(yield_per=128)
+                for key, manifest_path in session.exec(candidates):
+                    if key and Path(manifest_path).is_file():
+                        active_keys.add(key)
         return {
             "entries": len(active_keys),
             "hits": hits,
@@ -1345,7 +1348,9 @@ class Store:
         paths.links_path.parent.mkdir(parents=True, exist_ok=True)
         paths.links_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         try:
-            self.insert_links(job_id=job_id, links=payload, replace=True)
+            anchors = payload.get("anchors", payload.get("links", [])) if isinstance(payload, dict) else payload
+            records = [entry for entry in anchors if isinstance(entry, Mapping)] if isinstance(anchors, list) else []
+            self.insert_links(job_id=job_id, links=records, replace=True)
         except Exception as exc:  # pragma: no cover - defensive logging
             LOGGER.warning("Persisting LinkRecord rows for %s failed: %s", job_id, exc)
         return paths.links_path
@@ -1590,8 +1595,17 @@ class Store:
                 raise KeyError(job_id)
             if record.status not in {"DONE", "FAILED", "CANCELLED"}:
                 raise BundleNotReadyError("The capture is still writing artifacts")
-            if paths.manifest_path.exists() and not paths.bundle_path().is_file():
-                return self.build_bundle(job_id=job_id)
+            if paths.manifest_path.exists():
+                bundle = paths.bundle_path()
+                # Derived exports can be produced after the capture's first
+                # bundle was downloaded. Rebuild when new files arrive rather
+                # than serving an archive that silently omits those exports.
+                if not bundle.is_file() or any(
+                    path.is_file() and path.stat().st_mtime_ns > bundle.stat().st_mtime_ns
+                    for path in paths.root.rglob("*")
+                    if path.name not in {"bundle.tar.zst", "bundle-no-tiles.tar.zst"}
+                ):
+                    return self.build_bundle(job_id=job_id)
         for base in (paths.root, paths.artifacts_dir):
             target = (base / clean_rel).resolve()
             try:
@@ -2275,65 +2289,28 @@ class Store:
                     offset=offset,
                 )
             )
+        statement = self._run_listing_statement(
+            state=state,
+            profile_id=profile_id,
+            owner=owner,
+            enforce_owner=enforce_owner,
+            url_contains=url_contains,
+            cache_hit=cache_hit,
+            tag=tag,
+        )
         async with self.async_session() as session:
-            stmt = select(RunRecord).order_by(desc(col(RunRecord.started_at)))
-            if state:
-                stmt = stmt.where(col(RunRecord.status) == state)
-            if profile_id is not None:
-                stmt = stmt.where(col(RunRecord.profile_id) == profile_id)
-            scoped_owner = current_owner()
-            if scoped_owner is None:
-                scoped_owner = owner
-            if scoped_owner is not None:
-                stmt = stmt.where(col(RunRecord.owner_key) == scoped_owner)
-            elif enforce_owner:
-                stmt = stmt.where(col(RunRecord.owner_key).is_(None))
-            if cache_hit is True:
-                stmt = stmt.where(col(RunRecord.cache_hit).is_(True))
-            elif cache_hit is False:
-                stmt = stmt.where(col(RunRecord.cache_hit).is_(False))
-            rows = list((await session.scalars(stmt)).all())
-            if url_contains:
-                needle = url_contains.lower()
-                rows = [r for r in rows if needle in (r.url or "").lower()]
-            if tag:
-                rows = [r for r in rows if tag in (r.tags or [])]
-            total = len(rows)
-            sliced = rows[max(0, offset) : max(0, offset) + max(1, limit)]
-            return sliced, total
-
-    async def acache_stats(self) -> dict[str, int]:
-        if "cache_stats" in self.__dict__:
-            return await asyncio.to_thread(self.cache_stats)
-        async with self.async_session() as session:
-            rows = list((await session.scalars(select(RunRecord))).all())
-            done_rows = [r for r in rows if r.status == "DONE"]
-            hits = sum(1 for r in done_rows if bool(getattr(r, "cache_hit", False)))
-            misses = sum(1 for r in done_rows if not bool(getattr(r, "cache_hit", False)))
-            cutoff = (datetime.now(timezone.utc) - timedelta(hours=self.cache_ttl_hours)).replace(
-                tzinfo=None
+            total = await session.scalar(select(func.count()).select_from(statement.subquery()))
+            page = (
+                statement.order_by(col(RunRecord.started_at).desc(), col(RunRecord.id))
+                .offset(max(0, offset))
+                .limit(max(1, limit))
             )
-            fresh_keys = {
-                r.cache_key
-                for r in done_rows
-                if r.cache_key
-                and not bool(getattr(r, "cache_invalidated", False))
-                and not bool(getattr(r, "cache_hit", False))
-                and r.started_at is not None
-                and (
-                    r.started_at.replace(tzinfo=None)
-                    if r.started_at.tzinfo
-                    else r.started_at
-                )
-                >= cutoff
-            }
-            return {
-                "entries": len(fresh_keys),
-                "hits": hits,
-                "misses": misses,
-                "ttl_seconds": int(self.cache_ttl_hours * 3600),
-                "enabled": 1 if self.cache_ttl_hours > 0 else 0,
-            }
+            return list((await session.scalars(page)).all()), int(total or 0)
+
+    async def acache_stats(self) -> dict[str, Any]:
+        # The reusable-entry check includes filesystem IO. Share the exact same
+        # completion-time TTL and artifact checks as the synchronous interface.
+        return await self._run_file_io(self.cache_stats)
 
     async def ainvalidate_cache_key(self, target: str) -> int:
         if "invalidate_cache_key" in self.__dict__:
@@ -2521,33 +2498,44 @@ class Store:
                 )
             )
 
-    async def aread_manifest(self, job_id: str) -> dict[str, Any]:
+    async def _run_file_io[T](self, operation: Callable[..., T], *args: Any) -> T:
+        """Keep an IO permit until its thread exits, including cancelled reads."""
         async with self._io_semaphore:
-            return await asyncio.to_thread(self.read_manifest, job_id)
+            worker = asyncio.create_task(asyncio.to_thread(operation, *args))
+            try:
+                return await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                while not worker.done():
+                    try:
+                        await asyncio.shield(worker)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if not worker.cancelled():
+                    worker.exception()
+                raise
+
+    async def aread_manifest(self, job_id: str) -> dict[str, Any]:
+        return await self._run_file_io(self.read_manifest, job_id)
 
     async def aread_markdown(self, job_id: str) -> str:
-        async with self._io_semaphore:
-            return await asyncio.to_thread(self.read_markdown, job_id)
+        return await self._run_file_io(self.read_markdown, job_id)
 
-    async def aread_links(self, job_id: str) -> list[dict[str, object]]:
-        async with self._io_semaphore:
-            return await asyncio.to_thread(self.read_links, job_id)
+    async def aread_links(self, job_id: str) -> list[dict[str, Any]] | dict[str, Any]:
+        return await self._run_file_io(self.read_links, job_id)
 
     async def aread_artifacts(self, job_id: str) -> list[dict[str, object]]:
-        async with self._io_semaphore:
-            return await asyncio.to_thread(self.read_artifacts, job_id)
+        return await self._run_file_io(self.read_artifacts, job_id)
 
     async def aresolve_artifact(self, job_id: str, relative_path: str) -> Path:
-        async with self._io_semaphore:
-            return await asyncio.to_thread(self.resolve_artifact, job_id, relative_path)
+        return await self._run_file_io(self.resolve_artifact, job_id, relative_path)
 
     async def ainventory_artifacts(self, job_id: str) -> dict[str, Any]:
-        async with self._io_semaphore:
-            return await asyncio.to_thread(self.inventory_artifacts, job_id)
+        return await self._run_file_io(self.inventory_artifacts, job_id)
 
     async def adelete_run(self, job_id: str) -> bool:
-        async with self._io_semaphore:
-            return await asyncio.to_thread(self.delete_run, job_id)
+        return await self._run_file_io(self.delete_run, job_id)
 
 
 def build_store(config: StorageConfig | None = None) -> Store:

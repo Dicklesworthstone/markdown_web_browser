@@ -26,6 +26,179 @@ from app.schemas import (
 )
 
 
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_run_pages_count_without_loading_history_and_keep_filters(tmp_path, use_async):
+    from sqlalchemy import event
+    from app.auth import AUTH_CONTEXT, AuthContext
+    from app.store import RunRecord
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    actor = AuthContext(
+        api_key_id=1, api_key_name="Alice", api_key_prefix="a", owner="alice", rate_limit=100
+    )
+    token = AUTH_CONTEXT.set(actor)
+    started = datetime.now(timezone.utc)
+    with store.session() as session:
+        for index in range(128):
+            for owner in (actor.owner_key, "other-owner"):
+                session.add(
+                    RunRecord(
+                        id=f"{owner}-{index:04d}",
+                        url=(
+                            "https://example.com/literal%_needle" if index == 5
+                            else f"https://example.com/CAPTURE/{index}"
+                        ),
+                        owner_key=owner,
+                        started_at=started,
+                        status="DONE",
+                        profile_id="main",
+                        tags=["ready", "quote'and%_"],
+                        cache_path=str(tmp_path),
+                        manifest_path=str(tmp_path / "manifest.json"),
+                    )
+                )
+        session.commit()
+    loaded = []
+
+    def on_load(record, context):
+        loaded.append(record.id)
+
+    event.listen(RunRecord, "load", on_load)
+    options = dict(
+        owner="other-owner", enforce_owner=True, state="DONE", profile_id="main",
+        tag="quote'and%_", cache_hit=False, limit=7, offset=14,
+    )
+
+    async def listing(**filters):
+        if use_async:
+            return await store.alist_runs(**filters)
+        return store.list_runs(**filters)
+
+    try:
+        rows, total = await listing(**options)
+        assert total == 128
+        assert [row.id for row in rows] == [f"{actor.owner_key}-{i:04d}" for i in range(14, 21)]
+        # A seven-row page must not hydrate all matching records for COUNT.
+        assert len(loaded) == 7
+        loaded.clear()
+        rows, total = await listing(**{**options, "offset": 0, "url_contains": "%_"})
+        assert total == 1
+        assert [row.id for row in rows] == [f"{actor.owner_key}-0005"]
+        assert len(loaded) == 1
+        rows, total = await listing(**{**options, "offset": 500})
+        assert rows == [] and total == 128
+        rows, total = await listing(**{**options, "profile_id": ""})
+        assert rows == [] and total == 0
+        rows, total = await listing(**{**options, "tag": "quote'and%"})
+        assert rows == [] and total == 0
+    finally:
+        event.remove(RunRecord, "load", on_load)
+        AUTH_CONTEXT.reset(token)
+        await store.aclose()
+
+
+async def test_async_cache_metrics_use_completion_ttl_and_real_artifacts(tmp_path):
+    from datetime import timedelta
+    from app.store import RunRecord
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"), cache_ttl_hours=24)
+    now = datetime.now(timezone.utc)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("{}", encoding="utf-8")
+    with store.session() as session:
+        for name, changes in {
+            "long-capture": {"started_at": now - timedelta(days=3)},
+            "duplicate-key": {"cache_key": "long-capture"},
+            "cache-hit": {"cache_hit": True},
+            "expired": {"finished_at": now - timedelta(days=2)},
+            "invalidated": {"cache_invalidated": True},
+            "failed-validation": {"validation_failure_count": 1},
+            "missing-file": {"manifest_path": str(tmp_path / "missing.json")},
+            "directory": {"manifest_path": str(tmp_path)},
+            "not-finished": {"finished_at": None},
+            "failed": {"status": "FAILED"},
+        }.items():
+            values = dict(
+                id=name, url=f"https://example.com/{name}", started_at=now,
+                finished_at=now, status="DONE", cache_key=name,
+                manifest_path=str(manifest), cache_path=str(tmp_path),
+            )
+            session.add(RunRecord.model_validate({**values, **changes}))
+        session.commit()
+    expected = {
+        "entries": 1, "hits": 1, "misses": 8, "invalidated": 1,
+        "ttl_seconds": 86400, "enabled": True,
+    }
+    try:
+        assert await store.acache_stats() == expected
+        assert store.cache_stats() == expected
+        store.cache_ttl_hours = -1
+        assert await store.acache_stats() == {
+            **expected, "entries": 0, "ttl_seconds": 0, "enabled": False,
+        }
+    finally:
+        await store.aclose()
+
+
+async def test_cancelled_artifact_reads_keep_io_admission_until_thread_exits(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    store._io_semaphore = asyncio.Semaphore(1)
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def slow_read(job_id):
+        calls.append(job_id)
+        started.set()
+        assert release.wait(5), "test must release the worker thread"
+        return "captured markdown"
+
+    monkeypatch.setattr(store, "read_markdown", slow_read)
+    first = asyncio.create_task(store.aread_markdown("first"))
+    second = None
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        first.cancel()
+        await asyncio.sleep(0)
+        first.cancel()
+        second = asyncio.create_task(store.aread_markdown("second"))
+        await asyncio.sleep(0.02)
+        assert not first.done()
+        assert calls == ["first"]
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert await asyncio.wait_for(second, 2) == "captured markdown"
+        assert calls == ["first", "second"]
+    finally:
+        release.set()
+        await asyncio.gather(first, *([second] if second is not None else []), return_exceptions=True)
+        await store.aclose()
+
+
+def test_bundle_refresh_includes_exports_created_after_first_download(tmp_path):
+    import os
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    paths = store.allocate_run(
+        job_id="exported", url="https://example.com", started_at=datetime.now(timezone.utc)
+    )
+    store.write_manifest(job_id="exported", manifest={"job_id": "exported", "tiles_total": 0})
+    store.update_status(job_id="exported", status="DONE")
+    archive = store.resolve_artifact("exported", "bundle.tar.zst")
+    assert not any(row["path"].startswith("exports/") for row in store.load_bundle(archive)["files"])
+    exported = paths.root / "exports" / "source-hash" / "out.html"
+    exported.parent.mkdir(parents=True)
+    exported.write_text("<!doctype html><h1>Captured article</h1>", encoding="utf-8")
+    os.utime(archive, ns=(1, 1))
+    refreshed = store.resolve_artifact("exported", "bundle.tar.zst")
+    assert refreshed == archive
+    assert any(row["path"] == "exports/source-hash/out.html" for row in store.load_bundle(refreshed)["files"])
+
+
 def test_event_journal_is_atomic_durable_and_owner_scoped(tmp_path):
     from app.auth import AUTH_CONTEXT, AuthContext, claim_resource
 
@@ -844,6 +1017,7 @@ def test_failed_bundle_rebuild_preserves_last_download(tmp_path: Path, monkeypat
     store = _storage(tmp_path)
     job_id, root = _allocate_run(store, job_id="interrupted-bundle")
     _seed_run_files(root)
+    store.update_status(job_id=job_id, status="DONE")
     published = store.build_bundle(job_id=job_id)
     previous = published.read_bytes()
 
@@ -1618,6 +1792,11 @@ def test_links_roundtrip_shapes_survive_store_reopen(tmp_path, payload):
     assert json.loads(path.read_text()) == payload
     reopened = Store(store.config)
     assert reopened.read_links(job_id) == payload
+    path.rename(path.with_suffix(".saved.json"))
+    anchors = payload["anchors"] if isinstance(payload, dict) else payload
+    assert [(link["href"], link["text"]) for link in reopened.read_links(job_id)] == [
+        (link["href"], link["text"]) for link in anchors
+    ]
     reopened.engine.dispose()
     store.engine.dispose()
 
