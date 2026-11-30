@@ -560,3 +560,154 @@ install_uv
     downloads = list(tmp_path.glob("mdwb-uv.*/install.sh"))
     assert len(downloads) == 1
     assert downloads[0].read_bytes() == candidate.read_bytes()
+
+
+@pytest.mark.parametrize("policy", ["focr", None])
+def test_starter_submission_uses_current_request_schema_and_keeps_stdout_clean(policy, capsys):
+    from app.schemas import JobCreateRequest
+
+    received = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        # Validate the actual serialized request. The old nested "ocr" field
+        # fails here because the API rejects undeclared request fields.
+        payload = json.loads(request.content)
+        validated = JobCreateRequest.model_validate(payload)
+        received.append(validated)
+        return httpx.Response(202, json={"id": "policy-job", "state": "PENDING"})
+
+    settings = mdwb_cli.APISettings(
+        base_url="http://fixture", api_key=None, warning_log_path=Path("ops/warnings.jsonl")
+    )
+    with httpx.Client(transport=httpx.MockTransport(handle), base_url=settings.base_url) as client:
+        result = shared.submit_job(
+            "https://example.com/article",
+            settings,
+            ocr_policy=policy,
+            profile="research",
+            cache=False,
+            client=client,
+        )
+    assert result["id"] == "policy-job"
+    assert len(received) == 1
+    assert received[0].ocr_policy == policy
+    assert received[0].profile_id == "research"
+    assert received[0].reuse_cache is False
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "Submitted job policy-job" in output.err
+
+
+@pytest.mark.parametrize("payload", [[], {}, {"id": None}, {"id": 7}, {"id": " "}])
+def test_starter_submission_refuses_malformed_success(payload):
+    settings = mdwb_cli.APISettings(
+        base_url="http://fixture", api_key=None, warning_log_path=Path("ops/warnings.jsonl")
+    )
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(202, json=payload)),
+        base_url=settings.base_url,
+    ) as client:
+        with pytest.raises(RuntimeError, match="valid job id"):
+            shared.submit_job("https://example.com/article", settings, client=client)
+
+
+def test_summaries_and_todos_exclude_generated_material_and_completed_tasks():
+    markdown = """
+<!-- source: tile_0, y=0, sha256=abc123 -->
+# Résultats
+Revenue grew 12%. The deadline is 2027-01-15.
+
+- A navigation label.
+- [x] Finished work.
++ [ ] Verify the 12% figure.
+TODO: Confirm the deadline.
+
+## Transaction history
+- An ordinary transaction entry.
+
+## Next Steps
+- [X] Already shipped.
+- Contact the reviewer.
+### Evidence
+1. Attach the source report.
+## Background
+- An unrelated reference.
+## Links Appendix
+<!-- links-appendix: total=1 -->
+- TODO: A generated link label.
+"""
+    summary = shared.summarize_markdown(markdown, sentences=2)
+    assert "Revenue grew 12%." in summary
+    assert "2027-01-15." in summary
+    assert "source:" not in summary and "abc123" not in summary
+    assert shared.extract_todos(markdown) == [
+        "Verify the 12% figure",
+        "Confirm the deadline",
+        "Contact the reviewer",
+        "Attach the source report",
+    ]
+    assert shared.extract_todos(markdown, max_tasks=1) == ["Verify the 12% figure"]
+    assert shared.extract_todos(markdown, max_tasks=0) == []
+    assert shared.summarize_markdown(markdown, sentences=0) == ""
+
+
+@pytest.mark.parametrize("fence", ["````", "~~~~"])
+def test_agent_helpers_skip_code_and_do_not_parse_its_comments_or_appendix(fence):
+    markdown = f"""
+# Article
+First sentence.
+{fence}markdown
+<!-- a literal, unclosed HTML comment
+## Links Appendix
+<!-- links-appendix: example -->
+- [ ] Code example, not an instruction.
+```
+{fence}
+Second sentence.
+## TODO
+- [ ] Actual task.
+"""
+    summary = shared.summarize_markdown(markdown, sentences=2)
+    assert "First sentence." in summary and "Second sentence." in summary
+    assert "literal" not in summary and "Links Appendix" not in summary
+    assert shared.extract_todos(markdown) == ["Actual task"]
+
+
+def test_agent_helpers_keep_unmarked_article_appendix_and_ignore_comment_fences():
+    markdown = """
+<!-- metadata
+```
+- [ ] Hidden task.
+-->
+# Article
+Visible sentence.
+## Links Appendix
+TODO: Review the actual article appendix.
+"""
+    assert "Visible sentence." in shared.summarize_markdown(markdown)
+    assert shared.extract_todos(markdown) == ["Review the actual article appendix"]
+
+
+def test_todos_json_stdout_stays_parseable_when_progress_and_output_file_are_enabled(
+    monkeypatch, tmp_path
+):
+    from typer.testing import CliRunner
+
+    capture = shared.CaptureResult(job_id="json-job", snapshot={}, markdown="- [ ] Verify result.")
+
+    def capture_with_progress(**kwargs):
+        shared.console.print("Capture progress")
+        return capture
+
+    monkeypatch.setattr(shared, "capture_markdown", capture_with_progress)
+    monkeypatch.setattr(shared, "resolve_settings", lambda api_base: object())
+    out = tmp_path / "tasks.json"
+    result = CliRunner().invoke(
+        generate_todos_module.cli,
+        ["--job-id", "json-job", "--json", "--out", str(out)],
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload == {"job_id": "json-job", "todos": ["Verify result"]}
+    assert json.loads(out.read_text(encoding="utf-8")) == payload
+    assert "Capture progress" in result.stderr and "Saved JSON output" in result.stderr

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Optional
 
@@ -60,10 +61,10 @@ def todos(
     todos = shared.extract_todos(capture.markdown, max_tasks=limit)
     payload = {"job_id": capture.job_id, "todos": todos}
     if json_output:
-        console.print_json(data=payload)
+        typer.echo(json.dumps(payload, ensure_ascii=False))
         if out:
             shared.save_json(out, payload)
-            console.print(f"[dim]Saved JSON output to {out}[/]")
+            shared.console.print(f"[dim]Saved JSON output to {out}[/]")
         return
     if not todos:
         console.print("[yellow]No TODO-style bullets found in the Markdown.[/]")

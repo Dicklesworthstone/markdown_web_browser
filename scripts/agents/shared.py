@@ -14,7 +14,7 @@ from rich.console import Console
 
 from scripts import mdwb_cli
 
-console = Console()
+console = Console(stderr=True)
 
 TERMINAL_STATES = {"DONE", "FAILED", "CANCELLED"}
 
@@ -53,10 +53,12 @@ def submit_job(
         if profile:
             payload["profile_id"] = profile
         if ocr_policy:
-            payload["ocr"] = {"policy": ocr_policy}
+            payload["ocr_policy"] = ocr_policy
         response = active_client.post("/jobs", json=payload)
         response.raise_for_status()
         job = response.json()
+        if not isinstance(job, dict) or not isinstance(job.get("id"), str) or not job["id"].strip():
+            raise RuntimeError("Capture API did not return a valid job id.")
         console.print(f"[green]Submitted job {job.get('id')} for {url}[/]")
         return job
 
@@ -165,15 +167,67 @@ def capture_markdown(
             shared_client.close()
 
 
-def _strip_markdown(markdown: str) -> str:
-    """Coarsely strip Markdown to help heuristics."""
+def _article_markdown(markdown: str) -> str:
+    """Keep article content while excluding generated metadata and fenced code."""
 
-    text = re.sub(r"```.*?```", " ", markdown, flags=re.S)
+    lines: list[str] = []
+    fence_char: str | None = None
+    fence_length = 0
+    in_comment = False
+    for raw_line in markdown.splitlines():
+        fence = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", raw_line)
+        if fence_char is not None:
+            if (
+                fence
+                and fence[1][0] == fence_char
+                and len(fence[1]) >= fence_length
+                and not fence[2].strip()
+            ):
+                fence_char = None
+            continue
+        if (
+            not in_comment
+            and lines
+            and lines[-1] == "## Links Appendix"
+            and raw_line.startswith("<!-- links-appendix:")
+        ):
+            lines.pop()
+            break
+        fragments: list[str] = []
+        position = 0
+        while position < len(raw_line):
+            if in_comment:
+                end = raw_line.find("-->", position)
+                if end == -1:
+                    break
+                position = end + 3
+                in_comment = False
+            else:
+                start = raw_line.find("<!--", position)
+                if start == -1:
+                    fragments.append(raw_line[position:])
+                    break
+                fragments.extend((raw_line[position:start], " "))
+                position = start + 4
+                in_comment = True
+        line = "".join(fragments)
+        fence = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence:
+            fence_char, fence_length = fence[1][0], len(fence[1])
+            continue
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _strip_markdown(markdown: str) -> str:
+    """Coarsely strip visible article Markdown to help extractive summaries."""
+
+    text = _article_markdown(markdown)
     text = re.sub(r"`([^`]+)`", r"\1", text)
     text = re.sub(r"!\[[^\]]*\]\([^)]+\)", " ", text)
     text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
     text = re.sub(r"^>+\s*", "", text, flags=re.M)
-    text = re.sub(r"#{1,6}\s*", "", text)
+    text = re.sub(r"^#{1,6}\s*", "", text, flags=re.M)
     text = re.sub(r"\*{1,3}([^*]+)\*{1,3}", r"\1", text)
     text = re.sub(r"_([^_]+)_", r"\1", text)
     text = re.sub(r"~{2}([^~]+)~{2}", r"\1", text)
@@ -181,35 +235,31 @@ def _strip_markdown(markdown: str) -> str:
 
 
 def summarize_markdown(markdown: str, *, sentences: int = 5) -> str:
-    """Return the first N sentences from the Markdown body."""
+    """Return the first N visible article sentences, without generated metadata."""
 
+    if sentences <= 0:
+        return ""
     plain = _strip_markdown(markdown)
     if not plain:
         return ""
     chunks = re.split(r"(?<=[.!?])\s+", plain)
-    if not chunks:
-        return plain
-    summary = " ".join(chunks[:sentences]).strip()
-    if not summary:
-        return plain
-    return summary
+    return " ".join(chunks[:sentences]).strip()
 
 
-def _normalize_task_line(line: str) -> Optional[str]:
+def _normalize_task_line(line: str, *, under_task_heading: bool = False) -> Optional[str]:
     stripped = line.strip()
-    lower = stripped.lower()
-    if not stripped:
+    if not stripped or re.fullmatch(r"[-_* ]{3,}", stripped):
         return None
-    checkbox_prefixes = ("- [ ]", "- [x]", "- [X]")
-    for prefix in checkbox_prefixes:
-        if stripped.startswith(prefix):
-            return stripped[len(prefix) :].strip()
-    if stripped.startswith(("- ", "* ")):
-        return stripped[2:].strip()
-    keyword_prefixes = ("todo:", "task:", "next:", "action:")
-    for prefix in keyword_prefixes:
-        if lower.startswith(prefix):
-            return stripped[len(prefix) :].strip()
+    bullet = re.match(r"^(?:[-*+]|\d+[.)])\s+(.*)$", stripped)
+    body = bullet[1] if bullet else stripped
+    checkbox = re.match(r"^\[([ xX])\]\s*(.*)$", body)
+    if checkbox:
+        return checkbox[2].strip() if checkbox[1] == " " else None
+    keyword = re.match(r"^(?:todo|task|next|action):\s*(.*)$", body, re.I)
+    if keyword:
+        return keyword[1].strip()
+    if under_task_heading:
+        return body
     return None
 
 
@@ -219,27 +269,34 @@ def extract_todos(
     max_tasks: int = 8,
     heading_keywords: Optional[Sequence[str]] = None,
 ) -> list[str]:
-    """Extract actionable bullet lines or TODO sections from Markdown."""
+    """Extract unfinished tasks explicitly marked or inside an action section."""
 
-    keywords = tuple((heading_keywords or ("todo", "task", "next", "action", "action-item")))
+    if max_tasks <= 0:
+        return []
+    keywords = tuple(heading_keywords or ("todo", "task", "next", "action", "action-item"))
     tasks: list[str] = []
     seen: set[str] = set()
-    capture_from_heading = False
+    headings: list[tuple[int, bool]] = []
 
-    for raw_line in markdown.splitlines():
+    for raw_line in _article_markdown(markdown).splitlines():
         line = raw_line.strip()
-        if line.startswith("#"):
-            lower = line.lower()
-            capture_from_heading = any(keyword in lower for keyword in keywords)
+        heading = re.match(r"^(#{1,6})\s+(.+)$", line)
+        if heading:
+            depth = len(heading[1])
+            while headings and headings[-1][0] >= depth:
+                headings.pop()
+            actionable = any(
+                re.search(rf"(?<!\w){re.escape(keyword)}s?(?!\w)", heading[2], re.I)
+                for keyword in keywords
+                if keyword
+            )
+            headings.append((depth, actionable))
             continue
-        candidate = _normalize_task_line(line)
+        candidate = _normalize_task_line(
+            line, under_task_heading=any(actionable for _, actionable in headings)
+        )
         if candidate:
-            cleaned = candidate.rstrip(".")
-            if cleaned and cleaned not in seen:
-                tasks.append(cleaned)
-                seen.add(cleaned)
-        elif capture_from_heading and line:
-            cleaned = line.lstrip("-*0123456789. ").strip()
+            cleaned = candidate.rstrip(".").strip()
             if cleaned and cleaned not in seen:
                 tasks.append(cleaned)
                 seen.add(cleaned)
