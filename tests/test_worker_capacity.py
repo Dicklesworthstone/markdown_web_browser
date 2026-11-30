@@ -586,6 +586,86 @@ async def test_cancelled_timeout_write_finishes_before_capture_writer_unlocks(tm
         await asyncio.gather(task, return_exceptions=True)
 
 
+async def test_watchdog_preserves_completion_committed_before_timeout(tmp_path, monkeypatch):
+    import app.jobs as jobs_module
+    from app.jobs import JobManager, JobState
+    from app.queue import JobQueue
+    from app.schemas import JobCreateRequest
+    from app.store import StorageConfig, Store
+    from tests.test_job_dispatch import UndeliveredAbortQueue
+    from tests.test_job_manager import _fake_runner
+    from typing import cast
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    api = JobManager(store=store, dispatch_queue=cast(JobQueue, UndeliveredAbortQueue()))
+    worker = JobManager(store=store, runner=_fake_runner, job_timeout_seconds=3600)
+    request = JobCreateRequest(url="https://example.com/watchdog-completion", reuse_cache=False)
+    job_id = (await api.create_job(request))["id"]
+    committed, release = Event(), Event()
+    watchdog_cycle = asyncio.Event()
+    update = store.update_status
+    sleep = asyncio.sleep
+    watchdog_ticks = 0
+
+    def gated_update(**kwargs):
+        effective = update(**kwargs)
+        if kwargs["status"] == JobState.DONE:
+            # SQLite has committed success, but the runner has not yet received
+            # its result or published the terminal snapshot.
+            committed.set()
+            assert release.wait(5), "completion barrier was not released"
+        return effective
+
+    async def accelerated_watchdog_sleep(delay):
+        nonlocal watchdog_ticks
+        if delay == 60:
+            watchdog_ticks += 1
+            if watchdog_ticks > 1:
+                watchdog_cycle.set()
+                await asyncio.Event().wait()
+            else:
+                await sleep(0)
+        else:
+            await sleep(delay)
+
+    monkeypatch.setattr(store, "update_status", gated_update)
+    attempt = asyncio.create_task(
+        worker.run_queued_capture(job_id, request, retry=False, cache_key=None)
+    )
+    watchdog = None
+    try:
+        assert await asyncio.to_thread(committed.wait, 3)
+        worker._job_timeout_seconds = 1
+        worker._capture_started[job_id] = jobs_module.time.monotonic() - 2
+        monkeypatch.setattr(jobs_module.asyncio, "sleep", accelerated_watchdog_sleep)
+        watchdog = asyncio.create_task(worker._watchdog_loop())
+        await asyncio.wait_for(watchdog_cycle.wait(), 3)
+        record = store.fetch_run(job_id)
+        assert record is not None and record.status == "DONE"
+        # Inspect live state before any accessor can reconcile it from storage.
+        assert worker._snapshots[job_id]["state"] == "DONE"
+        assert worker._snapshots[job_id]["error"] is None
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(attempt, 3)
+        await worker.flush_events()
+        states = [
+            event.get("snapshot", {}).get("state")
+            for event in store.read_job_events(job_id, owner=None)
+        ]
+        assert states[-1] == "DONE" and "FAILED" not in states
+    finally:
+        release.set()
+        if watchdog is not None:
+            watchdog.cancel()
+            await asyncio.gather(watchdog, return_exceptions=True)
+        attempt.cancel()
+        await asyncio.gather(attempt, return_exceptions=True)
+        await worker.shutdown()
+        await api.shutdown()
+        await store.aclose()
+
+
 def test_worker_launcher_defaults_to_all_priorities(monkeypatch):
     from scripts import run_worker
 

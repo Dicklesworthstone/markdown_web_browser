@@ -836,6 +836,7 @@ class CrawlUrlResult(BaseModel):
     job_id: str | None
     depth: int
     discovered_links: int
+    error: str | None = None
 
 
 class CrawlStatusResponse(BaseModel):
@@ -846,6 +847,7 @@ class CrawlStatusResponse(BaseModel):
     status: str
     started_at: str
     finished_at: str | None
+    error: str | None = None
     max_pages: int
     max_depth: int
     visited: int

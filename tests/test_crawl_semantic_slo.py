@@ -415,3 +415,415 @@ async def test_registered_crawl_captures_owned_child_jobs(tmp_path, monkeypatch)
                 assert store.read_artifacts(page["job_id"])
     finally:
         await store.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cancel_crawl_drains_active_child_and_retains_its_result(tmp_path):
+    import asyncio
+
+    from app.crawler import CrawlConfig, CrawlOrchestrator, submit_and_wait_for_job
+    from app.jobs import JobManager
+    from app.store import StorageConfig, Store
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    entered, cleaning, release, cleaned = (asyncio.Event() for _ in range(4))
+
+    async def runner(**kwargs):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+            cleaned.set()
+
+    manager = JobManager(store=store, runner=runner)
+    crawler = CrawlOrchestrator(store=store)
+
+    async def capture(url):
+        return await submit_and_wait_for_job(manager, url=url, reuse_cache=False)
+
+    try:
+        crawl_id = await crawler.start_crawl(
+            CrawlConfig("https://example.com/seed", respect_robots_txt=False), capture
+        )
+        await asyncio.wait_for(entered.wait(), 2)
+        cancellation = asyncio.create_task(crawler.cancel_crawl(crawl_id))
+        await asyncio.wait_for(cleaning.wait(), 2)
+        assert not cancellation.done()
+        assert not cleaned.is_set()
+        release.set()
+        assert await asyncio.wait_for(cancellation, 2)
+        assert cleaned.is_set()
+        status = crawler.get_crawl_status(crawl_id)
+        assert status is not None and status["status"] == "cancelled"
+        assert len(status["results"]) == 1
+        child = status["results"][0]
+        assert child["status"] == "cancelled" and child["job_id"]
+        record = store.fetch_run(child["job_id"])
+        assert record is not None and record.status == "CANCELLED"
+        assert not crawler._tasks and not manager._tasks
+    finally:
+        release.set()
+        await crawler.shutdown()
+        await manager.shutdown()
+        await store.aclose()
+
+
+@pytest.mark.asyncio
+async def test_crawl_cancellation_during_admission_cancels_acknowledged_child(tmp_path, monkeypatch):
+    import asyncio
+
+    from app.crawler import CrawlConfig, CrawlOrchestrator, submit_and_wait_for_job
+    from app.jobs import JobManager
+    from app.store import StorageConfig, Store
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    admitted, return_receipt = asyncio.Event(), asyncio.Event()
+    receipts = []
+
+    async def runner(**kwargs):
+        await asyncio.Event().wait()
+
+    manager = JobManager(store=store, runner=runner)
+    crawler = CrawlOrchestrator(store=store)
+    create = manager.create_job
+
+    async def delayed_receipt(request, **kwargs):
+        receipt = await create(request, **kwargs)
+        receipts.append(receipt)
+        admitted.set()
+        await return_receipt.wait()
+        return receipt
+
+    monkeypatch.setattr(manager, "create_job", delayed_receipt)
+
+    async def capture(url):
+        return await submit_and_wait_for_job(manager, url=url, reuse_cache=False)
+
+    try:
+        crawl_id = await crawler.start_crawl(
+            CrawlConfig("https://example.com/admission", respect_robots_txt=False), capture
+        )
+        await asyncio.wait_for(admitted.wait(), 2)
+        cancellation = asyncio.create_task(crawler.cancel_crawl(crawl_id))
+        await asyncio.sleep(0)
+        assert not cancellation.done()
+        return_receipt.set()
+        assert await asyncio.wait_for(cancellation, 2)
+        child_id = receipts[0]["id"]
+        record = store.fetch_run(child_id)
+        assert record is not None and record.status == "CANCELLED"
+        status = crawler.get_crawl_status(crawl_id)
+        assert status is not None and status["status"] == "cancelled"
+        assert status["results"][0]["job_id"] == child_id
+        assert not manager._tasks
+    finally:
+        return_receipt.set()
+        await crawler.shutdown()
+        await manager.shutdown()
+        await store.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_waiter", [False, True])
+async def test_crawl_cancellation_cannot_be_undone_by_late_success(monkeypatch, cancel_waiter):
+    import asyncio
+
+    from app.crawler import CrawlConfig, CrawlOrchestrator
+
+    crawler = CrawlOrchestrator()
+    entered = asyncio.Event()
+    calls = []
+    extraction_calls = []
+
+    async def links(**kwargs):
+        extraction_calls.append(kwargs)
+        return ["https://example.com/next"]
+
+    monkeypatch.setattr(crawler, "_extract_links", links)
+
+    async def capture(url):
+        calls.append(url)
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return "already-completed-child"
+
+    crawl_id = await crawler.start_crawl(
+        CrawlConfig("https://example.com/late", respect_robots_txt=False), capture
+    )
+    await asyncio.wait_for(entered.wait(), 2)
+    if cancel_waiter:
+        waiter = asyncio.create_task(crawler.wait_for_crawl(crawl_id))
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(waiter, 2)
+    else:
+        assert await crawler.cancel_crawl(crawl_id)
+    status = crawler.get_crawl_status(crawl_id)
+    assert status is not None and status["status"] == "cancelled"
+    assert calls == ["https://example.com/late"]
+    assert not extraction_calls
+    assert not crawler._tasks
+
+
+@pytest.mark.asyncio
+async def test_cancel_completed_or_unknown_crawl_preserves_terminal_state():
+    from app.crawler import CrawlConfig, CrawlOrchestrator
+
+    crawler = CrawlOrchestrator()
+
+    async def capture(url):
+        return "completed-child"
+
+    crawl_id = await crawler.start_crawl(
+        CrawlConfig("https://example.com/done", max_depth=0, respect_robots_txt=False),
+        capture,
+    )
+    before = await crawler.wait_for_crawl(crawl_id)
+    assert before["status"] == "completed"
+    assert not await crawler.cancel_crawl(crawl_id)
+    assert not await crawler.cancel_crawl("unknown")
+    assert crawler.get_crawl_status(crawl_id) == before
+    await crawler.shutdown()
+    with pytest.raises(RuntimeError, match="shutting down"):
+        await crawler.start_crawl(CrawlConfig("https://example.com/refused"), capture)
+    crawler.startup()
+    next_id = await crawler.start_crawl(
+        CrawlConfig("https://example.com/restarted", max_depth=0, respect_robots_txt=False),
+        capture,
+    )
+    assert (await crawler.wait_for_crawl(next_id))["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_crawl_reports_child_cleanup_failure_instead_of_cancelled(tmp_path, monkeypatch):
+    import asyncio
+
+    from app.crawler import CrawlConfig, CrawlOrchestrator, submit_and_wait_for_job
+    from app.jobs import JobManager
+    from app.store import StorageConfig, Store
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def runner(**kwargs):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await release.wait()
+
+    manager = JobManager(store=store, runner=runner)
+    crawler = CrawlOrchestrator(store=store)
+
+    async def failed_drain(job_id, *, timeout_s):
+        raise TimeoutError("controlled child cleanup stall")
+
+    monkeypatch.setattr(manager, "wait_for_job_cleanup", failed_drain)
+
+    async def capture(url):
+        return await submit_and_wait_for_job(manager, url=url, reuse_cache=False)
+
+    try:
+        crawl_id = await crawler.start_crawl(
+            CrawlConfig("https://example.com/stall", respect_robots_txt=False), capture
+        )
+        await asyncio.wait_for(entered.wait(), 2)
+        assert await crawler.cancel_crawl(crawl_id)
+        status = crawler.get_crawl_status(crawl_id)
+        assert status is not None and status["status"] == "failed"
+        assert "Could not finish cancelling capture job" in status["error"]
+        assert status["results"][0]["job_id"]
+        assert status["results"][0]["status"] == "failed"
+    finally:
+        release.set()
+        await crawler.shutdown()
+        await manager.shutdown()
+        await store.aclose()
+
+
+@pytest.mark.asyncio
+async def test_crawl_cancel_api_enforces_owner_and_cancels_child(tmp_path, monkeypatch):
+    import asyncio
+    from dataclasses import replace
+
+    import httpx
+
+    from app import main as api
+    from app.auth import create_api_key
+    from app.crawler import CrawlOrchestrator
+    from app.jobs import JobManager
+    from app.store import StorageConfig, Store
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    entered = asyncio.Event()
+
+    async def runner(**kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    manager = JobManager(store=store, runner=runner)
+    crawler = CrawlOrchestrator(store=store)
+    monkeypatch.setattr(api, "store", store)
+    monkeypatch.setattr(api, "JOB_MANAGER", manager)
+    monkeypatch.setattr(api, "_crawler", crawler)
+    monkeypatch.setattr(api, "settings", replace(api.settings, REQUIRE_API_KEY=True))
+    with store.session() as session:
+        key, _ = create_api_key(session, name="crawler", owner="reader")
+        foreign, _ = create_api_key(session, name="foreign", owner="other")
+    headers = {api.settings.API_KEY_HEADER: key}
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+        ) as client:
+            response = await client.post(
+                "/jobs/crawl",
+                headers=headers,
+                json={"url": "https://example.com/owned", "respect_robots_txt": False},
+            )
+            assert response.status_code == 202, response.text
+            crawl_id = response.json()["crawl_id"]
+            await asyncio.wait_for(entered.wait(), 2)
+            refused = await client.post(
+                f"/crawl/{crawl_id}/cancel",
+                headers={api.settings.API_KEY_HEADER: foreign},
+            )
+            assert refused.status_code == 404
+            current = crawler.get_crawl_status(crawl_id)
+            assert current is not None and current["status"] == "running"
+            stopped = await client.post(f"/crawl/{crawl_id}/cancel", headers=headers)
+            assert stopped.status_code == 200, stopped.text
+            assert stopped.json()["status"] == "cancelled"
+            assert stopped.json()["results"][0]["job_id"]
+            assert (await client.post("/crawl/unknown/cancel", headers=headers)).status_code == 404
+    finally:
+        await crawler.shutdown()
+        await manager.shutdown()
+        await store.aclose()
+
+
+@pytest.mark.asyncio
+async def test_application_shutdown_drains_crawler_before_manager_and_store(monkeypatch):
+    from app import main as api
+
+    order = []
+
+    class Crawler:
+        def startup(self):
+            order.append("crawler-start")
+
+        async def shutdown(self):
+            order.append("crawler-stop")
+
+    class Manager:
+        def start_watchdog(self):
+            order.append("manager-start")
+
+        async def shutdown(self):
+            order.append("manager-stop")
+
+    class Storage:
+        async def aclose(self):
+            order.append("store-close")
+
+    async def exporter():
+        return None
+
+    monkeypatch.setattr(api, "_crawler", Crawler())
+    monkeypatch.setattr(api, "JOB_MANAGER", Manager())
+    monkeypatch.setattr(api, "_active_store", lambda: Storage())
+    monkeypatch.setattr(api, "_start_prometheus_exporter", exporter)
+    with pytest.raises(RuntimeError, match="controlled lifespan error"):
+        async with api._lifespan(api.app):
+            raise RuntimeError("controlled lifespan error")
+    assert order == [
+        "crawler-start",
+        "manager-start",
+        "crawler-stop",
+        "manager-stop",
+        "store-close",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("child_state", "expected_status"),
+    [
+        ("NAVIGATING", "cancellation_requested"),
+        ("DONE", "success"),
+        ("FAILED", "failed"),
+        ("CANCELLED", "cancelled"),
+    ],
+)
+async def test_crawl_cancel_reports_observed_remote_child_state(child_state, expected_status):
+    import asyncio
+
+    from app.crawler import CrawlConfig, CrawlOrchestrator, submit_and_wait_for_job
+
+    polling = asyncio.Event()
+
+    class RemoteManager:
+        dispatch_queue = object()
+        durable_state = "NAVIGATING"
+        cached_state = "NAVIGATING"
+        refreshes = 0
+        cancellations = 0
+        drains = 0
+
+        async def create_job(self, request):
+            return {"id": "remote-child"}
+
+        async def restore_job_history(self, job_id):
+            assert job_id == "remote-child"
+            self.cached_state = self.durable_state
+            self.refreshes += 1
+            polling.set()
+
+        def get_snapshot(self, job_id):
+            assert job_id == "remote-child"
+            return {
+                "id": job_id,
+                "state": self.cached_state,
+                "error": "worker failure" if self.cached_state == "FAILED" else None,
+            }
+
+        async def cancel_job(self, job_id, *, reason):
+            assert job_id == "remote-child" and reason == "crawl cancelled"
+            self.cancellations += 1
+            # A worker may remain active or win a completion race. Its durable
+            # status becomes visible only through the subsequent history refresh.
+            self.durable_state = child_state
+            return child_state not in {"DONE", "FAILED", "CANCELLED"}
+
+        async def wait_for_job_cleanup(self, job_id, *, timeout_s):
+            assert job_id == "remote-child" and timeout_s > 0
+            self.drains += 1
+
+    manager = RemoteManager()
+    crawler = CrawlOrchestrator()
+
+    async def capture(url):
+        return await submit_and_wait_for_job(manager, url=url)
+
+    try:
+        crawl_id = await crawler.start_crawl(
+            CrawlConfig("https://example.com/remote", respect_robots_txt=False), capture
+        )
+        await asyncio.wait_for(polling.wait(), 2)
+        assert await crawler.cancel_crawl(crawl_id)
+        status = crawler.get_crawl_status(crawl_id)
+        assert status is not None and status["status"] == "cancelled"
+        assert status["results"][0]["job_id"] == "remote-child"
+        assert status["results"][0]["status"] == expected_status
+        assert status["completed"] == (child_state == "DONE")
+        assert status["failed"] == (child_state == "FAILED")
+        if child_state == "FAILED":
+            assert status["results"][0]["error"] == "worker failure"
+        assert manager.cancellations == 1 and manager.drains == 1
+        assert manager.refreshes >= 2
+    finally:
+        await crawler.shutdown()

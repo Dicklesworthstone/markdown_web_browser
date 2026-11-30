@@ -36,6 +36,14 @@ _ROBOTS_MAX_REDIRECTS = 5
 _ROBOTS_MAX_BYTES = 512 * 1024
 
 
+class CrawlCleanupError(RuntimeError):
+    """Traversal cannot safely continue after child cancellation failed."""
+
+    def __init__(self, job_id: str) -> None:
+        super().__init__(f"Could not finish cancelling capture job {job_id}")
+        self.job_id = job_id
+
+
 class CrawlStatus(str, Enum):
     """Status of a crawl job."""
 
@@ -43,6 +51,7 @@ class CrawlStatus(str, Enum):
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
+    CANCELLED = "cancelled"
 
 
 @dataclass
@@ -79,6 +88,8 @@ class CrawlState:
     status: CrawlStatus
     started_at: datetime
     finished_at: Optional[datetime] = None
+    error: str | None = None
+    cancel_requested: bool = False
 
     # URL tracking
     visited: Set[str] = field(default_factory=set)
@@ -199,6 +210,7 @@ class CrawlOrchestrator:
     def __init__(self, *, store: Any | None = None) -> None:
         self._active_crawls: Dict[str, CrawlState] = {}
         self._tasks: Dict[str, asyncio.Task[None]] = {}
+        self._shutting_down = False
         self._robots_checker: Optional[RobotsChecker] = None
         # Optional JobManager-backed store; lets the crawler read links.json from
         # completed jobs so depth-1 expansion follows real anchors (not stubs).
@@ -343,6 +355,8 @@ class CrawlOrchestrator:
         """Start a new crawl job."""
         import uuid
 
+        if self._shutting_down:
+            raise RuntimeError("Crawler is shutting down")
         crawl_id = f"crawl_{uuid.uuid4().hex[:12]}"
 
         state = CrawlState(
@@ -371,7 +385,7 @@ class CrawlOrchestrator:
         crawl_id: str,
         capture_fn: Callable[[str], Any] | None = None,
     ) -> None:
-        """Execute the crawl (runs in background)."""
+        """Execute traversal without letting late child completion undo cancellation."""
         state = self._active_crawls[crawl_id]
         config = state.config
 
@@ -383,10 +397,13 @@ class CrawlOrchestrator:
             self._robots_checker = robots_checker
 
         try:
-            while state.pending and len(state.visited) < config.max_pages:
+            while (
+                state.pending
+                and len(state.visited) < config.max_pages
+                and not state.cancel_requested
+            ):
                 # Pop lowest-depth URL first for deterministic breadth-first expansion
                 url = min(state.pending, key=lambda u: (state.url_depths.get(u, 0), u))
-                state.pending.remove(url)
                 depth = state.url_depths.get(url, 0)
 
                 LOGGER.info(f"Crawling {url} (depth={depth})")
@@ -394,15 +411,20 @@ class CrawlOrchestrator:
                 # Check if we should crawl
                 if not self._should_crawl(url, config, depth):
                     LOGGER.debug(f"Skipping {url} (depth or domain filter)")
+                    state.pending.remove(url)
                     continue
 
                 # Check robots.txt
                 if config.respect_robots_txt and robots_checker:
                     if not await robots_checker.can_fetch(url):
                         LOGGER.info(f"Skipping {url} (robots.txt)")
+                        state.pending.remove(url)
                         continue
 
+                if state.cancel_requested:
+                    break
                 # Mark as visited
+                state.pending.remove(url)
                 state.visited.add(url)
 
                 # Capture the page
@@ -411,6 +433,7 @@ class CrawlOrchestrator:
                     status="pending",
                     depth=depth,
                 )
+                state.results.append(result)
 
                 if capture_fn:
                     try:
@@ -419,7 +442,7 @@ class CrawlOrchestrator:
                         result.status = "success"
 
                         # Extract links when further depth expansion is permitted
-                        if job_id and depth < config.max_depth:
+                        if job_id and depth < config.max_depth and not state.cancel_requested:
                             links = await self._extract_links(
                                 job_id=job_id,
                                 store=self._store,
@@ -437,6 +460,30 @@ class CrawlOrchestrator:
                                     state.pending.add(link)
                                     state.url_depths[link] = next_depth
 
+                    except asyncio.CancelledError as exc:
+                        result.job_id = getattr(exc, "job_id", result.job_id)
+                        if result.status != "success":
+                            child_state = getattr(exc, "job_state", None)
+                            if child_state == "DONE":
+                                result.status = "success"
+                                result.error = None
+                            elif child_state == "FAILED":
+                                result.status = "failed"
+                                result.error = getattr(exc, "job_error", None) or "capture failed"
+                                state.failed.add(url)
+                            elif child_state == "CANCELLED" or not result.job_id:
+                                result.status = "cancelled"
+                                result.error = getattr(exc, "job_error", None) or "crawl cancelled"
+                            else:
+                                result.status = "cancellation_requested"
+                                result.error = "child capture cancellation requested"
+                        raise
+                    except CrawlCleanupError as exc:
+                        result.job_id = exc.job_id
+                        result.status = "failed"
+                        result.error = str(exc)
+                        state.failed.add(url)
+                        raise
                     except Exception as e:
                         LOGGER.error(f"Failed to capture {url}: {e}")
                         result.job_id = getattr(e, "job_id", result.job_id)
@@ -446,15 +493,21 @@ class CrawlOrchestrator:
                 else:
                     result.status = "skipped"
 
-                state.results.append(result)
-
                 # Delay between requests
-                if config.crawl_delay_ms > 0 and state.pending and len(state.visited) < config.max_pages:
+                if (
+                    config.crawl_delay_ms > 0
+                    and state.pending
+                    and len(state.visited) < config.max_pages
+                    and not state.cancel_requested
+                ):
                     await asyncio.sleep(config.crawl_delay_ms / 1000.0)
 
             # Mark as completed
-            state.status = CrawlStatus.COMPLETED
-            state.finished_at = datetime.now(timezone.utc)
+            if state.status != CrawlStatus.FAILED:
+                state.status = (
+                    CrawlStatus.CANCELLED if state.cancel_requested else CrawlStatus.COMPLETED
+                )
+            state.finished_at = state.finished_at or datetime.now(timezone.utc)
 
             LOGGER.info(
                 f"Crawl {crawl_id} completed: "
@@ -463,12 +516,14 @@ class CrawlOrchestrator:
             )
 
         except asyncio.CancelledError:
-            state.status = CrawlStatus.FAILED
-            state.finished_at = datetime.now(timezone.utc)
+            if state.status != CrawlStatus.FAILED:
+                state.status = CrawlStatus.CANCELLED
+            state.finished_at = state.finished_at or datetime.now(timezone.utc)
             raise
         except Exception as e:
             LOGGER.error(f"Crawl {crawl_id} failed: {e}")
             state.status = CrawlStatus.FAILED
+            state.error = str(e)
             state.finished_at = datetime.now(timezone.utc)
         finally:
             self._tasks.pop(crawl_id, None)
@@ -477,7 +532,11 @@ class CrawlOrchestrator:
         """Wait for this crawl and propagate caller cancellation to its traversal."""
         task = self._tasks.get(crawl_id)
         if task is not None:
-            await task
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await self.cancel_crawl(crawl_id)
+                raise
         result = self.get_crawl_status(crawl_id)
         if result is None:
             raise KeyError(crawl_id)
@@ -495,6 +554,7 @@ class CrawlOrchestrator:
             "status": state.status.value,
             "started_at": state.started_at.isoformat(),
             "finished_at": state.finished_at.isoformat() if state.finished_at else None,
+            "error": state.error,
             "max_pages": state.config.max_pages,
             "max_depth": state.config.max_depth,
             "visited": len(state.visited),
@@ -508,6 +568,7 @@ class CrawlOrchestrator:
                     "url": r.url,
                     "status": r.status,
                     "job_id": r.job_id,
+                    "error": r.error,
                     "depth": r.depth,
                     "discovered_links": len(r.discovered_links),
                 }
@@ -516,19 +577,58 @@ class CrawlOrchestrator:
         }
 
     async def cancel_crawl(self, crawl_id: str) -> bool:
-        """Cancel an active crawl."""
+        """Stop traversal and drain child cancellation before reporting completion."""
         state = self._active_crawls.get(crawl_id)
-        if not state:
+        if state is None:
             return False
-
-        task = self._tasks.pop(crawl_id, None)
+        task = self._tasks.get(crawl_id)
+        if state.status not in {CrawlStatus.RUNNING, CrawlStatus.PENDING} and (
+            task is None or task.done()
+        ):
+            return False
+        state.cancel_requested = True
         if task is not None and not task.done():
-            task.cancel()
-        state.status = CrawlStatus.FAILED
-        state.finished_at = datetime.now(timezone.utc)
+            if not task.cancelling():
+                task.cancel()
+            from app.jobs import _await_admitted_task
 
-        LOGGER.info(f"Crawl {crawl_id} cancelled")
+            async def drain() -> None:
+                _, pending = await asyncio.wait({task}, timeout=6.0)
+                if pending:
+                    state.status = CrawlStatus.FAILED
+                    state.error = "Crawl cancellation cleanup exceeded its deadline"
+                    state.finished_at = datetime.now(timezone.utc)
+                elif not task.cancelled():
+                    task.result()
+
+            try:
+                await _await_admitted_task(asyncio.create_task(drain()))
+            finally:
+                # A task cancelled before its first instruction never enters the
+                # traversal's finally block. Keep tasks still cleaning up tracked.
+                if task.done():
+                    self._tasks.pop(crawl_id, None)
+                    if state.status in {CrawlStatus.RUNNING, CrawlStatus.PENDING}:
+                        state.status = CrawlStatus.CANCELLED
+                        state.finished_at = datetime.now(timezone.utc)
+        elif state.status in {CrawlStatus.RUNNING, CrawlStatus.PENDING}:
+            state.status = CrawlStatus.CANCELLED
+            state.finished_at = datetime.now(timezone.utc)
+
         return True
+
+    def startup(self) -> None:
+        """Allow a fresh service lifespan only after the previous one drained."""
+        if any(not task.done() for task in self._tasks.values()):
+            raise RuntimeError("Crawler still has unfinished shutdown tasks")
+        self._shutting_down = False
+
+    async def shutdown(self) -> None:
+        """Stop admission before cancelling all traversals and their children."""
+        self._shutting_down = True
+        async with asyncio.TaskGroup() as group:
+            for crawl_id in tuple(self._tasks):
+                group.create_task(self.cancel_crawl(crawl_id))
 
 
 # Global crawler instance
@@ -558,11 +658,8 @@ async def submit_and_wait_for_job(
     poll_interval_s: float = 0.05,
     timeout_s: float = 600.0,
 ) -> str:
-    """Submit a capture via JobManager and block until it finishes.
-
-    Consumes the canonical ``id`` field from ``JobSnapshot`` and raises on
-    refusal, failure, cancellation, or timeout.
-    """
+    """Submit a child and preserve its cancellation through admission and cleanup."""
+    from app.jobs import _await_admitted_task
     from app.schemas import JobCreateRequest
 
     request = JobCreateRequest(
@@ -571,61 +668,123 @@ async def submit_and_wait_for_job(
         ocr_policy=ocr_policy,
         reuse_cache=reuse_cache,
     )
-    if owner is not None:
+
+    observed_child_state: str | None = None
+    observed_child_error: str | None = None
+
+    async def cancel_child(child_id: str, reason: str) -> None:
+        nonlocal observed_child_state, observed_child_error
         try:
-            snapshot = await job_manager.create_job(request, owner=owner)
-        except TypeError:
-            snapshot = await job_manager.create_job(request)
-    else:
-        snapshot = await job_manager.create_job(request)
+            await job_manager.cancel_job(child_id, reason=reason)
+            # Local captures drain admitted writes and resources here. A remote
+            # worker observes the durable cancellation intent and owns its cleanup.
+            await job_manager.wait_for_job_cleanup(child_id, timeout_s=5.0)
+            if getattr(job_manager, "dispatch_queue", None) is not None:
+                await job_manager.restore_job_history(child_id)
+            snapshot = await asyncio.to_thread(job_manager.get_snapshot, child_id)
+            if snapshot is None:
+                raise RuntimeError("Child capture disappeared during cancellation")
+            raw_state = (
+                snapshot.get("state")
+                if isinstance(snapshot, dict)
+                else getattr(snapshot, "state", None)
+            )
+            observed_child_state = str(getattr(raw_state, "value", raw_state) or "").upper()
+            raw_error = (
+                snapshot.get("error")
+                if isinstance(snapshot, dict)
+                else getattr(snapshot, "error", None)
+            )
+            observed_child_error = str(raw_error) if raw_error else None
+        except Exception as exc:
+            raise CrawlCleanupError(child_id) from exc
 
-    if isinstance(snapshot, dict):
-        raw_id = snapshot.get("id") or snapshot.get("job_id")
-    else:
-        raw_id = getattr(snapshot, "id", None) or getattr(snapshot, "job_id", None)
-    job_id = str(raw_id or "").strip()
-    if not job_id:
-        raise ValueError("JobManager.create_job returned a snapshot without canonical 'id'")
+    def annotate_cancellation(exc: asyncio.CancelledError, child_id: str) -> None:
+        setattr(exc, "job_id", child_id)
+        setattr(exc, "job_state", observed_child_state)
+        setattr(exc, "job_error", observed_child_error)
 
+    def submitted_id(snapshot: Any) -> str:
+        raw_id = snapshot.get("id") if isinstance(snapshot, dict) else getattr(snapshot, "id", None)
+        child_id = str(raw_id or "").strip()
+        if not child_id:
+            raise ValueError("JobManager.create_job returned a snapshot without canonical 'id'")
+        return child_id
+
+    submission = asyncio.create_task(
+        job_manager.create_job(request, owner=owner)
+        if owner is not None
+        else job_manager.create_job(request)
+    )
+    try:
+        snapshot = await asyncio.shield(submission)
+    except asyncio.CancelledError as exc:
+        admitted_child_id: str | None = None
+
+        async def cancel_admitted() -> None:
+            nonlocal admitted_child_id
+            try:
+                admitted = await submission
+            except Exception:
+                return
+            admitted_child_id = submitted_id(admitted)
+            await cancel_child(admitted_child_id, "crawl cancelled during admission")
+
+        try:
+            await _await_admitted_task(asyncio.create_task(cancel_admitted()))
+        except asyncio.CancelledError as repeated:
+            if isinstance(repeated.__cause__, CrawlCleanupError):
+                raise repeated.__cause__
+            if admitted_child_id is not None:
+                annotate_cancellation(repeated, admitted_child_id)
+            raise
+        finally:
+            if admitted_child_id is not None:
+                annotate_cancellation(exc, admitted_child_id)
+        raise
+
+    job_id = submitted_id(snapshot)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_s
-    while True:
-        if getattr(job_manager, "dispatch_queue", None) is not None:
-            await job_manager.restore_job_history(job_id)
+    try:
+        while True:
+            if getattr(job_manager, "dispatch_queue", None) is not None:
+                await job_manager.restore_job_history(job_id)
             snap = await asyncio.to_thread(job_manager.get_snapshot, job_id)
-        else:
-            snap = job_manager.get_snapshot(job_id)
-        if snap is None:
-            err = RuntimeError(f"Capture job {job_id} disappeared before completion")
-            setattr(err, "job_id", job_id)
-            raise err
-        raw_state = snap.get("state") if isinstance(snap, dict) else getattr(snap, "state", None)
-        state = getattr(raw_state, "value", raw_state)
-        state_str = str(state or "").upper()
-        if state_str == "DONE":
-            return job_id
-        if state_str in {"FAILED", "CANCELLED"}:
-            err_detail = (
-                snap.get("error")
-                if isinstance(snap, dict)
-                else getattr(snap, "error", None)
-            ) or state_str.lower()
-            err = RuntimeError(f"Capture job {job_id} {state_str.lower()}: {err_detail}")
-            setattr(err, "job_id", job_id)
-            raise err
-        if loop.time() >= deadline:
-            cancel_fn = getattr(job_manager, "cancel_job", None)
-            if callable(cancel_fn):
-                try:
-                    await cancel_fn(job_id, reason=f"crawl timeout after {timeout_s}s")
-                except Exception:
-                    pass
-            timeout_err = TimeoutError(
-                f"Timed out waiting for capture job {job_id} after {timeout_s}s"
-            )
-            setattr(timeout_err, "job_id", job_id)
-            raise timeout_err
-        await asyncio.sleep(poll_interval_s)
+            if snap is None:
+                err = RuntimeError(f"Capture job {job_id} disappeared before completion")
+                setattr(err, "job_id", job_id)
+                raise err
+            raw_state = snap.get("state") if isinstance(snap, dict) else getattr(snap, "state", None)
+            state = str(getattr(raw_state, "value", raw_state) or "").upper()
+            if state == "DONE":
+                return job_id
+            if state in {"FAILED", "CANCELLED"}:
+                detail = (
+                    snap.get("error") if isinstance(snap, dict) else getattr(snap, "error", None)
+                ) or state.lower()
+                err = RuntimeError(f"Capture job {job_id} {state.lower()}: {detail}")
+                setattr(err, "job_id", job_id)
+                raise err
+            if loop.time() >= deadline:
+                await _await_admitted_task(
+                    asyncio.create_task(cancel_child(job_id, f"crawl timeout after {timeout_s}s"))
+                )
+                err = TimeoutError(f"Timed out waiting for capture job {job_id} after {timeout_s}s")
+                setattr(err, "job_id", job_id)
+                raise err
+            await asyncio.sleep(poll_interval_s)
+    except asyncio.CancelledError as exc:
+        try:
+            await _await_admitted_task(asyncio.create_task(cancel_child(job_id, "crawl cancelled")))
+        except asyncio.CancelledError as repeated:
+            if isinstance(repeated.__cause__, CrawlCleanupError):
+                raise repeated.__cause__
+            annotate_cancellation(repeated, job_id)
+            raise
+        finally:
+            annotate_cancellation(exc, job_id)
+        raise
 
 
 # Convenience function for simple crawls
@@ -676,8 +835,11 @@ async def run_crawl(
         crawl_id = await crawler.start_crawl(config, capture_fn=capture)
         return await crawler.wait_for_crawl(crawl_id)
     finally:
-        if job_manager is None:
-            try:
-                await manager.shutdown()
-            finally:
-                await manager.store.aclose()
+        try:
+            await crawler.shutdown()
+        finally:
+            if job_manager is None:
+                try:
+                    await manager.shutdown()
+                finally:
+                    await manager.store.aclose()

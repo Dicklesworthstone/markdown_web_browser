@@ -434,17 +434,23 @@ the original reason. Completed captures keep their terminal state.
 ### Start Crawl
 
 ```http
-POST /crawl
+POST /jobs/crawl
 ```
 
-Start a depth-1 crawl from a seed URL.
+Start a crawl from a seed URL. Each page uses the normal capture pipeline and
+the requesting API key's owner. Discovered links expand breadth-first, subject
+to the page limit, depth limit, domain allowlist, and robots policy.
 
 **Request Body**:
 ```json
 {
-  "seed_url": "https://example.com/index.html",
+  "url": "https://example.com/index.html",
+  "max_pages": 10,
   "max_depth": 1,
-  "domain_allowlist": ["example.com"]
+  "domain_allowlist": ["example.com"],
+  "respect_robots_txt": true,
+  "crawl_delay_ms": 500,
+  "reuse_cache": true
 }
 ```
 
@@ -454,8 +460,9 @@ Start a depth-1 crawl from a seed URL.
   "crawl_id": "crawl_xyz789",
   "seed_url": "https://example.com/index.html",
   "status": "running",
-  "discovered": 0,
-  "completed": 0
+  "started_at": "2026-01-01T12:00:00+00:00",
+  "child_job_ids": [],
+  "queued_urls": ["https://example.com/index.html"]
 }
 ```
 
@@ -467,26 +474,65 @@ Start a depth-1 crawl from a seed URL.
 GET /crawl/{crawl_id}
 ```
 
-Get status of a crawl job.
+Get the traversal status and its per-page outcomes. Crawl state currently lives
+in the API process that started it; it is not restored or resumed after an API
+restart. Child captures retain their normal persisted job records.
 
 **Response 200 OK**:
 ```json
 {
   "crawl_id": "crawl_xyz789",
   "seed_url": "https://example.com/index.html",
-  "status": "running",
-  "discovered": 42,
-  "completed": 30,
-  "failed": 2,
-  "urls": [
+  "status": "completed",
+  "started_at": "2026-01-01T12:00:00+00:00",
+  "finished_at": "2026-01-01T12:00:05+00:00",
+  "error": null,
+  "max_pages": 10,
+  "max_depth": 1,
+  "visited": 1,
+  "completed": 1,
+  "failed": 0,
+  "pending": 0,
+  "queued_urls": [],
+  "results": [
     {
-      "url": "https://example.com/page1",
+      "url": "https://example.com/index.html",
       "job_id": "job_abc123",
-      "status": "DONE"
+      "status": "success",
+      "depth": 0,
+      "discovered_links": 0,
+      "error": null
     }
   ]
 }
 ```
+
+---
+
+### Cancel Crawl
+
+```http
+POST /crawl/{crawl_id}/cancel
+```
+
+Stop admitting pages and request cancellation of the active child capture. The
+endpoint requires the same owner as the crawl and returns the same response
+shape as `GET /crawl/{crawl_id}`. Unknown and other owners' crawl IDs return 404.
+An already completed crawl remains completed.
+
+A successfully stopped traversal reports `status: "cancelled"`, retains completed
+page results, and includes the active child's job ID when admission acknowledged
+it. Local capture cleanup and admitted writes drain before cancellation returns.
+For a child running on another worker, cancellation intent is persisted and that
+worker owns cleanup. Its per-page status is `cancellation_requested` while its
+last observed job state is still active; a child that completed during cancellation
+retains `success`. Poll `GET /jobs/{job_id}` for the child's current terminal state.
+The traversal's cancelled status does not assert that a remote worker has already
+released its resources, and retained crawl results do not keep polling that worker.
+
+If cancellation cannot finish within its cleanup deadline, the crawl reports
+`status: "failed"` with an `error` instead of claiming successful cleanup. Service
+shutdown stops crawls before closing the job manager and database.
 
 ---
 

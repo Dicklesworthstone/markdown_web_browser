@@ -146,20 +146,26 @@ async def _start_prometheus_exporter() -> None:
 @asynccontextmanager
 async def _lifespan(_: FastAPI):
     await _start_prometheus_exporter()
+    _crawler.startup()
     # Start the job watchdog to monitor for stuck jobs
     JOB_MANAGER.start_watchdog()
-    yield
-    # Gracefully stop the watchdog and cancel any in-flight tasks on shutdown
-    if hasattr(JOB_MANAGER, "shutdown"):
-        await JOB_MANAGER.shutdown()
-    else:
-        await JOB_MANAGER.stop_watchdog()
-    active_store = _active_store()
-    if hasattr(active_store, "aclose"):
+    try:
+        yield
+    finally:
+        # Traversals own child admission, so stop them before closing the manager
+        # and database used to acknowledge and cancel their capture jobs.
         try:
-            await active_store.aclose()
-        except Exception:
-            pass
+            await _crawler.shutdown()
+        finally:
+            try:
+                await JOB_MANAGER.shutdown()
+            finally:
+                active_store = _active_store()
+                if hasattr(active_store, "aclose"):
+                    try:
+                        await active_store.aclose()
+                    except Exception:
+                        pass
 
 
 app = FastAPI(title="Markdown Web Browser", lifespan=_lifespan)
@@ -1018,6 +1024,7 @@ async def get_crawl_status(crawl_id: str, http_request: Request) -> CrawlStatusR
         status=snapshot["status"],
         started_at=snapshot["started_at"],
         finished_at=snapshot["finished_at"],
+        error=snapshot.get("error"),
         max_pages=snapshot["max_pages"],
         max_depth=snapshot["max_depth"],
         visited=snapshot["visited"],
@@ -1027,6 +1034,14 @@ async def get_crawl_status(crawl_id: str, http_request: Request) -> CrawlStatusR
         queued_urls=snapshot.get("queued_urls", []),
         results=[CrawlUrlResult(**r) for r in snapshot.get("results", [])],
     )
+
+
+@app.post("/crawl/{crawl_id}/cancel", response_model=CrawlStatusResponse)
+async def cancel_crawl(crawl_id: str, http_request: Request) -> CrawlStatusResponse:
+    """Stop traversal and its active child; completed crawls remain unchanged."""
+    await get_crawl_status(crawl_id, http_request)
+    await _crawler.cancel_crawl(crawl_id)
+    return await get_crawl_status(crawl_id, http_request)
 
 
 @app.post(
@@ -1604,7 +1619,7 @@ async def job_remove_tag(job_id: str, tag: str) -> JobTagResponse:
 
 @app.post("/jobs/{job_id}/cancel", response_model=JobSnapshotResponse)
 async def job_cancel(job_id: str, reason: str = "cancelled by user") -> JobSnapshotResponse:
-    """Cancel an in-flight job. Sets state to CANCELLED and broadcasts."""
+    """Accept cancellation and return current state while an active worker drains."""
     await JOB_MANAGER.cancel_job(job_id, reason=reason)
     snapshot = await _async_get_snapshot(job_id)
     if snapshot is None:
