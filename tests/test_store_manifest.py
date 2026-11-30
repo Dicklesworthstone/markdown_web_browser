@@ -199,6 +199,59 @@ def test_bundle_refresh_includes_exports_created_after_first_download(tmp_path):
     assert any(row["path"] == "exports/source-hash/out.html" for row in store.load_bundle(refreshed)["files"])
 
 
+def test_bundle_refresh_detects_atomic_export_published_during_compression(tmp_path, monkeypatch):
+    import os
+    from threading import Event
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    paths = store.allocate_run(
+        job_id="late-export", url="https://example.com", started_at=datetime.now(timezone.utc)
+    )
+    store.write_manifest(job_id="late-export", manifest={"job_id": "late-export", "tiles_total": 0})
+    store.update_status(job_id="late-export", status="DONE")
+    destination = paths.root / "exports" / "source-hash" / "fmd-0.9.0-v1" / "html"
+    destination.parent.mkdir(parents=True)
+    prepared = tmp_path / "prepared-export"
+    prepared.mkdir()
+    for name, content in (("out.html", "<!doctype html><h1>Late export</h1>"), ("receipt.json", "{}")):
+        path = prepared / name
+        path.write_text(content, encoding="utf-8")
+        os.utime(path, ns=(1, 1))
+    os.utime(prepared, ns=(1, 1))
+
+    scanned, release = Event(), Event()
+    original_add = tarfile.TarFile.add
+
+    def hold_after_scan(archive, name, *args, **kwargs):
+        result = original_add(archive, name, *args, **kwargs)
+        if Path(name) == paths.root:
+            scanned.set()
+            assert release.wait(5), "test must release compression"
+        return result
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with monkeypatch.context() as patch:
+            patch.setattr(tarfile.TarFile, "add", hold_after_scan)
+            first = executor.submit(store.build_bundle, job_id="late-export")
+            try:
+                assert scanned.wait(3)
+                # Atomic publication changes the parent directory timestamp;
+                # the document and receipt retain their pre-render timestamps.
+                prepared.rename(destination)
+            finally:
+                release.set()
+            archive = first.result(timeout=3)
+
+    expected = "exports/source-hash/fmd-0.9.0-v1/html/out.html"
+    assert not any(row["path"] == expected for row in store.load_bundle(archive)["files"])
+    refreshed = store.resolve_artifact("late-export", "bundle.tar.zst")
+    assert any(row["path"] == expected for row in store.load_bundle(refreshed)["files"])
+    stable_mtime = refreshed.stat().st_mtime_ns
+    assert store.resolve_artifact("late-export", "bundle.tar.zst") == refreshed
+    assert refreshed.stat().st_mtime_ns == stable_mtime
+    store.engine.dispose()
+
+
 def test_event_journal_is_atomic_durable_and_owner_scoped(tmp_path):
     from app.auth import AUTH_CONTEXT, AuthContext, claim_resource
 

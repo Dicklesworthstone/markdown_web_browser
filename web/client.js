@@ -50,6 +50,31 @@ export function renderSafeHtml(element, value) {
   }
 }
 
+function clearLegacyApiKey() {
+  // Session changes must not leave an older header credential in another
+  // browser source. Consumers also clear their in-memory override so blocked
+  // storage or history access cannot restore the previous account.
+  try {
+    localStorage.removeItem('mdwb_api_key');
+  } catch {
+    // Storage may be unavailable in restricted browser contexts.
+  }
+  try {
+    document.cookie = 'mdwb_api_key=; Max-Age=0; path=/; SameSite=Lax';
+  } catch {
+    // The separate HttpOnly mdwb_session cookie is managed by the server.
+  }
+  try {
+    const url = new URL(window.location.href);
+    if (url.searchParams.has('api_key')) {
+      url.searchParams.delete('api_key');
+      window.history.replaceState(window.history.state, '', url.href);
+    }
+  } catch {
+    // Consumers still disable legacy lookup for this page after onChange.
+  }
+}
+
 export async function setupAuthentication(onChange = () => {}) {
   const response = await fetch('/auth/config');
   if (!response.ok) throw new Error('Could not load authentication settings');
@@ -83,11 +108,17 @@ export async function setupAuthentication(onChange = () => {}) {
       method: 'POST', headers: { [config.header]: key },
     });
     message.textContent = result.ok ? ' Signed in' : ' Sign-in failed';
-    if (result.ok) onChange();
+    if (result.ok) {
+      clearLegacyApiKey();
+      onChange();
+    }
   });
   logout.addEventListener('click', async () => {
     const result = await fetch('/auth/session', { method: 'DELETE' });
     message.textContent = result.ok ? ' Signed out' : ' Sign-out failed';
-    if (result.ok) onChange();
+    if (result.ok) {
+      clearLegacyApiKey();
+      onChange();
+    }
   });
 }

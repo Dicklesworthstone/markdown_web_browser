@@ -251,21 +251,20 @@ async def _command(
 
     async def collect() -> tuple[tuple[bytes, bool], tuple[bytes, bool]]:
         assert process.stdout is not None and process.stderr is not None
-        operations = [
-            asyncio.create_task(write()),
-            asyncio.create_task(read(process.stdout, limit)),
-            asyncio.create_task(read(process.stderr, _DIAGNOSTIC_LIMIT)),
-            asyncio.create_task(process.wait()),
-        ]
+        writing = asyncio.create_task(write())
+        stdout = asyncio.create_task(read(process.stdout, limit))
+        stderr = asyncio.create_task(read(process.stderr, _DIAGNOSTIC_LIMIT))
+        waiting = asyncio.create_task(process.wait())
+        operations = [writing, stdout, stderr, waiting]
         try:
-            _, stdout, stderr, _ = await asyncio.gather(*operations)
+            await asyncio.gather(*operations)
         except BaseException:
             _kill(process)
             # gather() alone returns at the first exception. Every sibling
             # must finish draining its pipe, and the child must be reaped.
             await asyncio.gather(*operations, return_exceptions=True)
             raise
-        return stdout, stderr
+        return stdout.result(), stderr.result()
 
     reading = asyncio.create_task(collect())
     try:

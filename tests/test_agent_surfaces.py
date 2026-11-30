@@ -1080,10 +1080,33 @@ def test_browser_js_and_app_js_offline_markdown_xss_refresh_and_artifacts() -> N
     node_script = """
 const assert = require('node:assert');
 const fs = require('node:fs');
+const path = require('node:path');
 const vm = require('node:vm');
+
+async function loadModule(filename, sandbox, extraExports = '') {
+  const context = vm.createContext(sandbox);
+  const clientPath = path.join(path.dirname(filename), 'client.js');
+  const client = new vm.SourceTextModule(fs.readFileSync(clientPath, 'utf8'), {
+    context,
+    identifier: clientPath,
+  });
+  const entry = new vm.SourceTextModule(fs.readFileSync(filename, 'utf8') + extraExports, {
+    context,
+    identifier: filename,
+  });
+  await entry.link((specifier) => {
+    assert.strictEqual(specifier, './client.js', 'Unexpected frontend module dependency');
+    return client;
+  });
+  await entry.evaluate();
+  return { entry, client };
+}
 
 // Test 1: web/browser.js sanitizeUrl, parseMarkdownSafe, and handleRefresh (reuse_cache: false)
 const postedPayloads = [];
+let authenticationRequests = 0;
+const loggedErrors = [];
+const sandboxConsole = { ...console, error(...args) { loggedErrors.push(args); } };
 function makeEl() {
   return {
     value: '',
@@ -1099,9 +1122,14 @@ function makeEl() {
     select() {},
   };
 }
+(async () => {
 const browserElements = {};
 const browserSandbox = {
-  window: { location: { origin: 'http://localhost:8007', search: '?api_key=test-ui-key' } },
+  window: { location: {
+    origin: 'http://localhost:8007',
+    href: 'http://localhost:8007/browser?api_key=test-ui-key',
+    search: '?api_key=test-ui-key',
+  } },
   document: {
     readyState: 'complete',
     cookie: '',
@@ -1119,9 +1147,15 @@ const browserSandbox = {
   },
   URL,
   URLSearchParams,
-  console,
+  AbortController,
+  console: sandboxConsole,
   setTimeout,
+  clearTimeout,
   fetch: async (url, opts = {}) => {
+    if (url === '/auth/config') {
+      authenticationRequests++;
+      return { ok: true, json: async () => ({ required: false }) };
+    }
     if (url === '/jobs' && opts.method === 'POST') {
       postedPayloads.push({ body: JSON.parse(opts.body), headers: opts.headers });
       return { ok: true, status: 202, json: async () => ({ id: 'job-refresh-1' }) };
@@ -1139,10 +1173,10 @@ const browserSandbox = {
     throw new Error('Unexpected fetch: ' + url);
   },
 };
-vm.createContext(browserSandbox);
-vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), browserSandbox);
+const { client: browserClient } = await loadModule(process.argv[1], browserSandbox);
 
 const api = browserSandbox.window.mdwbBrowser;
+assert.strictEqual(authenticationRequests, 1, 'Browser must load the real client authentication settings');
 assert.strictEqual(api.getApiKey(), 'test-ui-key');
 assert.strictEqual(api.sanitizeUrl('javascript:alert(1)'), '');
 assert.strictEqual(api.sanitizeUrl('JaVaScRiPt:alert(1)'), '');
@@ -1160,21 +1194,50 @@ assert(rendered.includes('href="https://example.com/docs"'), 'Relative URL must 
 assert(!rendered.includes('<script>'), 'Raw <script> tag must be escaped');
 assert(!rendered.includes('<!-- source:'), 'Provenance comment must be stripped from rendered view');
 
-(async () => {
   await api.loadUrl('https://example.com');
   assert.strictEqual(postedPayloads.length, 1);
   assert.strictEqual(postedPayloads[0].body.reuse_cache, true);
   assert.strictEqual(postedPayloads[0].headers['X-API-Key'], 'test-ui-key');
+  assert(browserElements['status-text'].textContent.startsWith('Successfully loaded:'));
+  assert(browserElements['rendered-content'].innerHTML.includes('<h1>Heading</h1>'));
+  assert(!browserElements['rendered-content'].innerHTML.includes('javascript:'));
+  assert(!browserElements['rendered-content'].innerHTML.includes('<script>'));
+  assert(browserElements['raw-content'].innerHTML.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+  assert.strictEqual(loggedErrors.length, 0, 'Browser startup and DONE rendering must succeed');
 
   // Trigger refresh button handler -> must bypass cache and send reuse_cache: false
   await browserElements['refresh-btn']._on_click();
   assert.strictEqual(postedPayloads.length, 2);
   assert.strictEqual(postedPayloads[1].body.reuse_cache, false);
+  assert.strictEqual(postedPayloads[1].headers['X-API-Key'], 'test-ui-key');
+
+  // Node has no native DOM. Exercise the real client fail-closed boundary instead
+  // of replacing its sanitizer with a mock that would accept arbitrary HTML.
+  const unsafeHtml = '<img src=x onerror="alert(1)"><script>alert(1)</script>';
+  for (const purifier of [undefined, { isSupported: false }]) {
+    browserSandbox.window.DOMPurify = purifier;
+    const target = {
+      textContent: '',
+      htmlWrites: [],
+      childWrites: [],
+      set innerHTML(value) { this.htmlWrites.push(value); },
+      replaceChildren(...children) { this.childWrites.push(children); },
+    };
+    assert.throws(() => browserClient.namespace.safeHtml(unsafeHtml), /sanitizer could not load/);
+    browserClient.namespace.renderSafeHtml(target, unsafeHtml);
+    assert.strictEqual(target.textContent, unsafeHtml, 'Unavailable sanitizer must render inert text');
+    assert.strictEqual(target.htmlWrites.length, 0, 'Unavailable sanitizer must never write HTML');
+    assert.strictEqual(target.childWrites.length, 0, 'Unavailable sanitizer must never insert DOM nodes');
+  }
+  assert.strictEqual(loggedErrors.length, 2);
+  assert(loggedErrors.every(([error]) => /sanitizer could not load/.test(error.message)));
 
   // Test 2: web/app.js renderArtifacts with real backend schema (index, source_y_offset, sha256)
   const appElements = [];
   const appSandbox = {
-    window: { location: { origin: 'http://localhost:8007', search: '' } },
+    window: { location: {
+      origin: 'http://localhost:8007', href: 'http://localhost:8007/', search: '',
+    } },
     document: {
       querySelectorAll() { return []; },
       querySelector() { return null; },
@@ -1201,13 +1264,19 @@ assert(!rendered.includes('<!-- source:'), 'Provenance comment must be stripped 
     localStorage: browserSandbox.localStorage,
     URL,
     URLSearchParams,
-    console,
+    console: sandboxConsole,
     setTimeout,
+    fetch: async (url) => {
+      assert.strictEqual(url, '/auth/config', 'Unexpected dashboard fetch');
+      authenticationRequests++;
+      return { ok: true, json: async () => ({ required: false }) };
+    },
   };
-  vm.createContext(appSandbox);
-  vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), appSandbox);
+  const { entry: app } = await loadModule(
+    process.argv[2], appSandbox, '\\nexport { renderArtifacts };'
+  );
   const artifactContainer = appSandbox.document.createElement('ul');
-  appSandbox.renderArtifacts(
+  app.namespace.renderArtifacts(
     artifactContainer,
     JSON.stringify([{ index: 2, path: 'tiles/tile_0002.png', sha256: 'deadbeef1234', source_y_offset: 2336 }])
   );
@@ -1216,12 +1285,326 @@ assert(!rendered.includes('<!-- source:'), 'Provenance comment must be stripped 
   assert.strictEqual(li.children[0].children[0].textContent, 'tile_0002');
   assert.strictEqual(li.children[0].children[2].textContent, 'y=2336px');
   assert.strictEqual(li.children[1].textContent, 'deadbeef1234');
+  assert.strictEqual(authenticationRequests, 2, 'Both modules must initialize the real client');
+  assert.strictEqual(loggedErrors.length, 2, 'Dashboard startup must not hide module or fetch failures');
 })().catch((err) => {
   console.error(err);
   process.exit(1);
 });
 """
-    subprocess.run([node_bin, "-e", node_script, str(browser_js), str(app_js)], check=True)
+    subprocess.run(
+        [node_bin, "--experimental-vm-modules", "-e", node_script, str(browser_js), str(app_js)],
+        check=True,
+        timeout=15,
+    )
+
+
+def test_browser_exports_and_session_changes_use_real_client_modules() -> None:
+    """Exercise export UI handlers and account changes without a native browser."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    web_root = Path(__file__).resolve().parents[1] / "web"
+    script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const { createHash, webcrypto } = require('node:crypto');
+const sha256 = value => createHash('sha256').update(value).digest('hex');
+const markdown = '# Captured report\n\nRevenue grew 12%.\n';
+const html = '<!DOCTYPE html><html><head></head><body><h1>Captured report</h1></body></html>';
+const pdf = '%PDF-1.7\nVerified export fixture\n%%EOF\n';
+
+async function mount(kind, blockedCleanup = false) {
+  const elements = new Map();
+  const created = [];
+  const requests = [];
+  const downloads = [];
+  const objectUrls = new Map();
+  const scheduled = [];
+  const errors = [];
+  const receipts = new Map();
+  const controls = { authenticationOk: true, corruptDownload: false, gate: null };
+  let nextJob = 0;
+  const location = new URL('http://localhost:8007/browser?api_key=legacy-key&keep=1#section');
+  const storage = new Map();
+  const localStorage = {
+    getItem(key) { return storage.get(key) || null; },
+    setItem(key, value) { storage.set(key, String(value)); },
+    removeItem(key) {
+      if (blockedCleanup) throw new Error('Storage removal denied');
+      storage.delete(key);
+    },
+  };
+  const history = {
+    state: null,
+    replaceState(_state, _unused, url) {
+      if (blockedCleanup) throw new Error('History update denied');
+      location.href = new URL(url, location).href;
+    },
+  };
+  class BrowserURL extends URL {
+    static createObjectURL(blob) {
+      const url = 'blob:export-' + objectUrls.size;
+      objectUrls.set(url, blob);
+      return url;
+    }
+    static revokeObjectURL(url) { objectUrls.delete(url); }
+  }
+  function element(tag = 'div') {
+    const node = {
+      tagName: tag.toUpperCase(), value: '', textContent: '', innerHTML: '',
+      style: {}, dataset: {}, children: [], listeners: {}, attributes: new Map(),
+      disabled: false, open: false, srcdoc: '',
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      addEventListener(type, listener) { this.listeners[type] = listener; },
+      setAttribute(name, value) { this.attributes.set(name, String(value)); },
+      getAttribute(name) { return this.attributes.get(name) ?? null; },
+      append(...children) { this.children.push(...children); },
+      appendChild(child) { this.children.push(child); return child; },
+      prepend(child) { this.children.unshift(child); },
+      querySelectorAll() { return []; },
+      focus() {}, select() {}, remove() { this.removed = true; },
+      showModal() { this.open = true; },
+      close() {
+        const wasOpen = this.open;
+        this.open = false;
+        if (wasOpen) this.listeners.close?.();
+      },
+      click() {
+        if (this.tagName === 'A') {
+          downloads.push({ filename: this.download, blob: objectUrls.get(this.href) });
+        }
+        return this.listeners.click?.({ preventDefault() {} });
+      },
+    };
+    created.push(node);
+    return node;
+  }
+  const document = {
+    readyState: 'complete', body: element('body'),
+    getElementById(id) {
+      if (kind === 'app') return null;
+      if (!elements.has(id)) elements.set(id, element());
+      return elements.get(id);
+    },
+    createElement: element,
+    querySelectorAll() { return []; }, querySelector() { return null; }, addEventListener() {},
+  };
+  let cookie = '';
+  Object.defineProperty(document, 'cookie', {
+    get() { return cookie; },
+    set(value) {
+      if (blockedCleanup && value.includes('Max-Age=0')) throw new Error('Cookie removal denied');
+      assert(!value.startsWith('mdwb_session='), 'Client must not modify the HttpOnly session cookie');
+      cookie = value;
+    },
+  });
+  function block(stage) {
+    let entered;
+    const started = new Promise(resolve => { entered = resolve; });
+    const gate = { stage, entered, aborted: false };
+    controls.gate = gate;
+    return { started, gate };
+  }
+  function respond(stage, signal, response) {
+    if (controls.gate?.stage !== stage) return Promise.resolve(response);
+    const gate = controls.gate;
+    controls.gate = null;
+    return new Promise((_resolve, reject) => {
+      const abort = () => { gate.aborted = true; reject(signal.reason); };
+      signal.addEventListener('abort', abort, { once: true });
+      if (signal.aborted) abort();
+      gate.entered();
+    });
+  }
+  const sandbox = {
+    window: { location, history, localStorage }, document, localStorage,
+    URL: BrowserURL, URLSearchParams, AbortController, TextEncoder, TextDecoder, Blob,
+    console: { ...console, error(...args) { errors.push(args); } },
+    setTimeout(callback, delay) { scheduled.push({ callback, delay }); return scheduled.length; },
+    clearTimeout() {},
+    fetch: async (url, options = {}) => {
+      const method = options.method || 'GET';
+      requests.push({ url, method, headers: options.headers || {}, body: options.body });
+      assert(url.startsWith('/'), 'Authenticated requests must stay on the local server');
+      if (url === '/auth/config') return {
+        ok: true, json: async () => ({ required: true, header: 'X-API-Key' }),
+      };
+      if (url === '/auth/session') return { ok: controls.authenticationOk };
+      if (url === '/jobs' && method === 'POST') return {
+        ok: true, json: async () => ({ id: 'job-' + (++nextJob) }),
+      };
+      if (/^\/jobs\/job-\d+$/.test(url)) return {
+        ok: true, json: async () => ({ state: 'DONE', progress: { done: 1, total: 1 } }),
+      };
+      if (url.endsWith('/result.md')) return { ok: true, text: async () => markdown };
+      const rendering = url.match(/^\/jobs\/(job-\d+)\/exports$/);
+      if (rendering && method === 'POST') {
+        const request = JSON.parse(options.body);
+        assert.equal(request.markdown_sha256, sha256(markdown), 'Export must pin the displayed source');
+        const bytes = Buffer.from(request.format === 'html' ? html : pdf);
+        const receipt = {
+          job_id: rendering[1], format: request.format, source_sha256: sha256(markdown),
+          sha256: sha256(bytes), size_bytes: bytes.length, warnings: [],
+          artifact_url: 'https://untrusted.invalid/steal-credentials',
+        };
+        receipts.set(rendering[1] + '/' + request.format, { receipt, bytes });
+        return respond('render', options.signal, { ok: true, json: async () => receipt });
+      }
+      const parsed = new URL(url, location);
+      const downloading = parsed.pathname.match(/^\/jobs\/(job-\d+)\/exports\/(html|pdf)$/);
+      if (downloading) {
+        assert.equal(parsed.searchParams.get('markdown_sha256'), sha256(markdown));
+        assert.equal(parsed.searchParams.get('download'), 'true');
+        const { bytes } = receipts.get(downloading[1] + '/' + downloading[2]);
+        const payload = Uint8Array.from(bytes);
+        if (controls.corruptDownload) { payload[0] ^= 1; controls.corruptDownload = false; }
+        return respond('download', options.signal, {
+          ok: true, arrayBuffer: async () => payload.buffer,
+        });
+      }
+      throw new Error('Unexpected fetch: ' + url);
+    },
+  };
+  const context = vm.createContext(sandbox);
+  const clientPath = path.join(process.argv[1], 'client.js');
+  const client = new vm.SourceTextModule(fs.readFileSync(clientPath, 'utf8'), {
+    context, identifier: clientPath,
+  });
+  const filename = path.join(process.argv[1], kind + '.js');
+  const entry = new vm.SourceTextModule(
+    fs.readFileSync(filename, 'utf8') + '\nexport { getApiKey, setApiKey, authHeaders };',
+    { context, identifier: filename },
+  );
+  await entry.link(specifier => { assert.equal(specifier, './client.js'); return client; });
+  await entry.evaluate();
+  await new Promise(setImmediate);
+  assert.deepEqual(errors, [], 'Authentication bootstrap must not fail');
+  const form = created.find(node => node.tagName === 'FORM');
+  const input = created.find(node => node.tagName === 'INPUT');
+  const logout = created.find(node => node.tagName === 'BUTTON' && node.textContent === 'Sign out');
+  assert(form && input && logout, 'Real authentication controls must initialize');
+  return { sandbox, elements, requests, downloads, scheduled, objectUrls, errors, controls,
+    location, storage, form, input, logout, block, auth: entry.namespace };
+}
+
+(async () => {
+  const page = await mount('browser');
+  const api = page.sandbox.window.mdwbBrowser;
+  await api.loadUrl('https://example.com/report');
+  const exportRequestCount = () => page.requests.filter(request => request.url.includes('/exports')).length;
+  await page.elements.get('preview-html-btn').click();
+  assert.equal(exportRequestCount(), 0, 'Unavailable WebCrypto must fail before export submission');
+  assert.match(page.elements.get('status-text').textContent, /HTTPS|localhost/);
+  assert.equal(page.elements.get('preview-html-btn').disabled, false);
+  page.sandbox.crypto = webcrypto;
+  const frame = page.elements.get('export-preview-frame');
+  const dialog = page.elements.get('export-preview');
+  frame.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+  await page.elements.get('preview-html-btn').click();
+  assert.equal(dialog.open, true);
+  assert.equal(frame.getAttribute('sandbox'), '', 'Preview must remove all sandbox permissions');
+  assert.equal(frame.srcdoc, html);
+  assert.equal(page.downloads.length, 0);
+  assert(page.requests.filter(request => request.url.includes('/exports')).every(
+    request => request.headers['X-API-Key'] === 'legacy-key'
+  ));
+  await page.elements.get('download-html-btn').click();
+  assert.equal(page.downloads[0].filename, 'mdwb-job-1.html');
+  assert.equal(page.downloads[0].blob.type, 'text/html');
+  assert.equal(await page.downloads[0].blob.text(), html);
+  await page.elements.get('close-export-btn').click();
+  assert.equal(dialog.open, false);
+  assert.equal(frame.srcdoc, '');
+  await page.elements.get('download-html-btn').click();
+  assert.equal(page.downloads.length, 1, 'Closed preview must discard its download');
+  await page.elements.get('export-pdf-btn').click();
+  assert.equal(page.downloads[1].filename, 'mdwb-job-1.pdf');
+  assert.equal(page.downloads[1].blob.type, 'application/pdf');
+  assert.equal(await page.downloads[1].blob.text(), pdf);
+  page.controls.corruptDownload = true;
+  await page.elements.get('preview-html-btn').click();
+  assert.equal(dialog.open, false);
+  assert.equal(page.downloads.length, 2);
+  assert.match(page.elements.get('status-text').textContent, /does not match/);
+
+  const navigation = page.block('download');
+  const navigatingExport = api.exportCapture('html');
+  await navigation.started;
+  await api.loadUrl('https://example.com/next');
+  await navigatingExport;
+  assert.equal(navigation.gate.aborted, true);
+  assert.equal(api.state.currentJobId, 'job-2');
+  assert.equal(frame.srcdoc, '');
+  assert.match(page.elements.get('status-text').textContent, /Successfully loaded/);
+  await api.exportCapture('html');
+  assert.equal(dialog.open, true);
+  const account = page.block('render');
+  const accountExport = api.exportCapture('pdf');
+  await account.started;
+  await page.logout.click();
+  await accountExport;
+  assert.equal(account.gate.aborted, true);
+  assert.equal(api.state.currentJobId, null);
+  assert.equal(api.state.currentMarkdown, null);
+  assert.equal(api.state.cache.size, 0);
+  assert.equal(dialog.open, false);
+  assert.equal(frame.srcdoc, '');
+  assert.equal(page.elements.get('preview-html-btn').disabled, true);
+  assert.equal(page.auth.getApiKey(), '');
+  assert.equal(page.downloads.length, 2, 'Cancelled exports must not download');
+  for (const timer of page.scheduled) {
+    assert.equal(timer.delay, 1000);
+    timer.callback();
+  }
+  assert.equal(page.objectUrls.size, 0);
+  assert.deepEqual(page.errors, []);
+
+  for (const kind of ['browser', 'app']) {
+    for (const blockedCleanup of [false, true]) {
+      const account = await mount(kind, blockedCleanup);
+      assert.equal(account.auth.getApiKey(), 'legacy-key');
+      account.controls.authenticationOk = false;
+      account.input.value = 'rejected-key';
+      await account.form.listeners.submit({ preventDefault() {} });
+      assert.equal(account.auth.getApiKey(), 'legacy-key', 'Failed sign-in must preserve the active account');
+      account.controls.authenticationOk = true;
+      account.input.value = 'new-session-key';
+      await account.form.listeners.submit({ preventDefault() {} });
+      assert.equal(account.input.value, '');
+      assert.equal(account.requests.at(-1).headers['X-API-Key'], 'new-session-key');
+      assert.equal(account.auth.getApiKey(), '', kind + ' must prefer the new cookie session');
+      assert.deepEqual(Object.keys(account.auth.authHeaders()), [], 'No stale credential headers after account switch');
+      assert.equal(account.location.searchParams.get('keep'), '1');
+      assert.equal(account.location.hash, '#section');
+      if (!blockedCleanup) {
+        assert.equal(account.location.searchParams.has('api_key'), false);
+        assert.equal(account.storage.has('mdwb_api_key'), false);
+      } else {
+        assert.equal(account.location.searchParams.get('api_key'), 'legacy-key');
+        assert.equal(account.storage.get('mdwb_api_key'), 'legacy-key');
+      }
+      account.auth.setApiKey('deliberate-new-key');
+      assert.equal(account.auth.getApiKey(), 'deliberate-new-key', 'Explicit credential replacement must remain available');
+      assert.equal(account.auth.authHeaders()['X-API-Key'], 'deliberate-new-key');
+      await account.logout.click();
+      assert.equal(account.auth.getApiKey(), '', kind + ' sign-out must disable all legacy sources');
+      assert.deepEqual(Object.keys(account.auth.authHeaders()), []);
+      assert.deepEqual(account.errors, []);
+    }
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    subprocess.run(
+        [node_bin, "--experimental-vm-modules", "-e", script, str(web_root)],
+        check=True,
+        timeout=20,
+    )
 
 
 @pytest.fixture

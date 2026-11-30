@@ -131,7 +131,7 @@ def export_capture(
     from app.rendering import ExportRequest, ExportResponse
 
     try:
-        request = ExportRequest(format=export_format, markdown_sha256=markdown_sha256)
+        request = ExportRequest.model_validate({"format": export_format, "markdown_sha256": markdown_sha256})
     except ValueError as exc:
         raise typer.BadParameter("Use --format html or pdf and a valid SHA-256 revision.") from exc
     try:

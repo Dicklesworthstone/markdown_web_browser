@@ -11,10 +11,12 @@ const WARNING_LABELS = {
 };
 const LOCAL_STORAGE_CRAWLED_KEY = 'mdwb:crawled-links';
 const API_KEY_STORAGE_KEY = 'mdwb_api_key';
+let apiKeyOverride = null;
 const LINK_ACTION_EVENT = 'mdwb:link-open';
 const crawledLinks = new Set(loadCrawledLinkIds());
 
 function getApiKey() {
+  if (apiKeyOverride !== null) return apiKeyOverride;
   try {
     if (typeof window !== 'undefined' && window.location?.search) {
       const params = new URLSearchParams(window.location.search);
@@ -38,6 +40,7 @@ function getApiKey() {
 
 function setApiKey(apiKey) {
   const normalized = (apiKey || '').trim();
+  apiKeyOverride = normalized;
   try {
     if (typeof localStorage !== 'undefined') {
       if (normalized) {
@@ -2114,6 +2117,7 @@ function init() {
   const sse = initSseHandlers();
   initStreamControls(sse);
   setupAuthentication(() => {
+    apiKeyOverride = '';
     document.querySelectorAll('[data-sse-field]').forEach(el => { el.textContent = ''; });
     sse?.connect('demo');
   }).catch(error => console.error('Authentication settings unavailable', error));

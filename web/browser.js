@@ -9,12 +9,14 @@ const POLL_INTERVAL_MS = 1000; // Poll job status every second
 const MAX_POLL_ATTEMPTS = 600; // Max 10 minutes (600 seconds)
 const GOOGLE_SEARCH_URL = 'https://www.google.com/search?q=';
 const API_KEY_STORAGE_KEY = 'mdwb_api_key';
+let apiKeyOverride = null;
 
 // ============================================================================
 // AUTH & SECURITY HELPERS
 // ============================================================================
 
 function getApiKey() {
+    if (apiKeyOverride !== null) return apiKeyOverride;
     try {
         if (typeof window !== 'undefined' && window.location?.search) {
             const params = new URLSearchParams(window.location.search);
@@ -38,6 +40,7 @@ function getApiKey() {
 
 function setApiKey(apiKey) {
     const normalized = (apiKey || '').trim();
+    apiKeyOverride = normalized;
     try {
         if (typeof localStorage !== 'undefined') {
             if (normalized) {
@@ -352,6 +355,7 @@ class BrowserState {
         this.cache = new Map(); // URL -> { markdown, jobId, timestamp }
         this.currentView = 'rendered'; // 'rendered' or 'raw'
         this.currentJobId = null;
+        this.currentMarkdown = null;
         this.currentUrl = null;
     }
 
@@ -413,6 +417,8 @@ class BrowserState {
 
 const state = new BrowserState();
 let navigationController = null;
+let exportController = null;
+let previewExport = null;
 
 // ============================================================================
 // DOM ELEMENTS
@@ -429,6 +435,12 @@ const elements = {
     // View toggle
     renderedBtn: null,
     rawBtn: null,
+    previewHtmlBtn: null,
+    exportPdfBtn: null,
+    exportPreview: null,
+    exportPreviewFrame: null,
+    downloadHtmlBtn: null,
+    closeExportBtn: null,
 
     // Status
     statusBar: null,
@@ -487,6 +499,12 @@ function init() {
 
     elements.renderedBtn = document.getElementById('rendered-btn');
     elements.rawBtn = document.getElementById('raw-btn');
+    elements.previewHtmlBtn = document.getElementById('preview-html-btn');
+    elements.exportPdfBtn = document.getElementById('export-pdf-btn');
+    elements.exportPreview = document.getElementById('export-preview');
+    elements.exportPreviewFrame = document.getElementById('export-preview-frame');
+    elements.downloadHtmlBtn = document.getElementById('download-html-btn');
+    elements.closeExportBtn = document.getElementById('close-export-btn');
 
     elements.statusBar = document.getElementById('status-bar');
     elements.statusText = document.getElementById('status-text');
@@ -512,9 +530,12 @@ function init() {
     updateNavigationButtons();
     setStatus('Ready');
     setupAuthentication(() => {
+        apiKeyOverride = '';
         navigationController?.abort();
         state.cache.clear();
         state.currentJobId = null;
+        state.currentMarkdown = null;
+        clearExports();
         elements.renderedContent.textContent = '';
         elements.rawContent.textContent = '';
         setLoading(false);
@@ -539,6 +560,16 @@ function attachEventListeners() {
     // View toggle
     elements.renderedBtn.addEventListener('click', () => switchView('rendered'));
     elements.rawBtn.addEventListener('click', () => switchView('raw'));
+    elements.previewHtmlBtn?.addEventListener('click', () => exportCapture('html'));
+    elements.exportPdfBtn?.addEventListener('click', () => exportCapture('pdf'));
+    elements.closeExportBtn?.addEventListener('click', closeExportPreview);
+    elements.exportPreview?.addEventListener('close', () => {
+        previewExport = null;
+        if (elements.exportPreviewFrame) elements.exportPreviewFrame.srcdoc = '';
+    });
+    elements.downloadHtmlBtn?.addEventListener('click', () => {
+        if (previewExport) downloadDocument(previewExport.blob, previewExport.jobId, 'html');
+    });
 
     // Retry button
     elements.retryBtn.addEventListener('click', handleRetry);
@@ -640,6 +671,9 @@ async function loadUrl(url, options = {}) {
     navigationController = controller;
     const signal = controller.signal;
     state.currentJobId = null;
+
+    state.currentMarkdown = null;
+    clearExports();
 
     // Update URL input
     elements.urlInput.value = url;
@@ -806,12 +840,119 @@ async function fetchMarkdown(jobId, signal) {
 // ============================================================================
 
 function displayMarkdown(markdown) {
+    state.currentMarkdown = markdown;
+    updateExportButtons();
     // Render for both views
     renderMarkdown(markdown);
     renderRawMarkdown(markdown);
 
     // Show the current active view
     showContentView();
+}
+
+function updateExportButtons() {
+    const disabled = !state.currentJobId || state.currentMarkdown === null || exportController !== null;
+    if (elements.previewHtmlBtn) elements.previewHtmlBtn.disabled = disabled;
+    if (elements.exportPdfBtn) elements.exportPdfBtn.disabled = disabled;
+}
+
+function closeExportPreview() {
+    elements.exportPreview?.close?.();
+    previewExport = null;
+    if (elements.exportPreviewFrame) elements.exportPreviewFrame.srcdoc = '';
+}
+
+function clearExports() {
+    exportController?.abort();
+    exportController = null;
+    closeExportPreview();
+    updateExportButtons();
+}
+
+async function exportDigest(bytes) {
+    if (!globalThis.crypto?.subtle) {
+        throw new Error('Use HTTPS or localhost to verify exports in the browser, or use the mdwb export command.');
+    }
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function requireExportResponse(response) {
+    if (response.ok) return;
+    const error = await response.json().catch(() => ({}));
+    throw new Error(error.detail?.message || (typeof error.detail === 'string' && error.detail) || `Export request failed (${response.status}).`);
+}
+
+function downloadDocument(blob, jobId, format) {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `mdwb-${jobId}.${format}`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function exportCapture(format) {
+    if (!['html', 'pdf'].includes(format) || !state.currentJobId || state.currentMarkdown === null || exportController) return;
+    const jobId = state.currentJobId;
+    const controller = new AbortController();
+    exportController = controller;
+    updateExportButtons();
+    setLoading(true, `Rendering ${format.toUpperCase()} export...`);
+    try {
+        const sourceHash = await exportDigest(new TextEncoder().encode(state.currentMarkdown));
+        const response = await fetch(`/jobs/${encodeURIComponent(jobId)}/exports`, {
+            method: 'POST', signal: controller.signal,
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ format, markdown_sha256: sourceHash })
+        });
+        await requireExportResponse(response);
+        const receipt = await response.json();
+        const digestPattern = /^[0-9a-f]{64}$/;
+        if (receipt.job_id !== jobId || receipt.format !== format ||
+            !digestPattern.test(receipt.source_sha256) || !digestPattern.test(receipt.sha256) ||
+            sourceHash !== receipt.source_sha256 ||
+            !Number.isInteger(receipt.size_bytes) || receipt.size_bytes <= 0 || receipt.size_bytes > 32 * 1024 * 1024) {
+            throw new Error('The export receipt does not match this captured page.');
+        }
+        // Keep authenticated continuations on this server, independent of URLs in the receipt.
+        const download = await fetch(`/jobs/${encodeURIComponent(jobId)}/exports/${format}?markdown_sha256=${receipt.source_sha256}&download=true`, {
+            signal: controller.signal, headers: authHeaders()
+        });
+        await requireExportResponse(download);
+        const content = await download.arrayBuffer();
+        const digest = await exportDigest(content);
+        if (content.byteLength !== receipt.size_bytes || digest !== receipt.sha256) {
+            throw new Error('The downloaded export does not match its receipt.');
+        }
+        controller.signal.throwIfAborted();
+        if (state.currentJobId !== jobId) return;
+        const blob = new Blob([content], { type: format === 'html' ? 'text/html' : 'application/pdf' });
+        if (format === 'html' && elements.exportPreview?.showModal && elements.exportPreviewFrame) {
+            // No script, same-origin, forms, popups or top-navigation permissions.
+            elements.exportPreviewFrame.setAttribute('sandbox', '');
+            elements.exportPreviewFrame.srcdoc = new TextDecoder('utf-8', { fatal: true }).decode(content);
+            previewExport = { blob, jobId };
+            elements.exportPreview.showModal();
+            setStatus('HTML preview ready. Download it from the preview window.');
+        } else {
+            downloadDocument(blob, jobId, format);
+            setStatus(`${format.toUpperCase()} export downloaded.`);
+        }
+        if (receipt.warnings?.includes('unresolved_image')) {
+            setStatus(`${format.toUpperCase()} export ready. Unavailable or external images were omitted.`);
+        }
+    } catch (error) {
+        if (!controller.signal.aborted) setStatus(`Export failed: ${error.message}`);
+    } finally {
+        if (exportController === controller) {
+            exportController = null;
+            updateExportButtons();
+            setLoading(false);
+        }
+    }
 }
 
 function renderMarkdown(markdown) {
@@ -991,6 +1132,7 @@ window.mdwbBrowser = {
     parseMarkdownSafe,
     sanitizeRenderedDom,
     setApiKey,
-    getApiKey
+    getApiKey,
+    exportCapture
 };
 

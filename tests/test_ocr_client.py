@@ -1449,6 +1449,7 @@ def test_build_payload_selects_prompt_template_by_model() -> None:
         use_fp8=True,
         backend_mode="openai-compatible",
         backend_id="olmocr-remote-openai",
+        endpoint="https://api.deepinfra.com/v1/openai",
     )
     olm_text = olm_payload["messages"][0]["content"][0]["text"]
     assert olm_text == ocr_client_module.OLMOCR_V4_YAML_PROMPT

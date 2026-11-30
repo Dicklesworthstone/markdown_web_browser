@@ -47,6 +47,10 @@
             </div>
 
             <!-- View toggle -->
+            <div class="export-controls" aria-label="Export captured page">
+                <button id="preview-html-btn" class="export-btn" disabled>HTML preview</button>
+                <button id="export-pdf-btn" class="export-btn" disabled>Download PDF</button>
+            </div>
             <div class="view-toggle">
                 <button id="rendered-btn" class="toggle-btn active" title="Rendered Markdown">
                     <svg width="20" height="20" viewBox="0 0 20 20">
@@ -123,6 +127,18 @@
             </div>
         </div>
     </div>
+
+    <dialog id="export-preview" class="export-preview" aria-labelledby="export-preview-title">
+        <div class="export-preview-heading">
+            <div>
+                <h2 id="export-preview-title">HTML export</h2>
+                <p>Scripts and external images are disabled. Use the Markdown view to browse links.</p>
+            </div>
+            <button id="download-html-btn" class="export-btn">Download HTML</button>
+            <button id="close-export-btn" class="export-btn" autofocus>Close</button>
+        </div>
+        <iframe id="export-preview-frame" title="Exported captured page" sandbox="" referrerpolicy="no-referrer"></iframe>
+    </dialog>
 
     <!-- Vendored DOMPurify, marked, and Prism. Offline fallbacks live in browser.js. -->
     <script src="/static/purify.min.js"></script>

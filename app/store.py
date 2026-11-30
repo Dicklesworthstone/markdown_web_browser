@@ -11,6 +11,7 @@ from functools import partial
 import hashlib
 import json
 import logging
+import os
 import queue
 import re
 from enum import Enum
@@ -21,6 +22,7 @@ import tempfile
 from uuid import UUID, uuid4, uuid5
 import tarfile
 import threading
+import time
 import types
 from typing import Any, AsyncIterator, Callable, Generator, Iterable, Mapping, Sequence
 
@@ -1601,7 +1603,8 @@ class Store:
                 # bundle was downloaded. Rebuild when new files arrive rather
                 # than serving an archive that silently omits those exports.
                 if not bundle.is_file() or any(
-                    path.is_file() and path.stat().st_mtime_ns > bundle.stat().st_mtime_ns
+                    (path.is_file() or path.is_dir())
+                    and path.stat().st_mtime_ns > bundle.stat().st_mtime_ns
                     for path in paths.root.rglob("*")
                     if path.name not in {"bundle.tar.zst", "bundle-no-tiles.tar.zst"}
                 ):
@@ -2065,6 +2068,7 @@ class Store:
             return member
 
         compressor = zstd.ZstdCompressor(level=compression_level)
+        started_ns = time.time_ns()
         # Stage beside the run, outside the directory being archived. Readers
         # keep the last complete archive until compression and close succeed.
         with tempfile.TemporaryDirectory(dir=paths.root.parent) as staging:
@@ -2073,6 +2077,10 @@ class Store:
                 with compressor.stream_writer(bundle_handle) as zstd_stream:
                     with tarfile.open(mode="w|", fileobj=zstd_stream) as tar:
                         tar.add(paths.root, arcname=arcname, filter=_filter)
+            # Freshness describes the snapshot's start, not compression's end.
+            # An export published after its directory was scanned must still
+            # invalidate this archive, even if its staged files have old mtimes.
+            os.utime(staged, ns=(started_ns, started_ns))
             staged.replace(bundle_path)
         return bundle_path
 
