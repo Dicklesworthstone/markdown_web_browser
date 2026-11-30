@@ -19,7 +19,7 @@ ENVIRONMENT="production"
 ACTION="deploy"
 DOCKER_REGISTRY=""
 IMAGE_TAG="latest"
-NAMESPACE="default"
+NAMESPACE="mdwb"
 DRY_RUN=false
 
 # Print colored output
@@ -49,7 +49,7 @@ Options:
     --env ENV           Environment (development|staging|production) [default: production]
     --tag TAG           Docker image tag [default: latest]
     --registry REG      Docker registry URL
-    --namespace NS      Kubernetes namespace [default: default]
+    --namespace NS      Kubernetes namespace [default: mdwb]
     --compose           Use Docker Compose instead of Kubernetes
     --dry-run           Show what would be done without doing it
     --help, -h          Show this help message
@@ -58,8 +58,8 @@ Examples:
     # Deploy to production with Docker Compose
     $0 --compose deploy
 
-    # Deploy to Kubernetes
-    $0 --env production deploy
+    # Deploy the checked-in Kubernetes manifests with an accessible image
+    $0 --registry ghcr.io/YOUR_ACCOUNT --tag v1.2.3 deploy
 
     # Update with specific tag
     $0 --tag v1.2.3 update
@@ -71,24 +71,44 @@ EOF
     exit 0
 }
 
+fail() {
+    print_color "$RED" "$*" >&2
+    exit 1
+}
+
+# Keep every mutating command behind the same dry-run boundary.
+run() {
+    if [ "$DRY_RUN" = true ]; then
+        printf 'DRY RUN:'
+        printf ' %q' "$@"
+        printf '\n'
+    else
+        "$@"
+    fi
+}
+
 # Parse arguments
 USE_COMPOSE=false
 
 while [[ $# -gt 0 ]]; do
     case $1 in
         --env)
+            [ "$#" -ge 2 ] || fail "--env requires a value"
             ENVIRONMENT="$2"
             shift 2
             ;;
         --tag)
+            [ "$#" -ge 2 ] || fail "--tag requires a value"
             IMAGE_TAG="$2"
             shift 2
             ;;
         --registry)
+            [ "$#" -ge 2 ] || fail "--registry requires a value"
             DOCKER_REGISTRY="$2"
             shift 2
             ;;
         --namespace)
+            [ "$#" -ge 2 ] || fail "--namespace requires a value"
             NAMESPACE="$2"
             shift 2
             ;;
@@ -108,209 +128,184 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         *)
-            print_color "$RED" "Unknown option: $1"
-            usage
+            fail "Unknown option: $1 (use --help for usage)"
             ;;
     esac
 done
+
+case "$ENVIRONMENT" in
+    development|staging|production) ;;
+    *) fail "--env must be development, staging, or production" ;;
+esac
+[[ "$NAMESPACE" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ && ${#NAMESPACE} -le 63 ]] || \
+    fail "--namespace must be a Kubernetes namespace name"
+[[ "$IMAGE_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ && ${#IMAGE_TAG} -le 128 ]] || \
+    fail "--tag must be a Docker image tag"
+[[ -z "$DOCKER_REGISTRY" || "$DOCKER_REGISTRY" =~ ^[a-zA-Z0-9][a-zA-Z0-9._:/-]*[a-zA-Z0-9]$ ]] || \
+    fail "--registry must be a registry/repository prefix without a URL scheme"
+[[ "$DOCKER_REGISTRY" != *"://"* ]] || fail "--registry does not accept a URL scheme"
+IMAGE_NAME="markdown-web-browser:${IMAGE_TAG}"
+if [ -n "$DOCKER_REGISTRY" ]; then
+    IMAGE_NAME="${DOCKER_REGISTRY}/markdown-web-browser:${IMAGE_TAG}"
+fi
 
 # Build Docker image
 build_image() {
     print_color "$BLUE" "Building Docker image..."
 
-    local image_name="markdown-web-browser:${IMAGE_TAG}"
+    run docker build --platform linux/amd64 -t "$IMAGE_NAME" .
 
-    if [ ! -z "$DOCKER_REGISTRY" ]; then
-        image_name="${DOCKER_REGISTRY}/markdown-web-browser:${IMAGE_TAG}"
-    fi
-
-    if [ "$DRY_RUN" = true ]; then
-        print_color "$YELLOW" "DRY RUN: Would build image $image_name"
-        return 0
-    fi
-
-    docker build -t "$image_name" .
-
-    if [ ! -z "$DOCKER_REGISTRY" ]; then
+    if [ -n "$DOCKER_REGISTRY" ]; then
         print_color "$BLUE" "Pushing image to registry..."
-        docker push "$image_name"
+        run docker push "$IMAGE_NAME"
     fi
 
-    print_color "$GREEN" "✓ Image built: $image_name"
+    print_color "$GREEN" "Image: $IMAGE_NAME"
 }
 
 # Deploy with Docker Compose
 deploy_compose() {
     print_color "$BLUE" "Deploying with Docker Compose..."
 
-    local compose_file="docker-compose.yml"
-    local profiles=""
+    local -a profiles=()
 
     case $ENVIRONMENT in
         development)
-            profiles="--profile dev"
+            profiles=(--profile dev)
             ;;
         staging)
-            profiles=""
+            profiles=()
             ;;
         production)
-            profiles="--profile production --profile monitoring"
+            profiles=(--profile production --profile monitoring)
             ;;
     esac
 
-    if [ "$DRY_RUN" = true ]; then
-        print_color "$YELLOW" "DRY RUN: Would run: docker-compose $profiles up -d"
-        return 0
-    fi
-
     # Check if .env file exists
-    if [ ! -f .env ]; then
+    if [ ! -f .env ] && [ "$DRY_RUN" = false ]; then
         print_color "$YELLOW" "Creating .env from .env.example..."
         cp .env.example .env
         print_color "$YELLOW" "Please edit .env with your configuration"
     fi
 
     # Build and start services
-    docker-compose $profiles build
-    docker-compose $profiles up -d
+    run docker compose "${profiles[@]}" build
+    run docker compose "${profiles[@]}" up -d
 
     print_color "$GREEN" "✓ Services deployed with Docker Compose"
 
     # Show status
-    docker-compose ps
+    run docker compose ps
 }
 
-# Deploy with Kubernetes
-deploy_kubernetes() {
-    print_color "$BLUE" "Deploying to Kubernetes..."
-
-    if ! command -v kubectl &> /dev/null; then
-        print_color "$RED" "kubectl not found. Please install kubectl first."
-        exit 1
-    fi
-
-    # Check if namespace exists
-    if ! kubectl get namespace "$NAMESPACE" &> /dev/null; then
-        if [ "$DRY_RUN" = true ]; then
-            print_color "$YELLOW" "DRY RUN: Would create namespace $NAMESPACE"
-        else
-            print_color "$BLUE" "Creating namespace $NAMESPACE..."
-            kubectl create namespace "$NAMESPACE"
-        fi
-    fi
-
-    # Apply configurations
-    local k8s_dir="k8s/${ENVIRONMENT}"
-
-    if [ ! -d "$k8s_dir" ]; then
-        print_color "$RED" "Kubernetes manifests not found in $k8s_dir"
-        print_color "$YELLOW" "Creating basic manifests..."
-        mkdir -p "$k8s_dir"
-        create_k8s_manifests "$k8s_dir"
-    fi
-
+# Validate the same single-host storage contract documented by k8s/README.md.
+# Only field names are returned for missing secrets; never print secret values.
+check_kubernetes() {
+    command -v kubectl >/dev/null || fail "kubectl is required (including its kustomize command)"
     if [ "$DRY_RUN" = true ]; then
-        print_color "$YELLOW" "DRY RUN: Would apply manifests from $k8s_dir"
-        kubectl apply -f "$k8s_dir" --dry-run=client -n "$NAMESPACE"
-    else
-        kubectl apply -f "$k8s_dir" -n "$NAMESPACE"
-        print_color "$GREEN" "✓ Deployed to Kubernetes namespace: $NAMESPACE"
+        print_color "$YELLOW" "DRY RUN: Cluster checks omitted; deployment requires one mdwb-storage=true Linux amd64 node and configured mdwb-secrets in $NAMESPACE."
+        return
     fi
+    local node_rows node_name node_os node_arch missing mode
+    local -a nodes=()
+    node_rows=$(kubectl get nodes -l mdwb-storage=true -o \
+        'jsonpath={range .items[*]}{.metadata.name}{"\t"}{.metadata.labels.kubernetes\.io/os}{"\t"}{.metadata.labels.kubernetes\.io/arch}{"\n"}{end}')
+    while IFS= read -r row; do
+        [ -z "$row" ] || nodes+=("$row")
+    done <<< "$node_rows"
+    [ "${#nodes[@]}" -eq 1 ] || fail "Label exactly one storage node mdwb-storage=true; found ${#nodes[@]}. See k8s/README.md."
+    IFS=$'\t' read -r node_name node_os node_arch <<< "${nodes[0]}"
+    [ "$node_os" = linux ] && [ "$node_arch" = amd64 ] || \
+        fail "Storage node $node_name must be Linux amd64 for the pinned browser image."
+    missing=$(kubectl get secret mdwb-secrets -n "$NAMESPACE" -o \
+        'go-template={{if not .data.OLMOCR_API_KEY}}OLMOCR_API_KEY {{end}}{{if not .data.OLMOCR_SERVER}}OLMOCR_SERVER {{end}}{{if not .data.WEBHOOK_SECRET}}WEBHOOK_SECRET {{end}}') || \
+        fail "Create namespace $NAMESPACE and its mdwb-secrets first; see k8s/README.md."
+    [ -z "$missing" ] || fail "mdwb-secrets is missing required values: $missing"
+    mode=$(kubectl get pvc mdwb-data -n "$NAMESPACE" --ignore-not-found -o \
+        'jsonpath={.spec.accessModes[0]}')
+    [ -z "$mode" ] || [ "$mode" = ReadWriteOnce ] || \
+        fail "Existing mdwb-data uses $mode. Preserve existing data and follow the migration notes in k8s/README.md before deploying."
 }
 
-# Create basic Kubernetes manifests
-create_k8s_manifests() {
-    local dir="$1"
-
-    cat > "$dir/deployment.yaml" << 'EOF'
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: markdown-web-browser
-  labels:
-    app: mdwb
-spec:
-  replicas: 3
-  selector:
-    matchLabels:
-      app: mdwb
-  template:
-    metadata:
-      labels:
-        app: mdwb
-    spec:
-      containers:
-      - name: web
-        image: markdown-web-browser:latest
-        ports:
-        - containerPort: 8000
-          name: http
-        - containerPort: 9000
-          name: metrics
-        env:
-        - name: MDWB_SERVER_IMPL
-          value: "granian"
-        - name: MDWB_SERVER_WORKERS
-          value: "4"
-        resources:
-          requests:
-            memory: "1Gi"
-            cpu: "500m"
-          limits:
-            memory: "2Gi"
-            cpu: "2000m"
-        livenessProbe:
-          httpGet:
-            path: /health
-            port: 8000
-          initialDelaySeconds: 10
-          periodSeconds: 30
-        readinessProbe:
-          httpGet:
-            path: /health
-            port: 8000
-          initialDelaySeconds: 5
-          periodSeconds: 10
+# Render copies of the checked-in files. Namespace/image overlays do not rewrite
+# repository manifests, operator secrets, or the existing data volumes.
+render_kubernetes() {
+    local render_dir manifest
+    render_dir=$(mktemp -d "${TMPDIR:-/tmp}/mdwb-deploy.XXXXXX")
+    for manifest in configmap.yaml redis.yaml deployment.yaml deployment-worker.yaml service.yaml; do
+        [ -f "$SCRIPT_DIR/k8s/$manifest" ] || fail "Missing checked-in manifest: k8s/$manifest"
+        cp "$SCRIPT_DIR/k8s/$manifest" "$render_dir/$manifest"
+    done
+    cat > "$render_dir/kustomization.yaml" << EOF
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: $NAMESPACE
+resources:
+  - configmap.yaml
+  - redis.yaml
+  - deployment.yaml
+  - deployment-worker.yaml
+  - service.yaml
+patches:
+  - target:
+      kind: Deployment
+      name: mdwb-web
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: mdwb-web
+      spec:
+        template:
+          spec:
+            containers:
+              - name: web
+                image: $IMAGE_NAME
+  - target:
+      kind: Deployment
+      name: mdwb-worker
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: mdwb-worker
+      spec:
+        template:
+          spec:
+            containers:
+              - name: worker
+                image: $IMAGE_NAME
 EOF
+    kubectl kustomize "$render_dir" > "$render_dir/rendered.yaml"
+    RENDERED_MANIFEST="$render_dir/rendered.yaml"
+    print_color "$BLUE" "Rendered Kubernetes configuration: $RENDERED_MANIFEST"
+}
 
-    cat > "$dir/service.yaml" << 'EOF'
-apiVersion: v1
-kind: Service
-metadata:
-  name: markdown-web-browser
-spec:
-  selector:
-    app: mdwb
-  ports:
-  - name: http
-    port: 80
-    targetPort: 8000
-  - name: metrics
-    port: 9000
-    targetPort: 9000
-  type: LoadBalancer
-EOF
-
-    print_color "$GREEN" "✓ Created Kubernetes manifests in $dir"
+deploy_kubernetes() {
+    print_color "$BLUE" "Deploying the checked-in durable Kubernetes configuration..."
+    run kubectl apply -f "$RENDERED_MANIFEST" -n "$NAMESPACE"
+    run kubectl rollout status deployment/mdwb-redis -n "$NAMESPACE" --timeout=300s
+    run kubectl rollout status deployment/mdwb-worker -n "$NAMESPACE" --timeout=300s
+    run kubectl rollout status deployment/mdwb-web -n "$NAMESPACE" --timeout=300s
 }
 
 # Show status
 show_status() {
     if [ "$USE_COMPOSE" = true ]; then
         print_color "$BLUE" "Docker Compose Status:"
-        docker-compose ps
+        run docker compose ps
     else
         print_color "$BLUE" "Kubernetes Status:"
-        kubectl get all -n "$NAMESPACE" -l app=mdwb
+        run kubectl get all -n "$NAMESPACE" -l app=markdown-web-browser
     fi
 }
 
 # Show logs
 show_logs() {
     if [ "$USE_COMPOSE" = true ]; then
-        docker-compose logs -f --tail=100
+        run docker compose logs -f --tail=100
     else
-        kubectl logs -f -n "$NAMESPACE" -l app=mdwb --max-log-requests=10
+        run kubectl logs -f -n "$NAMESPACE" -l app=markdown-web-browser --max-log-requests=10
     fi
 }
 
@@ -318,10 +313,10 @@ show_logs() {
 stop_deployment() {
     if [ "$USE_COMPOSE" = true ]; then
         print_color "$YELLOW" "Stopping Docker Compose services..."
-        docker-compose down
+        run docker compose down
     else
         print_color "$YELLOW" "Scaling down Kubernetes deployment..."
-        kubectl scale deployment markdown-web-browser -n "$NAMESPACE" --replicas=0
+        run kubectl scale deployment mdwb-web mdwb-worker -n "$NAMESPACE" --replicas=0
     fi
     print_color "$GREEN" "✓ Services stopped"
 }
@@ -330,13 +325,12 @@ stop_deployment() {
 cleanup() {
     if [ "$USE_COMPOSE" = true ]; then
         print_color "$YELLOW" "Cleaning Docker Compose resources..."
-        docker-compose down -v --remove-orphans
-        docker system prune -f
+        run docker compose down --remove-orphans
     else
         print_color "$YELLOW" "Cleaning Kubernetes resources..."
-        kubectl delete all -n "$NAMESPACE" -l app=mdwb
+        run kubectl delete all -n "$NAMESPACE" -l app=markdown-web-browser
     fi
-    print_color "$GREEN" "✓ Resources cleaned"
+    print_color "$GREEN" "Runtime resources removed; persistent volumes and secrets retained."
 }
 
 # Main execution
@@ -355,7 +349,11 @@ main() {
     echo
 
     case $ACTION in
-        deploy)
+        deploy|update)
+            if [ "$USE_COMPOSE" = false ]; then
+                check_kubernetes
+                render_kubernetes
+            fi
             build_image
             if [ "$USE_COMPOSE" = true ]; then
                 deploy_compose
@@ -363,26 +361,15 @@ main() {
                 deploy_kubernetes
             fi
             ;;
-        update)
-            build_image
-            if [ "$USE_COMPOSE" = true ]; then
-                docker-compose pull
-                docker-compose up -d
-            else
-                kubectl set image deployment/markdown-web-browser \
-                    web=markdown-web-browser:${IMAGE_TAG} \
-                    -n "$NAMESPACE"
-                kubectl rollout status deployment/markdown-web-browser -n "$NAMESPACE"
-            fi
-            print_color "$GREEN" "✓ Update complete"
-            ;;
         rollback)
             if [ "$USE_COMPOSE" = true ]; then
                 print_color "$RED" "Rollback not supported with Docker Compose"
                 exit 1
             else
-                kubectl rollout undo deployment/markdown-web-browser -n "$NAMESPACE"
-                kubectl rollout status deployment/markdown-web-browser -n "$NAMESPACE"
+                run kubectl rollout undo deployment/mdwb-worker -n "$NAMESPACE"
+                run kubectl rollout undo deployment/mdwb-web -n "$NAMESPACE"
+                run kubectl rollout status deployment/mdwb-worker -n "$NAMESPACE" --timeout=300s
+                run kubectl rollout status deployment/mdwb-web -n "$NAMESPACE" --timeout=300s
             fi
             print_color "$GREEN" "✓ Rollback complete"
             ;;

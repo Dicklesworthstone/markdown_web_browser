@@ -1,18 +1,17 @@
+# Optional within-node scaling. This does not increase the shared capture limit
+# or move SQLite/artifacts to multiple nodes. Size the selected node first.
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
   name: mdwb-web-hpa
   namespace: mdwb
-  labels:
-    app: markdown-web-browser
-    component: web
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
     kind: Deployment
     name: mdwb-web
-  minReplicas: 2
-  maxReplicas: 10
+  minReplicas: 1
+  maxReplicas: 2
   metrics:
     - type: Resource
       resource:
@@ -20,31 +19,11 @@ spec:
         target:
           type: Utilization
           averageUtilization: 70
-    - type: Resource
-      resource:
-        name: memory
-        target:
-          type: Utilization
-          averageUtilization: 80
   behavior:
     scaleDown:
-      stabilizationWindowSeconds: 300  # Wait 5 min before scaling down
-      policies:
-        - type: Percent
-          value: 50
-          periodSeconds: 60
-        - type: Pods
-          value: 1
-          periodSeconds: 60
+      stabilizationWindowSeconds: 300
     scaleUp:
-      stabilizationWindowSeconds: 0  # Scale up immediately
-      policies:
-        - type: Percent
-          value: 100
-          periodSeconds: 30
-        - type: Pods
-          value: 2
-          periodSeconds: 30
+      stabilizationWindowSeconds: 60
 
 ---
 apiVersion: autoscaling/v2
@@ -52,16 +31,13 @@ kind: HorizontalPodAutoscaler
 metadata:
   name: mdwb-worker-hpa
   namespace: mdwb
-  labels:
-    app: markdown-web-browser
-    component: worker
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
     kind: Deployment
     name: mdwb-worker
-  minReplicas: 3
-  maxReplicas: 20  # Can scale more aggressively for workers
+  minReplicas: 1
+  maxReplicas: 3
   metrics:
     - type: Resource
       resource:
@@ -69,25 +45,8 @@ spec:
         target:
           type: Utilization
           averageUtilization: 75
-    - type: Resource
-      resource:
-        name: memory
-        target:
-          type: Utilization
-          averageUtilization: 85
   behavior:
     scaleDown:
-      stabilizationWindowSeconds: 600  # Wait 10 min before scaling down workers
-      policies:
-        - type: Percent
-          value: 25
-          periodSeconds: 120
+      stabilizationWindowSeconds: 600
     scaleUp:
-      stabilizationWindowSeconds: 0
-      policies:
-        - type: Percent
-          value: 200
-          periodSeconds: 30
-        - type: Pods
-          value: 5
-          periodSeconds: 30
+      stabilizationWindowSeconds: 60

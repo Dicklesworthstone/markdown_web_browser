@@ -7,7 +7,7 @@ metadata:
     app: markdown-web-browser
     component: worker
 spec:
-  replicas: 3  # Scale workers based on load
+  replicas: 1
   selector:
     matchLabels:
       app: markdown-web-browser
@@ -18,53 +18,27 @@ spec:
         app: markdown-web-browser
         component: worker
     spec:
+      # Must select the same single node and PVC as the web deployment.
+      nodeSelector:
+        mdwb-storage: "true"
+        kubernetes.io/os: linux
+        kubernetes.io/arch: amd64
+      terminationGracePeriodSeconds: 90
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
       containers:
         - name: worker
-          image: markdown-web-browser:latest  # Same image as web
+          image: markdown-web-browser:latest  # Use exactly the web image revision.
           imagePullPolicy: Always
-          command: ["python", "scripts/run_worker.py"]
-          env:
-            # Load configuration from ConfigMap
-            - name: CAPTURE_VIEWPORT_WIDTH
-              valueFrom:
-                configMapKeyRef:
-                  name: mdwb-config
-                  key: CAPTURE_VIEWPORT_WIDTH
-            - name: CAPTURE_VIEWPORT_HEIGHT
-              valueFrom:
-                configMapKeyRef:
-                  name: mdwb-config
-                  key: CAPTURE_VIEWPORT_HEIGHT
-            - name: OLMOCR_MODEL
-              valueFrom:
-                configMapKeyRef:
-                  name: mdwb-config
-                  key: OLMOCR_MODEL
-
-            # Load secrets
-            - name: OLMOCR_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: mdwb-secrets
-                  key: OLMOCR_API_KEY
-            - name: OLMOCR_SERVER
-              valueFrom:
-                secretKeyRef:
-                  name: mdwb-secrets
-                  key: OLMOCR_SERVER
-
-            # Redis connection for job queue
-            - name: REDIS_HOST
-              valueFrom:
-                secretKeyRef:
-                  name: mdwb-secrets
-                  key: REDIS_HOST
-            - name: REDIS_PORT
-              valueFrom:
-                secretKeyRef:
-                  name: mdwb-secrets
-                  key: REDIS_PORT
-
+          command: ["python", "-m", "scripts.run_worker"]
+          envFrom:
+            - configMapRef:
+                name: mdwb-config
+            - secretRef:
+                name: mdwb-secrets
           resources:
             requests:
               cpu: 1000m
@@ -72,28 +46,26 @@ spec:
             limits:
               cpu: 4000m
               memory: 8Gi
-
+          startupProbe:
+            exec:
+              command: ["python", "-m", "scripts.run_worker", "--check"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 24
+          livenessProbe:
+            exec:
+              command: ["python", "-m", "scripts.run_worker", "--check"]
+            periodSeconds: 30
+            timeoutSeconds: 5
+          readinessProbe:
+            exec:
+              command: ["python", "-m", "scripts.run_worker", "--check"]
+            periodSeconds: 10
+            timeoutSeconds: 5
           volumeMounts:
-            - name: cache
-              mountPath: /app/.cache
-            - name: data
+            - name: state
               mountPath: /app/data
-            - name: ops
-              mountPath: /app/ops
-
       volumes:
-        - name: cache
-          emptyDir:
-            sizeLimit: 20Gi  # Workers need more cache for parallel jobs
-        - name: data
+        - name: state
           persistentVolumeClaim:
             claimName: mdwb-data
-        - name: ops
-          persistentVolumeClaim:
-            claimName: mdwb-ops
-
-      # Security context
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 1000
-        fsGroup: 1000

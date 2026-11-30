@@ -12,7 +12,6 @@ spec:
     - name: redis
       port: 6379
       targetPort: 6379
-      protocol: TCP
   selector:
     app: markdown-web-browser
     component: redis
@@ -28,6 +27,9 @@ metadata:
     component: redis
 spec:
   replicas: 1
+  # Avoid competing Redis processes writing the same AOF on an update.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: markdown-web-browser
@@ -38,13 +40,14 @@ spec:
         app: markdown-web-browser
         component: redis
     spec:
+      terminationGracePeriodSeconds: 60
       containers:
         - name: redis
           image: redis:7-alpine
+          command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--dir", "/data"]
           ports:
             - name: redis
               containerPort: 6379
-              protocol: TCP
           resources:
             requests:
               cpu: 100m
@@ -53,23 +56,36 @@ spec:
               cpu: 500m
               memory: 512Mi
           livenessProbe:
-            tcpSocket:
-              port: 6379
-            initialDelaySeconds: 30
+            exec:
+              command: ["redis-cli", "ping"]
+            initialDelaySeconds: 10
             periodSeconds: 10
+            timeoutSeconds: 3
           readinessProbe:
             exec:
-              command:
-                - redis-cli
-                - ping
-            initialDelaySeconds: 5
+              command: ["redis-cli", "ping"]
             periodSeconds: 5
+            timeoutSeconds: 3
           volumeMounts:
             - name: redis-data
               mountPath: /data
       volumes:
         - name: redis-data
-          emptyDir: {}
-          # For persistence, use a PVC instead:
-          # persistentVolumeClaim:
-          #   claimName: mdwb-redis-data
+          persistentVolumeClaim:
+            claimName: mdwb-redis-data
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mdwb-redis-data
+  namespace: mdwb
+  labels:
+    app: markdown-web-browser
+spec:
+  accessModes: [ReadWriteOnce]
+  volumeMode: Filesystem
+  resources:
+    requests:
+      storage: 10Gi
+  # storageClassName: your-block-csi-class

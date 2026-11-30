@@ -17,8 +17,13 @@ curl -fsS http://127.0.0.1:8000/health/ready
 ```
 
 ### Deploy to Kubernetes
+
+Complete the node, storage, and secret setup in [k8s/README.md](k8s/README.md),
+then deploy an image from a registry reachable by the cluster:
+
 ```bash
-./deploy.sh --env production deploy
+./deploy.sh --registry ghcr.io/YOUR_ACCOUNT --tag v1.2.3 --dry-run deploy
+./deploy.sh --registry ghcr.io/YOUR_ACCOUNT --tag v1.2.3 deploy
 ```
 
 ## Table of Contents
@@ -127,17 +132,37 @@ docker-compose --profile production --profile monitoring up -d
 
 ### 4. Kubernetes Deployment
 
-#### Apply manifests:
-```bash
-kubectl apply -f k8s/production/
-```
+The checked-in manifests live directly in `k8s/`. They run the API and capture
+workers on **exactly one Linux amd64 node** labeled `mdwb-storage=true`, with
+one shared filesystem for SQLite, its operating-system locks, and all capture
+artifacts. Redis uses a separate persistent volume. This supports pod restart
+recovery; it does not provide multi-node high availability.
 
-#### Using Helm (if available):
+Follow the [Kubernetes guide](k8s/README.md) to select compatible storage, label
+the node, and create the namespace and populated `mdwb-secrets` Secret. Existing
+installations must preserve their database and artifact paths before applying
+the new layout; the launcher does not migrate data or change PVC access modes.
+
+`deploy.sh deploy` and `deploy.sh update` render the checked-in ConfigMap, Redis,
+API, worker, and service manifests, then build/push the selected image and apply
+that configuration. `--registry` and `--tag` select the same image for both API
+and worker. `--namespace` defaults to `mdwb` and applies to every rendered
+resource; create the namespace and its Secret there before using a custom name.
+`--env` selects Compose profiles and does not select a separate Kubernetes tree.
+
+`--dry-run` renders a reviewable manifest and prints the commands without
+building, pushing, changing the cluster, or accessing its secrets. The temporary
+render directory is retained, and repository files and populated secret files
+remain intact. Normal deployment checks the storage-node topology and required
+Secret keys before building. HPA and ingress remain explicit optional steps in
+the Kubernetes guide.
+
+After deployment, create a stored API key and reach the service locally:
+
 ```bash
-helm install mdwb ./helm/markdown-web-browser \
-  --namespace mdwb \
-  --create-namespace \
-  --values helm/values-production.yaml
+kubectl exec -n mdwb deployment/mdwb-web -- \
+  python -m scripts.manage_api_keys create production --owner operator
+kubectl port-forward -n mdwb service/mdwb-web 8000:80
 ```
 
 ## Configuration
@@ -220,18 +245,19 @@ server {
 - 4-8 CPU cores, 8-16GB RAM
 
 ```bash
-docker-compose --profile production up -d --scale web=3
+docker compose -f compose.workers.yaml up --build --wait -d
 ```
 
-### Large Scale (100+ users)
-- Kubernetes deployment
-- PostgreSQL database
-- Redis cluster
-- S3-compatible object storage
-- Horizontal pod autoscaling
+### Kubernetes with a Shared Storage Node
+
+The supplied Kubernetes deployment uses SQLite, a persistent Redis instance,
+and a shared filesystem. Optional HPA can add API and worker pods on the same
+selected node. Pod counts are limited by that node's capacity and the shared
+capture limit; the manifests do not supply PostgreSQL, object storage, or
+multi-node failover.
 
 ```bash
-./deploy.sh --env production --namespace mdwb deploy
+./deploy.sh --registry ghcr.io/YOUR_ACCOUNT --tag v1.2.3 --namespace mdwb deploy
 ```
 
 ## Monitoring
@@ -247,8 +273,9 @@ Metrics exposed on port 9000:
 
 ### Health Checks
 
-- **Liveness**: `GET /health`
-- **Readiness**: `GET /ready`
+- **Liveness**: `GET /health/live`
+- **Readiness**: `GET /health/ready`
+- **Worker readiness**: `python -m scripts.run_worker --check`
 - **Metrics**: `GET /metrics`
 
 ### Logging
@@ -268,7 +295,7 @@ docker logs -f mdwb
 docker-compose logs -f web
 
 # Kubernetes
-kubectl logs -f deployment/markdown-web-browser
+kubectl logs -f -n mdwb deployment/mdwb-web
 ```
 
 ## Security

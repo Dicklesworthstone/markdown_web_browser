@@ -1,494 +1,199 @@
-# Kubernetes Deployment Guide
+# Kubernetes deployment: one shared storage node
 
-This directory contains Kubernetes manifests for deploying the Markdown Web Browser in a production Kubernetes cluster.
+These manifests run the authenticated API, durable Arq workers, and Redis.
+All API and capture-worker pods run on **exactly one labeled Linux amd64 node**
+and mount the same filesystem. This is the Kubernetes equivalent of the
+single-host topology in [compose.workers.yaml](../compose.workers.yaml).
 
-## Architecture
+This example provides pod restart recovery and shared artifact access. It does
+not provide multi-node high availability. SQLite WAL requires readers and writers
+on the same host, and the capture-capacity registry uses operating-system file
+locks. Do not use NFS or another network filesystem for the application database.
+See the [SQLite WAL restrictions](https://www.sqlite.org/wal.html) and
+[Kubernetes volume access modes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#access-modes).
 
-The deployment consists of:
+## Runtime and storage contract
 
-- **Web Pods** (`mdwb-web`): FastAPI servers handling HTTP requests
-- **Worker Pods** (`mdwb-worker`): Arq workers processing background jobs
-- **Redis**: Job queue for coordinating work between web and workers
-- **Persistent Storage**: For captured data and operational logs
-- **Autoscaling**: HPA for both web and worker deployments
-- **Ingress**: External HTTPS access with optional cert-manager
+Both application Deployments load the complete mdwb-config ConfigMap and
+mdwb-secrets Secret. Secret entries override ConfigMap entries when a key appears
+in both. The selected settings are:
 
-## Prerequisites
+| Setting | Value |
+| --- | --- |
+| MDWB_JOB_BACKEND | redis |
+| REDIS_URL | redis://mdwb-redis:6379/0 |
+| MDWB_SERVER_WORKERS | 1 per API pod |
+| RUNS_DB_PATH | /app/data/runs.db |
+| CACHE_ROOT | /app/data/cache |
+| WARNING_LOG_PATH | /app/data/ops/warnings.jsonl |
+| QUEUE_MAX_JOBS / MAX_CONCURRENT_BROWSERS | 4 / 4 |
 
-1. **Kubernetes Cluster** (v1.24+)
-   - GKE, EKS, AKS, or self-hosted cluster
-   - At least 3 nodes with 4 CPU / 8GB RAM each
+The mdwb-data PVC contains the database, WAL files, durable event/crawl state,
+runs.db.worker-capacity lock directory, artifacts, and warning logs. API and worker
+pods mount it at /app/data, so artifacts produced by a worker are visible to
+every API pod. Both run as UID/GID group 1000 through the pod security context.
 
-2. **kubectl** configured to access your cluster
+The application PVC requests ReadWriteOnce with Filesystem volume mode.
+ReadWriteOnce permits multiple pods on the same node; it is not
+ReadWriteOncePod. Choose a block-backed or local filesystem StorageClass that
+supports SQLite WAL, shared mmap files, and POSIX advisory locks. The sample
+omits storageClassName; use the cluster default only after checking those
+properties, or set a suitable class explicitly in the PVC.
 
-3. **Ingress Controller** (optional, for external access)
-   ```bash
-   # Install nginx ingress controller
-   kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/main/deploy/static/provider/cloud/deploy.yaml
-   ```
+Redis has a separate mdwb-redis-data PVC, append-only persistence, and a Recreate
+update strategy. Its AOF uses every-second fsync; this is not a zero-loss backup
+guarantee. SQLite admission/crawl records and Redis persistence are both part of
+recovery. Back up both volumes consistently for your operational requirements.
 
-4. **Cert-Manager** (optional, for automatic HTTPS)
-   ```bash
-   kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.13.0/cert-manager.yaml
-   ```
+The blocklist comes from the image's /app/config/blocklist.json. No separately
+created mdwb-blocklist ConfigMap is required. If you deliberately override it,
+mount a real ConfigMap containing blocklist.json into both application pods.
 
-5. **Metrics Server** (for HPA)
-   ```bash
-   kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
-   ```
+## Fresh installation
 
-## Quick Start
+1. Build and push the repository Dockerfile to a registry reachable by the
+   cluster. Set the same immutable image reference in deployment.yaml and
+   deployment-worker.yaml. The current image installs the pinned Chrome for
+   Testing build for Linux amd64. Optional focr, fmd, and native remote-transport
+   binaries must be included in a derived image or provided explicitly; they
+   are not installed by these manifests.
 
-### 1. Create Namespace
+2. Select one Linux amd64 node with enough allocatable resources for the pod
+   requests, configured capture concurrency, and rolling-update headroom.
+   Label **exactly one node**:
 
-```bash
-kubectl apply -f namespace.yaml
-```
+   ~~~bash
+   kubectl label node YOUR_STORAGE_NODE mdwb-storage=true
+   kubectl get nodes -l mdwb-storage=true -o name
+   ~~~
 
-### 2. Create Secrets
+   The second command must list exactly one node before applying the workloads.
+   A label matching several nodes does not enforce the required topology.
+   Check node labels again before enabling HPA or changing scheduling.
+   [nodeSelector](https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#nodeselector)
+   constrains both application Deployments to this node.
 
-Copy the template and fill in your credentials:
+3. Select compatible StorageClasses in deployment.yaml and redis.yaml.
+   Review their capacity requests and the application's pod resource budgets.
+   Local PVs must have node affinity matching the selected application node;
+   your CSI driver must support multiple mounts of the application PVC on that
+   same node.
 
-```bash
-cp secret.yaml.template secret.yaml
-# Edit secret.yaml with your API keys
-vi secret.yaml
-```
+4. Create the namespace and configuration. Copy the secret template only when
+   no populated secret file already exists, then edit it locally:
 
-Required secrets:
-- `OLMOCR_API_KEY`: Get from https://ai2endpoints.cirrascale.ai
-- `WEBHOOK_SECRET`: Generate with `openssl rand -hex 32`
+   ~~~bash
+   kubectl apply -f k8s/namespace.yaml
+   test -e k8s/secret.yaml || cp k8s/secret.yaml.template k8s/secret.yaml
+   # Set OCR credentials and WEBHOOK_SECRET in k8s/secret.yaml.
+   kubectl apply -f k8s/secret.yaml
+   kubectl apply -f k8s/configmap.yaml
+   ~~~
 
-Apply the secrets:
+   Do not commit the populated secret file. For an external Redis service, add
+   REDIS_URL to the Secret, including URL-encoded credentials and rediss:// when
+   appropriate. REDIS_HOST, REDIS_PORT, and REDIS_PASSWORD are not read by the
+   current queue configuration.
 
-```bash
-kubectl apply -f secret.yaml
-```
+5. Start Redis, then the applications:
 
-**Important**: DO NOT commit `secret.yaml` to git! It's in `.gitignore`.
+   ~~~bash
+   kubectl apply -f k8s/redis.yaml
+   kubectl rollout status deployment/mdwb-redis -n mdwb
+   kubectl apply -f k8s/deployment.yaml
+   kubectl apply -f k8s/deployment-worker.yaml
+   kubectl apply -f k8s/service.yaml
+   kubectl rollout status deployment/mdwb-worker -n mdwb
+   kubectl rollout status deployment/mdwb-web -n mdwb
+   ~~~
 
-### 3. Apply Configuration
+   Web liveness uses /health/live and readiness uses /health/ready.
+   Worker probes execute python -m scripts.run_worker --check, which checks Arq
+   heartbeats for every configured priority. Check both deployments: a live API
+   endpoint alone does not prove that workers or OCR providers are usable.
 
-```bash
-kubectl apply -f configmap.yaml
-```
+6. Create an API key in the shared database and open a local connection:
 
-### 4. Deploy Redis
+   ~~~bash
+   kubectl exec -n mdwb deployment/mdwb-web -- \
+     python -m scripts.manage_api_keys create production --owner operator
+   kubectl port-forward -n mdwb service/mdwb-web 8000:80
+   ~~~
 
-```bash
-kubectl apply -f redis.yaml
-```
+   Keep the generated key securely and supply it through the client's MDWB_API_KEY
+   environment variable. Use mdwb agent capture with --api-base
+   http://127.0.0.1:8000 for a capture, then retrieve its status and artifact
+   through the API. Verify the returned artifact from another API pod when using
+   more than one replica. Hosted OCR requires valid configured credentials;
+   these repository checks do not replace a real cluster/provider capture.
 
-Wait for Redis to be ready:
+## Scaling and updates
 
-```bash
-kubectl wait --for=condition=available --timeout=60s deployment/mdwb-redis -n mdwb
-```
+The defaults are one API pod and one worker pod. Optional hpa.yaml allows up to
+two API pods and three worker pods, still on the same selected node. It requires
+the cluster metrics API. Additional worker pods do not multiply the shared
+capture limit; the database-adjacent capacity locks enforce the configured
+limit across participating workers.
 
-### 5. Deploy Web Service
-
-```bash
-kubectl apply -f deployment.yaml
-kubectl apply -f service.yaml
-```
-
-Wait for pods to be ready:
-
-```bash
-kubectl wait --for=condition=available --timeout=120s deployment/mdwb-web -n mdwb
-```
-
-### 6. Deploy Workers
-
-```bash
-kubectl apply -f deployment-worker.yaml
-```
-
-### 7. Setup Autoscaling
-
-```bash
-kubectl apply -f hpa.yaml
-```
-
-### 8. Setup Ingress (Optional)
-
-Edit `ingress.yaml` and replace `mdwb.example.com` with your domain:
-
-```bash
-vi ingress.yaml  # Update domain
-kubectl apply -f ingress.yaml
-```
-
-## Deployment Order
-
-**Full deployment in correct order**:
-
-```bash
-# 1. Namespace and configuration
-kubectl apply -f namespace.yaml
-kubectl apply -f secret.yaml
-kubectl apply -f configmap.yaml
-
-# 2. Dependencies
-kubectl apply -f redis.yaml
-
-# 3. Application
-kubectl apply -f deployment.yaml
-kubectl apply -f deployment-worker.yaml
-kubectl apply -f service.yaml
-
-# 4. Autoscaling and ingress
-kubectl apply -f hpa.yaml
-kubectl apply -f ingress.yaml
-```
-
-## Verification
-
-### Check Pod Status
-
-```bash
-kubectl get pods -n mdwb
-
-# Expected output:
-# NAME                          READY   STATUS    RESTARTS   AGE
-# mdwb-redis-xxx                1/1     Running   0          2m
-# mdwb-web-xxx                  1/1     Running   0          1m
-# mdwb-web-yyy                  1/1     Running   0          1m
-# mdwb-worker-xxx               1/1     Running   0          1m
-# mdwb-worker-yyy               1/1     Running   0          1m
-# mdwb-worker-zzz               1/1     Running   0          1m
-```
-
-### Check Logs
-
-```bash
-# Web pods
-kubectl logs -f deployment/mdwb-web -n mdwb
-
-# Worker pods
-kubectl logs -f deployment/mdwb-worker -n mdwb
-
-# Redis
-kubectl logs -f deployment/mdwb-redis -n mdwb
-```
-
-### Test Health Endpoint
-
-```bash
-# Port forward to local machine
-kubectl port-forward -n mdwb service/mdwb-web 8000:80
-
-# Test in another terminal
-curl http://localhost:8000/health
-```
-
-### Check Metrics
-
-```bash
-kubectl port-forward -n mdwb service/mdwb-web 9000:9000
-curl http://localhost:9000/metrics
-```
-
-## Scaling
-
-### Manual Scaling
-
-```bash
-# Scale web pods
-kubectl scale deployment mdwb-web --replicas=5 -n mdwb
-
-# Scale worker pods
-kubectl scale deployment mdwb-worker --replicas=10 -n mdwb
-```
-
-### Autoscaling
-
-Autoscaling is configured via HPA:
-
-```bash
-# Check HPA status
+~~~bash
+kubectl apply -f k8s/hpa.yaml
 kubectl get hpa -n mdwb
-
-# Web HPA: 2-10 pods based on CPU/memory
-# Worker HPA: 3-20 pods based on CPU/memory
-```
-
-## Resource Sizing
-
-### Small Deployment (< 10 req/min)
-- Web: 2 replicas, 500m CPU / 1Gi RAM each
-- Workers: 2 replicas, 1 CPU / 2Gi RAM each
-- Total: 3 CPU / 6Gi RAM
-
-### Medium Deployment (10-100 req/min)
-- Web: 5 replicas, 1 CPU / 2Gi RAM each
-- Workers: 5 replicas, 2 CPU / 4Gi RAM each
-- Total: 15 CPU / 30Gi RAM
-
-### Large Deployment (100+ req/min)
-- Web: 10 replicas, 2 CPU / 4Gi RAM each
-- Workers: 15 replicas, 4 CPU / 8Gi RAM each
-- Total: 80 CPU / 160Gi RAM
-
-## Storage
-
-### Persistent Volumes
-
-The deployment uses two PVCs:
-
-1. **mdwb-data** (50Gi): Captured data, SQLite database
-2. **mdwb-ops** (10Gi): Operational logs, warnings
-
-For production, use a storage class with backup capabilities:
-
-```yaml
-# Example: Use GCP Persistent Disk
-storageClassName: pd-ssd
-
-# Example: Use AWS EBS
-storageClassName: gp3
-
-# Example: Use NFS for shared storage
-storageClassName: nfs-client
-```
-
-### Cache Storage
-
-Web and worker pods use `emptyDir` for cache (ephemeral). For better performance, use local SSDs:
-
-```yaml
-volumes:
-  - name: cache
-    hostPath:
-      path: /mnt/fast-cache
-      type: DirectoryOrCreate
-```
-
-## Monitoring
-
-### Prometheus Integration
-
-The service is annotated for Prometheus scraping:
-
-```yaml
-annotations:
-  prometheus.io/scrape: "true"
-  prometheus.io/port: "9000"
-  prometheus.io/path: "/metrics"
-```
-
-Install Prometheus Operator:
-
-```bash
-kubectl apply -f https://raw.githubusercontent.com/prometheus-operator/prometheus-operator/main/bundle.yaml
-```
-
-### Grafana Dashboards
-
-Key metrics to monitor:
-
-- **Request Rate**: `http_requests_total`
-- **Response Time**: `http_request_duration_seconds`
-- **Capture Time**: `capture_duration_seconds_sum`
-- **OCR Throughput**: `ocr_tiles_processed_total`
-- **Queue Depth**: Redis queue lengths
-- **Pod Resources**: CPU/memory utilization
-
-## Security
-
-### API Keys
-
-Generate API keys inside a pod:
-
-```bash
-kubectl exec -it deployment/mdwb-web -n mdwb -- \
-  python scripts/manage_api_keys.py create "production-key" --rate-limit 100
-```
-
-Save the generated key and configure clients to use it:
-
-```bash
-curl -H "X-API-Key: mdwb_xxxxx" https://mdwb.example.com/jobs
-```
-
-### Network Policies
-
-Apply network policies to restrict pod communication:
-
-```yaml
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: mdwb-netpol
-  namespace: mdwb
-spec:
-  podSelector:
-    matchLabels:
-      app: markdown-web-browser
-  policyTypes:
-    - Ingress
-    - Egress
-  ingress:
-    - from:
-        - namespaceSelector:
-            matchLabels:
-              name: ingress-nginx
-  egress:
-    - to:
-        - podSelector:
-            matchLabels:
-              component: redis
-    - to:  # Allow external OCR API
-        - namespaceSelector: {}
-      ports:
-        - protocol: TCP
-          port: 443
-```
-
-## Troubleshooting
-
-### Pods Not Starting
-
-```bash
-# Describe pod to see events
-kubectl describe pod -n mdwb <pod-name>
-
-# Check logs
-kubectl logs -n mdwb <pod-name>
-
-# Common issues:
-# - Missing secrets: Check secret.yaml is applied
-# - Image pull errors: Update image or registry credentials
-# - Resource limits: Increase node capacity or reduce limits
-```
-
-### Health Check Failures
-
-```bash
-# Test health endpoint directly
-kubectl exec -it deployment/mdwb-web -n mdwb -- \
-  curl http://localhost:8000/health
-
-# Common issues:
-# - libvips not installed: Check Dockerfile includes libvips
-# - Playwright browsers missing: Run playwright install in image
-```
-
-### Redis Connection Issues
-
-```bash
-# Test Redis connection
-kubectl exec -it deployment/mdwb-redis -n mdwb -- redis-cli ping
-
-# Should return: PONG
-```
-
-### Worker Not Processing Jobs
-
-```bash
-# Check worker logs
-kubectl logs -f deployment/mdwb-worker -n mdwb
-
-# Test job queue manually
-kubectl exec -it deployment/mdwb-web -n mdwb -- python -c "
-from app.queue import get_queue
-import asyncio
-
-async def test():
-    queue = await get_queue()
-    stats = await queue.get_queue_stats()
-    print(stats)
-
-asyncio.run(test())
-"
-```
-
-## Updating
-
-### Rolling Update
-
-```bash
-# Update image tag
-kubectl set image deployment/mdwb-web web=markdown-web-browser:v1.2.0 -n mdwb
-kubectl set image deployment/mdwb-worker worker=markdown-web-browser:v1.2.0 -n mdwb
-
-# Watch rollout
-kubectl rollout status deployment/mdwb-web -n mdwb
-kubectl rollout status deployment/mdwb-worker -n mdwb
-```
-
-### Rollback
-
-```bash
-# Rollback to previous version
-kubectl rollout undo deployment/mdwb-web -n mdwb
-kubectl rollout undo deployment/mdwb-worker -n mdwb
-```
-
-## Cleanup
-
-```bash
-# Delete all resources
-kubectl delete namespace mdwb
-
-# Or delete individually
-kubectl delete -f hpa.yaml
-kubectl delete -f ingress.yaml
-kubectl delete -f service.yaml
-kubectl delete -f deployment-worker.yaml
-kubectl delete -f deployment.yaml
-kubectl delete -f redis.yaml
-kubectl delete -f configmap.yaml
-kubectl delete -f secret.yaml
-kubectl delete -f namespace.yaml
-```
-
-## Advanced Configuration
-
-### Custom Docker Registry
-
-Update image references in deployments:
-
-```yaml
-spec:
-  template:
-    spec:
-      imagePullSecrets:
-        - name: registry-credentials
-      containers:
-        - name: web
-          image: myregistry.example.com/markdown-web-browser:latest
-```
-
-Create registry secret:
-
-```bash
-kubectl create secret docker-registry registry-credentials \
-  --docker-server=myregistry.example.com \
-  --docker-username=user \
-  --docker-password=pass \
-  --namespace=mdwb
-```
-
-### Resource Quotas
-
-Limit total resources for the namespace:
-
-```yaml
-apiVersion: v1
-kind: ResourceQuota
-metadata:
-  name: mdwb-quota
-  namespace: mdwb
-spec:
-  hard:
-    requests.cpu: "100"
-    requests.memory: "200Gi"
-    persistentvolumeclaims: "10"
-```
-
-## Support
-
-For issues or questions:
-- GitHub Issues: https://github.com/Dicklesworthstone/markdown_web_browser/issues
-- Documentation: See `/docs` directory
+~~~
+
+Pod count is not a throughput guarantee. Size the selected node and storage
+before raising replicas or changing capture limits. When changing the shared
+capacity value, stop all existing capture workers before starting workers with
+a different value; live workers reject conflicting capacity registrations.
+Preserve queue/database state during that coordinated update.
+
+Application pods receive a 90-second termination grace period for cancellation
+and draining. Redis updates recreate its single process against the same PVC.
+Moving the application to another node requires a coordinated stop, compatible
+volume attachment, label reassignment, and restart of all API/worker pods.
+Running old and new storage nodes concurrently is unsupported.
+
+## Existing installations
+
+These are fresh-install defaults. Do not blindly apply the PVC declaration over
+an existing claim with different accessModes or storageClassName; those fields
+cannot simply be changed in place. Keep existing claims, snapshots, and data
+until an operator has verified compatible storage or completed an explicit copy
+to a newly provisioned compatible volume. The manifests perform no migration,
+pruning, or automatic deletion.
+
+The application claim keeps the existing mdwb-data name and root runs.db path.
+Older manifests put artifacts in per-pod emptyDir volumes and logs on mdwb-ops.
+Before replacing those pods, preserve their artifact directories and copy them
+into the chosen shared cache location. Existing database rows record artifact
+paths; changing CACHE_ROOT does not rewrite those rows. Migrate their path
+references deliberately, or mount the preserved shared cache at the original
+absolute path and configure both workloads consistently. Keep old log volumes
+until any desired log migration is complete.
+
+Older Redis manifests used emptyDir and no AOF. Preserve or drain that instance's
+pending work before replacing it with the persistent deployment. Creating the
+new PVC does not recover data from a deleted ephemeral volume.
+
+## Troubleshooting and verification limits
+
+Check node placement, claim binding, queue connectivity, and worker health:
+
+~~~bash
+kubectl get pods -n mdwb -o wide
+kubectl get pvc -n mdwb
+kubectl logs -n mdwb deployment/mdwb-worker
+kubectl exec -n mdwb deployment/mdwb-worker -- python -m scripts.run_worker --check
+kubectl exec -n mdwb deployment/mdwb-web -- \
+  python -c "from urllib.request import urlopen; print(urlopen('http://127.0.0.1:8000/health/ready').status)"
+~~~
+
+A Pending pod can mean a missing single-node label, incompatible PV node affinity,
+insufficient node resources, or an unavailable volume. A queue connection to
+localhost usually means the complete ConfigMap was not loaded or REDIS_URL was
+overridden incorrectly. Missing artifacts usually indicate mismatched shared
+mounts or unmigrated historical paths.
+
+Repository tests parse these manifests, resolve their environment into the actual
+queue configuration, and exercise shared filesystem/database/lock behavior using
+the same path layout. They do not deploy Kubernetes, validate a particular CSI
+driver, exercise a hosted OCR service, or establish multi-node availability.
