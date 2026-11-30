@@ -356,6 +356,7 @@ class BrowserState {
         this.currentView = 'rendered'; // 'rendered' or 'raw'
         this.currentJobId = null;
         this.currentMarkdown = null;
+        this.currentPreview = null;
         this.currentUrl = null;
     }
 
@@ -535,6 +536,7 @@ function init() {
         state.cache.clear();
         state.currentJobId = null;
         state.currentMarkdown = null;
+        state.currentPreview = null;
         clearExports();
         elements.renderedContent.textContent = '';
         elements.rawContent.textContent = '';
@@ -673,6 +675,7 @@ async function loadUrl(url, options = {}) {
     state.currentJobId = null;
 
     state.currentMarkdown = null;
+    state.currentPreview = null;
     clearExports();
 
     // Update URL input
@@ -731,7 +734,12 @@ async function loadUrl(url, options = {}) {
     } catch (error) {
         if (signal.aborted) return;
         console.error('Failed to load URL:', error);
-        showError('Failed to load page', error.message);
+        if (state.currentPreview?.markdown) {
+            displayMarkdownPreview(state.currentPreview);
+            setStatus('Capture incomplete: ' + error.message);
+        } else {
+            showError('Failed to load page', error.message);
+        }
         setLoading(false);
     }
 }
@@ -765,6 +773,7 @@ async function submitCaptureJob(url, reuseCache, signal) {
 
 async function pollJobCompletion(jobId, signal) {
     let attempts = 0;
+    let previewSequence = -1;
 
     while (attempts < MAX_POLL_ATTEMPTS) {
         signal?.throwIfAborted();
@@ -796,8 +805,22 @@ async function pollJobCompletion(jobId, signal) {
             return job;
         }
 
+        if (['OCR_WAITING', 'STITCHING', 'PERSISTING', 'FAILED', 'CANCELLED'].includes(jobState)) {
+            try {
+                const preview = await fetchMarkdownPreview(jobId, previewSequence, signal);
+                signal?.throwIfAborted();
+                if (preview && state.currentJobId === jobId) {
+                    previewSequence = preview.sequence;
+                    displayMarkdownPreview(preview);
+                }
+            } catch (error) {
+                signal?.throwIfAborted();
+                // Preview delivery is optional; keep following the canonical job.
+                console.warn('Capture preview is temporarily unavailable:', error);
+            }
+        }
         if (jobState === 'FAILED' || jobState === 'CANCELLED') {
-            throw new Error(job.error || 'Job failed');
+            throw new Error(job.error || (jobState === 'CANCELLED' ? 'Job cancelled' : 'Job failed'));
         }
 
         // Update status message based on current state
@@ -811,6 +834,18 @@ async function pollJobCompletion(jobId, signal) {
     }
 
     throw new Error('Job timeout - took longer than expected');
+}
+
+async function fetchMarkdownPreview(jobId, after, signal) {
+    const response = await fetch(`/jobs/${encodeURIComponent(jobId)}/preview?after=${after}`, {
+        headers: authHeaders(),
+        signal,
+    });
+    if (response.status === 204 || response.status === 404) return null;
+    if (!response.ok) throw new Error(`Failed to fetch capture preview: HTTP ${response.status}`);
+    const preview = await response.json();
+    signal?.throwIfAborted();
+    return preview;
 }
 
 async function fetchMarkdown(jobId, signal) {
@@ -839,8 +874,28 @@ async function fetchMarkdown(jobId, signal) {
 // DISPLAY FUNCTIONS
 // ============================================================================
 
+function displayMarkdownPreview(preview) {
+    if (!preview.generation || preview.job_id !== state.currentJobId) return;
+    state.currentPreview = preview;
+    state.currentMarkdown = null;
+    updateExportButtons();
+    renderMarkdown(preview.markdown || '');
+    const note = document.createElement('p');
+    note.className = 'capture-preview-notice';
+    note.setAttribute('role', 'status');
+    const terminal = ['FAILED', 'CANCELLED'].includes(preview.state);
+    note.textContent = terminal
+        ? 'Incomplete capture. This provisional OCR text was not finalized.'
+        : `Incomplete preview: ${preview.completed_tiles}/${preview.total_tiles} tiles. Text may change during stitching.`;
+    if (preview.truncated) note.textContent += ' Preview size limit reached.';
+    elements.renderedContent.prepend(note);
+    renderRawMarkdown(`<!-- ${note.textContent} -->\n\n${preview.markdown || ''}`);
+    showContentView();
+}
+
 function displayMarkdown(markdown) {
     state.currentMarkdown = markdown;
+    state.currentPreview = null;
     updateExportButtons();
     // Render for both views
     renderMarkdown(markdown);

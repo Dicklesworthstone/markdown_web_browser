@@ -1344,6 +1344,19 @@ async def fetch_job(job_id: str) -> JobSnapshotResponse:
     return _snapshot_to_response(snapshot)
 
 
+@app.get("/jobs/{job_id}/preview")
+async def job_markdown_preview(job_id: str, after: int | None = Query(default=None, ge=-1)) -> Response:
+    """Return provisional tile text without publishing an unfinished result."""
+    try:
+        payload = await asyncio.to_thread(_active_store().read_markdown_preview, job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Job not found") from exc
+    headers = {"Cache-Control": "no-store"}
+    if after is not None and after == payload["sequence"]:
+        return Response(status_code=status.HTTP_204_NO_CONTENT, headers=headers)
+    return JSONResponse(payload, headers=headers)
+
+
 @app.post("/replay", response_model=JobSnapshotResponse, status_code=status.HTTP_202_ACCEPTED)
 async def replay_job(request: ReplayRequest, http_request: Request) -> JobSnapshotResponse:
     """Replay a stored manifest by enqueueing a new capture with the same URL/profile."""

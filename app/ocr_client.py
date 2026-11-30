@@ -59,6 +59,8 @@ REASON_FAILOVER_SUBMISSION_FAILED = "runtime.failover.submission-failed"
 REASON_FAILOVER_LOCAL_UNHEALTHY = "runtime.failover.local-unhealthy"
 REASON_FAILOVER_CIRCUIT_OPEN = "runtime.failover.circuit-open"
 REASON_FAILOVER_PROMOTED = "runtime.failover.promoted"
+OCR_PREVIEW_TILE_LIMIT = 64
+OCR_PREVIEW_TILE_BYTES = 8 * 1024
 GLM_OPENAI_DEFAULT_MODEL = "glm-ocr"
 GLM_MAAS_DEFAULT_MODEL = "glm-ocr"
 GLM_MAAS_DEFAULT_API_URL = "https://open.bigmodel.cn/api/paas/v4/layout_parsing"
@@ -284,6 +286,10 @@ def _extract_glm_nested_text(payload: Any) -> str | None:
         if nested:
             return nested
     return None
+
+
+class OCRPreviewError(RuntimeError):
+    """Provisional output could not be published; never retry it as an OCR failure."""
 
 
 @dataclass(slots=True)
@@ -935,6 +941,7 @@ async def submit_tiles(
     settings: Settings | None = None,
     client: httpx.AsyncClient | None = None,
     on_progress: Callable[..., None] | None = None,
+    on_preview: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> SubmitTilesResult:
     """Submit tiles to the selected OCR/vision API and return Markdown + telemetry.
 
@@ -942,6 +949,13 @@ async def submit_tiles(
     third callback argument reports the current backend's actual ``attempt_done``
     count, so retrying earlier tiles does not masquerade as new work. Completion
     is reported only after the winning backend returns the complete output.
+
+    ``on_preview`` receives provisional ``markdown-reset`` and ``markdown-chunk``
+    events on the event loop. Each attempt resets earlier output; chunks identify
+    the source request and its ordered index, independent of completion order.
+    Only the first 64 requests are previewed, with at most 8 KiB of UTF-8 per tile.
+    The full returned chunks remain unchanged for canonical stitching. A failed
+    or cancelled final attempt leaves its last preview explicitly provisional.
     """
 
     cfg = settings or get_settings()
@@ -993,11 +1007,62 @@ async def submit_tiles(
         except Exception:
             pass
 
+    def notify_preview(event: str, payload: dict[str, Any]) -> None:
+        if on_preview is None:
+            return
+        try:
+            on_preview(event, payload)
+        except (Exception, asyncio.CancelledError) as exc:
+            # Publication failure is not evidence that a provider failed. Do not
+            # bill another backend or turn a cancelled observer into a partial win.
+            raise OCRPreviewError("Provisional Markdown publication failed") from exc
+
+    def reset_preview(candidate_id: str, attempt: int) -> None:
+        if on_preview is not None:
+            notify_preview(
+                "markdown-reset",
+                {
+                    "backend_id": candidate_id,
+                    "backend_attempt": attempt,
+                    "total": len(requests),
+                    "max_tiles": OCR_PREVIEW_TILE_LIMIT,
+                    "max_tile_bytes": OCR_PREVIEW_TILE_BYTES,
+                },
+            )
+
+    def preview_chunk(
+        index: int,
+        source: OCRRequest,
+        markdown: str,
+        *,
+        candidate_id: str,
+        attempt: int,
+    ) -> None:
+        if on_preview is None or index >= OCR_PREVIEW_TILE_LIMIT:
+            return
+        # Bound the temporary encoding as well as the event. Cropping the bytes
+        # can split a multibyte character; decoding drops only that partial tail.
+        encoded = markdown[:OCR_PREVIEW_TILE_BYTES].encode("utf-8", errors="replace")
+        preview = encoded[:OCR_PREVIEW_TILE_BYTES].decode("utf-8", errors="ignore")
+        notify_preview(
+            "markdown-chunk",
+            {
+                "backend_id": candidate_id,
+                "backend_attempt": attempt,
+                "total": len(requests),
+                "request_index": index,
+                "tile_id": source.tile_id,
+                "markdown": preview,
+                "truncated": preview != markdown,
+            },
+        )
+
     if backend.backend_id == "focr":
         from app.focr import run_focr_batch
 
         if any(request.model not in (None, cfg.ocr.model) for request in requests):
             raise ValueError("A focr batch must use the configured local model")
+        reset_preview("focr", 1)
         started = time.perf_counter()
         batch = await run_focr_batch(
             requests=requests,
@@ -1014,6 +1079,11 @@ async def submit_tiles(
             attempts=1,
             requested_model=cfg.ocr.model,
         )
+        if on_preview is not None:
+            # The local CLI returns a complete batch; publish only once those
+            # actual outputs are available, without inventing per-tile timing.
+            for index, markdown in enumerate(batch.markdown_chunks[:OCR_PREVIEW_TILE_LIMIT]):
+                preview_chunk(index, requests[index], markdown, candidate_id="focr", attempt=1)
         notify_progress(len(requests), {"tile_ids": list(telemetry.tile_ids), "backend_id": "focr"})
         return SubmitTilesResult(
             markdown_chunks=batch.markdown_chunks,
@@ -1090,6 +1160,7 @@ async def submit_tiles(
                 continue
 
         backend_attempt += 1
+        reset_preview(candidate.backend_id, backend_attempt)
         completion_metadata: dict[str, Any] = {
             "backend_id": candidate.backend_id,
             "backend_attempt": backend_attempt,
@@ -1116,6 +1187,16 @@ async def submit_tiles(
             reported_done = max(reported_done, done)
             notify_progress(reported_done, details)
 
+        def report_attempt_chunk(
+            index: int,
+            source: OCRRequest,
+            markdown: str,
+            *,
+            candidate_id: str = candidate.backend_id,
+            attempt: int = backend_attempt,
+        ) -> None:
+            preview_chunk(index, source, markdown, candidate_id=candidate_id, attempt=attempt)
+
         try:
             result = await _submit_tiles_single_backend(
                 requests=requests,
@@ -1125,7 +1206,10 @@ async def submit_tiles(
                 local_service=local_service,
                 client=client,
                 on_progress=report_attempt_progress if callable(on_progress) else None,
+                on_chunk=report_attempt_chunk if on_preview is not None else None,
             )
+        except OCRPreviewError:
+            raise
         except Exception as exc:
             circuit_opened, cooldown_s = _circuit_breaker.record_failure(candidate.backend_id)
             status_code = _status_code_from_exception(exc)
@@ -1186,6 +1270,7 @@ async def _submit_tiles_single_backend(
     local_service: dict[str, object] | None,
     client: httpx.AsyncClient | None,
     on_progress: Callable[..., None] | None = None,
+    on_chunk: Callable[[int, OCRRequest, str], None] | None = None,
 ) -> SubmitTilesResult:
     native_remote = backend.backend_mode in NATIVE_REMOTE_MODES
     if backend.backend_mode not in {
@@ -1263,6 +1348,8 @@ async def _submit_tiles_single_backend(
                     )
                 await limiter.record(batch.telemetry)
             (markdown_chunks[index],) = batch.markdown
+            if on_chunk is not None:
+                on_chunk(index, request, markdown_chunks[index])
             telemetry.append(batch.telemetry)
             if batch.served_model:
                 observed_served_models.append(batch.served_model)
@@ -1291,6 +1378,11 @@ async def _submit_tiles_single_backend(
                 for _ in range(min(len(requests), max_limit)):
                     group.create_task(submit_worker(http_client))
         except ExceptionGroup as errors:
+            # Publication failures are never provider failures, even if another
+            # worker failed at the same time. All sibling requests are drained.
+            for error in errors.exceptions:
+                if isinstance(error, OCRPreviewError):
+                    raise error
             # Preserve the provider exception and HTTP status for failover
             # telemetry after the task group has drained all sibling requests.
             raise errors.exceptions[0]

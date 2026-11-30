@@ -1455,3 +1455,280 @@ def test_build_payload_selects_prompt_template_by_model() -> None:
     assert olm_text == ocr_client_module.OLMOCR_V4_YAML_PROMPT
     assert olm_payload["model"] == "allenai/olmOCR-2-7B-1025"
 
+
+
+@pytest.mark.parametrize("alias,mode,model,endpoint", NATIVE_CASES)
+async def test_native_preview_arrives_before_completion_and_preserves_source_order(
+    alias, mode, model, endpoint
+):
+    """A later tile can be read while the first request is still in flight."""
+    settings = _native_settings(alias)
+    images = [create_real_test_image(width=256, height=192, text=str(i)) for i in range(2)]
+    requests = [
+        OCRRequest(tile_id="source-first", tile_bytes=images[0]),
+        OCRRequest(tile_id="source-second", tile_bytes=images[1]),
+    ]
+    release_first = asyncio.Event()
+    preview_ready = asyncio.Event()
+    events = []
+
+    def preview(event, payload):
+        events.append((event, payload.copy()))
+        if event == "markdown-chunk":
+            preview_ready.set()
+
+    async def handle(request):
+        assert str(request.url) == endpoint
+        image = _native_image(json.loads(request.content), mode)
+        if image == images[0]:
+            await release_first.wait()
+            text = "# First source"
+        else:
+            assert image == images[1]
+            text = "# Second source"
+        return httpx.Response(200, json=_native_response(mode, model, text))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        job = asyncio.create_task(
+            submit_tiles(requests=requests, settings=settings, client=client, on_preview=preview)
+        )
+        try:
+            await asyncio.wait_for(preview_ready.wait(), 2)
+            assert not job.done()
+            assert events[0][0] == "markdown-reset"
+            assert events[0][1]["backend_attempt"] == 1
+            assert events[0][1]["total"] == 2
+            assert events[1][0] == "markdown-chunk"
+            assert events[1][1]["request_index"] == 1
+            assert events[1][1]["tile_id"] == "source-second"
+            assert events[1][1]["markdown"] == "# Second source"
+            release_first.set()
+            result = await asyncio.wait_for(job, 2)
+        finally:
+            release_first.set()
+            if not job.done():
+                job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
+
+    chunks = [payload for event, payload in events if event == "markdown-chunk"]
+    assert [chunk["request_index"] for chunk in chunks] == [1, 0]
+    assert all(chunk["backend_id"] == result.backend.backend_id for chunk in chunks)
+    assert all(chunk["backend_attempt"] == 1 and chunk["total"] == 2 for chunk in chunks)
+    assert all(chunk["truncated"] is False for chunk in chunks)
+    assert result.markdown_chunks == ["# First source", "# Second source"]
+
+
+async def test_preview_limits_tiles_and_utf8_bytes_without_truncating_final_output():
+    settings = _native_settings("luna")
+    texts = ["a" * 8192, "b" * 8193, "🙂" * 3000]
+    images = [create_real_test_image(width=256, height=192, text=str(i)) for i in range(65)]
+    requests = [OCRRequest(tile_id=f"source-{i}", tile_bytes=image) for i, image in enumerate(images)]
+    events = []
+
+    def handle(request):
+        index = images.index(_native_image(json.loads(request.content), "openai-responses"))
+        return httpx.Response(
+            200, json=_native_response("openai-responses", "gpt-6-luna", texts[index % 3])
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        result = await submit_tiles(
+            requests=requests, settings=settings, client=client,
+            on_preview=lambda event, payload: events.append((event, payload.copy())),
+        )
+
+    assert events[0][0] == "markdown-reset"
+    assert events[0][1]["max_tiles"] == 64
+    assert events[0][1]["max_tile_bytes"] == 8192
+    chunks = [payload for event, payload in events if event == "markdown-chunk"]
+    assert len(chunks) == 64
+    assert {chunk["request_index"] for chunk in chunks} == set(range(64))
+    for chunk in chunks:
+        index = chunk["request_index"]
+        original = texts[index % 3]
+        assert chunk["tile_id"] == requests[index].tile_id
+        assert chunk["total"] == 65
+        assert len(chunk["markdown"].encode("utf-8")) <= 8192
+        assert original.startswith(chunk["markdown"])
+        assert chunk["truncated"] == (len(original.encode("utf-8")) > 8192)
+    assert result.markdown_chunks == [texts[index % 3] for index in range(65)]
+
+
+async def test_cancelling_preview_drains_pending_requests_and_stops_publication():
+    settings = _native_settings("luna")
+    images = [create_real_test_image(width=256, height=192, text=str(i)) for i in range(2)]
+    preview_ready = asyncio.Event()
+    pending_started = asyncio.Event()
+    pending_drained = asyncio.Event()
+    events = []
+
+    def preview(event, payload):
+        events.append((event, payload.copy()))
+        if event == "markdown-chunk":
+            preview_ready.set()
+
+    async def handle(request):
+        image = _native_image(json.loads(request.content), "openai-responses")
+        if image == images[0]:
+            return httpx.Response(
+                200, json=_native_response("openai-responses", "gpt-6-luna", "# Provisional")
+            )
+        assert image == images[1]
+        pending_started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            pending_drained.set()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        job = asyncio.create_task(submit_tiles(
+            requests=[OCRRequest("ready-source", images[0]), OCRRequest("pending-source", images[1])],
+            settings=settings, client=client, on_preview=preview,
+        ))
+        try:
+            await asyncio.wait_for(preview_ready.wait(), 2)
+            await asyncio.wait_for(pending_started.wait(), 2)
+            job.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await job
+        finally:
+            if not job.done():
+                job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
+
+    assert pending_drained.is_set()
+    assert [event for event, _ in events] == ["markdown-reset", "markdown-chunk"]
+    assert events[-1][1]["tile_id"] == "ready-source"
+    before = list(events)
+    await asyncio.sleep(0)
+    assert events == before
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancel"])
+async def test_focr_preview_waits_for_actual_batch_output(monkeypatch, outcome):
+    from app.focr import FocrBatchResult, FocrError
+
+    base = get_settings()
+    settings = replace(base, ocr=replace(base.ocr, backend="focr", model="unlimited-ocr"))
+    started = asyncio.Event()
+    release = asyncio.Event()
+    drained = asyncio.Event()
+    events = []
+    requests = [OCRRequest("first-source", b"first"), OCRRequest("second-source", b"second")]
+
+    async def batch(**kwargs):
+        assert kwargs["requests"] is requests
+        assert kwargs["model"] == "unlimited-ocr"
+        started.set()
+        try:
+            await release.wait()
+            if outcome == "failure":
+                raise FocrError("controlled batch failure")
+            return FocrBatchResult(["# First", "# Second"], {"fixture": True})
+        finally:
+            drained.set()
+
+    monkeypatch.setattr("app.focr.run_focr_batch", batch)
+    job = asyncio.create_task(submit_tiles(
+        requests=requests, settings=settings,
+        on_preview=lambda event, payload: events.append((event, payload.copy())),
+    ))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        assert not job.done()
+        assert [event for event, _ in events] == ["markdown-reset"]
+        assert events[0][1]["backend_id"] == "focr"
+        if outcome == "cancel":
+            job.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await job
+        elif outcome == "failure":
+            release.set()
+            with pytest.raises(FocrError, match="controlled batch failure"):
+                await asyncio.wait_for(job, 2)
+        else:
+            release.set()
+            result = await asyncio.wait_for(job, 2)
+            assert result.markdown_chunks == ["# First", "# Second"]
+    finally:
+        release.set()
+        if not job.done():
+            job.cancel()
+        await asyncio.gather(job, return_exceptions=True)
+
+    assert drained.is_set()
+    chunks = [payload for event, payload in events if event == "markdown-chunk"]
+    if outcome == "success":
+        assert [chunk["request_index"] for chunk in chunks] == [0, 1]
+        assert [chunk["tile_id"] for chunk in chunks] == ["first-source", "second-source"]
+        assert [chunk["markdown"] for chunk in chunks] == ["# First", "# Second"]
+        assert all(chunk["backend_id"] == "focr" and chunk["backend_attempt"] == 1 for chunk in chunks)
+    else:
+        assert chunks == []
+
+
+async def test_empty_submission_does_not_publish_preview():
+    events = []
+    result = await submit_tiles(
+        requests=[], settings=_native_settings("luna"),
+        on_preview=lambda event, payload: events.append((event, payload)),
+    )
+    assert result.markdown_chunks == []
+    assert events == []
+
+
+async def test_preview_publication_failure_takes_precedence_over_concurrent_provider_failure(
+    monkeypatch,
+):
+    settings = _native_settings("luna")
+    images = [create_real_test_image(width=256, height=192, text=str(i)) for i in range(2)]
+    ready = asyncio.Event()
+    release = asyncio.Event()
+    started = 0
+    published = []
+
+    def preview(event, payload):
+        if event == "markdown-chunk":
+            published.append(payload["tile_id"])
+            raise RuntimeError("controlled publication failure")
+
+    def record_provider_failure(*args):
+        raise AssertionError("A concurrent preview failure must prevent provider failover")
+
+    monkeypatch.setattr(
+        ocr_client_module._circuit_breaker, "record_failure", record_provider_failure
+    )
+
+    async def handle(request):
+        nonlocal started
+        image = _native_image(json.loads(request.content), "openai-responses")
+        started += 1
+        if started == 2:
+            ready.set()
+        await release.wait()
+        if image == images[0]:
+            return httpx.Response(200, json={"status": "incomplete", "output": []})
+        assert image == images[1]
+        return httpx.Response(
+            200, json=_native_response("openai-responses", "gpt-6-luna", "# Source")
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        job = asyncio.create_task(submit_tiles(
+            requests=[
+                OCRRequest("provider", images[0]),
+                OCRRequest("publisher", images[1]),
+            ],
+            settings=settings, client=client, on_preview=preview,
+        ))
+        try:
+            await asyncio.wait_for(ready.wait(), 2)
+            release.set()
+            with pytest.raises(ocr_client_module.OCRPreviewError, match="publication failed"):
+                await asyncio.wait_for(job, 2)
+        finally:
+            release.set()
+            if not job.done():
+                job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
+    assert published == ["publisher"]

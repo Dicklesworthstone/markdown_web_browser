@@ -1742,3 +1742,343 @@ def test_frontend_capture_policy_submission_matches_public_schema(policy, run_st
     assert validated.ocr_policy == policy and validated.profile_id is None
 
 
+
+
+def test_markdown_preview_is_durable_ordered_private_and_never_a_final_result(
+    client, isolated_store, monkeypatch, secured_settings
+):
+    from datetime import datetime, timezone
+
+    from app.auth import create_api_key
+
+    job_id = "partial-capture"
+    with isolated_store.session() as session:
+        alice, _ = create_api_key(session, "author", owner="alice", rate_limit=1000)
+        bob, _ = create_api_key(session, "reader", owner="bob", rate_limit=1000)
+    with grant_capture(isolated_store, secured_settings, alice, job_id) as owner:
+        isolated_store.allocate_run(
+            job_id=job_id, url="https://example.com/partial", started_at=datetime.now(timezone.utc)
+        )
+
+    def append(event, data):
+        return isolated_store.append_job_event(
+            job_id=job_id, owner=owner, entry={"event": event, "data": data}
+        )
+
+    def snapshot(state):
+        return isolated_store.append_job_event(
+            job_id=job_id,
+            owner=owner,
+            entry={"event": "snapshot", "snapshot": {"id": job_id, "state": state}},
+        )
+
+    snapshot("OCR_WAITING")
+    append("markdown-reset", {"generation": "first", "total_tiles": 2})
+    append("markdown-chunk", {
+        "generation": "first", "index": 1, "tile_index": 8,
+        "source_sha256": "b" * 64, "markdown": "Second tile.",
+    })
+    append("markdown-chunk", {
+        "generation": "first", "index": 0, "tile_index": 7,
+        "source_sha256": "a" * 64, "markdown": "First tile.",
+    })
+    # Move the preview outside the normal 500-event replay page.
+    for _ in range(501):
+        snapshot("OCR_WAITING")
+    assert client.get(f"/jobs/{job_id}/preview").status_code == 401
+    assert client.get(
+        f"/jobs/{job_id}/preview", headers={"X-API-Key": bob}
+    ).status_code == 404
+    client.headers["X-API-Key"] = alice
+    preview = client.get(f"/jobs/{job_id}/preview")
+    assert preview.status_code == 200 and "no-store" in preview.headers["Cache-Control"]
+    payload = preview.json()
+    assert payload["markdown"] == "First tile.\n\nSecond tile."
+    assert [chunk["tile_index"] for chunk in payload["chunks"]] == [7, 8]
+    assert payload["chunks"][0]["source_sha256"] == "a" * 64
+    assert payload["incomplete"] is True and payload["final_url"] is None
+    assert client.get(
+        f"/jobs/{job_id}/preview", params={"after": payload["sequence"]}
+    ).status_code == 204
+    assert client.get(f"/jobs/{job_id}/result.md").status_code == 404
+    assert client.post(
+        f"/jobs/{job_id}/exports", json={"format": "html"}
+    ).status_code == 409
+
+    # A fresh API/Store process can rebuild the projection without manager RAM.
+    from app import main
+
+    reopened = build_store(isolated_store.config)
+    monkeypatch.setattr(main, "store", reopened)
+    monkeypatch.setattr(main.JOB_MANAGER, "store", reopened)
+    assert client.get(f"/jobs/{job_id}/preview").json() == payload
+
+    append("markdown-reset", {"generation": "replacement", "total_tiles": 2})
+    append("markdown-chunk", {
+        "generation": "replacement", "index": 0, "tile_index": 7,
+        "source_sha256": "a" * 64, "markdown": "Retried text.",
+    })
+    replaced = client.get(f"/jobs/{job_id}/preview").json()
+    assert replaced["markdown"] == "Retried text." and replaced["completed_tiles"] == 1
+    isolated_store.update_status(job_id=job_id, status="CANCELLED")
+    snapshot("CANCELLED")
+    cancelled = client.get(f"/jobs/{job_id}/preview").json()
+    assert cancelled["state"] == "CANCELLED" and cancelled["incomplete"] is True
+    assert cancelled["markdown"] == "Retried text." and cancelled["final_url"] is None
+
+
+def test_markdown_preview_bounds_unicode_and_page_count(client, isolated_store):
+    from datetime import datetime, timezone
+
+    from app.store import PREVIEW_TILE_BYTES, PREVIEW_TILE_LIMIT
+
+    job_id = "bounded-preview"
+    isolated_store.allocate_run(
+        job_id=job_id, url="https://example.com/long", started_at=datetime.now(timezone.utc)
+    )
+    isolated_store.append_job_event(
+        job_id=job_id, owner=None, entry={
+            "event": "markdown-reset",
+            "data": {"generation": "long", "total_tiles": PREVIEW_TILE_LIMIT + 10},
+        },
+    )
+    for index in range(PREVIEW_TILE_LIMIT + 10):
+        isolated_store.append_job_event(
+            job_id=job_id, owner=None, entry={
+                "event": "markdown-chunk",
+                "data": {"generation": "long", "index": index, "markdown": "界" * 4000},
+            },
+        )
+    payload = isolated_store.read_markdown_preview(job_id)
+    assert payload["completed_tiles"] == PREVIEW_TILE_LIMIT
+    assert payload["truncated"] is True
+    assert all(
+        len(chunk["markdown"].encode("utf-8")) <= PREVIEW_TILE_BYTES
+        and "\ufffd" not in chunk["markdown"]
+        for chunk in payload["chunks"]
+    )
+    assert len(payload["markdown"].encode("utf-8")) <= (
+        PREVIEW_TILE_LIMIT * PREVIEW_TILE_BYTES + 2 * (PREVIEW_TILE_LIMIT - 1)
+    )
+
+
+def test_progressive_markdown_browser_protocols() -> None:
+    """Run actual UI code with controlled DOM/network adapters; no native browser claim."""
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node is required for frontend protocol tests"
+    web_root = Path(__file__).resolve().parents[1] / "web"
+    script = r"""
+const fs = require("node:fs");
+const path = require("node:path");
+async function exercisePreviewUi(browserSource, appSource) {
+  const checks = [];
+  const check = (condition, label) => { if (!condition) throw new Error(label); checks.push(label); };
+  class Controller {
+    constructor() {
+      const listeners = new Set();
+      this.signal = {
+        aborted: false, reason: new Error("aborted"),
+        addEventListener(_type, listener) { listeners.add(listener); },
+        removeEventListener(_type, listener) { listeners.delete(listener); },
+        throwIfAborted() { if (this.aborted) throw this.reason; },
+      };
+      this.abort = () => { this.signal.aborted = true; for (const fn of listeners) fn(); };
+    }
+  }
+  function node() {
+    let content = "";
+    return {
+      children: [], dataset: {}, style: {}, disabled: false,
+      set textContent(value) { content = String(value); this.children = []; },
+      get textContent() { return content; },
+      set innerHTML(value) { content = String(value); this.children = []; },
+      get innerHTML() { return content; },
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      setAttribute() {}, addEventListener() {}, querySelectorAll() { return []; },
+      prepend(child) { this.children.unshift(child); },
+      append(...children) { this.children.push(...children); },
+      replaceChildren(...children) { this.children = children; },
+    };
+  }
+  const executable = source => source.split("\n").filter(line => !line.startsWith("import ")).join("\n");
+  const logs = [];
+  const quiet = { error(...values) { logs.push(values); }, log() {}, warn() {} };
+  const rendered = [];
+  const safeRender = (target, value) => { rendered.push(value); target.innerHTML = "safe:" + value; };
+  const marked = { parse: text => "<p>" + text + "</p>" };
+  const browserDocument = { readyState: "loading", addEventListener() {}, createElement: node };
+  const browserWindow = { location: { search: "", href: "http://test/browser" } };
+  let browserFetch = async () => { throw new Error("Unexpected browser fetch"); };
+  const makeBrowser = new Function(
+    "document", "window", "renderSafeHtml", "setupAuthentication", "fetch", "console",
+    "setTimeout", "clearTimeout", "AbortController", "marked",
+    executable(browserSource) + "\nreturn { state, elements, displayMarkdownPreview, displayMarkdown, pollJobCompletion };"
+  );
+  const browser = makeBrowser(
+    browserDocument, browserWindow, safeRender, async () => {}, (...args) => browserFetch(...args),
+    quiet, callback => setTimeout(callback, 0), clearTimeout, Controller, marked
+  );
+  for (const key of Object.keys(browser.elements)) browser.elements[key] = node();
+  browser.state.currentJobId = "active";
+  const partial = {
+    job_id: "active", generation: "a", sequence: 1, state: "OCR_WAITING",
+    markdown: "# Early <script>untrusted()</script>", completed_tiles: 1, total_tiles: 2,
+    incomplete: true, truncated: false,
+  };
+  browser.displayMarkdownPreview(partial);
+  check(browser.state.currentMarkdown === null && browser.state.cache.size === 0, "preview cannot become final or cached Markdown");
+  check(browser.elements.previewHtmlBtn.disabled && browser.elements.exportPdfBtn.disabled, "preview keeps export controls disabled");
+  check(rendered.some(value => value.includes(partial.markdown)), "preview passes rendered output through shared safe renderer");
+  check(browser.elements.rawContent.innerHTML.includes("&lt;script&gt;"), "raw preview escapes hostile HTML");
+  check(browser.elements.renderedContent.children[0].textContent.includes("Incomplete preview"), "preview has visible provisional label");
+  browser.displayMarkdownPreview({ ...partial, job_id: "old", markdown: "stale" });
+  check(browser.state.currentPreview.markdown === partial.markdown, "superseded job preview cannot replace active content");
+  browser.displayMarkdownPreview({ ...partial, generation: "retry", sequence: 2, markdown: "", completed_tiles: 0 });
+  check(!browser.elements.renderedContent.innerHTML.includes("Early"), "retry reset clears text from rejected backend");
+  browser.displayMarkdownPreview({ ...partial, state: "CANCELLED" });
+  check(browser.elements.renderedContent.children[0].textContent.includes("not finalized"), "cancellation preserves an explicit incomplete label");
+  browser.displayMarkdown("# Final");
+  check(browser.state.currentPreview === null && browser.state.currentMarkdown === "# Final", "final result replaces provisional state");
+  check(!browser.elements.previewHtmlBtn.disabled && !browser.elements.exportPdfBtn.disabled, "only final result enables exports");
+
+  browser.state.currentMarkdown = null;
+  browser.state.currentPreview = null;
+  let polls = 0;
+  browserFetch = async url => {
+    if (url.includes("/preview?")) return { ok: true, status: 200, json: async () => partial };
+    polls++;
+    if (polls === 2) check(browser.state.currentPreview.markdown === partial.markdown, "polling renders text before terminal status arrives");
+    return { ok: true, json: async () => ({ state: polls === 1 ? "OCR_WAITING" : "DONE", progress: { done: polls, total: 2 } }) };
+  };
+  await browser.pollJobCompletion("active", new Controller().signal);
+  check(polls === 2, "polling continues after partial text until DONE");
+
+  polls = 0;
+  browserFetch = async url => {
+    if (url.includes("/preview?")) throw new Error("Controlled preview outage");
+    polls++;
+    return { ok: true, json: async () => ({ state: polls === 1 ? "OCR_WAITING" : "DONE" }) };
+  };
+  await browser.pollJobCompletion("active", new Controller().signal);
+  check(polls === 2, "preview delivery failure cannot stop canonical completion polling");
+
+  let resolveStale;
+  let previewEntered;
+  const waitingPreview = new Promise(resolve => { previewEntered = resolve; });
+  const gate = new Promise(resolve => { resolveStale = resolve; });
+  const aborted = new Controller();
+  browserFetch = async url => {
+    if (url.includes("/preview?")) return { ok: true, status: 200, json: () => { previewEntered(); return gate; } };
+    return { ok: true, json: async () => ({ state: "OCR_WAITING" }) };
+  };
+  const cancelledPoll = browser.pollJobCompletion("active", aborted.signal);
+  await waitingPreview;
+  browser.state.currentJobId = "new-navigation";
+  browser.state.currentPreview = null;
+  aborted.abort();
+  resolveStale(partial);
+  await cancelledPoll.then(() => { throw new Error("Expected cancelled polling"); }, () => {});
+  check(browser.state.currentPreview === null, "aborted navigation cannot publish a late preview");
+
+  let mounted = false;
+  const fields = new Map(["raw", "rendered", "state", "progress"].map(name => {
+    const field = node(); field.dataset.sseField = name; return [name, field];
+  }));
+  const status = node();
+  const root = {
+    dataset: { jobId: "streamed" },
+    querySelectorAll(selector) { return selector === "[data-sse-field]" ? [...fields.values()] : []; },
+    querySelector() { return null; },
+  };
+  const appDocument = {
+    body: node(), cookie: "", createElement: node, addEventListener() {},
+    querySelectorAll() { return []; },
+    querySelector(selector) { return mounted && selector === "[data-stream-root]" ? root : null; },
+    getElementById(id) { return mounted && id === "job-sse-status" ? status : null; },
+  };
+  const sources = [];
+  class EventSource {
+    constructor(url) { this.url = url; this.handlers = new Map(); sources.push(this); }
+    addEventListener(name, handler) { this.handlers.set(name, handler); }
+    close() { this.closed = true; }
+    emit(name, data = "{}") { this.handlers.get(name)?.({ data }); }
+  }
+  let responsePreview = { ...partial, job_id: "streamed", markdown: "First stream tile." };
+  let heldPreview = null;
+  let finalAvailable = false;
+  const appFetch = async url => {
+    if (url.includes("/preview?")) {
+      const value = responsePreview;
+      const held = heldPreview;
+      heldPreview = null;
+      return { ok: true, status: 200, json: () => held || Promise.resolve(value) };
+    }
+    if (url.includes("/result.md")) return {
+      ok: finalAvailable, status: finalAvailable ? 200 : 404, text: async () => "# Final streamed capture"
+    };
+    return { ok: true, status: 200, json: async () => url.includes("manifest") ? {} : [] };
+  };
+  const makeApp = new Function(
+    "document", "window", "renderSafeHtml", "safeLink", "setupAuthentication", "fetch", "console",
+    "setTimeout", "clearTimeout", "AbortController", "EventSource", "marked",
+    executable(appSource) + "\nreturn { initSseHandlers };"
+  );
+  const app = makeApp(
+    appDocument, { location: { search: "", href: "http://test/" } }, safeRender, value => value,
+    async () => {}, appFetch, quiet, callback => setTimeout(callback, 0), clearTimeout,
+    Controller, EventSource, marked
+  );
+  const settle = async () => { for (let index = 0; index < 25; index++) await Promise.resolve(); };
+  mounted = true;
+  const stream = app.initSseHandlers();
+  await settle();
+  check(fields.get("raw").textContent.includes("First stream tile."), "SSE view hydrates persisted preview when attaching");
+  check(fields.get("rendered").children[0].textContent.includes("Incomplete preview"), "SSE view labels provisional content");
+  responsePreview = { ...responsePreview, sequence: 2, markdown: "First stream tile.\n\nSecond stream tile.", completed_tiles: 2 };
+  sources.at(-1).emit("markdown-chunk");
+  await settle();
+  check(fields.get("raw").textContent.includes("Second stream tile."), "SSE tile events refresh visible content before completion");
+  responsePreview = { ...responsePreview, sequence: 3, generation: "retried", markdown: "", completed_tiles: 0 };
+  sources.at(-1).emit("markdown-reset");
+  await settle();
+  check(!fields.get("raw").textContent.includes("First stream tile."), "SSE retry reset removes superseded text");
+  let finishLate;
+  heldPreview = new Promise(resolve => { finishLate = resolve; });
+  sources.at(-1).emit("markdown-chunk");
+  await settle();
+  finalAvailable = true;
+  sources.at(-1).emit("state", "DONE");
+  await settle();
+  finishLate({ ...responsePreview, sequence: 4, markdown: "Late provisional text" });
+  await settle();
+  check(fields.get("raw").textContent === "# Final streamed capture", "late provisional response cannot overwrite final streamed result");
+
+  finalAvailable = false;
+  responsePreview = { ...partial, job_id: "next", sequence: 5, markdown: "Next job only." };
+  stream.connect("next");
+  await settle();
+  check(fields.get("raw").textContent.includes("Next job only."), "new connection resets preview cursor and renders its own job");
+  sources[0].emit("markdown-chunk");
+  await settle();
+  check(fields.get("raw").textContent.includes("Next job only."), "closed SSE source cannot overwrite new navigation");
+  check(logs.length === 0, "preview UI protocol checks finish without client errors");
+  return checks;
+}
+exercisePreviewUi(
+  fs.readFileSync(path.join(process.argv[1], "browser.js"), "utf8"),
+  fs.readFileSync(path.join(process.argv[1], "app.js"), "utf8"),
+).then(checks => process.stdout.write(JSON.stringify(checks))).catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+    result = subprocess.run(
+        [node_bin, "-e", script, str(web_root)],
+        check=True, capture_output=True, text=True, timeout=15,
+    )
+    assert len(json.loads(result.stdout)) == 22

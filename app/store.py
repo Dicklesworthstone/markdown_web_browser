@@ -60,6 +60,11 @@ from app.rate_limit import RateLimitBucket  # noqa: E402, F401 - table registrat
 
 DEFAULT_JOB_STATE = "BROWSER_STARTING"
 
+# Provisional OCR text has its own bounded read contract. It is never a result
+# artifact and must not be used for exports, retrieval, citations, or cache hits.
+PREVIEW_TILE_LIMIT = 64
+PREVIEW_TILE_BYTES = 8192
+
 _TIMESTAMP_FORMAT = "%Y-%m-%d_%H%M%S"
 _SLUG_PATTERN = re.compile(r"[^a-z0-9]+")
 
@@ -1956,6 +1961,103 @@ class Store:
                 .limit(limit)
             ).all()
             return [record.payload for record in reversed(records)]
+
+    def read_markdown_preview(self, job_id: str) -> dict[str, Any]:
+        """Read one attempt's durable, bounded OCR preview in a WAL snapshot.
+
+        Preview events are append-only, so reconnecting readers can recover the
+        first tiles even when ordinary event replay has moved past them.
+        """
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN")
+            run = session.get(RunRecord, job_id)
+            grant = session.get(ResourceOwner, f"job:{job_id}")
+            if run is None and grant is None:
+                raise KeyError(f"Job {job_id} not found")
+            owner = grant.owner_key if grant else run.owner_key if run else None
+            if current_owner() is not None and owner != current_owner():
+                raise KeyError(f"Job {job_id} not found")
+            scope = (JobEventRecord.job_id == job_id, JobEventRecord.scope_key == (owner or ""))
+            latest = session.exec(
+                select(JobEventRecord)
+                .where(*scope, col(JobEventRecord.payload)["event"].as_string() == "snapshot")
+                .order_by(col(JobEventRecord.sequence).desc())
+                .limit(1)
+            ).first()
+            state = latest.payload.get("snapshot", {}).get("state") if latest else None
+            if run is not None and run.status in {"DONE", "FAILED", "CANCELLED"}:
+                state = run.status
+            state = str(state or (run.status if run else "QUEUED"))
+            reset = session.exec(
+                select(JobEventRecord)
+                .where(*scope, col(JobEventRecord.payload)["event"].as_string() == "markdown-reset")
+                .order_by(col(JobEventRecord.sequence).desc())
+                .limit(1)
+            ).first()
+            payload: dict[str, Any] = {
+                "job_id": job_id,
+                "state": state,
+                "incomplete": True,
+                "generation": None,
+                "sequence": latest.sequence if latest else -1,
+                "total_tiles": 0,
+                "completed_tiles": 0,
+                "truncated": False,
+                "chunks": [],
+                "markdown": "",
+                "final_url": f"/jobs/{job_id}/result.md" if state == "DONE" else None,
+            }
+            if reset is None:
+                return payload
+            header = reset.payload.get("data", {})
+            generation = header.get("generation")
+            total = header.get("total_tiles", 0)
+            if not isinstance(generation, str) or not isinstance(total, int) or total < 0:
+                return payload
+            rows = session.exec(
+                select(JobEventRecord)
+                .where(
+                    *scope,
+                    JobEventRecord.sequence > reset.sequence,
+                    col(JobEventRecord.payload)["event"].as_string() == "markdown-chunk",
+                )
+                .order_by(col(JobEventRecord.sequence))
+                .limit(PREVIEW_TILE_LIMIT)
+            ).all()
+            chunks: dict[int, dict[str, Any]] = {}
+            sequence = max(payload["sequence"], reset.sequence)
+            truncated = total > PREVIEW_TILE_LIMIT
+            for row in rows:
+                data = row.payload.get("data", {})
+                index = data.get("index")
+                markdown = data.get("markdown")
+                if (
+                    data.get("generation") != generation
+                    or not isinstance(index, int)
+                    or not 0 <= index < min(total, PREVIEW_TILE_LIMIT)
+                    or not isinstance(markdown, str)
+                ):
+                    continue
+                # Repeat the publication bound at the read boundary so an old
+                # or malformed journal row cannot inflate a response.
+                limited = markdown[:PREVIEW_TILE_BYTES].encode("utf-8", errors="replace")[:PREVIEW_TILE_BYTES]
+                content = limited.decode("utf-8", errors="ignore")
+                chunk = {**data, "markdown": content}
+                chunk["truncated"] = bool(data.get("truncated")) or content != markdown
+                chunks[index] = chunk
+                truncated = truncated or chunk["truncated"]
+                sequence = max(sequence, row.sequence)
+            ordered = [chunks[index] for index in sorted(chunks)]
+            payload.update(
+                generation=generation,
+                sequence=sequence,
+                total_tiles=total,
+                completed_tiles=len(ordered),
+                truncated=truncated,
+                chunks=ordered,
+                markdown="\n\n".join(chunk["markdown"] for chunk in ordered),
+            )
+            return payload
 
     def read_global_events(
         self, *, owner: str | None, limit: int = 500

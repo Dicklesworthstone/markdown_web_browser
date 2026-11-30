@@ -463,6 +463,7 @@ function initSseHandlers() {
     if (!jobId || jobId === 'demo') {
       return;
     }
+    const activeSource = source;
     const mdUrl = buildTemplateUrl('/jobs/{job_id}/result.md', jobId);
     const rawUrl = buildTemplateUrl('/jobs/{job_id}/result.md/raw', jobId);
     try {
@@ -474,7 +475,7 @@ function initSseHandlers() {
         return;
       }
       const markdown = await response.text();
-      updateField('rendered', markdown);
+      if (state.jobId !== jobId || source !== activeSource) return;
       let rawMarkdown = markdown;
       try {
         const rawResp = await fetch(rawUrl, { headers: authHeaders() });
@@ -484,6 +485,9 @@ function initSseHandlers() {
       } catch {
         // Fall back to result.md content
       }
+      if (state.jobId !== jobId || source !== activeSource) return;
+      previewComplete = true;
+      updateField('rendered', markdown);
       updateField('raw', rawMarkdown);
     } catch (error) {
       if (!(error?.message || '').includes('404')) {
@@ -516,8 +520,66 @@ function initSseHandlers() {
     streamTemplate: root.dataset.streamTemplate || '/jobs/{job_id}/stream',
   };
 
+  let previewSequence = -1;
+  let previewComplete = false;
+  let previewController = null;
+  let previewRequest = null;
+  let previewDirty = false;
+
+  const refreshPreview = async () => {
+    const jobId = state.jobId;
+    if (!jobId || jobId === 'demo' || previewComplete) return;
+    previewDirty = true;
+    if (previewRequest) return;
+    const controller = previewController;
+    const activeSource = source;
+    const task = (async () => {
+      do {
+        previewDirty = false;
+        const url = `/jobs/${encodeURIComponent(jobId)}/preview?after=${previewSequence}`;
+        const response = await fetch(url, { headers: authHeaders(), signal: controller.signal });
+        if (controller.signal.aborted || state.jobId !== jobId || source !== activeSource) return;
+        if (response.status === 204 || response.status === 404) continue;
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const preview = await response.json();
+        if (controller.signal.aborted || state.jobId !== jobId || source !== activeSource) return;
+        if (preview.job_id !== jobId || preview.sequence < previewSequence) continue;
+        previewSequence = preview.sequence;
+        if (preview.state === 'DONE' || previewComplete) return;
+        if (!preview.generation) continue;
+        const terminal = ['FAILED', 'CANCELLED'].includes(preview.state);
+        let notice = terminal
+          ? 'Incomplete capture. This provisional OCR text was not finalized.'
+          : `Incomplete preview: ${preview.completed_tiles}/${preview.total_tiles} tiles. Text may change during stitching.`;
+        if (preview.truncated) notice += ' Preview size limit reached.';
+        updateField('rendered', preview.markdown || '');
+        updateField('raw', `<!-- ${notice} -->\n\n${preview.markdown || ''}`);
+        const rendered = fieldMap.get('rendered');
+        if (rendered) {
+          const label = document.createElement('p');
+          label.setAttribute('role', 'status');
+          label.className = 'capture-preview-notice';
+          label.textContent = notice;
+          rendered.prepend(label);
+        }
+      } while (previewDirty && !controller.signal.aborted);
+    })();
+    previewRequest = task;
+    try {
+      await task;
+    } catch (error) {
+      if (!controller.signal.aborted) console.error('Failed to refresh capture preview', error);
+    } finally {
+      if (previewRequest === task) previewRequest = null;
+    }
+  };
+
   let source = null;
   const setConnectUrl = (jobId) => {
+    previewController?.abort();
+    previewController = new AbortController();
+    previewRequest = null;
+    previewDirty = false;
     const url = eventSourceUrl(buildTemplateUrl(state.streamTemplate, jobId));
     source?.close();
     source = new EventSource(url);
@@ -567,11 +629,15 @@ function initSseHandlers() {
         if (source === activeSource) handler(event.data);
       });
     }
+    refreshPreview();
   };
 
   const connect = (jobId) => {
     const resolved = jobId || 'demo';
     state.jobId = resolved;
+    previewSequence = -1;
+    previewComplete = false;
+    updateField('raw', '');
     root.dataset.jobId = resolved;
     const jobField = document.getElementById('job-id');
     if (jobField) {
@@ -611,12 +677,15 @@ function initSseHandlers() {
     state: (data) => {
       updateField('state', data);
       const normalized = (data || '').trim().toUpperCase();
-      if (normalized === 'DONE' || normalized === 'FAILED') {
+      if (['DONE', 'FAILED', 'CANCELLED'].includes(normalized)) {
         refreshManifest(state.jobId);
         refreshLinks(state.jobId);
         refreshArtifacts(state.jobId);
         if (normalized === 'DONE') {
+          previewComplete = true;
           refreshMarkdown(state.jobId);
+        } else {
+          refreshPreview();
         }
       }
     },
@@ -651,6 +720,8 @@ function initSseHandlers() {
       }
     },
     dom_assist: handleDomAssist,
+    'markdown-reset': () => refreshPreview(),
+    'markdown-chunk': () => refreshPreview(),
   };
 
   document.body.addEventListener('htmx:sseOpen', (event) => {

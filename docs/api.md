@@ -269,6 +269,16 @@ Get the current status and details of a capture job.
 
 ---
 
+### Read Markdown while OCR is running
+
+`GET /jobs/{id}/preview` returns the current provisional OCR text before the capture finishes. Both browser views display it automatically. The response includes `state`, `generation`, `sequence`, `total_tiles`, `completed_tiles`, `truncated`, `markdown`, and ordered `chunks`. Each chunk identifies its source tile, SHA-256, vertical offset, dimensions, and scale. Text is not yet stitched or deduplicated and always carries `incomplete: true`.
+
+The preview contains at most the first 64 tiles and 8 KiB of UTF-8 per tile. These preview limits do not truncate the final capture output. `?after=<sequence>` returns HTTP 204 if the projection has not changed. Responses are owner-scoped and use `Cache-Control: no-store`.
+
+`markdown-reset` and `markdown-chunk` events are published through both SSE and NDJSON as tiles succeed, with normal durable event cursors. A backend retry starts a new generation and discards earlier preview text. The native `focr` CLI exposes its batch output after the batch returns. Reconnecting clients can fetch `/preview` to recover text even when its events have left the normal 500-entry replay window.
+
+Failed and cancelled captures retain their last provisional text with an incomplete status. Previews never become cache hits, final result artifacts, search indexes, citations, or HTML/PDF exports. Once the capture reaches `DONE`, `final_url` identifies its canonical Markdown; clients should replace the preview with that result.
+
 ### Get Markdown Output
 
 ```http

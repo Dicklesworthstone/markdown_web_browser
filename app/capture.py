@@ -77,6 +77,7 @@ class CaptureConfig:
     executable_path: Path | str | None = None
     enforce_version_pin: bool | None = None
     stage_callback: Callable[[str, int | None, int | None], None] | None = None
+    preview_callback: Callable[[str, dict[str, Any]], None] | None = None
 
     def report_stage(self, stage: str, done: int | None = None, total: int | None = None) -> None:
         if self.stage_callback:

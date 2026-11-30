@@ -2236,7 +2236,7 @@ async def test_ocr_postprocessing_keeps_health_and_stream_live_and_drains_capaci
         capture_calls.append(config.url)
         return copy.deepcopy(source)
 
-    async def fixture_ocr(*, requests, settings, on_progress):
+    async def fixture_ocr(*, requests, settings, on_progress, on_preview=None):
         on_progress(1, 1)
         return SubmitTilesResult(
             markdown_chunks=["# Invoice\n\nInvoice 7319: 42.\n\n[Guide](/guide)"],
@@ -3542,3 +3542,111 @@ async def test_anonymous_submission_cannot_reuse_owned_artifacts_with_matching_k
     finally:
         await manager.shutdown()
         await store.aclose()
+
+
+async def test_ocr_preview_streams_source_bound_text_before_completion_and_survives_cancel(
+    tmp_path, monkeypatch
+):
+    import json
+
+    from starlette.requests import Request
+
+    from app import main
+
+    storage = Store(StorageConfig(tmp_path / "preview-cache", tmp_path / "preview.db"))
+    ready = asyncio.Event()
+    hold = asyncio.Event()
+
+    async def controlled_ocr(*, requests, settings, on_progress, on_preview):
+        on_preview("markdown-reset", {
+            "backend_attempt": 1, "backend_id": "fixture", "total": 2,
+        })
+        on_preview("markdown-chunk", {
+            "backend_attempt": 1, "backend_id": "fixture", "request_index": 0,
+            "tile_id": requests[0].tile_id, "markdown": "# Read before completion",
+            "truncated": False,
+        })
+        on_progress(1, 2)
+        ready.set()
+        await hold.wait()
+        raise AssertionError("The test cancels before the second tile completes")
+
+    async def runner(*, job_id, url, store, config, request):
+        result, artifacts = await _fake_runner(
+            job_id=job_id, url=url, store=store, config=config, request=request
+        )
+        result.tiles = [result.tiles[0], replace(result.tiles[0], index=1, source_y_offset=100)]
+        result.manifest.tiles_total = 2
+        await jobs_module._run_ocr_pipeline(
+            job_id=job_id, capture_result=result, config=config, request=request
+        )
+        return result, artifacts
+
+    monkeypatch.setattr(jobs_module, "submit_tiles", controlled_ocr)
+    manager = JobManager(store=storage, runner=runner)
+    monkeypatch.setattr(main, "JOB_MANAGER", manager)
+    monkeypatch.setattr(main, "store", storage)
+    job = await manager.create_job(
+        JobCreateRequest(url="https://example.com/live-preview", reuse_cache=False)
+    )
+    task = manager._tasks[job["id"]]
+    iterators = []
+    try:
+        await asyncio.wait_for(ready.wait(), 2)
+        await manager.flush_events()
+        assert not task.done()
+        preview = await asyncio.to_thread(storage.read_markdown_preview, job["id"])
+        assert preview["state"] == "OCR_WAITING"
+        assert preview["markdown"] == "# Read before completion"
+        assert preview["completed_tiles"] == 1 and preview["total_tiles"] == 2
+        assert preview["chunks"][0]["source_sha256"] == "sha0"
+        assert preview["chunks"][0]["source_y_offset"] == 0
+        with pytest.raises(FileNotFoundError):
+            storage.read_markdown(job["id"])
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        request = Request({"type": "http", "method": "GET", "path": "/", "headers": []}, receive)
+        for route, sse in ((main.job_stream, True), (main.job_events, False)):
+            response = await route(job["id"], request)
+            iterator = aiter(response.body_iterator)
+            iterators.append(iterator)
+            async with asyncio.timeout(2):
+                async for frame in iterator:
+                    if sse:
+                        if not frame.startswith("event: markdown-chunk\n"):
+                            continue
+                        data = json.loads(frame.split("data: ", 1)[1])
+                    else:
+                        entry = json.loads(frame)
+                        if entry.get("event") != "markdown-chunk":
+                            continue
+                        data = entry["data"]
+                    assert data["markdown"] == "# Read before completion"
+                    assert data["generation"] == preview["generation"]
+                    assert data["source_sha256"] == "sha0" and data["incomplete"] is True
+                    break
+                else:
+                    pytest.fail("Stream ended without provisional Markdown")
+        assert not task.done()
+        assert await manager.cancel_job(job["id"])
+        await asyncio.gather(task, return_exceptions=True)
+        await manager.flush_events()
+        cancelled = storage.read_markdown_preview(job["id"])
+        assert cancelled["state"] == "CANCELLED"
+        assert cancelled["markdown"] == preview["markdown"]
+        before = len(manager.get_events(job["id"]))
+        manager.report_preview(job["id"], "markdown-chunk", {
+            "generation": preview["generation"], "index": 1, "markdown": "late text",
+        })
+        await manager.flush_events()
+        assert len(manager.get_events(job["id"])) == before
+        assert cancelled["final_url"] is None
+    finally:
+        for iterator in iterators:
+            await iterator.aclose()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await manager.shutdown()
+        await storage.aclose()

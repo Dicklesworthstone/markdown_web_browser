@@ -59,7 +59,7 @@ from app.ocr_client import OCRRequest, SubmitTilesResult, resolve_ocr_backend, s
 from app.ocr_policy import resolve_model_policy, settings_for_policy
 from app.schemas import JobCreateRequest, ManifestMetadata
 from app.settings import Settings, load_config, resolve_semantic_post_settings, settings as global_settings
-from app.store import DispatchCapacityError, Store, build_store
+from app.store import PREVIEW_TILE_BYTES, PREVIEW_TILE_LIMIT, DispatchCapacityError, Store, build_store
 from app.queue import JobQueue
 from app.semantic_post import SemanticPostSettings, apply_semantic_post
 from app.stitch import StitchResult, stitch_markdown
@@ -736,6 +736,7 @@ class JobManager:
             self.report_stage(job_id, stage, info)
 
         capture_config.stage_callback = _stage_hook
+        capture_config.preview_callback = lambda event, data: self.report_preview(job_id, event, data)
         try:
             capture_config.on_stage = lambda stage_name, info=None: self.report_stage(  # type: ignore[attr-defined]
                 job_id, stage_name, info if isinstance(info, Mapping) else None
@@ -1759,6 +1760,15 @@ class JobManager:
                 snapshot["state"] = JobState[stage_name]
         self._broadcast(job_id)
 
+    def report_preview(self, job_id: str, event: str, data: Mapping[str, Any]) -> None:
+        """Journal provisional text through the same ordered writer as progress."""
+        snapshot = self._snapshots.get(job_id)
+        if snapshot is None or self._is_terminal_value(snapshot.get("state")):
+            return
+        if event not in {"markdown-reset", "markdown-chunk"}:
+            raise ValueError("Unsupported Markdown preview event")
+        self._record_custom_event(job_id, event, data)
+
     async def _run_job(
         self,
         *,
@@ -2601,10 +2611,79 @@ async def _run_ocr_pipeline(
         if config:
             config.report_stage("OCR_WAITING", done, total)
 
+    preview_generation: str | None = None
+    preview_attempt: int | None = None
+    previewed: set[int] = set()
+
+    def report_preview(event: str, data: dict[str, Any]) -> None:
+        nonlocal preview_generation, preview_attempt
+        if config is None or config.preview_callback is None:
+            return
+        if event == "markdown-reset":
+            preview_generation = uuid4().hex
+            preview_attempt = data["backend_attempt"]
+            previewed.clear()
+            config.preview_callback(
+                event,
+                {
+                    "generation": preview_generation,
+                    "backend_attempt": preview_attempt,
+                    "backend_id": data["backend_id"],
+                    "total_tiles": total_tiles,
+                    "incomplete": True,
+                    "max_tiles": PREVIEW_TILE_LIMIT,
+                    "max_tile_bytes": PREVIEW_TILE_BYTES,
+                },
+            )
+            return
+        index = data.get("request_index")
+        if (
+            event != "markdown-chunk"
+            or preview_generation is None
+            or data.get("backend_attempt") != preview_attempt
+            or not isinstance(index, int)
+            or not 0 <= index < min(total_tiles, PREVIEW_TILE_LIMIT)
+            or index in previewed
+            or data.get("tile_id") != requests[index].tile_id
+            or not isinstance(data.get("markdown"), str)
+        ):
+            return
+        tile = tiles[index]
+        original = data["markdown"]
+        markdown = original[:PREVIEW_TILE_BYTES].encode("utf-8", errors="replace")[:PREVIEW_TILE_BYTES].decode(
+            "utf-8", errors="ignore"
+        )
+        previewed.add(index)
+        config.preview_callback(
+            event,
+            {
+                "generation": preview_generation,
+                "backend_attempt": preview_attempt,
+                "index": index,
+                "tile_index": tile.index,
+                "tile_id": requests[index].tile_id,
+                "source_sha256": tile.sha256,
+                "source_y_offset": tile.source_y_offset,
+                "viewport_y_offset": tile.viewport_y_offset,
+                "width": tile.width,
+                "height": tile.height,
+                "scale": tile.scale,
+                "markdown": markdown,
+                "incomplete": True,
+                "truncated": bool(data.get("truncated")) or markdown != original,
+            },
+        )
+
     if config:
         config.report_stage("OCR_WAITING", 0, total_tiles)
+    preview_options: dict[str, Any] = {}
+    if config is not None and config.preview_callback is not None:
+        preview_options["on_preview"] = report_preview
     ocr_output = await submit_tiles(
-        requests=requests, settings=effective_settings, on_progress=report_progress
+        requests=requests,
+        settings=effective_settings,
+        on_progress=report_progress,
+        **preview_options,
     )
     capture_result.manifest.requested_ocr_policy = request.ocr_policy if request else None
     capture_result.manifest.selected_ocr_model = effective_settings.ocr.model

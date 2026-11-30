@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 from dataclasses import dataclass, replace
 import json
@@ -273,3 +274,108 @@ async def test_ocr_result_finalization_failure_does_not_report_complete(
             )
     assert isinstance(failure.value.__cause__, OSError)
     assert counts == []
+
+
+async def test_preview_reset_discards_failed_backend_chunks_before_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = get_settings()
+    settings = replace(settings, ocr=replace(
+        settings.ocr, server_url="https://remote.example.com/api",
+        local_url="http://localhost:8001/v1", model="glm-ocr",
+        min_concurrency=1, max_concurrency=1,
+    ))
+    monkeypatch.setattr("app.ocr_client.get_host_capabilities", _cpu_snapshot)
+    _mock_local_service_status(monkeypatch, healthy=True, status_code=200)
+
+    async def no_retry_delay(_: float) -> None:
+        pass
+
+    monkeypatch.setattr("app.ocr_client._sleep", no_retry_delay)
+    events: list[tuple[str, dict[str, Any]]] = []
+    attempted: list[tuple[str, int]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        image = next(
+            part["image_url"]["url"]
+            for part in body["messages"][0]["content"]
+            if part["type"] == "image_url"
+        )
+        index = int(base64.b64decode(image.split(",", 1)[1]))
+        backend = "local" if request.url.host == "localhost" else "remote"
+        attempted.append((backend, index))
+        if backend == "local" and index == 1:
+            return httpx.Response(503, json={"error": "controlled backend failure"})
+        if backend == "remote":
+            assert any(
+                event == "markdown-reset" and payload["backend_attempt"] == 2
+                for event, payload in events
+            )
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": f"{backend} source {index}"}}]}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await submit_tiles(
+            requests=[OCRRequest(f"source-{i}", str(i).encode()) for i in range(3)],
+            settings=settings, client=client,
+            on_preview=lambda event, payload: events.append((event, payload.copy())),
+        )
+
+    assert [event for event, _ in events] == [
+        "markdown-reset", "markdown-chunk", "markdown-reset",
+        "markdown-chunk", "markdown-chunk", "markdown-chunk",
+    ]
+    assert events[1][1]["markdown"] == "local source 0"
+    resets = [payload for event, payload in events if event == "markdown-reset"]
+    assert [payload["backend_attempt"] for payload in resets] == [1, 2]
+    assert [payload["backend_id"] for payload in resets] == [
+        "glm-ocr-local-openai", "glm-ocr-remote-openai",
+    ]
+    winning = [payload for event, payload in events if event == "markdown-chunk"
+               and payload["backend_attempt"] == 2]
+    assert [payload["request_index"] for payload in winning] == [0, 1, 2]
+    assert [payload["tile_id"] for payload in winning] == ["source-0", "source-1", "source-2"]
+    assert attempted.count(("local", 1)) == 3
+    assert result.markdown_chunks == [f"remote source {index}" for index in range(3)]
+
+
+@pytest.mark.parametrize("failed_event", ["markdown-reset", "markdown-chunk"])
+@pytest.mark.parametrize("error_type", [RuntimeError, asyncio.CancelledError])
+async def test_preview_publication_failure_never_retries_provider_or_marks_circuit_failed(
+    monkeypatch: pytest.MonkeyPatch, failed_event: str, error_type: type[BaseException],
+) -> None:
+    from app.ocr_client import OCRPreviewError
+
+    settings = get_settings()
+    settings = replace(settings, ocr=replace(
+        settings.ocr, server_url="https://remote.example.com/api",
+        local_url="http://localhost:8001/v1", model="glm-ocr",
+        min_concurrency=1, max_concurrency=1,
+    ))
+    monkeypatch.setattr("app.ocr_client.get_host_capabilities", _cpu_snapshot)
+    _mock_local_service_status(monkeypatch, healthy=True, status_code=200)
+    attempted = []
+
+    def record_provider_failure(*args: object) -> None:
+        raise AssertionError("Preview publication must not count as a provider failure")
+
+    monkeypatch.setattr("app.ocr_client._circuit_breaker.record_failure", record_provider_failure)
+
+    def preview(event: str, payload: dict[str, Any]) -> None:
+        if event == failed_event:
+            raise error_type("controlled publication failure")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempted.append(request.url.host)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "# Source"}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(OCRPreviewError, match="publication failed") as failure:
+            await submit_tiles(
+                requests=[OCRRequest("source", b"source")], settings=settings, client=client,
+                on_preview=preview,
+            )
+    assert isinstance(failure.value.__cause__, error_type)
+    assert attempted == ([] if failed_event == "markdown-reset" else ["localhost"])
