@@ -69,7 +69,7 @@ LOGGER = logging.getLogger(__name__)
 
 WebhookSender = Callable[[str, dict[str, Any]], Awaitable[None]]
 _EVENT_HISTORY_LIMIT = 500
-_SUBSCRIBER_QUEUE_MAXSIZE = 256
+_SUBSCRIBER_QUEUE_MAXSIZE = 128
 _SUBSCRIBER_BACKLOG = _SUBSCRIBER_QUEUE_MAXSIZE
 _PENDING_EVENT_LIMIT = 1024
 _WEBHOOK_DELIVERY_TIMEOUT_SECONDS = 10.0
@@ -986,6 +986,9 @@ class JobManager:
             return self._snapshot_payload(job_id)
 
     async def restore_global_history(self) -> None:
+        await self.read_global_history()
+
+    async def read_global_history(self) -> tuple[str, int, list[dict[str, Any]]]:
         # Readers replay the committed prefix; waiting for the writer here
         # couples every poll/subscription to unrelated queued events. Publication
         # still happens only after append_job_event commits in _write_events.
@@ -1002,8 +1005,9 @@ class JobManager:
             self._global_epochs[owner] = epoch
             self._global_sequences[owner] = sequence
             self._global_logs[owner] = entries
+        return epoch, sequence, entries
 
-    async def restore_job_history(self, job_id: str) -> None:
+    async def restore_job_history(self, job_id: str) -> list[dict[str, Any]]:
         self.check_event_journal()
         owner = current_owner()
         if job_id not in self._tasks:
@@ -1039,6 +1043,7 @@ class JobManager:
                     if record is not None:
                         self._snapshots[job_id] = cast(JobSnapshot, latest.copy())
                         self._job_owners[job_id] = record.owner_key
+        return events
 
     async def flush_events(self) -> None:
         """Wait for admitted events, including repeated cancellation, to commit."""
@@ -1079,6 +1084,18 @@ class JobManager:
 
     def get_global_events(self, *, after: str) -> list[dict[str, Any]]:
         self.check_event_journal()
+        owner = current_owner()
+        return self.global_events_after(
+            after,
+            self._global_epochs.get(owner),
+            self._global_sequences.get(owner, 0),
+            self._global_logs.get(owner, []),
+        )
+
+    @staticmethod
+    def global_events_after(
+        after: str, current_epoch: str | None, next_sequence: int, events: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
         try:
             epoch, raw_sequence = after.split(":")
             if (
@@ -1090,17 +1107,15 @@ class JobManager:
             sequence = int(raw_sequence)
         except ValueError as exc:
             raise ValueError("Invalid global event cursor") from exc
-        owner = current_owner()
-        events = self._global_logs.get(owner, [])
-        last = self._global_sequences.get(owner, 0) - 1
+        last = next_sequence - 1
         first = int(events[0]["cursor"].split(":")[1]) if events else None
         if (
-            epoch != self._global_epochs.get(owner)
+            epoch != current_epoch
             or sequence > last
             or (first is not None and sequence < first - 1)
         ):
             raise GlobalEventHistoryGap(
-                after, events[0]["cursor"] if events else None, self.global_cursor()
+                after, events[0]["cursor"] if events else None, f"{current_epoch}:{last}"
             )
         return [event.copy() for event in events if int(event["cursor"].split(":")[1]) > sequence]
 
@@ -1402,9 +1417,12 @@ class JobManager:
         # No await separates reading history and registering, so broadcasts
         # cannot race this subscription on the manager's event loop.
         backlog = self.get_events(job_id, since=since, min_sequence=min_sequence)
+        return backlog, self.subscribe_live_job_events(job_id)
+
+    def subscribe_live_job_events(self, job_id: str) -> asyncio.Queue[dict[str, Any]]:
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=_SUBSCRIBER_QUEUE_MAXSIZE)
         self._event_subscribers.setdefault(job_id, []).append(queue)
-        return backlog, queue
+        return queue
 
     def unsubscribe_events(self, job_id: str, queue: asyncio.Queue[dict[str, Any]]) -> None:
         subscribers = self._event_subscribers.get(job_id)
@@ -1806,7 +1824,26 @@ class JobManager:
         self.check_event_journal()
         if self.get_snapshot(job_id) is None:
             raise KeyError(f"Job {job_id} not found")
-        events = self._event_logs.get(job_id, [])
+        return self._filter_job_events(job_id, self._event_logs.get(job_id, []), since, min_sequence)
+
+    async def replay_job_events(
+        self, job_id: str, *, since: datetime | None = None, min_sequence: int | None = None
+    ) -> list[dict[str, Any]]:
+        # Another process may commit an intermediate event and a local writer
+        # may advance our cache while this read is in flight. Replay the actual
+        # SQLite read snapshot, which always contains a contiguous retained page.
+        events = await self.restore_job_history(job_id)
+        if await asyncio.to_thread(self.get_snapshot, job_id) is None:
+            raise KeyError(f"Job {job_id} not found")
+        return self._filter_job_events(job_id, events, since, min_sequence)
+
+    def _filter_job_events(
+        self,
+        job_id: str,
+        events: list[dict[str, Any]],
+        since: datetime | None,
+        min_sequence: int | None,
+    ) -> list[dict[str, Any]]:
         if min_sequence is not None:
             if min_sequence < -1:
                 raise ValueError("Event cursor must be at least -1")

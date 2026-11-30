@@ -2694,6 +2694,92 @@ async def test_sse_stalled_consumer_replays_or_explicitly_reports_gap(
     assert manager._event_subscribers == {} and manager._global_subscribers == {}
 
 
+@pytest.mark.parametrize("transport", ["global", "ndjson", "html"])
+async def test_live_cursor_does_not_skip_interleaved_worker_commits(tmp_path, monkeypatch, transport):
+    import json
+    from starlette.requests import Request
+    from app import main
+
+    config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    api = JobManager(store=Store(config), runner=_fake_runner)
+    worker = JobManager(store=Store(config))
+    monkeypatch.setattr(main, "JOB_MANAGER", api)
+    snapshot = await api.create_job(
+        JobCreateRequest(url="https://example.com/events", reuse_cache=False)
+    )
+    job_id = snapshot["id"]
+    await api._tasks[job_id]
+    sequence = api.get_events(job_id)[-1]["sequence"]
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    request = Request({"type": "http", "method": "GET", "path": "/", "headers": []}, receive)
+    if transport == "global":
+        response = await main.jobs_global_stream(request, after=api.global_cursor())
+    elif transport == "ndjson":
+        response = await main.job_events(job_id, request, after=sequence)
+    else:
+        response = await main.job_stream(job_id, request, after=sequence)
+    iterator = aiter(response.body_iterator)
+    assert isinstance(iterator, AsyncGenerator)
+    try:
+        # Only the second commit wakes the API's in-memory subscriber.
+        for producer, label in [(worker, "worker"), (api, "api")]:
+            producer._record_custom_event(job_id, "probe", {"producer": label})
+            await producer.flush_events()
+        received = []
+        async with asyncio.timeout(3):
+            async for frame in iterator:
+                assert isinstance(frame, str)
+                if transport == "ndjson":
+                    event = json.loads(frame)
+                elif transport == "global" or frame.startswith("event: job-event\n"):
+                    event = json.loads(frame.split("data: ", 1)[1])
+                else:
+                    continue
+                if event["event"] == "probe":
+                    received.append((event["sequence"], event["data"]["producer"]))
+                    if len(received) == 2:
+                        break
+        assert received == [(sequence + 1, "worker"), (sequence + 2, "api")]
+    finally:
+        await iterator.aclose()
+        for manager in (api, worker):
+            await manager.shutdown()
+            await manager.store.aclose()
+
+
+async def test_ndjson_since_filter_survives_live_delivery_and_poll(tmp_path, monkeypatch):
+    import json
+    from starlette.requests import Request
+    from app import main
+
+    manager = JobManager(store=Store(StorageConfig(tmp_path / "c", tmp_path / "db")), runner=_fake_runner)
+    monkeypatch.setattr(main, "JOB_MANAGER", manager)
+    job = await manager.create_job(JobCreateRequest(url="https://example.com/", reuse_cache=False))
+    job_id = job["id"]
+    await manager._tasks[job_id]
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    request = Request({"type": "http", "method": "GET", "path": "/", "headers": []}, receive)
+    response = await main.job_events(job_id, request, since="2100-01-01T00:00:00Z")
+    iterator = aiter(response.body_iterator)
+    assert isinstance(iterator, AsyncGenerator)
+    try:
+        manager._record_custom_event(job_id, "probe", {"before": "cutoff"})
+        await manager.flush_events()
+        frame = await asyncio.wait_for(anext(iterator), 3)
+        assert isinstance(frame, str)
+        assert json.loads(frame)["event"] == "heartbeat"
+    finally:
+        await iterator.aclose()
+        await manager.shutdown()
+        await manager.store.aclose()
+
+
 async def test_html_stream_commits_cursor_after_raw_and_replays_incomplete_group(
     tmp_path, monkeypatch
 ):

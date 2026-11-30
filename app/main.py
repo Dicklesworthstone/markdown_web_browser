@@ -1249,13 +1249,15 @@ async def schema_json() -> dict:
 async def jobs_global_stream(request: Request, after: str | None = None) -> StreamingResponse:
     """Stream this owner's job events with the per-job sequence contract."""
     after = request.headers.get("last-event-id") or after
-    await JOB_MANAGER.restore_global_history()
+    epoch, next_sequence, entries = await JOB_MANAGER.read_global_history()
     try:
-        backlog, queue, cursor = JOB_MANAGER.subscribe_global_events(after=after)
+        cursor = after if after is not None else f"{epoch}:{next_sequence - 1}"
+        backlog = JOB_MANAGER.global_events_after(cursor, epoch, next_sequence, entries)
     except GlobalEventHistoryGap as exc:
         raise HTTPException(status_code=409, detail=exc.detail) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    queue = JOB_MANAGER.subscribe_all()
 
     async def event_generator() -> AsyncIterator[str]:
         last_cursor = cursor
@@ -1276,33 +1278,25 @@ async def jobs_global_stream(request: Request, after: str | None = None) -> Stre
                 try:
                     entry = await asyncio.wait_for(queue.get(), timeout=1.0)
                 except asyncio.TimeoutError:
+                    entry = None
+                previous = int(last_cursor.split(":")[1])
+                sequence = int(entry["cursor"].split(":")[1]) if entry else None
+                if sequence is not None and sequence <= previous:
+                    continue
+                if entry is None or sequence != previous + 1:
                     try:
-                        await JOB_MANAGER.restore_global_history()
-                        missed = JOB_MANAGER.get_global_events(after=last_cursor)
+                        page = await JOB_MANAGER.read_global_history()
+                        missed = JOB_MANAGER.global_events_after(last_cursor, *page)
                     except GlobalEventHistoryGap as exc:
                         yield f"event: gap\ndata: {json.dumps(exc.detail)}\n\n"
                         break
                     except EventPersistenceError:
                         yield 'event: error\ndata: {"code":"event-journal-unavailable"}\n\n'
                         break
-                    for event in missed:
-                        last_cursor = event["cursor"]
-                        yield f"id: {last_cursor}\ndata: {_serialize_log_entry(event)}\n\n"
-                    if not missed:
-                        yield ": heartbeat\n\n"
-                    continue
-                sequence = int(entry["cursor"].split(":")[1])
-                previous = int(last_cursor.split(":")[1])
-                if sequence <= previous:
-                    continue
-                if sequence > previous + 1:
-                    try:
-                        missed = JOB_MANAGER.get_global_events(after=last_cursor)
-                    except GlobalEventHistoryGap as exc:
-                        yield f"event: gap\ndata: {json.dumps(exc.detail)}\n\n"
-                        break
                 else:
                     missed = [entry]
+                if not missed:
+                    yield ": heartbeat\n\n"
                 for event in missed:
                     last_cursor = event["cursor"]
                     yield f"id: {last_cursor}\ndata: {_serialize_log_entry(event)}\n\n"
@@ -1354,9 +1348,8 @@ async def job_stream(job_id: str, request: Request, after: int | None = None) ->
         queue = asyncio.Queue()
         backlog = [{"event": "snapshot", "snapshot": _demo_snapshot()}]
     else:
-        await JOB_MANAGER.restore_job_history(job_id)
         try:
-            backlog, queue = JOB_MANAGER.subscribe_events(job_id, min_sequence=after)
+            backlog = await JOB_MANAGER.replay_job_events(job_id, min_sequence=after)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Job not found") from exc
         except EventHistoryGap as exc:
@@ -1364,7 +1357,8 @@ async def job_stream(job_id: str, request: Request, after: int | None = None) ->
         if not backlog and after is None:
             # A pre-journal run has a current persisted result, but no replayable
             # history. Show that result without manufacturing a sequence/ID.
-            backlog = [{"event": "snapshot", "snapshot": JOB_MANAGER.get_snapshot(job_id)}]
+            backlog = [{"event": "snapshot", "snapshot": await _async_get_snapshot(job_id)}]
+        queue = JOB_MANAGER.subscribe_live_job_events(job_id)
 
     async def event_generator() -> AsyncIterator[str]:
         try:
@@ -1409,6 +1403,8 @@ async def _job_event_feed(
 ) -> AsyncIterator[dict[str, Any]]:
     """Replay retained events and repair bounded queue drops for both transports."""
     last_sequence = _extract_sequence(backlog[-1]) if backlog else after
+    if last_sequence is None:
+        last_sequence = -1
     for entry in backlog:
         yield entry
     heartbeat = 0
@@ -1421,9 +1417,13 @@ async def _job_event_feed(
         try:
             entry = await asyncio.wait_for(queue.get(), timeout=1)
         except asyncio.TimeoutError:
+            entry = None
+        sequence = _extract_sequence(entry) if entry is not None else None
+        if sequence is not None and sequence <= last_sequence:
+            continue
+        if job_id != "demo" and (entry is None or sequence != last_sequence + 1):
             try:
-                await JOB_MANAGER.restore_job_history(job_id)
-                missed = JOB_MANAGER.get_events(job_id, min_sequence=last_sequence)
+                missed = await JOB_MANAGER.replay_job_events(job_id, min_sequence=last_sequence)
             except EventHistoryGap as exc:
                 yield {"event": "gap", **exc.detail}
                 return
@@ -1433,12 +1433,9 @@ async def _job_event_feed(
             except KeyError:
                 yield {"event": "error", "code": "job-not-found"}
                 return
-            if missed:
-                for event in missed:
-                    last_sequence = _extract_sequence(event)
-                    yield event
-                heartbeat = 0
-                continue
+        else:
+            missed = [entry] if entry is not None else []
+        if not missed:
             heartbeat += 1
             metrics.increment_sse_heartbeat()
             yield {
@@ -1448,23 +1445,9 @@ async def _job_event_feed(
             }
             continue
         heartbeat = 0
-        sequence = _extract_sequence(entry)
-        if sequence is not None and last_sequence is not None:
-            if sequence <= last_sequence:
-                continue
-            if sequence > last_sequence + 1:
-                try:
-                    missed = JOB_MANAGER.get_events(job_id, min_sequence=last_sequence)
-                except EventHistoryGap as exc:
-                    yield {"event": "gap", **exc.detail}
-                    return
-                for event in missed:
-                    last_sequence = _extract_sequence(event)
-                    yield event
-                continue
-        if sequence is not None:
-            last_sequence = sequence
-        yield entry
+        for event in missed:
+            last_sequence = event["sequence"]
+            yield event
 
 
 @app.get("/jobs/{job_id}/events")
@@ -1474,20 +1457,22 @@ async def job_events(
     parsed_since = _parse_since(since)
     if after is not None and after < -1:
         raise HTTPException(status_code=400, detail="Event cursor must be at least -1")
-    await JOB_MANAGER.restore_job_history(job_id)
     try:
-        backlog, queue = JOB_MANAGER.subscribe_events(
-            job_id, since=parsed_since, min_sequence=after
-        )
+        backlog = await JOB_MANAGER.replay_job_events(job_id, min_sequence=after)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Job not found") from exc
     except EventHistoryGap as exc:
         raise HTTPException(status_code=409, detail=exc.detail) from exc
+    queue = JOB_MANAGER.subscribe_live_job_events(job_id)
 
     async def event_generator() -> AsyncIterator[str]:
 
         try:
             async for entry in _job_event_feed(job_id, request, backlog, queue, after):
+                if parsed_since is not None and "sequence" in entry:
+                    timestamp = _parse_since(entry.get("timestamp"))
+                    if timestamp is None or timestamp < parsed_since:
+                        continue
                 yield _serialize_log_entry(entry) + "\n"
 
         finally:
@@ -1911,13 +1896,14 @@ async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> Embed
 @app.get("/jobs/{job_id}/raw")
 async def job_raw_events(job_id: str, min_sequence: int | None = None) -> dict:
     """JSON array of the entire event log (single-shot, vs. the streaming NDJSON at /events)."""
-    await JOB_MANAGER.restore_job_history(job_id)
+    if min_sequence is not None and min_sequence < -1:
+        raise HTTPException(status_code=400, detail="Event cursor must be at least -1")
     try:
-        events = await asyncio.to_thread(
-            JOB_MANAGER.get_events, job_id, since=None, min_sequence=min_sequence
-        )
+        events = await JOB_MANAGER.replay_job_events(job_id, min_sequence=min_sequence)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Job not found") from exc
+    except EventHistoryGap as exc:
+        raise HTTPException(status_code=409, detail=exc.detail) from exc
     return {"job_id": job_id, "count": len(events), "events": events}
 
 
@@ -2908,9 +2894,8 @@ async def job_events_json(
     parsed = _parse_since(since)
     if after is not None and after < -1:
         raise HTTPException(status_code=400, detail="Event cursor must be at least -1")
-    await JOB_MANAGER.restore_job_history(job_id)
     try:
-        events = JOB_MANAGER.get_events(job_id, since=parsed, min_sequence=after)
+        events = await JOB_MANAGER.replay_job_events(job_id, since=parsed, min_sequence=after)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Job not found") from exc
     except EventHistoryGap as exc:
