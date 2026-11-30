@@ -38,6 +38,38 @@ def _fake_settings():
     )
 
 
+@pytest.mark.parametrize(
+    "destination,within_api",
+    [
+        ("https://api.example/api/jobs/next", True),
+        ("https://api.example/api-other", False),
+        ("https://other.example/api/jobs/next", False),
+        ("https://api.example:444/api/jobs/next", False),
+        ("http://api.example/api/jobs/next", False),
+    ],
+)
+def test_client_scopes_both_api_key_headers_on_redirect(monkeypatch, destination, within_api):
+    settings = mdwb_cli.APISettings(
+        base_url="https://api.example/api", api_key="fixture", warning_log_path=Path("warnings")
+    )
+    seen = []
+
+    def serve(request):
+        seen.append((request.headers.get("Authorization"), request.headers.get("X-API-Key")))
+        if len(seen) == 1:
+            return httpx.Response(302, headers={"Location": destination})
+        return httpx.Response(200)
+
+    client_type = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kwargs: client_type(transport=httpx.MockTransport(serve), **kwargs)
+    )
+    with mdwb_cli._client(settings) as client:
+        assert client.get("jobs/start", follow_redirects=True).status_code == 200
+    credentials = ("Bearer fixture", "fixture")
+    assert seen == [credentials, credentials if within_api else (None, None)]
+
+
 def _write_resume_state(root: Path, group_hash: str, entries: list[str]) -> None:
     index_path = root / "work_index_list.csv.zst"
     done_dir = root / "done_flags"

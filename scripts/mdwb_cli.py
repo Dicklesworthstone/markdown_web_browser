@@ -297,6 +297,7 @@ def _client(
             request.headers.update(_auth_headers(settings))
         else:
             request.headers.pop("Authorization", None)
+            request.headers.pop("X-API-Key", None)
 
     return httpx.Client(
         base_url=settings.base_url,
