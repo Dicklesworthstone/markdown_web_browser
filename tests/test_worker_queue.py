@@ -264,6 +264,142 @@ async def test_registered_capture_persists_owned_results_and_failures(redis_queu
         await store.aclose()
 
 
+async def test_registered_worker_delivers_persisted_signed_callback_before_exit(
+    redis_queue, tmp_path, monkeypatch
+):
+    from dataclasses import replace
+    import hashlib
+    import hmac
+    import json
+
+    from app import jobs
+    from app.auth import AUTH_CONTEXT, AuthContext
+    from app.jobs import JobManager
+    from app.schemas import JobCreateRequest
+    from app.store import StorageConfig, Store
+
+    secret = "controlled-worker-webhook-signing-secret"
+    monkeypatch.setenv("WEBHOOK_SECRET", secret)
+    monkeypatch.setenv("REQUIRE_API_KEY", "true")
+    monkeypatch.setenv("NETWORK_PRIVATE_CIDRS", "127.0.0.1/32")
+    monkeypatch.setenv("NETWORK_TRUSTED_OWNERS", "owner:worker-test")
+    monkeypatch.setenv("NETWORK_TRUST_LOCAL_OPERATOR", "false")
+    monkeypatch.setattr(
+        jobs,
+        "global_settings",
+        replace(
+            jobs.global_settings,
+            webhook_secret=secret,
+            REQUIRE_API_KEY=True,
+            NETWORK_PRIVATE_CIDRS=("127.0.0.1/32",),
+            NETWORK_TRUSTED_OWNERS=("owner:worker-test",),
+            NETWORK_TRUST_LOCAL_OPERATOR=False,
+        ),
+    )
+    received = asyncio.get_running_loop().create_future()
+    allow_response = asyncio.Event()
+    response_sent = asyncio.Event()
+    handler_finished = asyncio.Event()
+
+    async def receive(reader, writer):
+        try:
+            async with asyncio.timeout(10):
+                head = (await reader.readuntil(b"\r\n\r\n")).decode("ascii")
+                lines = head.split("\r\n")
+                headers = dict(line.split(":", 1) for line in lines[1:] if line)
+                headers = {name.lower(): value.strip() for name, value in headers.items()}
+                body = await reader.readexactly(int(headers["content-length"]))
+                received.set_result((lines[0], headers, body, reader))
+                # Keep the HTTP request pending after the receiver has its body.
+                # A worker that cancels callbacks during shutdown cannot pass.
+                await allow_response.wait()
+                writer.write(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                await writer.drain()
+                response_sent.set()
+        except Exception as exc:
+            if not received.done():
+                received.set_exception(exc)
+            raise
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            handler_finished.set()
+
+    server = await asyncio.start_server(receive, "127.0.0.1", 0)
+    callback_url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/terminal"
+    config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store = Store(config)
+    api = JobManager(store=store, dispatch_queue=redis_queue)
+    child = None
+    try:
+        token = AUTH_CONTEXT.set(AuthContext(1, "test", "key", None, "worker-test"))
+        try:
+            snapshot = await api.create_job(
+                JobCreateRequest(
+                    url="https://example.com/worker-test",
+                    profile_id="reading",
+                    viewport_width=704,
+                    semantic_post_enabled=True,
+                    reuse_cache=False,
+                )
+            )
+            job_id = snapshot["id"]
+            api.register_webhook(job_id, url=callback_url, events=["DONE"])
+            await api.flush_events()
+            assert len(store.list_webhooks(job_id)) == 1 and not api._tasks
+            record = store.fetch_run(job_id)
+            assert record is not None and record.owner_key == "owner:worker-test"
+        finally:
+            AUTH_CONTEXT.reset(token)
+        # The worker must recover the subscription from its own Store/process.
+        await store.aclose()
+        child = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import asyncio,sys; from pathlib import Path; "
+            "from tests.test_worker_queue import _run_fixture_worker; "
+            "asyncio.run(_run_fixture_worker(int(sys.argv[1]), Path(sys.argv[2])))",
+            str(redis_queue.config.redis_port),
+            str(tmp_path),
+            cwd=Path(__file__).resolve().parents[1],
+        )
+        exited = asyncio.create_task(child.wait())
+        done, _ = await asyncio.wait(
+            [received, exited], timeout=30, return_when=asyncio.FIRST_COMPLETED
+        )
+        assert received in done, "Registered worker exited without delivering its callback"
+        request, headers, body, reader = received.result()
+        assert request == "POST /terminal HTTP/1.1"
+        assert headers["content-type"] == "application/json"
+        assert "authorization" not in headers and "x-api-key" not in headers
+        assert hmac.compare_digest(
+            headers["x-mdwb-signature"],
+            "v1=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest(),
+        )
+        payload = json.loads(body)
+        assert payload["job_id"] == job_id and payload["state"] == "DONE"
+        assert payload["snapshot"]["id"] == job_id
+        done, _ = await asyncio.wait([exited], timeout=0.15)
+        assert not done and not reader.at_eof(), "Worker abandoned the pending HTTP delivery"
+        allow_response.set()
+        assert await asyncio.wait_for(exited, 30) == 0
+        assert response_sent.is_set()
+        result = await redis_queue.get_job_result(job_id)
+        assert result["job_id"] == job_id and result["status"] == "success"
+    finally:
+        allow_response.set()
+        if child is not None and child.returncode is None:
+            child.kill()
+            await child.wait()
+        server.close()
+        await server.wait_closed()
+        if received.done() and not received.cancelled() and received.exception() is None:
+            await asyncio.wait_for(handler_finished.wait(), 5)
+        await store.aclose()
+
+
 async def test_api_redis_dispatch_recovers_admission_and_enforces_shared_capacity(
     redis_queue, tmp_path, monkeypatch
 ):

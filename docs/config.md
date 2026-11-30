@@ -511,19 +511,50 @@ uses `SEMANTIC_POST_ENDPOINT`, `SEMANTIC_POST_MODEL`, and `SEMANTIC_POST_API_KEY
 These use the same python-decouple loader as the application.
 
 Queue configuration reads `REDIS_URL` and `QUEUE_MAX_JOBS` (10),
-`QUEUE_JOB_TIMEOUT` (3600 seconds), `QUEUE_KEEP_RESULT` (3600 seconds),
-`QUEUE_MAX_RETRIES` (3), and `QUEUE_RETRY_DELAY` (60 seconds). Concurrency and
-timeout must be positive; retention/retry counts/delay must be nonnegative.
+`MAX_CONCURRENT_BROWSERS` (4), `QUEUE_JOB_TIMEOUT` (3600 seconds),
+`QUEUE_KEEP_RESULT` (3600 seconds), `QUEUE_MAX_RETRIES` (3), and
+`QUEUE_RETRY_DELAY` (60 seconds). Concurrency and timeout must be positive;
+retention/retry counts/delay must be nonnegative.
 Set `MDWB_JOB_BACKEND=redis` on the API to submit uncached captures to the normal
-Arq queue. Run `uv run python scripts/run_worker.py` with the same Redis URL,
-SQLite database, cache root, capture settings and profile directory as the API.
-The default `local` backend runs captures in the API process.
+Arq queue. Run `uv run --python 3.13 python scripts/run_worker.py` with the same
+Redis URL, SQLite database, cache root, capture settings and profile directory
+as the API. The launcher consumes critical, high, normal and low queues by
+default, rotating admission among ready queues so low-priority jobs progress
+under load. Use `--priority normal` (or another named priority) for an explicit
+single-queue worker. Programmatic callers use `create_arq_worker` for one queue
+or `run_arq_workers` for the supervised group. Bare
+`arq app.queue.WorkerSettings` refuses capture startup because it cannot reserve
+shared capacity before claiming jobs.
+
+Across workers sharing the canonical run database, at most
+`min(QUEUE_MAX_JOBS, MAX_CONCURRENT_BROWSERS)` jobs execute at once. This includes
+the entire capture or sequential crawl and its callback/cleanup drain. Capacity
+is acquired before Arq takes a job lease, starts its execution timeout, or
+increments its retry counter. Waiting for capacity therefore keeps the job
+queued without consuming retries. OCR tile concurrency still follows the
+selected capture policy; this is not a separate global OCR request/token budget.
+
+Execution slots and live-worker registrations use OS file locks in
+`<RUNS_DB_PATH>.worker-capacity/`, next to the resolved database path. All workers
+must share that filesystem and its native locking semantics; separate database
+copies do not share a limit. Live workers must agree on the effective capacity.
+Stop existing workers before changing that limit. Lock files are retained and
+reused so their inode identity remains stable. Process death releases capacity
+immediately; Arq's existing in-progress lease separately determines when a
+crashed job can be redelivered. Graceful shutdown drains admitted work before
+releasing capacity, including when shutdown is cancelled repeatedly.
+
+Redis workers load durable webhook subscriptions, use the configured
+`WEBHOOK_SECRET` for signed callbacks, and wait for bounded best-effort delivery
+before disposing the job manager. Subscriptions survive restarts; callback
+delivery has no durable retry outbox and is not guaranteed across a process
+crash. The default `local` backend runs captures in the API process.
 
 Redis mode acknowledges a job after SQLite atomically records the request, owner
 and initial QUEUED event. An interrupted Redis delivery remains queued; the API
 checks for undelivered requests on startup and every minute. Outstanding Redis
 captures across API processes share a limit of `QUEUE_MAX_JOBS + QUEUE_MAX_WAITING`.
-The worker's concurrency limit applies to each worker process.
+This admission limit is distinct from the shared worker execution limit above.
 
 The built-in API dispatcher allows `QUEUE_MAX_JOBS` simultaneous captures per
 process and up to `QUEUE_MAX_WAITING` additional submissions (default 64).

@@ -7,19 +7,23 @@ import errno
 import hashlib
 import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from arq import Retry, create_pool
 from arq.connections import ArqRedis, RedisSettings
 from arq.jobs import Job, JobStatus
-from arq.worker import Worker, create_worker, func
+from arq.worker import Worker, func, get_kwargs
 
-from app.settings import Settings, load_config
+from app.settings import Settings, get_settings, load_config
+from app.worker_capacity import CapacityLease, SharedCaptureCapacity
+
+if TYPE_CHECKING:
+    from app.jobs import JobManager
 
 LOGGER = logging.getLogger(__name__)
 
@@ -44,8 +48,9 @@ class QueueConfig:
     redis_username: str | None = None
     redis_ssl: bool = False
 
-    # Worker configuration
-    max_jobs: int = 10  # Max concurrent jobs per worker
+    # Workers sharing a run database share the smaller of these two limits.
+    max_jobs: int = 10
+    max_browsers: int = 4
     job_timeout: int = 3600  # Default job timeout in seconds (1 hour)
     keep_result: int = 3600  # How long to keep results in Redis (1 hour)
 
@@ -73,6 +78,7 @@ class QueueConfig:
             redis_username=unquote(url.username) if url.username else None,
             redis_ssl=url.scheme == "rediss",
             max_jobs=config("QUEUE_MAX_JOBS", cast=int, default=10),
+            max_browsers=config("MAX_CONCURRENT_BROWSERS", cast=int, default=4),
             job_timeout=config("QUEUE_JOB_TIMEOUT", cast=int, default=3600),
             keep_result=config("QUEUE_KEEP_RESULT", cast=int, default=3600),
             max_retries=config("QUEUE_MAX_RETRIES", cast=int, default=3),
@@ -81,13 +87,14 @@ class QueueConfig:
         if (
             result.redis_database < 0
             or result.max_jobs < 1
+            or result.max_browsers < 1
             or result.job_timeout < 1
             or result.keep_result < 0
             or result.max_retries < 0
             or result.retry_delay < 0
         ):
             raise ValueError(
-                "Queue limits must be nonnegative and job concurrency/timeout positive"
+                "Queue limits must be nonnegative and execution limits/timeout positive"
             )
         return result
 
@@ -108,7 +115,7 @@ def get_redis_settings(config: QueueConfig | None = None) -> RedisSettings:
 
 
 @contextmanager
-def capture_writer_lock(db_path: Path, job_id: str, *, retry_delay: int) -> Iterator[None]:
+def capture_writer_lock(db_path: Path, job_id: str, *, retry_delay: int) -> Generator[None]:
     """Fence capture writers across worker processes sharing a run database.
 
     Keep the lock file's inode stable across attempts. Closing its descriptor,
@@ -135,6 +142,22 @@ def capture_writer_lock(db_path: Path, job_id: str, *, retry_delay: int) -> Iter
         yield
 
 
+async def _finalize_job_manager(manager: JobManager) -> None:
+    """Keep the worker's slot until callbacks and capture cleanup have drained."""
+    from app.jobs import _await_admitted_task
+
+    async def finalize() -> None:
+        try:
+            await manager.wait_for_webhooks()
+        finally:
+            try:
+                await manager.shutdown()
+            finally:
+                await manager.flush_events()
+
+    await _await_admitted_task(asyncio.create_task(finalize()))
+
+
 async def process_capture_job(
     ctx: Dict[str, Any],
     job_id: str,
@@ -145,22 +168,9 @@ async def process_capture_job(
     request_options: dict[str, Any] | None = None,
     owner: str | None = None,
 ) -> Dict[str, Any]:
-    """Process a web page capture job.
-
-    This is an Arq worker function that will be executed asynchronously.
-
-    Args:
-        ctx: Arq worker context
-        job_id: Unique job identifier
-        url: URL to capture
-        profile_id: Optional browser profile ID
-        cache_key: Optional cache key for deduplication
-
-    Returns:
-        dict: Job result with status and output paths
-    """
+    """Execute one durable capture and drain its admitted terminal callbacks."""
     from app.auth import queued_owner
-    from app.jobs import JobManager
+    from app.jobs import JobManager, _await_thread_write, build_signed_webhook_sender
     from app.schemas import JobCreateRequest
 
     if ctx["job_id"] != job_id:
@@ -176,37 +186,44 @@ async def process_capture_job(
         queued_owner(owner),
         capture_writer_lock(store.db_path, job_id, retry_delay=ctx.get("capture_retry_delay", 60)),
     ):
-        manager = JobManager(store=store, job_timeout_seconds=ctx["capture_timeout"])
-        admitted = await asyncio.to_thread(store.has_dispatch, job_id)
+        manager = JobManager(
+            store=store,
+            job_timeout_seconds=ctx["capture_timeout"],
+            webhook_sender=build_signed_webhook_sender(get_settings().webhook_secret),
+        )
         try:
-            async with asyncio.timeout(ctx["capture_timeout"] if admitted else None):
-                snapshot = await manager.run_queued_capture(
-                    job_id,
-                    request,
-                    retry=ctx["job_try"] > 1,
-                    cache_key=cache_key,
-                    recover_interrupted=True,
-                )
-        except TimeoutError as exc:
-            message = f"Job timeout after {ctx['capture_timeout']}s"
-            if admitted:
-                await asyncio.to_thread(
-                    store.fail_dispatch_setup,
-                    job_id=job_id,
-                    owner=owner,
-                    request=request.model_dump(mode="json"),
-                    error=message,
-                )
-            raise TimeoutError(message) from exc
-        if snapshot["state"] != "DONE":
-            raise RuntimeError(snapshot.get("error") or f"Capture ended in {snapshot['state']}")
-        # Keep the result small; screenshot bytes and manifests live with the run.
-        return {
-            "status": "success",
-            "job_id": job_id,
-            "url": url,
-            "manifest_path": snapshot["manifest_path"],
-        }
+            admitted = await asyncio.to_thread(store.has_dispatch, job_id)
+            try:
+                async with asyncio.timeout(ctx["capture_timeout"] if admitted else None):
+                    snapshot = await manager.run_queued_capture(
+                        job_id,
+                        request,
+                        retry=ctx["job_try"] > 1,
+                        cache_key=cache_key,
+                        recover_interrupted=True,
+                    )
+            except TimeoutError as exc:
+                message = f"Job timeout after {ctx['capture_timeout']}s"
+                if admitted:
+                    await _await_thread_write(
+                        store.fail_dispatch_setup,
+                        job_id=job_id,
+                        owner=owner,
+                        request=request.model_dump(mode="json"),
+                        error=message,
+                    )
+                raise TimeoutError(message) from exc
+            if snapshot["state"] != "DONE":
+                raise RuntimeError(snapshot.get("error") or f"Capture ended in {snapshot['state']}")
+            # Keep the result small; screenshot bytes and manifests live with the run.
+            return {
+                "status": "success",
+                "job_id": job_id,
+                "url": url,
+                "manifest_path": snapshot["manifest_path"],
+            }
+        finally:
+            await _finalize_job_manager(manager)
 
 
 async def process_crawl_job(
@@ -222,12 +239,16 @@ async def process_crawl_job(
     """Capture the seed and its allowed descendants inside the worker's slot."""
     from app.auth import queued_owner
     from app.crawler import run_crawl
-    from app.jobs import JobManager
+    from app.jobs import JobManager, build_signed_webhook_sender
 
     if ctx["job_id"] != job_id:
         raise ValueError("Arq identity does not match the crawl job ID")
     with queued_owner(owner):
-        manager = JobManager(store=ctx["capture_store"], job_timeout_seconds=ctx["capture_timeout"])
+        manager = JobManager(
+            store=ctx["capture_store"],
+            job_timeout_seconds=ctx["capture_timeout"],
+            webhook_sender=build_signed_webhook_sender(get_settings().webhook_secret),
+        )
         try:
             result = await run_crawl(
                 seed_url=seed_url,
@@ -237,7 +258,7 @@ async def process_crawl_job(
                 job_manager=manager,
             )
         finally:
-            await manager.shutdown()
+            await _finalize_job_manager(manager)
     if result["status"] == "failed" or (result["failed"] and not result["completed"]):
         raise RuntimeError(f"Crawl {job_id} failed after {result['failed']} failed captures")
     return {"status": "success", "job_id": job_id, "seed_url": seed_url, "result": result}
@@ -441,28 +462,187 @@ class JobQueue:
             self._pool = None
 
 
+class _PriorityRotation:
+    """Round-robin admission among ready consumers in one supervisor."""
+
+    def __init__(self, queues: Sequence[str]) -> None:
+        self.queues = tuple(queues)
+        self.waiting: set[str] = set()
+        self.next_index = 0
+
+    def update(self, queue_name: str, waiting: bool) -> None:
+        if waiting:
+            self.waiting.add(queue_name)
+        else:
+            self.waiting.discard(queue_name)
+
+    def can_start(self, queue_name: str) -> bool:
+        for offset in range(len(self.queues)):
+            candidate = self.queues[(self.next_index + offset) % len(self.queues)]
+            if candidate in self.waiting:
+                return candidate == queue_name
+        return False
+
+    def started(self, queue_name: str) -> None:
+        self.next_index = (self.queues.index(queue_name) + 1) % len(self.queues)
+
+
+class SharedCaptureWorker(Worker):
+    """Admit work before Arq takes its lease or increments its retry counter."""
+
+    def __init__(
+        self,
+        *,
+        shared_limit: int,
+        capacity_db_path: Path | None = None,
+        priority_rotation: _PriorityRotation | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self._shared_limit = shared_limit
+        self._capacity_db_path = capacity_db_path
+        self._capacity: SharedCaptureCapacity | None = None
+        self._priority_rotation = priority_rotation
+        self._close_task: asyncio.Task[None] | None = None
+        self.ctx["_capture_capacity_worker"] = True
+
+    def _try_capacity(self) -> CapacityLease | None:
+        if self._capacity is None:
+            from app.store import StorageConfig
+
+            database = self._capacity_db_path
+            active_store = self.ctx.get("capture_store")
+            if active_store is not None:
+                stored_database = Path(active_store.db_path)
+                if database is not None and database.resolve() != stored_database.resolve():
+                    raise ValueError("Capture capacity database disagrees with the worker Store")
+                database = stored_database
+            if database is None:
+                database = StorageConfig.from_env().db_path
+            self._capacity = SharedCaptureCapacity(database, self._shared_limit)
+        return self._capacity.try_acquire()
+
+    async def _acquire_capacity(self) -> CapacityLease | None:
+        # File operations stay off the event loop. Drain cancellation so an
+        # acquired descriptor cannot be orphaned in the executor thread.
+        admission = asyncio.create_task(asyncio.to_thread(self._try_capacity))
+        try:
+            return await asyncio.shield(admission)
+        except asyncio.CancelledError:
+            while not admission.done():
+                try:
+                    await asyncio.shield(admission)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not admission.cancelled():
+                try:
+                    lease = admission.result()
+                except Exception:
+                    pass
+                else:
+                    if lease is not None:
+                        lease.close()
+            raise
+
+    async def start_jobs(self, job_ids: list[bytes]) -> None:
+        candidates = [
+            job_id for job_id in job_ids
+            if job_id.decode() not in self.tasks or self.tasks[job_id.decode()].done()
+        ]
+        rotation = self._priority_rotation
+        if rotation is not None:
+            rotation.update(self.queue_name, bool(candidates))
+        for job_id_b in candidates:
+            if not self.allow_pick_jobs or self.job_counter >= self.max_jobs:
+                return
+            if rotation is not None and not rotation.can_start(self.queue_name):
+                return
+            lease = await self._acquire_capacity()
+            if lease is None:
+                # No Arq lease, retry increment, or execution timeout has begun.
+                return
+            job_id = job_id_b.decode()
+            previous = self.tasks.get(job_id)
+            try:
+                await super().start_jobs([job_id_b])
+            finally:
+                started = self.tasks.get(job_id)
+                if started is not None and started is not previous:
+                    started.add_done_callback(lambda _, held=lease: held.close())
+                    if rotation is not None:
+                        rotation.started(self.queue_name)
+                else:
+                    # Another worker may already have claimed this candidate.
+                    lease.close()
+        if rotation is not None:
+            rotation.update(self.queue_name, False)
+
+    async def close(self) -> None:
+        from app.jobs import _await_admitted_task
+
+        # Multiple callers and repeated signals must join the same cleanup.
+        # Cancelling the waiter never releases registration ahead of live work.
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close())
+        await _await_admitted_task(self._close_task)
+
+    async def _close(self) -> None:
+        self.allow_pick_jobs = False
+        if self._priority_rotation is not None:
+            self._priority_rotation.update(self.queue_name, False)
+        if self.main_task is not None:
+            if not self.main_task.done():
+                self.main_task.cancel()
+            # Main may be draining a Store construction or slot acquisition
+            # in a thread. It must finish before resources can be disposed.
+            await asyncio.gather(self.main_task, return_exceptions=True)
+        active = tuple(self.tasks.values())
+        for task in active:
+            if not task.done():
+                task.cancel()
+        results = await asyncio.gather(*active, return_exceptions=True)
+        errors = [result for result in results if isinstance(result, Exception)]
+        pool = self._pool
+        try:
+            try:
+                if pool is not None:
+                    await pool.delete(self.health_check_key)
+            finally:
+                if self.on_shutdown is not None and (
+                    pool is not None or "capture_store" in self.ctx
+                ):
+                    await self.on_shutdown(self.ctx)
+        finally:
+            try:
+                if pool is not None:
+                    await pool.aclose(close_connection_pool=True)
+            finally:
+                self._pool = None
+                if self._capacity is not None:
+                    self._capacity.close()
+        if errors:
+            raise ExceptionGroup("Arq job finalization failed during shutdown", errors)
+
+
 def create_arq_worker(
     config: QueueConfig | None = None,
     functions: list[Any] | None = None,
     *,
     priority: JobPriority = JobPriority.NORMAL,
+    capacity_db_path: Path | None = None,
+    priority_rotation: _PriorityRotation | None = None,
     **worker_options: Any,
 ) -> Worker:
-    """Create an Arq worker instance.
+    """Create a bounded worker for one named priority queue.
 
-    Args:
-        config: Queue configuration
-        functions: List of worker functions (uses WORKER_FUNCTIONS if not provided)
-
-    Returns:
-        Worker: Configured Arq worker
-
-    Example:
-        # In a worker script:
-        worker = create_arq_worker()
-        worker.run()
+    All workers sharing a run database share the smaller of QUEUE_MAX_JOBS and
+    MAX_CONCURRENT_BROWSERS. Use run_arq_workers for the all-priority supervisor.
     """
     config = config or QueueConfig.from_env()
+    if config.max_jobs < 1 or config.max_browsers < 1:
+        raise ValueError("Queue and browser concurrency must be positive")
     functions = functions or WORKER_FUNCTIONS
     # The capture wrapper owns the execution deadline and records FAILED.
     # Give it time to drain an admitted write before Arq cancels the task.
@@ -472,30 +652,84 @@ def create_arq_worker(
         else fn
         for fn in functions
     ]
-
-    return create_worker(
-        dict(vars(WorkerSettings)),
-        functions=functions,
-        redis_settings=get_redis_settings(config),
-        max_jobs=config.max_jobs,
-        job_timeout=config.job_timeout,
-        keep_result=config.keep_result,
-        max_tries=config.max_retries + 1,
-        queue_name=f"queue:{priority.name.lower()}",
-        allow_abort_jobs=True,
-        ctx={
-            **worker_options.pop("ctx", {}),
-            "capture_retry_delay": config.retry_delay,
-            "capture_timeout": config.job_timeout,
-            "handles_capture": any(
-                getattr(fn, "coroutine", fn) in (process_capture_job, process_crawl_job) for fn in functions
-            ),
-        },
+    options = {
+        **get_kwargs(dict(vars(WorkerSettings))),
+        "functions": functions,
+        "redis_settings": get_redis_settings(config),
+        "max_jobs": config.max_jobs,
+        "job_timeout": config.job_timeout,
+        "keep_result": config.keep_result,
+        "max_tries": config.max_retries + 1,
+        "queue_name": f"queue:{priority.name.lower()}",
+        "allow_abort_jobs": True,
         **worker_options,
+    }
+    options["ctx"] = {
+        **worker_options.get("ctx", {}),
+        "capture_retry_delay": config.retry_delay,
+        "capture_timeout": config.job_timeout,
+        "handles_capture": any(
+            getattr(fn, "coroutine", fn) in (process_capture_job, process_crawl_job)
+            for fn in functions
+        ),
+    }
+    return SharedCaptureWorker(
+        shared_limit=min(config.max_jobs, config.max_browsers),
+        capacity_db_path=capacity_db_path,
+        priority_rotation=priority_rotation,
+        **options,
     )
 
 
-# Worker lifecycle callbacks
+async def run_arq_workers(
+    config: QueueConfig | None = None,
+    functions: list[Any] | None = None,
+    *,
+    priorities: Sequence[JobPriority] | None = None,
+    **worker_options: Any,
+) -> list[Worker]:
+    """Run and drain all selected consumers under one supervised lifecycle.
+
+    Each queue keeps its own Arq worker and Redis identity. Admission rotates
+    among ready queues; OS slots also bound other supervisors on the same DB.
+    """
+    selected = tuple(JobPriority) if priorities is None else tuple(priorities)
+    if not selected or len(set(selected)) != len(selected):
+        raise ValueError("Select at least one priority without duplicates")
+    if worker_options.get("handle_signals"):
+        raise ValueError("The supervisor owns signal handling; child handlers must be disabled")
+    worker_options["handle_signals"] = False
+    # Store construction runs synchronous schema migrations. Do not let four
+    # consumers race check-then-ALTER operations on a fresh or upgraded DB.
+    worker_options["ctx"] = {
+        **worker_options.get("ctx", {}),
+        "_capture_store_startup_lock": asyncio.Lock(),
+    }
+    config = config or QueueConfig.from_env()
+    rotation = _PriorityRotation([f"queue:{priority.name.lower()}" for priority in selected])
+    workers = [
+        create_arq_worker(
+            config,
+            functions,
+            priority=priority,
+            priority_rotation=rotation,
+            **worker_options,
+        )
+        for priority in selected
+    ]
+
+    async def run_one(worker: Worker) -> None:
+        try:
+            await worker.async_run()
+        finally:
+            await worker.close()
+
+    async with asyncio.TaskGroup() as group:
+        for worker in workers:
+            group.create_task(run_one(worker))
+    return workers
+
+
 async def worker_startup(ctx: Dict[str, Any]) -> None:
     """Called when worker starts."""
     from app.store import build_store
@@ -503,7 +737,23 @@ async def worker_startup(ctx: Dict[str, Any]) -> None:
     if "capture_timeout" not in ctx:
         ctx["capture_timeout"] = QueueConfig.from_env().job_timeout
     if ctx.get("handles_capture", True):
-        ctx["capture_store"] = await asyncio.to_thread(build_store)
+        if not ctx.get("_capture_capacity_worker"):
+            raise RuntimeError(
+                "Capture workers require create_arq_worker or "
+                "uv run --python 3.13 python scripts/run_worker.py "
+                "so capacity is reserved before Arq claims a job"
+            )
+        from app.jobs import _await_admitted_task
+
+        async def initialize() -> None:
+            ctx["capture_store"] = await asyncio.to_thread(build_store)
+
+        lock = ctx.get("_capture_store_startup_lock")
+        if lock is None:
+            await _await_admitted_task(asyncio.create_task(initialize()))
+        else:
+            async with lock:
+                await _await_admitted_task(asyncio.create_task(initialize()))
     LOGGER.info("Arq worker started")
 
 
@@ -527,7 +777,7 @@ async def worker_job_end(ctx: Dict[str, Any]) -> None:
 
 
 class WorkerSettings:
-    """Arq worker settings."""
+    """Defaults used by the bounded worker factory and supervised launcher."""
 
     functions = WORKER_FUNCTIONS
 
