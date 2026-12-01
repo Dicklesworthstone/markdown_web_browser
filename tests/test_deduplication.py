@@ -433,6 +433,28 @@ class TestOverlapSsimAndDedupSummary:
         img = pyvips.Image.new_from_memory(arr.tobytes(), w, h, 1, "uchar")
         return bytes(img.write_to_buffer(".png"))
 
+    def test_zero_outgoing_overlap_cannot_reuse_incoming_overlap(self):
+        import numpy as np
+        from app.dedup import compute_overlap_ssim
+        from app.tiler import set_tile_overlap
+
+        image = self._encode_pattern_png(np.full((120, 128), 240, dtype=np.uint8))
+        previous = create_test_tile(1, overlap_px=40, top_hash=None, bottom_hash=None)
+        current = create_test_tile(2, overlap_px=40, top_hash=None, bottom_hash=None)
+        for tile in (previous, current):
+            tile.png_bytes = image
+            tile.width, tile.height = 128, 120
+        previous.source_y_offset = 80
+        current.source_y_offset = 200
+        set_tile_overlap(previous, current)
+        assert previous.overlap_px == 40  # Incoming overlap from its earlier neighbour.
+        assert previous.bottom_overlap_px == current.top_overlap_px == 0
+        assert compute_overlap_ssim(previous, current) is None
+        original = ["Repeated heading", "Repeated caption", "Second unique section"]
+        kept, result = deduplicate_tile_overlap(original[:2], original, previous, current)
+        assert kept == original
+        assert result.method == "no_overlap" and result.lines_removed == 0
+
     def test_compute_overlap_ssim_recovers_subpixel_drift_and_blocks_false_seam(self):
         import numpy as np
         from app.dedup import compute_overlap_ssim, summarize_dedup_events

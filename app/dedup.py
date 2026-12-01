@@ -130,15 +130,14 @@ def compute_overlap_ssim(
     if prev_tile is None or curr_tile is None:
         return None
     prev_overlap_px = int(
-        getattr(prev_tile, "bottom_overlap_px", 0) or getattr(prev_tile, "overlap_px", 0) or 0
+        getattr(prev_tile, "bottom_overlap_px", getattr(prev_tile, "overlap_px", 0))
     )
     curr_overlap_px = int(
-        getattr(curr_tile, "top_overlap_px", 0) or getattr(curr_tile, "overlap_px", 0) or 0
+        getattr(curr_tile, "top_overlap_px", getattr(curr_tile, "overlap_px", 0))
     )
-    strip_px = min(
-        prev_overlap_px if prev_overlap_px > 0 else curr_overlap_px,
-        curr_overlap_px if curr_overlap_px > 0 else prev_overlap_px,
-    )
+    # Zero is observed absence of overlap, not a missing value. In particular,
+    # the previous tile's incoming overlap says nothing about its outgoing edge.
+    strip_px = min(prev_overlap_px, curr_overlap_px)
     if strip_px <= 0:
         return None
 

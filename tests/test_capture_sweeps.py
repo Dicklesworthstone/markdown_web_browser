@@ -19,9 +19,12 @@ class _FakeLocator:
 class _FakePage:
     def __init__(self, scroll_heights: Sequence[int], dom_html: str = "<html></html>") -> None:
         self._heights: Iterator[int] = iter(scroll_heights)
+        self._current_height = scroll_heights[0]
         self.dom_html = dom_html
         self.user_agent = "FakeAgent/1.0"
-        self.scroll_calls: list[int] = []
+        self.scroll_calls: list[float] = []
+        self.scroll_x = 0.0
+        self.scroll_y = 0.0
         self.screenshot_calls = 0
 
     async def add_init_script(self, script: str) -> None:  # noqa: ARG002
@@ -45,27 +48,34 @@ class _FakePage:
     async def evaluate(self, script: str, *args: Any) -> Any:
         if script == "document.scrollingElement.scrollHeight":
             try:
-                return next(self._heights)
+                self._current_height = next(self._heights)
             except StopIteration:
-                return 0
+                pass
+            return self._current_height
+        if "return { x: window.scrollX, y: window.scrollY, scroll_height:" in script:
+            return {"x": self.scroll_x, "y": self.scroll_y, "scroll_height": self._current_height}
         if script == "window.scrollTo(0, 0)":
-            self.scroll_calls.append(0)
+            self.apply_scroll(0)
             return None
         if script == "window.scrollTo(0, arguments[0])":
             value = args[0] if args else 0
-            self.scroll_calls.append(int(value))
+            self.apply_scroll(float(value))
             return None
         # Handle f-string formatted scrollTo calls like "window.scrollTo(0, 200)"
         if script.startswith("window.scrollTo(0, ") and script.endswith(")"):
             offset_str = script[len("window.scrollTo(0, ") : -1]
             try:
-                self.scroll_calls.append(int(offset_str))
+                self.apply_scroll(float(offset_str))
             except ValueError:
                 pass
             return None
         if script == "navigator.userAgent":
             return self.user_agent
         return None
+
+    def apply_scroll(self, offset: float) -> None:
+        self.scroll_calls.append(offset)
+        self.scroll_y = offset
 
     async def wait_for_timeout(self, timeout_ms: int) -> None:  # noqa: ARG002
         return None
@@ -83,6 +93,119 @@ class _FakeContext:
 
     async def new_page(self) -> _FakePage:
         return self._page
+
+
+async def _sweep_geometry_fixture(page: _FakePage, monkeypatch, *, retries: int = 1):
+    monkeypatch.setattr(capture_module, "apply_blocklist", _stub_apply_blocklist)
+    monkeypatch.setattr(capture_module, "collect_capture_warnings", _stub_collect_warnings)
+    return await _perform_viewport_sweeps(
+        context=cast(Any, _FakeContext(page)),
+        config=CaptureConfig(
+            url="https://example.com", viewport_width=100, viewport_height=240,
+            device_scale_factor=1,
+        ),
+        viewport_overlap_px=60,
+        tile_overlap_px=40,
+        target_long_side_px=240,
+        settle_ms=1,
+        max_steps=6,
+        mask_selectors=(),
+        shrink_retry_limit=retries,
+        blocklist_config=BlocklistConfig("test", (), {}),
+        warning_settings=WarningSettings(3, 2, 1, 0.6, 0.8, 1),
+    )
+
+
+async def test_observed_scroll_offsets_control_pixels_and_seams(monkeypatch) -> None:
+    import pyvips
+    from app.dedup import deduplicate_tile_overlap
+
+    class SnappedPage(_FakePage):
+        def apply_scroll(self, offset: float) -> None:
+            super().apply_scroll(offset)
+            self.scroll_y = float(round(offset / 240) * 240)
+
+        async def screenshot(self, **kwargs: Any) -> bytes:
+            self.screenshot_calls += 1
+            y = pyvips.Image.xyz(100, 240)[1]
+            return ((y + self.scroll_y) % 256).cast("uchar").pngsave_buffer()
+
+    page = SnappedPage([720] * 4)
+    tiles, stats, *_ = await _sweep_geometry_fixture(page, monkeypatch)
+    assert page.scroll_calls == [0, 180, 420]
+    assert [tile.viewport_y_offset for tile in tiles] == [0, 240, 480]
+    assert [tile.source_y_offset for tile in tiles] == [0, 240, 480]
+    assert stats.sweep_count == 3
+    assert not stats.truncated_by_max_steps
+    for tile in tiles:
+        image = pyvips.Image.new_from_buffer(tile.png_bytes, "")
+        assert image.getpoint(50, 90)[0] == (tile.source_y_offset + 90) % 256
+    for previous, current in zip(tiles, tiles[1:]):
+        assert previous.bottom_overlap_px == current.top_overlap_px == 0
+        assert current.seam_top_hash is None
+        lines = ["Repeated section", "Repeated description", "Unique following text"]
+        kept, event = deduplicate_tile_overlap(lines[:2], lines, previous, current)
+        assert kept == lines and event.lines_removed == 0
+
+
+@pytest.mark.parametrize(
+    "landed_x,landed_y,error",
+    [(0, 0, "stalled"), (0, 300, "skipped document rows"), (20, 180, "horizontally")],
+)
+async def test_incomplete_scroll_cannot_publish_mislabeled_tiles(
+    monkeypatch, landed_x: float, landed_y: float, error: str,
+) -> None:
+    class RefusedScrollPage(_FakePage):
+        def apply_scroll(self, offset: float) -> None:
+            super().apply_scroll(offset)
+            if offset:
+                self.scroll_x, self.scroll_y = landed_x, landed_y
+
+        async def screenshot(self, **kwargs: Any) -> bytes:
+            import pyvips
+
+            self.screenshot_calls += 1
+            return pyvips.Image.black(100, 240).pngsave_buffer()
+
+    page = RefusedScrollPage([960] * 7)
+    with pytest.raises(RuntimeError, match=error):
+        await _sweep_geometry_fixture(page, monkeypatch)
+    assert page.screenshot_calls == 1
+
+
+async def test_screenshot_scroll_race_refuses_incorrect_coordinates(monkeypatch) -> None:
+    class MovingPage(_FakePage):
+        async def screenshot(self, **kwargs: Any) -> bytes:
+            image = await super().screenshot(**kwargs)
+            self.scroll_y += 1
+            return image
+
+    page = MovingPage([960] * 3)
+    with pytest.raises(RuntimeError, match="Viewport moved while taking the screenshot"):
+        await _sweep_geometry_fixture(page, monkeypatch)
+    assert page.screenshot_calls == 1
+
+
+async def test_continued_shrink_after_retry_limit_refuses_mixed_attempt(monkeypatch) -> None:
+    page = _FakePage([1000, 900, 800])
+    with pytest.raises(RuntimeError, match="kept shrinking"):
+        await _sweep_geometry_fixture(page, monkeypatch)
+    assert page.screenshot_calls == 2
+
+
+async def test_fractional_viewport_geometry_is_not_rounded(monkeypatch) -> None:
+    from app.tiler import slice_into_tiles
+    import pyvips
+
+    page = _FakePage([960])
+    page.scroll_y = 180.25
+    assert await capture_module._viewport_geometry(cast(Any, page)) == (0, 180.25, 960)
+    tiles = await slice_into_tiles(
+        pyvips.Image.black(100, 240).pngsave_buffer(),
+        viewport_y_offset=180.25,
+        target_long_side_px=240,
+    )
+    assert tiles[0].viewport_y_offset == tiles[0].source_y_offset == 180.25
 
 
 @pytest.mark.parametrize("max_steps", [1, 2])

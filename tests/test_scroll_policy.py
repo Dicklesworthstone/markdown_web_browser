@@ -109,6 +109,55 @@ async def test_real_viewport_sweeps_reach_content_and_obey_budget(
         assert image.getpoint(220, 90)[:3] == list(COLORS[(offset + 90) // 240])
 
 
+async def test_real_scroll_snap_uses_observed_offsets_without_inventing_overlap(
+    browser_context: BrowserContext, tmp_path: Path,
+) -> None:
+    fixture = tmp_path / "snapped-bands.html"
+    fixture.write_text(
+        '<html><head><style>html{scroll-snap-type:y mandatory}'
+        'body{margin:0}section{height:240px;scroll-snap-align:start}</style></head><body>'
+        + "".join(
+            f'<section style="background:rgb({red},{green},{blue})">'
+            f'<p style="margin:0">Snap section {index}</p></section>'
+            for index, (red, green, blue) in enumerate(COLORS)
+        )
+        + '</body></html>',
+        encoding="utf-8",
+    )
+    artifacts: dict = {}
+    tiles, stats, *_ = await _perform_viewport_sweeps(
+        browser_context,
+        CaptureConfig(
+            url=fixture.as_uri(), viewport_width=320, viewport_height=240, device_scale_factor=1
+        ),
+        viewport_overlap_px=60,
+        tile_overlap_px=60,
+        target_long_side_px=1288,
+        settle_ms=10,
+        max_steps=10,
+        mask_selectors=[],
+        shrink_retry_limit=1,
+        blocklist_config=BlocklistConfig("fixture-v1", (), {}),
+        warning_settings=WarningSettings(2, 2, 1, 0.5, 0.95, 4),
+        _artifacts_out=artifacts,
+    )
+    assert [tile.viewport_y_offset for tile in tiles] == [0, 240, 480, 720]
+    assert [tile.source_y_offset for tile in tiles] == [0, 240, 480, 720]
+    assert stats.sweep_count == 4 and not stats.truncated_by_max_steps
+    assert stats.overlap_pairs == 0
+    for index, tile in enumerate(tiles):
+        image = pyvips.Image.new_from_buffer(tile.png_bytes, "")
+        assert image.getpoint(220, 90)[:3] == list(COLORS[index])
+        observed = next(
+            box for box in artifacts["dom_overlay"] if box["text"] == f"Snap section {index}"
+        )
+        assert observed["viewport_y_offset"] == tile.viewport_y_offset
+        assert observed["css_box"]["y"] == tile.source_y_offset
+    for previous, current in zip(tiles, tiles[1:]):
+        assert previous.bottom_overlap_px == current.top_overlap_px == 0
+        assert current.seam_top_hash is None
+
+
 @pytest.mark.parametrize("masked", [False, True])
 async def test_screenshot_mask_changes_pixels_without_hiding_surrounding_content(
     browser_context: BrowserContext, tmp_path: Path, masked: bool

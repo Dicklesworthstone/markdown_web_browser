@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -37,7 +38,7 @@ from app.tiler import (
 )
 
 LOGGER = logging.getLogger(__name__)
-CAPTURE_PIPELINE_VERSION = "metadata-only-seams-v6"
+CAPTURE_PIPELINE_VERSION = "observed-viewport-geometry-v7"
 
 _VERSION_NUM_RE = re.compile(r"(\d+\.\d+\.\d+(?:\.\d+)?)")
 
@@ -549,12 +550,78 @@ async def _perform_viewport_sweeps(
     viewport_step = max(1, config.viewport_height - viewport_overlap_px)
 
     scroll_height = await _scroll_height(page)
-    y_offset = 0
+    y_offset = 0.0
     previous_tile: TileSlice | None = None
     reached_bottom = False
 
+    async def restart_shrunk_attempt(new_height: int) -> None:
+        nonlocal shrink_events, retry_attempts, attempt_count, tile_index, sweep_count
+        nonlocal overlap_pairs, overlap_matches, previous_tile, y_offset, scroll_height
+        nonlocal busy_timeout_count
+        shrink_events += 1
+        if retry_attempts >= shrink_retry_limit:
+            raise RuntimeError(
+                "Document kept shrinking after the viewport sweep retry limit; "
+                "refusing an incomplete capture"
+            )
+        retry_attempts += 1
+        attempt_history.append(
+            {
+                "attempt": attempt_count,
+                "reason": "scroll_height_shrank",
+                "previous_scroll_height": scroll_height,
+                "new_scroll_height": new_height,
+                "sweeps_completed": sweep_count,
+                "abandoned_tiles": len(tiles),
+            }
+        )
+        abandoned_tiles.extend(tiles)
+        tiles.clear()
+        tile_index = 0
+        sweep_count = 0
+        overlap_pairs = 0
+        overlap_matches = 0
+        previous_tile = None
+        dom_overlay_entries.clear()
+        seen_overlay_keys.clear()
+        y_offset = 0.0
+        scroll_height = new_height
+        attempt_count += 1
+        await page.evaluate("window.scrollTo(0, 0)")
+        retry_busy = await _stabilize_viewport(page, settle_ms=settle_ms)
+        if retry_busy.get("busy_timed_out"):
+            busy_timeout_count += 1
+
     while sweep_count < max_steps:
-        top_hash = _seam_hash(y_offset) if y_offset > 0 else None
+        # A requested scroll offset is not evidence of where the browser landed:
+        # scroll snapping, anchoring and layout shrink can all move the viewport.
+        x_offset, y_offset, observed_height = await _viewport_geometry(page)
+        if observed_height < scroll_height:
+            await restart_shrunk_attempt(observed_height)
+            continue
+        scroll_height = observed_height
+        if x_offset != 0:
+            raise RuntimeError(
+                f"Viewport moved horizontally to x={x_offset}; "
+                "vertical capture cannot label those pixels safely"
+            )
+        if previous_tile is None:
+            if y_offset != 0:
+                raise RuntimeError(
+                    f"Viewport did not reach the document top (y={y_offset}); "
+                    "refusing an incomplete capture"
+                )
+        else:
+            previous_end = previous_tile.viewport_y_offset + config.viewport_height
+            if y_offset <= previous_tile.viewport_y_offset:
+                raise RuntimeError(
+                    f"Viewport scrolling stalled at y={y_offset} before the document bottom"
+                )
+            if y_offset > previous_end:
+                raise RuntimeError(
+                    f"Viewport scrolling skipped document rows {previous_end}..{y_offset}; "
+                    "refusing an incomplete capture"
+                )
         bottom_reference = min(y_offset + config.viewport_height, scroll_height)
         bottom_hash = _seam_hash(bottom_reference)
         step_boxes = await _harvest_viewport_dom_overlay(
@@ -563,6 +630,23 @@ async def _perform_viewport_sweeps(
             sweep_index=sweep_count,
             dpr=float(config.device_scale_factor),
         )
+        config.report_stage("CAPTURING")
+        screenshot = await page.screenshot(
+            type="png",
+            full_page=False,
+            animations="disabled",
+            caret="hide",
+            mask=mask_locators if mask_locators else None,
+        )
+        screenshot_x, screenshot_y, screenshot_height = await _viewport_geometry(page)
+        if (screenshot_x, screenshot_y) != (x_offset, y_offset):
+            if screenshot_height < scroll_height:
+                await restart_shrunk_attempt(screenshot_height)
+                continue
+            raise RuntimeError(
+                "Viewport moved while taking the screenshot; "
+                "refusing to attach incorrect pixel coordinates"
+            )
         for box_entry in step_boxes:
             css_box = box_entry.get("css_box")
             css_y = int(round(float(css_box.get("y", 0)))) if isinstance(css_box, dict) else 0
@@ -574,15 +658,6 @@ async def _perform_viewport_sweeps(
             if dedup_key not in seen_overlay_keys:
                 seen_overlay_keys.add(dedup_key)
                 dom_overlay_entries.append(box_entry)
-
-        config.report_stage("CAPTURING")
-        screenshot = await page.screenshot(
-            type="png",
-            full_page=False,
-            animations="disabled",
-            caret="hide",
-            mask=mask_locators if mask_locators else None,
-        )
         config.report_stage("TILING")
         # The browser clamps a final scroll to the page bottom. Keep the
         # configured seam, but do not OCR the entire old viewport a second time.
@@ -608,11 +683,19 @@ async def _perform_viewport_sweeps(
             raise
 
         if new_tiles:
-            if top_hash:
-                top_hash = _seam_hash(new_tiles[0].css_y_offset)
+            # Coordinate adjacency alone does not prove overlap. A snapped
+            # viewport may touch the previous one without sharing any pixels.
+            previous_end = (
+                previous_tile.source_y_offset
+                + previous_tile.height
+                / ((previous_tile.scale_y or previous_tile.scale) * previous_tile.device_scale_factor)
+                if previous_tile is not None
+                else 0.0
+            )
+            if previous_tile is not None and new_tiles[0].source_y_offset < previous_end:
+                top_hash = _seam_hash(new_tiles[0].source_y_offset)
                 new_tiles[0].seam_top_hash = top_hash
-                if previous_tile is not None:
-                    previous_tile.seam_bottom_hash = top_hash
+                previous_tile.seam_bottom_hash = top_hash
             for intra_idx in range(len(new_tiles) - 1):
                 intra_seam = _seam_hash(new_tiles[intra_idx + 1].css_y_offset)
                 new_tiles[intra_idx].seam_bottom_hash = intra_seam
@@ -637,38 +720,9 @@ async def _perform_viewport_sweeps(
         sweep_count += 1
 
         new_height = await _scroll_height(page)
-        height_shrank = new_height < scroll_height
-        if height_shrank:
-            shrink_events += 1
-            if retry_attempts < shrink_retry_limit:
-                retry_attempts += 1
-                attempt_history.append(
-                    {
-                        "attempt": attempt_count,
-                        "reason": "scroll_height_shrank",
-                        "previous_scroll_height": scroll_height,
-                        "new_scroll_height": new_height,
-                        "sweeps_completed": sweep_count,
-                        "abandoned_tiles": len(tiles),
-                    }
-                )
-                abandoned_tiles.extend(tiles)
-                tiles.clear()
-                tile_index = 0
-                sweep_count = 0
-                overlap_pairs = 0
-                overlap_matches = 0
-                previous_tile = None
-                dom_overlay_entries.clear()
-                seen_overlay_keys.clear()
-                y_offset = 0
-                scroll_height = new_height
-                attempt_count += 1
-                await page.evaluate("window.scrollTo(0, 0)")
-                retry_busy = await _stabilize_viewport(page, settle_ms=settle_ms)
-                if retry_busy.get("busy_timed_out"):
-                    busy_timeout_count += 1
-                continue
+        if new_height < scroll_height:
+            await restart_shrunk_attempt(new_height)
+            continue
         scroll_height = new_height
 
         if y_offset + config.viewport_height >= scroll_height:
@@ -700,10 +754,8 @@ async def _perform_viewport_sweeps(
                         threshold=0.0,
                     )
                 )
-        grown_height = await _scroll_height_if_grown(page, scroll_height)
-        if grown_height > scroll_height:
-            scroll_height = grown_height
-        y_offset = next_offset
+        # The next iteration observes the actual viewport and current height.
+        # Never advance coordinates merely because scrollTo was requested.
 
     truncated_by_max_steps = (
         not reached_bottom
@@ -998,25 +1050,38 @@ async ({ busyTimeoutMs, quietWindowMs }) => {
     return {"supported": False, "busy_timed_out": False, "busy_count": 0}
 
 
-async def _scroll_height_if_grown(page: Page, current_height: int) -> int:
-    """Return updated scrollHeight from live DOM without consuming _FakePage's scrollHeight iterator."""
-    res = await page.evaluate(
+async def _viewport_geometry(page: Page) -> tuple[float, float, int]:
+    """Read observed CSS scroll coordinates and document height together."""
+    result = await page.evaluate(
         """
 () => {
   const el = document.scrollingElement || document.documentElement || document.body;
-  return el ? el.scrollHeight : null;
+  return { x: window.scrollX, y: window.scrollY, scroll_height: el ? el.scrollHeight : 0 };
 }
         """
     )
-    if isinstance(res, (int, float)) and int(res) > current_height:
-        return int(res)
-    return current_height
+    if not isinstance(result, dict):
+        raise ValueError("Browser did not report viewport geometry")
+    coordinates: list[float] = []
+    for key in ("x", "y", "scroll_height"):
+        value = result.get(key)
+        if (
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or not math.isfinite(value)
+        ):
+            raise ValueError("Browser reported invalid viewport geometry")
+        coordinates.append(float(value))
+    x, y, height = coordinates
+    if y < 0 or height <= 0:
+        raise ValueError("Browser reported invalid viewport geometry")
+    return x, y, int(height)
 
 
 async def _harvest_viewport_dom_overlay(
     page: Page,
     *,
-    y_offset: int,
+    y_offset: float,
     sweep_index: int,
     dpr: float,
 ) -> list[dict[str, object]]:
@@ -1073,14 +1138,14 @@ async def _harvest_viewport_dom_overlay(
   return results;
 }
         """,
-        {"yOffset": int(y_offset), "sweepIndex": int(sweep_index), "dpr": float(dpr)},
+        {"yOffset": y_offset, "sweepIndex": int(sweep_index), "dpr": float(dpr)},
     )
     if isinstance(raw, list):
         return [dict(item) for item in raw if isinstance(item, dict)]
     return []
 
 
-def _seam_hash(value: int) -> str:
+def _seam_hash(value: float) -> str:
     digest = hashlib.sha1(str(value).encode("utf-8")).hexdigest()
     return digest[:6]
 

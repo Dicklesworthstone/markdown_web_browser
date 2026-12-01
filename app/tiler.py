@@ -40,7 +40,7 @@ class TileSlice:
     scale: float
     # CSS document pixels. set_tile_overlap derives shared rows from this offset.
     source_y_offset: float
-    viewport_y_offset: int
+    viewport_y_offset: float
     overlap_px: int
     top_overlap_sha256: Optional[str]
     bottom_overlap_sha256: Optional[str]
@@ -143,7 +143,7 @@ async def slice_into_tiles(
     *,
     overlap_px: int = 120,
     tile_index_offset: int = 0,
-    viewport_y_offset: int = 0,
+    viewport_y_offset: float = 0,
     target_long_side_px: int = 1288,
     device_scale_factor: float = 1,
     skip_top_css: float = 0,
@@ -172,7 +172,7 @@ def _slice_sync(
     image_bytes: bytes,
     overlap_px: int,
     tile_index_offset: int,
-    viewport_y_offset: int,
+    viewport_y_offset: float,
     target_long_side_px: int,
     device_scale_factor: float,
     skip_top_css: float = 0,
