@@ -1878,8 +1878,13 @@ async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> Embed
         ) from exc
 
     if not section_specs:
+        # An empty canonical replacement still replaces the prior index. Keep
+        # append requests non-destructive and report the vectors actually removed.
+        replaced = (
+            await active_store.adelete_section_embeddings(job_id=job_id) if request.replace else 0
+        )
         return EmbeddingStoreResponse(
-            job_id=job_id, model=request.model, stored=0, replaced=0, dim=dim
+            job_id=job_id, model=request.model, stored=0, replaced=replaced, dim=dim
         )
     section_objs = [
         SectionEmbedding(

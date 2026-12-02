@@ -19,7 +19,7 @@ from typing import Any, Literal, Sequence
 from pydantic import BaseModel, Field, field_validator
 from sqlmodel import col
 
-from app.citations import _visible_source_regions
+from app.citations import _source_evidence
 from app.embeddings import (
     DEFAULT_EMBEDDING_MODEL,
     _validate_finite_nonzero,
@@ -271,9 +271,10 @@ def _retrieve(
                 response.unreadable += 1
                 continue
             digest = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
-            sections = _extract_sections_for_embedding(markdown, job_id=run.id)
+            evidence = _source_evidence(markdown)
+            sections = _extract_sections_for_embedding(markdown, job_id=run.id, evidence=evidence)
             by_id = {str(section["section_id"]): section for section in sections}
-            regions = _visible_source_regions(markdown)
+            regions = evidence.visible
             newlines = [match.start() for match in re.finditer("\n", markdown)]
             scores: dict[str, float] = {}
             unindexed = stale = incompatible = False
@@ -307,7 +308,7 @@ def _retrieve(
                         stale = True
                         continue
                     scores[str(row["section_id"])] = round(1.0 - float(row["distance"]), 6)
-                response.unindexed += int(unindexed or not saw_bound)
+                response.unindexed += int(bool(sections) and (unindexed or not saw_bound))
                 response.stale += int(stale)
                 response.incompatible += int(incompatible)
             for section in sections:

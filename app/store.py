@@ -20,7 +20,7 @@ from uuid import UUID, uuid4, uuid5
 import tarfile
 import threading
 import time
-from typing import Any, AsyncIterator, Callable, Generator, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Generator, Iterable, Mapping, Sequence
 
 import aiosqlite
 import sqlite_vec
@@ -32,6 +32,9 @@ from sqlmodel import Field, Session, SQLModel, col, create_engine, select
 from sqlmodel.sql.expression import SelectOfScalar
 
 from app.tiler import TileSlice
+
+if TYPE_CHECKING:
+    from app.citations import _SourceEvidence
 
 LOGGER = logging.getLogger(__name__)
 
@@ -1411,11 +1414,10 @@ class Store:
         paths = self._paths_for_job(job_id)
         paths.markdown_path.parent.mkdir(parents=True, exist_ok=True)
         paths.markdown_path.write_text(content, encoding="utf-8")
-        if content and content.strip():
-            try:
-                self.index_markdown(job_id=job_id, markdown=content, model=embed_model)
-            except Exception as exc:  # pragma: no cover - defensive logging
-                LOGGER.warning("Auto-indexing markdown for %s failed: %s", job_id, exc)
+        try:
+            self.index_markdown(job_id=job_id, markdown=content, model=embed_model)
+        except Exception as exc:  # pragma: no cover - defensive logging
+            LOGGER.warning("Auto-indexing markdown for %s failed: %s", job_id, exc)
         return paths.markdown_path
 
     def index_markdown(
@@ -1432,17 +1434,16 @@ class Store:
             DEFAULT_EMBEDDING_MODEL, EmbeddingSource, SectionEmbedding, embedding_space_id,
         )
 
-        if not markdown or not markdown.strip():
-            return 0
-        target_model = model or DEFAULT_EMBEDDING_MODEL
-        embedder = get_embedder(target_model)
         sections = _extract_sections_for_embedding(
             markdown,
             job_id=job_id,
             tiles_total=tiles_total,
         )
         if not sections:
+            self.delete_section_embeddings(job_id=job_id)
             return 0
+        target_model = model or DEFAULT_EMBEDDING_MODEL
+        embedder = get_embedder(target_model)
         section_embeddings: list[SectionEmbedding] = []
         document_sha256 = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
         for entry in sections:
@@ -2980,7 +2981,6 @@ def _parse_tile_index(filename: str) -> int:
 
 
 _PROVENANCE_TILE_RE = re.compile(r"<!--\s*source:\s*tile_(\d+)", re.IGNORECASE)
-_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
 _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _SECTION_SLUG_RE = re.compile(r"[^a-z0-9]+")
 
@@ -2995,11 +2995,20 @@ def _extract_sections_for_embedding(
     *,
     job_id: str,
     tiles_total: int | None = None,
+    evidence: _SourceEvidence | None = None,
 ) -> list[dict[str, Any]]:
-    """Split stitched Markdown into sections with tile provenance spans for embedding."""
+    """Embed visible sections, retaining original spans and real tile provenance.
+
+    Hidden link metadata and generated appendices must not influence vector
+    ranking. Code examples remain literal, including apparent headings/source
+    comments. Retrieval can reuse its parse so each document is parsed once.
+    """
     if not markdown or not markdown.strip():
         return []
 
+    from app.citations import _source_evidence
+
+    evidence = evidence if evidence is not None else _source_evidence(markdown)
     current_tile = 0
     seen_any_tile = False
     raw_sections: list[dict[str, Any]] = []
@@ -3007,25 +3016,44 @@ def _extract_sections_for_embedding(
     preamble_lines: list[str] = []
     preamble_tiles: list[int] = []
 
-    offset = 0
+    offset = region_index = 0
     for raw_line in markdown.splitlines(keepends=True):
         line_start = offset
         offset += len(raw_line)
-        line = raw_line.rstrip("\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029")
-        prov_match = _PROVENANCE_TILE_RE.search(line)
-        if prov_match:
-            try:
-                current_tile = int(prov_match.group(1))
-                seen_any_tile = True
-            except ValueError:
-                pass
-            continue
+        while region_index < len(evidence.visible) and evidence.visible[region_index][1] <= line_start:
+            region_index += 1
+        fragments: list[str] = []
+        line_tiles: list[int] = []
+        index = region_index
+        while index < len(evidence.visible) and evidence.visible[index][0] < offset:
+            left, right = evidence.visible[index]
+            left, right = max(left, line_start), min(right, offset)
+            fragment = markdown[left:right]
+            fragments.append(fragment)
+            if fragment.strip():
+                source_index = bisect.bisect_right(
+                    evidence.regions, left, key=lambda region: region[0],
+                ) - 1
+                marker = evidence.regions[source_index][2] if source_index >= 0 else ""
+                if prov_match := _PROVENANCE_TILE_RE.match(marker):
+                    current_tile = int(prov_match[1])
+                    seen_any_tile = True
+                    if current_tile not in line_tiles:
+                        line_tiles.append(current_tile)
+            index += 1
 
+        line = "".join(fragments).rstrip("\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029")
         stripped = line.strip()
-        if stripped.startswith("<!--") and stripped.endswith("-->"):
+        # Preserve article paragraph breaks, but not lines containing only
+        # hidden syntax. Their number/length must not alter the embedding input.
+        if not stripped and raw_line.strip():
             continue
 
-        heading_match = _MD_HEADING_RE.match(line)
+        heading_match = _MD_HEADING_RE.match(line) if raw_line.startswith("#") else None
+        if heading_match:
+            code_index = bisect.bisect_right(evidence.code, line_start, key=lambda span: span[0])
+            if code_index and line_start < evidence.code[code_index - 1][1]:
+                heading_match = None
         if heading_match:
             if current is not None:
                 current["end_char"] = line_start
@@ -3050,18 +3078,16 @@ def _extract_sections_for_embedding(
                 "anchor": _slugify_section(heading_text),
                 "start_char": line_start,
                 "lines": [],
-                "tiles": [current_tile] if seen_any_tile else [],
+                "tiles": line_tiles,
             }
         else:
             if current is None:
                 if stripped:
                     preamble_lines.append(line)
-                    if seen_any_tile and current_tile not in preamble_tiles:
-                        preamble_tiles.append(current_tile)
+                    preamble_tiles.extend(tile for tile in line_tiles if tile not in preamble_tiles)
             else:
                 current["lines"].append(line)
-                if stripped and seen_any_tile and current_tile not in current["tiles"]:
-                    current["tiles"].append(current_tile)
+                current["tiles"].extend(tile for tile in line_tiles if tile not in current["tiles"])
 
     if current is not None:
         current["end_char"] = len(markdown)
@@ -3084,7 +3110,7 @@ def _extract_sections_for_embedding(
 
     for idx, sec in enumerate(raw_sections):
         heading = str(sec.get("heading") or "").strip()
-        body = _HTML_COMMENT_RE.sub("", "\n".join(sec.get("lines") or [])).strip()
+        body = "\n".join(sec.get("lines") or []).strip()
         combined = f"{heading}\n{body}".strip() if heading else body
         if not combined:
             continue

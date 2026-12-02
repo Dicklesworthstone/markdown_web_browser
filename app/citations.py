@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bisect
+from dataclasses import dataclass
 import hashlib
 import math
 import re
@@ -141,9 +142,16 @@ class _EvidenceBlockParser(BlockParser):
 
     def parse_method(self, m: re.Match[str], state: BlockState) -> int | None:
         assert isinstance(state, _EvidenceBlockState)
+        previous_cursor = state.child_cursor
         state.child_cursor = m.start()
         count = len(state.tokens)
-        end = super().parse_method(m, state)
+        try:
+            end = super().parse_method(m, state)
+        finally:
+            # List parsing may parse the following block before constructing
+            # its child. That lookahead must not move the parent's mapping
+            # cursor beyond the list content it still needs to map.
+            state.child_cursor = previous_cursor
         if end is not None and len(state.tokens) > count and state.last_token()["type"] == "block_code":
             self._record_span(state, "code_blocks", m.start(), end)
         return end
@@ -242,8 +250,15 @@ def _parse_link_evidence(markdown: str) -> tuple[list[tuple[int, int]], list[tup
     return ranges, sorted(code)
 
 
-def _visible_source_regions(markdown: str) -> list[tuple[int, int]]:
-    """Return exact visible source intervals shared by both retrieval backends."""
+@dataclass(frozen=True)
+class _SourceEvidence:
+    visible: list[tuple[int, int]]
+    code: list[tuple[int, int]]
+    regions: list[tuple[int, int, str, int]]
+
+
+def _source_evidence(markdown: str) -> _SourceEvidence:
+    """Parse visibility, literal code and provenance together for indexing/search."""
     hidden, code = _parse_link_evidence(markdown)
     regions = _citation_regions(markdown, code_ranges=code, hidden_ranges=hidden)
     result: list[tuple[int, int]] = []
@@ -261,7 +276,12 @@ def _visible_source_regions(markdown: str) -> list[tuple[int, int]]:
             index += 1
         if cursor < end:
             result.append((cursor, end))
-    return result
+    return _SourceEvidence(result, code, regions)
+
+
+def _visible_source_regions(markdown: str) -> list[tuple[int, int]]:
+    """Return exact visible source intervals shared by both retrieval backends."""
+    return _source_evidence(markdown).visible
 
 
 def _locate_span(

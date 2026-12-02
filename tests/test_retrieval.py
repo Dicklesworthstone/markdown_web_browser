@@ -463,6 +463,199 @@ def test_default_http_reindex_binds_canonical_markdown_and_custom_sections_do_no
         ).scalar_one() == 0
 
 
+@pytest.mark.parametrize("rebuild", [False, True], ids=["capture", "http-rebuild"])
+def test_indexing_uses_visible_article_and_literal_code_with_real_tile_provenance(
+    store: Store, monkeypatch: pytest.MonkeyPatch, rebuild: bool,
+) -> None:
+    import app.embedders as embedders
+    import app.main as main
+
+    markdown = (
+        "<!-- source: tile_0002, sha256=" + "a" * 64 + " -->\r\n"
+        "# Guide\r\n"
+        "Read [manual](https://example.com/(group)/HIDDEN_URL \"HIDDEN_TITLE\") for instructions.\r\n"
+        "\r\n[reference]: https://example.com/HIDDEN_REFERENCE\r\n\r\n"
+        "<!-- source: tile_0003, sha256=" + "b" * 64 + " -->\r\n"
+        "## Examples\r\n"
+        "```markdown\r\n"
+        "# A literal heading\r\n"
+        "<!-- source: tile_9999, sha256=" + "c" * 64 + " -->\r\n"
+        "[literal](https://example.com/LITERAL_URL)\r\n"
+        "## Links Appendix\r\n<!-- links-appendix: literal example -->\r\n"
+        "```\r\n"
+        "\r\n## Links Appendix\r\n<!-- links-appendix: generated -->\r\n"
+        "- [HIDDEN_APPENDIX](https://example.com/HIDDEN_APPENDIX)\r\n"
+    )
+    _capture(store, "article", markdown)
+    backend = get_embedder()
+    inputs: list[str] = []
+
+    class RecordingEmbedder:
+        name = backend.name
+        dim = backend.dim
+
+        def embed(self, text: str) -> list[float]:
+            inputs.append(text)
+            return backend.embed(text)
+
+    monkeypatch.setattr(embedders, "get_embedder", lambda _model: RecordingEmbedder())
+    if rebuild:
+        monkeypatch.setattr(main, "store", store)
+        response = TestClient(main.app).post(
+            "/jobs/article/embeddings/store", json={"replace": True},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["stored"] == 2
+    else:
+        store.write_markdown(job_id="article", content=markdown)
+
+    assert len(inputs) == 2
+    assert inputs[0] == "Guide\nRead [manual] for instructions."
+    assert "# A literal heading" in inputs[1]
+    assert "<!-- source: tile_9999," in inputs[1]
+    assert "[literal](https://example.com/LITERAL_URL)" in inputs[1]
+    assert "## Links Appendix\n<!-- links-appendix: literal example -->" in inputs[1]
+    assert not any("HIDDEN_" in text for text in inputs)
+    with store.session() as session:
+        rows = session.connection().exec_driver_sql(
+            "SELECT section_id, tile_start, tile_end FROM section_embeddings "
+            "WHERE run_id = ? ORDER BY section_id", ("article",),
+        ).all()
+    assert [tuple(row) for row in rows] == [("examples", 3, 3), ("guide", 2, 2)]
+
+
+@pytest.mark.asyncio
+async def test_hidden_link_metadata_cannot_change_vector_ranking(store: Store) -> None:
+    visible = "# Manual\nRead [guide]({}) for ordinary instructions.\n"
+    clean = visible.format("https://example.com/plain")
+    hidden = visible.format("https://example.com/(group)/" + "galaxy-planet-orbit-" * 30)
+    hidden += (
+        "\n[reference]: https://example.com/galaxy-planet-orbit\n"
+        "\n## Links Appendix\n<!-- links-appendix: generated -->\n"
+        "- Galaxy planet orbit telescope astronomy\n"
+    )
+    for job_id, markdown in (("clean", clean), ("metadata", hidden)):
+        _capture(store, job_id, markdown)
+        store.write_markdown(job_id=job_id, content=markdown)
+    result = await _search(store, "galaxy planet orbit", mode="vector")
+    assert not result.partial
+    assert result.returned == 2
+    hits = {hit.job_id: hit for hit in result.matches}
+    assert hits["clean"].vector_similarity == hits["metadata"].vector_similarity
+    for job_id, markdown in (("clean", clean), ("metadata", hidden)):
+        hit = hits[job_id]
+        assert hit.quote == markdown[hit.match_start:hit.match_end]
+        assert "galaxy" not in hit.quote
+
+
+def test_legacy_metadata_vectors_refuse_until_public_reindex(
+    store: Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.main as main
+
+    markdown = "# Guide\nRead [manual](https://example.com/HIDDEN) for instructions.\n"
+    legacy_input = "Guide\nRead [manual](https://example.com/HIDDEN) for instructions."
+    _capture(store, "legacy", markdown)
+    store.upsert_embeddings(run_id="legacy", sections=[
+        SectionEmbedding(
+            "guide", 0, 0, get_embedder().embed(legacy_input),
+            source=EmbeddingSource(
+                hashlib.sha256(markdown.encode()).hexdigest(), 0, len(markdown),
+                hashlib.sha256(legacy_input.encode()).hexdigest(), _space(),
+            ),
+        ),
+    ])
+    monkeypatch.setattr(main, "store", store)
+    client = TestClient(main.app)
+    search = {"query": "instructions", "mode": "vector", "job_id": "legacy"}
+    before = client.post("/jobs/search", json=search)
+    assert before.status_code == 200, before.text
+    assert before.json()["matches"] == []
+    assert before.json()["stale"] == 1 and before.json()["partial"]
+    rebuilt = client.post("/jobs/legacy/embeddings/store", json={"replace": True})
+    assert rebuilt.status_code == 200, rebuilt.text
+    assert rebuilt.json()["stored"] == 1
+    after = client.post("/jobs/search", json=search)
+    assert after.status_code == 200, after.text
+    assert after.json()["returned"] == 1 and not after.json()["partial"]
+    hit = after.json()["matches"][0]
+    assert hit["quote"] == markdown[hit["match_start"]:hit["match_end"]]
+    assert hit["markdown_sha256"] == hashlib.sha256(markdown.encode()).hexdigest()
+
+
+@pytest.mark.parametrize("empty_source", [
+    "",
+    "<!-- metadata only -->\n\n[ref]: https://example.com/hidden\n",
+    "## Links Appendix\n<!-- links-appendix: generated -->\n- hidden metadata\n",
+], ids=["empty", "hidden-only", "appendix-only"])
+def test_public_empty_reindex_replaces_prior_vectors_but_append_preserves_them(
+    store: Store, monkeypatch: pytest.MonkeyPatch, empty_source: str,
+) -> None:
+    import app.main as main
+
+    _capture(store, "empty", "# Guide\nOriginal instructions.\n", index=True)
+    store._paths_for_job("empty").markdown_path.write_text(empty_source, encoding="utf-8")
+    monkeypatch.setattr(main, "store", store)
+    client = TestClient(main.app)
+    query = {"query": "instructions", "mode": "vector", "job_id": "empty"}
+    appended = client.post("/jobs/empty/embeddings/store", json={"replace": False})
+    assert appended.status_code == 200, appended.text
+    assert appended.json()["stored"] == appended.json()["replaced"] == 0
+    before = client.post("/jobs/search", json=query).json()
+    assert before["matches"] == [] and before["stale"] == 1 and before["partial"]
+    total, _ = store.search_section_embeddings(job_id="empty", vector=_vector(1), top_k=5)
+    assert total == 1
+
+    replaced = client.post("/jobs/empty/embeddings/store", json={"replace": True})
+    assert replaced.status_code == 200, replaced.text
+    assert replaced.json()["stored"] == 0 and replaced.json()["replaced"] == 1
+    with store.session() as session:
+        for table in ("section_embeddings", "section_embedding_meta", "section_embedding_sources"):
+            assert session.connection().exec_driver_sql(
+                f"SELECT COUNT(*) FROM {table} WHERE run_id = ?", ("empty",),
+            ).scalar_one() == 0
+    record = store.fetch_run("empty")
+    assert record is not None and record.embedding_model is None and record.embedding_dim is None
+    after = client.post("/jobs/search", json=query).json()
+    assert after["matches"] == [] and after["total_scanned"] == 1
+    assert not after["partial"] and after["stale"] == after["unindexed"] == 0
+
+
+@pytest.mark.parametrize("empty_source", [
+    "", "<!-- metadata only -->", "## Links Appendix\n<!-- links-appendix: generated -->\nhidden",
+])
+def test_autoindex_clears_vectors_when_replacement_has_no_visible_sections(
+    store: Store, empty_source: str,
+) -> None:
+    _capture(store, "empty", "# Guide\nOriginal instructions.\n", index=True)
+    store.write_markdown(job_id="empty", content=empty_source)
+    total, _ = store.search_section_embeddings(job_id="empty", vector=_vector(1), top_k=5)
+    assert total == 0
+    record = store.fetch_run("empty")
+    assert record is not None and record.embedding_model is None and record.embedding_dim is None
+
+
+@pytest.mark.parametrize("example", [
+    "    # Literal heading\n    <!-- source: tile_9999, example -->\n    [literal](https://example.com/KEPT)\n",
+    "> ```markdown\n> # Literal heading\n> <!-- source: tile_9999, example -->\n> [literal](https://example.com/KEPT)\n> ```\n",
+    "- Example:\n\n  ```markdown\n  # Literal heading\n  <!-- source: tile_9999, example -->\n  [literal](https://example.com/KEPT)\n  ```\n",
+    "`# Literal heading\n<!-- source: tile_9999, example -->\n[literal](https://example.com/KEPT)`\n",
+], ids=["indented", "blockquote", "list", "multiline-inline"])
+def test_index_sections_keep_code_syntax_and_original_source_spans(example: str) -> None:
+    markdown = (
+        "<!-- source: tile_0001, example -->\n# Guide\n\n" + example + "\n"
+        "<!-- source: tile_0002, example -->\n## Next\nReal content.\n"
+    )
+    sections = _extract_sections_for_embedding(markdown, job_id="code")
+    assert [section["section_id"] for section in sections] == ["guide", "next"]
+    assert [(section["tile_start"], section["tile_end"]) for section in sections] == [(1, 1), (2, 2)]
+    assert "<!-- source: tile_9999, example -->" in sections[0]["text"]
+    assert "[literal](https://example.com/KEPT)" in sections[0]["text"]
+    assert sections[0]["start_char"] == markdown.index("# Guide")
+    assert sections[0]["end_char"] == sections[1]["start_char"] == markdown.index("## Next")
+    assert sections[1]["end_char"] == len(markdown)
+
+
 @pytest.mark.asyncio
 async def test_retrieval_uses_one_database_connection_per_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

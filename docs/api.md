@@ -94,6 +94,8 @@ Capture indexing now binds each vector to the full Markdown revision, original s
 
 Reindex an existing capture with `POST /jobs/{id}/embeddings/store` and `{"model":"hash-bucket-v1","replace":true}` to add current source bindings. Omitting `sections` uses canonical Markdown. Supplying arbitrary `sections` produces unbound vectors and cannot assert captured-source provenance.
 
+Canonical indexing excludes hidden link destinations, titles, reference definitions, comments, and the generated Links Appendix. Literal code remains searchable, including example headings and source comments, without changing the enclosing section's tile provenance. Existing vectors whose inputs included excluded metadata are reported as stale until reindexed. Replacing an empty or metadata-only document clears its prior vectors and source bindings; `replace:false` preserves them. A document with no visible sections and no remaining stale vectors returns a complete empty search result.
+
 ```bash
 mdwb search 'tariff fee payment plan' --mode hybrid --tag research
 mdwb agent search 'tariff fee payment plan' --mode vector --model hash-bucket-v1
