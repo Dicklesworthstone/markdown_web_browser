@@ -1444,10 +1444,10 @@ class Store:
             return 0
         target_model = model or DEFAULT_EMBEDDING_MODEL
         embedder = get_embedder(target_model)
+        vectors = embedder.embed_batch([entry["text"] for entry in sections])
         section_embeddings: list[SectionEmbedding] = []
         document_sha256 = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
-        for entry in sections:
-            vec = embedder.embed(entry["text"])
+        for entry, vec in zip(sections, vectors, strict=True):
             section_embeddings.append(
                 SectionEmbedding(
                     section_id=entry["section_id"],

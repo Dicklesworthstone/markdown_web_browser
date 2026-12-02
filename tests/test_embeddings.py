@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 import math
 from pathlib import Path
 from typing import Iterator
 
 from fastapi.testclient import TestClient
+import httpx
 import pytest
 
 from app.embedders import HashBucketEmbedder, get_embedder
@@ -189,8 +191,12 @@ async def test_embedding_replacement_rolls_back_if_run_metadata_write_fails(
     try:
         replacement = [
             SectionEmbedding(
-                "replacement", 5, 6, [1.0] + [0.0] * 383,
-                model="sentence-transformers", dim=384,
+                "replacement",
+                5,
+                6,
+                [1.0] + [0.0] * 383,
+                model="sentence-transformers",
+                dim=384,
             )
         ]
         with pytest.raises(RuntimeError, match="injected metadata write failure"):
@@ -217,9 +223,7 @@ async def test_embedding_replacement_rolls_back_if_run_metadata_write_fails(
 
 
 @pytest.mark.parametrize("mismatch", ["model", "dimension", "missing_metadata"])
-def test_append_rejects_incompatible_existing_embedding_space(
-    store: Store, mismatch: str
-) -> None:
+def test_append_rejects_incompatible_existing_embedding_space(store: Store, mismatch: str) -> None:
     store.upsert_embeddings(
         run_id="first", sections=[SectionEmbedding("original", 0, 1, _vector(1, 0))]
     )
@@ -242,9 +246,13 @@ def test_append_rejects_incompatible_existing_embedding_space(
             )
 
     with store.session() as session:
-        rows = session.connection().exec_driver_sql(
-            "SELECT section_id FROM section_embeddings WHERE run_id = ?", ("first",)
-        ).fetchall()
+        rows = (
+            session.connection()
+            .exec_driver_sql(
+                "SELECT section_id FROM section_embeddings WHERE run_id = ?", ("first",)
+            )
+            .fetchall()
+        )
     assert [row[0] for row in rows] == ["original"]
 
 
@@ -259,7 +267,7 @@ def test_http_reembedding_backend_failure_preserves_searchable_index(
         run_id="first", sections=[SectionEmbedding("original", 0, 1, _vector(1, 0))]
     )
 
-    class FailingEmbedder:
+    class FailingEmbedder(HashBucketEmbedder):
         dim = 1536
 
         def embed(self, text: str) -> list[float]:
@@ -307,7 +315,10 @@ def test_http_reembedding_honors_append_and_replace(
     for _ in range(2):
         response = client.post(
             "/jobs/first/embeddings/store",
-            json={"sections": ["Security authentication token", "Pricing plan"], "replace": replace},
+            json={
+                "sections": ["Security authentication token", "Pricing plan"],
+                "replace": replace,
+            },
         )
         assert response.status_code == 200, response.text
         assert response.json()["stored"] == 2
@@ -346,6 +357,9 @@ def test_http_embedding_model_change_requires_explicit_replacement(
         def embed(self, text: str) -> list[float]:
             return [1.0] + [0.0] * 383
 
+        def embed_batch(self, texts: list[str]) -> list[list[float]]:
+            return [self.embed(text) for text in texts]
+
     monkeypatch.setitem(embedders._EMBEDDERS, "sentence-transformers", SmallEmbedder())
     monkeypatch.setattr(main_mod, "store", store)
     response = TestClient(main_mod.app).post(
@@ -360,11 +374,15 @@ def test_http_embedding_model_change_requires_explicit_replacement(
     try:
         run = reopened.fetch_run("first")
         assert run is not None
-        expected_model, expected_dim = ("sentence-transformers", 384) if replace else ("hash-bucket-v1", 1536)
+        expected_model, expected_dim = (
+            ("sentence-transformers", 384) if replace else ("hash-bucket-v1", 1536)
+        )
         assert (run.embedding_model, run.embedding_dim) == (expected_model, expected_dim)
         total, matches = reopened.search_section_embeddings(
-            job_id="first", vector=[1.0] + [0.0] * (expected_dim - 1),
-            top_k=5, model=expected_model,
+            job_id="first",
+            vector=[1.0] + [0.0] * (expected_dim - 1),
+            top_k=5,
+            model=expected_model,
         )
         assert total == 1
         assert [match.section_id for match in matches] == (["first-0"] if replace else ["original"])
@@ -374,7 +392,9 @@ def test_http_embedding_model_change_requires_explicit_replacement(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_write", [False, True])
-async def test_run_metadata_uses_the_last_duplicate_section(store: Store, async_write: bool) -> None:
+async def test_run_metadata_uses_the_last_duplicate_section(
+    store: Store, async_write: bool
+) -> None:
     sections = [
         SectionEmbedding("same-id", 0, 1, _vector(1, 0), model="hash-bucket-v1"),
         SectionEmbedding(
@@ -427,7 +447,9 @@ async def test_concurrent_incremental_writers_preserve_one_embedding_space(
 
     try:
         results = await asyncio.wait_for(
-            asyncio.gather(write(store, sections[0]), write(other, sections[1]), return_exceptions=True),
+            asyncio.gather(
+                write(store, sections[0]), write(other, sections[1]), return_exceptions=True
+            ),
             timeout=10,
         )
         if space == "compatible":
@@ -438,29 +460,38 @@ async def test_concurrent_incremental_writers_preserve_one_embedding_space(
             assert isinstance(failures[0], ValueError)
             assert "Incompatible embedding space" in str(failures[0])
         successful = {
-            section.section_id for section, result in zip(sections, results, strict=True)
+            section.section_id
+            for section, result in zip(sections, results, strict=True)
             if result is None
         }
         run = other.fetch_run("first")
         assert run is not None and run.embedding_dim is not None
         total, matches = other.search_section_embeddings(
-            job_id="first", vector=[1.0] + [0.0] * (run.embedding_dim - 1),
-            top_k=5, model=run.embedding_model,
+            job_id="first",
+            vector=[1.0] + [0.0] * (run.embedding_dim - 1),
+            top_k=5,
+            model=run.embedding_model,
         )
         assert total == len(successful)
         assert {match.section_id for match in matches} == successful
         with other.session() as session:
-            rows = session.connection().exec_driver_sql(
-                "SELECT DISTINCT model, dim FROM section_embedding_meta WHERE run_id = ?",
-                ("first",),
-            ).fetchall()
+            rows = (
+                session.connection()
+                .exec_driver_sql(
+                    "SELECT DISTINCT model, dim FROM section_embedding_meta WHERE run_id = ?",
+                    ("first",),
+                )
+                .fetchall()
+            )
         assert [tuple(row) for row in rows] == [(run.embedding_model, run.embedding_dim)]
     finally:
         await other.aclose()
         await store.async_engine.dispose()
 
 
-def _unit_vec(dim: int, hot_index: int = 0, secondary_index: int = 1, alpha: float = 0.8) -> list[float]:
+def _unit_vec(
+    dim: int, hot_index: int = 0, secondary_index: int = 1, alpha: float = 0.8
+) -> list[float]:
     vec = [0.0] * dim
     vec[hot_index % dim] = alpha
     vec[secondary_index % dim] = math.sqrt(max(0.0, 1.0 - alpha * alpha))
@@ -483,7 +514,9 @@ def test_equal_score_vectors_do_not_crash_and_break_ties_deterministically(tmp_p
             run_id="tie-run",
             sections=[
                 SectionEmbedding(section_id="sec-zeta", tile_start=2, tile_end=3, vector=identical),
-                SectionEmbedding(section_id="sec-alpha", tile_start=0, tile_end=1, vector=identical),
+                SectionEmbedding(
+                    section_id="sec-alpha", tile_start=0, tile_end=1, vector=identical
+                ),
                 SectionEmbedding(section_id="sec-beta", tile_start=1, tile_end=2, vector=identical),
             ],
         )
@@ -671,9 +704,15 @@ def test_idempotent_re_embedding_replaces_rows_and_survives_reopen(tmp_path: Pat
     store.upsert_embeddings(
         run_id="reembed-run",
         sections=[
-            SectionEmbedding(section_id="s1", tile_start=0, tile_end=0, vector=_unit_vec(1536, 0, 1)),
-            SectionEmbedding(section_id="s2", tile_start=1, tile_end=1, vector=_unit_vec(1536, 2, 3)),
-            SectionEmbedding(section_id="s3", tile_start=2, tile_end=2, vector=_unit_vec(1536, 4, 5)),
+            SectionEmbedding(
+                section_id="s1", tile_start=0, tile_end=0, vector=_unit_vec(1536, 0, 1)
+            ),
+            SectionEmbedding(
+                section_id="s2", tile_start=1, tile_end=1, vector=_unit_vec(1536, 2, 3)
+            ),
+            SectionEmbedding(
+                section_id="s3", tile_start=2, tile_end=2, vector=_unit_vec(1536, 4, 5)
+            ),
         ],
     )
     total_before, _ = store.search_section_embeddings(
@@ -685,8 +724,12 @@ def test_idempotent_re_embedding_replaces_rows_and_survives_reopen(tmp_path: Pat
     store.upsert_embeddings(
         run_id="reembed-run",
         sections=[
-            SectionEmbedding(section_id="s1-new", tile_start=0, tile_end=1, vector=_unit_vec(1536, 6, 7)),
-            SectionEmbedding(section_id="s2-new", tile_start=2, tile_end=3, vector=_unit_vec(1536, 8, 9)),
+            SectionEmbedding(
+                section_id="s1-new", tile_start=0, tile_end=1, vector=_unit_vec(1536, 6, 7)
+            ),
+            SectionEmbedding(
+                section_id="s2-new", tile_start=2, tile_end=3, vector=_unit_vec(1536, 8, 9)
+            ),
         ],
     )
 
@@ -776,7 +819,9 @@ def test_hash_bucket_embedder_position_invariance_and_semantic_clusters() -> Non
     """HashBucketEmbedder is position-invariant to preamble shifts and separates semantic topics."""
     embedder = HashBucketEmbedder()
     doc_a = "Pricing and subscription billing plans for enterprise customers."
-    doc_a_shifted = "Note: updated today. Pricing and subscription billing plans for enterprise customers."
+    doc_a_shifted = (
+        "Note: updated today. Pricing and subscription billing plans for enterprise customers."
+    )
     doc_unrelated = "Playwright chromium viewport screenshot tile overlap and CSS animation freeze."
 
     vec_a = embedder.embed(doc_a)
@@ -789,7 +834,9 @@ def test_hash_bucket_embedder_position_invariance_and_semantic_clusters() -> Non
     assert sim_shifted > sim_unrelated + 0.40
 
 
-def test_across_runs_search_and_http_embedding_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_across_runs_search_and_http_embedding_endpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Multi-run search and FastAPI /jobs/{id}/embeddings/search (vector + query) work end-to-end."""
     import app.main as main_mod
 
@@ -886,13 +933,20 @@ def test_across_runs_single_query_matches_incumbent_and_reduces_sql_statements(
                     section_id=f"sec-{i}-a",
                     tile_start=0,
                     tile_end=1,
-                    vector=_unit_vec(EMBEDDING_DIM, hot_index=i % 20, secondary_index=(i + 1) % 20, alpha=0.85),
+                    vector=_unit_vec(
+                        EMBEDDING_DIM, hot_index=i % 20, secondary_index=(i + 1) % 20, alpha=0.85
+                    ),
                 ),
                 SectionEmbedding(
                     section_id=f"sec-{i}-b",
                     tile_start=1,
                     tile_end=2,
-                    vector=_unit_vec(EMBEDDING_DIM, hot_index=(i + 5) % 20, secondary_index=(i + 6) % 20, alpha=0.75),
+                    vector=_unit_vec(
+                        EMBEDDING_DIM,
+                        hot_index=(i + 5) % 20,
+                        secondary_index=(i + 6) % 20,
+                        alpha=0.75,
+                    ),
                 ),
             ],
         )
@@ -939,3 +993,406 @@ def test_across_runs_single_query_matches_incumbent_and_reduces_sql_statements(
     assert new_stmt_count <= 5
     assert new_ms < inc_ms
 
+
+def _remote_vector(text: str, dimension: int = 384) -> list[float]:
+    return [float(sum(map(ord, text)) + 1), 1.0] + [0.0] * (dimension - 2)
+
+
+def _embedding_payload(texts: list[str], *, dimension: int = 384) -> dict:
+    # Return a deliberately different order from the input. Provider indices,
+    # not response order, must bind every vector to its original section.
+    return {
+        "model": "semantic-v1",
+        "data": [
+            {"index": index, "embedding": _remote_vector(text, dimension)}
+            for index, text in reversed(list(enumerate(texts)))
+        ],
+    }
+
+
+def _embedding_http(monkeypatch: pytest.MonkeyPatch, responder):
+    clients: list[httpx.Client] = []
+    requests: list[httpx.Request] = []
+    real_client = httpx.Client
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return responder(request)
+
+    def client(**options):
+        instance = real_client(transport=httpx.MockTransport(receive), **options)
+        clients.append(instance)
+        return instance
+
+    monkeypatch.setattr(httpx, "Client", client)
+    return clients, requests
+
+
+@pytest.mark.parametrize("count", [0, 1, 64, 65, 131])
+def test_remote_embedding_batches_reuse_client_and_restore_input_order(
+    monkeypatch: pytest.MonkeyPatch,
+    count: int,
+) -> None:
+    from app.embedders import OpenAICompatibleEmbedder
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        assert payload["encoding_format"] == "float"
+        assert payload["model"] == "semantic-v1"
+        assert request.url.path == "/v1/embeddings"
+        return httpx.Response(200, json=_embedding_payload(payload["input"]))
+
+    clients, requests = _embedding_http(monkeypatch, respond)
+    embedder = OpenAICompatibleEmbedder(
+        base_url="https://embeddings.example/v1", model="semantic-v1"
+    )
+    texts = [f"section {index}" for index in range(count)]
+    assert embedder.embed_batch(texts) == [_remote_vector(text) for text in texts]
+    assert len(requests) == math.ceil(count / 64)
+    assert len(clients) == (1 if count else 0)
+    assert all(client.is_closed for client in clients)
+    assert embedder.dim == (384 if count else 1536)
+    assert [text for request in requests for text in json.loads(request.content)["input"]] == texts
+
+
+def test_remote_embedding_batches_bound_utf8_bytes_without_truncating(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.embedders as embedders
+
+    monkeypatch.setattr(embedders, "EMBEDDING_BATCH_MAX_BYTES", 10)
+    clients, requests = _embedding_http(
+        monkeypatch,
+        lambda request: httpx.Response(
+            200, json=_embedding_payload(json.loads(request.content)["input"])
+        ),
+    )
+    embedder = embedders.OpenAICompatibleEmbedder(
+        base_url="https://embeddings.example", model="semantic-v1"
+    )
+    texts = ["ééé", "abcd", "ééé", "efghi"]
+    assert embedder.embed_batch(texts) == [_remote_vector(text) for text in texts]
+    assert [json.loads(request.content)["input"] for request in requests] == [
+        ["ééé", "abcd"],
+        ["ééé"],
+        ["efghi"],
+    ]
+    assert len(clients) == 1 and clients[0].is_closed
+    assert embedder.embed("single") == _remote_vector("single")
+
+
+@pytest.mark.parametrize("inputs", [["valid", ""], ["valid", 42], "not a list", ["é" * 66_000]])
+def test_remote_embedding_invalid_input_is_refused_before_any_request(
+    monkeypatch: pytest.MonkeyPatch,
+    inputs,
+) -> None:
+    from app.embedders import OpenAICompatibleEmbedder
+
+    def unexpected(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("Invalid input reached the provider")
+
+    clients, requests = _embedding_http(monkeypatch, unexpected)
+    embedder = OpenAICompatibleEmbedder(base_url="https://embeddings.example", model="semantic-v1")
+    with pytest.raises(ValueError, match="input|sequence"):
+        embedder.embed_batch(inputs)
+    assert clients == requests == []
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing_result",
+        "duplicate_index",
+        "missing_index",
+        "negative_index",
+        "out_of_range_index",
+        "boolean_index",
+        "string_index",
+        "wrong_model",
+        "missing_model",
+        "empty_vector",
+        "different_dimension",
+        "zero_vector",
+        "nan",
+        "infinity",
+        "boolean_value",
+        "string_value",
+        "encoded_vector",
+        "invalid_json",
+        "nonobject",
+    ],
+)
+def test_remote_embedding_rejects_malformed_batches_without_establishing_dimension(
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+) -> None:
+    from app.embedders import OpenAICompatibleEmbedder
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        payload = _embedding_payload(json.loads(request.content)["input"])
+        entry = payload["data"][0]
+        if fault == "missing_result":
+            payload["data"].pop()
+        elif fault == "duplicate_index":
+            entry["index"] = payload["data"][1]["index"]
+        elif fault == "missing_index":
+            entry.pop("index")
+        elif fault in {"negative_index", "out_of_range_index", "boolean_index", "string_index"}:
+            entry["index"] = {
+                "negative_index": -1,
+                "out_of_range_index": 2,
+                "boolean_index": True,
+                "string_index": "1",
+            }[fault]
+        elif fault == "wrong_model":
+            payload["model"] = "a-different-vector-space"
+        elif fault == "missing_model":
+            payload.pop("model")
+        elif fault == "empty_vector":
+            entry["embedding"] = []
+        elif fault == "different_dimension":
+            entry["embedding"] = _remote_vector("changed", 768)
+        elif fault == "zero_vector":
+            entry["embedding"] = [0.0] * 384
+        elif fault in {"nan", "infinity", "boolean_value", "string_value"}:
+            entry["embedding"][0] = {
+                "nan": math.nan,
+                "infinity": math.inf,
+                "boolean_value": True,
+                "string_value": "0.5",
+            }[fault]
+        elif fault == "encoded_vector":
+            entry["embedding"] = "AAAAAA=="
+        elif fault == "invalid_json":
+            return httpx.Response(200, content=b"{truncated")
+        elif fault == "nonobject":
+            return httpx.Response(200, json=[])
+        return httpx.Response(200, content=json.dumps(payload).encode("utf-8"))
+
+    clients, requests = _embedding_http(monkeypatch, respond)
+    embedder = OpenAICompatibleEmbedder(base_url="https://embeddings.example", model="semantic-v1")
+    with pytest.raises(ValueError, match="Embedding provider"):
+        embedder.embed_batch(["first", "second"])
+    assert embedder.dim == 1536 and embedder._observed_dim is None
+    assert len(requests) == len(clients) == 1 and clients[0].is_closed
+
+
+def test_remote_embedding_response_size_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.embedders as embedders
+
+    monkeypatch.setattr(embedders, "EMBEDDING_RESPONSE_MAX_BYTES", 32)
+    clients, _ = _embedding_http(monkeypatch, lambda _: httpx.Response(200, content=b" " * 33))
+    embedder = embedders.OpenAICompatibleEmbedder(
+        base_url="https://embeddings.example", model="semantic-v1"
+    )
+    with pytest.raises(ValueError, match="byte limit"):
+        embedder.embed("test")
+    assert clients[0].is_closed and embedder._observed_dim is None
+
+
+@pytest.mark.parametrize("within_operation", [False, True])
+def test_remote_embedding_dimension_drift_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+    within_operation: bool,
+) -> None:
+    import app.embedders as embedders
+
+    monkeypatch.setattr(embedders, "EMBEDDING_BATCH_MAX_ITEMS", 1)
+    calls = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        dimension = 384 if calls == 1 else 768
+        return httpx.Response(
+            200, json=_embedding_payload(json.loads(request.content)["input"], dimension=dimension)
+        )
+
+    clients, _ = _embedding_http(monkeypatch, respond)
+    embedder = embedders.OpenAICompatibleEmbedder(
+        base_url="https://embeddings.example", model="semantic-v1"
+    )
+    if not within_operation:
+        assert len(embedder.embed("first")) == 384
+    with pytest.raises(ValueError, match="dimensions"):
+        embedder.embed_batch(["first", "second"] if within_operation else ["second"])
+    assert embedder.dim == (1536 if within_operation else 384)
+    assert all(client.is_closed for client in clients)
+
+
+def test_hash_batch_matches_single_text_vectors() -> None:
+    embedder = HashBucketEmbedder()
+    texts = ["Pricing and billing", "API authentication", "日本語の見出し"]
+    assert embedder.embed_batch(texts) == [embedder.embed(text) for text in texts]
+    assert embedder.embed_batch([]) == []
+
+
+def test_concurrent_first_remote_batches_cannot_establish_different_dimensions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from app.embedders import OpenAICompatibleEmbedder
+
+    simultaneous = threading.Barrier(2)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        texts = json.loads(request.content)["input"]
+        simultaneous.wait(timeout=3)
+        dimension = 384 if texts == ["first"] else 768
+        return httpx.Response(200, json=_embedding_payload(texts, dimension=dimension))
+
+    clients, requests = _embedding_http(monkeypatch, respond)
+    embedder = OpenAICompatibleEmbedder(
+        base_url="https://embeddings.example",
+        model="semantic-v1",
+    )
+    successes: list[list[float]] = []
+    failures: list[ValueError] = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(embedder.embed, text) for text in ("first", "second")]
+        for future in futures:
+            try:
+                successes.append(future.result(timeout=5))
+            except ValueError as exc:
+                failures.append(exc)
+    assert len(successes) == len(failures) == 1
+    assert "dimensions" in str(failures[0])
+    assert len(successes[0]) == embedder.dim == embedder._observed_dim
+    assert len(clients) == len(requests) == 2
+    assert all(client.is_closed for client in clients)
+
+
+def test_local_semantic_embedder_uses_bounded_model_batches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    import app.embedders as embedders
+
+    batches: list[list[str]] = []
+
+    class Model:
+        def __init__(self, name: str) -> None:
+            assert name == "test-local-model"
+
+        def get_sentence_embedding_dimension(self) -> int:
+            return 384
+
+        def encode(self, texts: list[str], **options):
+            assert isinstance(texts, list)
+            assert options == {
+                "batch_size": min(32, len(texts)),
+                "normalize_embeddings": True,
+                "convert_to_numpy": True,
+                "show_progress_bar": False,
+            }
+            batches.append(texts)
+            return SimpleNamespace(tolist=lambda: [_remote_vector(text) for text in texts])
+
+    monkeypatch.setattr(
+        embedders, "import_module", lambda _: SimpleNamespace(SentenceTransformer=Model)
+    )
+    embedder = embedders.SentenceTransformersEmbedder(model_name="test-local-model")
+    texts = [f"input {index}" for index in range(130)]
+    assert embedder.embed_batch(texts) == [_remote_vector(text) for text in texts]
+    assert [len(batch) for batch in batches] == [64, 64, 2]
+    assert embedder.embed("one input") == _remote_vector("one input")
+    assert embedder.embed_batch([]) == []
+
+
+def test_http_batch_and_canonical_index_use_provider_batches(
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.embedders as embedders
+    import app.main as main
+
+    clients, requests = _embedding_http(
+        monkeypatch,
+        lambda request: httpx.Response(
+            200, json=_embedding_payload(json.loads(request.content)["input"])
+        ),
+    )
+    embedder = embedders.OpenAICompatibleEmbedder(
+        base_url="https://embeddings.example", model="semantic-v1"
+    )
+    monkeypatch.setitem(embedders._EMBEDDERS, "openai-compatible", embedder)
+    monkeypatch.setattr(main, "store", store)
+    client = TestClient(main.app)
+    texts = ["API keys", "Billing plans"]
+    response = client.post(
+        "/embeddings/text/batch", json={"model": "openai-compatible", "texts": texts}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["dim"] == 384
+    assert [item["vector"] for item in response.json()["vectors"]] == [
+        _remote_vector(text) for text in texts
+    ]
+    assert len(requests) == 1
+
+    markdown = "# Authentication\nUse your API key.\n\n# Billing\nReview the subscription plan.\n"
+    store.write_markdown(job_id="first", content=markdown, embed_model="openai-compatible")
+    assert len(requests) == 2
+    source_texts = json.loads(requests[-1].content)["input"]
+    assert source_texts == [
+        "Authentication\nUse your API key.",
+        "Billing\nReview the subscription plan.",
+    ]
+    with store.session() as session:
+        rows = (
+            session.connection()
+            .exec_driver_sql(
+                "SELECT section_id, dim FROM section_embedding_meta WHERE run_id = ? ORDER BY section_id",
+                ("first",),
+            )
+            .all()
+        )
+    assert [tuple(row) for row in rows] == [("authentication", 384), ("billing", 384)]
+    response = client.post(
+        "/jobs/first/embeddings/store", json={"model": "openai-compatible", "replace": True}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["stored"] == 2 and response.json()["dim"] == 384
+    assert len(requests) == len(clients) == 3
+    assert all(client.is_closed for client in clients)
+
+
+def test_http_reindex_preserves_prior_index_when_a_later_batch_is_invalid(
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.embedders as embedders
+    import app.main as main
+
+    store.upsert_embeddings(
+        run_id="first", sections=[SectionEmbedding("original", 0, 1, _vector(1, 0))]
+    )
+    before = store.search_section_embeddings(job_id="first", vector=_vector(1, 0), top_k=5)
+    calls = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        payload = _embedding_payload(json.loads(request.content)["input"])
+        if calls == 2:
+            payload["model"] = "wrong-semantic-space"
+        return httpx.Response(200, json=payload)
+
+    clients, requests = _embedding_http(monkeypatch, respond)
+    embedder = embedders.OpenAICompatibleEmbedder(
+        base_url="https://embeddings.example", model="semantic-v1"
+    )
+    monkeypatch.setitem(embedders._EMBEDDERS, "openai-compatible", embedder)
+    monkeypatch.setattr(main, "store", store)
+    response = TestClient(main.app).post(
+        "/jobs/first/embeddings/store",
+        json={
+            "model": "openai-compatible",
+            "sections": [f"replacement {index}" for index in range(130)],
+            "replace": True,
+        },
+    )
+    assert response.status_code == 503, response.text
+    assert store.search_section_embeddings(job_id="first", vector=_vector(1, 0), top_k=5) == before
+    assert embedder.dim == 1536 and embedder._observed_dim is None
+    assert len(requests) == 2 and len(clients) == 1 and clients[0].is_closed

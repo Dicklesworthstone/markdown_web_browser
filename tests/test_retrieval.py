@@ -490,7 +490,7 @@ def test_indexing_uses_visible_article_and_literal_code_with_real_tile_provenanc
     backend = get_embedder()
     inputs: list[str] = []
 
-    class RecordingEmbedder:
+    class RecordingEmbedder(embedders.HashBucketEmbedder):
         name = backend.name
         dim = backend.dim
 

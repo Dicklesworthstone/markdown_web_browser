@@ -50,7 +50,7 @@ def test_embeddings_text_dispatches_to_openai_when_configured(
 
     from app import embedders
 
-    class _FakeOpenAI:
+    class _FakeOpenAI(embedders.HashBucketEmbedder):
         name = "openai-compatible"
         dim = 1536
 
@@ -154,7 +154,7 @@ async def test_cancelled_embedding_request_keeps_worker_concurrency_bounded(
     second_started = asyncio.Event()
     release = threading.Event()
 
-    class ControlledEmbedder:
+    class ControlledEmbedder(embedders.HashBucketEmbedder):
         dim = 1536
 
         def embed(self, text: str) -> list[float]:
@@ -279,18 +279,30 @@ def test_store_embeddings_unknown_model_returns_400(client: TestClient) -> None:
 
 
 def test_store_embeddings_empty_sections(
-    monkeypatch: pytest.MonkeyPatch, client: TestClient
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, client: TestClient
 ) -> None:
-    def _structured(job_id):
-        return {"sections": []}
+    import asyncio
+    from datetime import datetime, timezone
+    from app.jobs import JobManager
+    from app.store import StorageConfig, Store
 
-    monkeypatch.setattr(main_mod.JOB_MANAGER, "get_structured_result", _structured)
-    r = client.post("/jobs/abc/embeddings/store", json={"model": "hash-bucket-v1"})
-    assert r.status_code == 200
-    body = r.json()
-    assert body["stored"] == 0
-    assert body["replaced"] == 0
-    assert body["dim"] == 1536
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    monkeypatch.setattr(main_mod, "store", store)
+    monkeypatch.setattr(main_mod, "JOB_MANAGER", JobManager(store=store))
+    try:
+        assert client.post("/jobs/abc/embeddings/store", json={}).status_code == 404
+        paths = store.allocate_run(
+            job_id="abc", url="https://example.com", started_at=datetime.now(timezone.utc),
+        )
+        paths.markdown_path.write_text("", encoding="utf-8")
+        r = client.post("/jobs/abc/embeddings/store", json={"model": "hash-bucket-v1"})
+        assert r.status_code == 200
+        body = r.json()
+        assert body["stored"] == 0
+        assert body["replaced"] == 0
+        assert body["dim"] == 1536
+    finally:
+        asyncio.run(store.aclose())
 
 
 def test_store_embeddings_stores_sections(

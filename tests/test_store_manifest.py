@@ -1346,7 +1346,7 @@ def test_failed_reembedding_preserves_the_searchable_index(
     before = store.search_section_embeddings(job_id=job_id, vector=query, top_k=5)
     assert before[0] == 1
 
-    class FailingEmbedder:
+    class FailingEmbedder(embedders_mod.HashBucketEmbedder):
         dim = 1536
 
         def embed(self, text: str) -> list[float]:
@@ -1831,7 +1831,7 @@ async def test_slow_db_writer_and_slow_embedder_do_not_stall_health_or_sse_strea
 
     orig_get_embedder = embedders_mod.get_embedder
 
-    class _SlowEmbedder:
+    class _SlowEmbedder(embedders_mod.HashBucketEmbedder):
         dim = 1536
 
         def __init__(self, base: Any) -> None:

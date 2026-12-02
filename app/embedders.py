@@ -5,18 +5,26 @@ Three backends ship:
 - ``openai-compatible``: proxies to any OpenAI-compatible /v1/embeddings endpoint
 - ``sentence-transformers``: local sentence-transformers (optional dependency)
 
-The dispatcher exposes ``embed(text) -> list[float]`` and is consumed by both
-``/embeddings/text`` and the on-capture section embedder in JobManager.
+The dispatcher exposes single-text ``embed`` and ordered ``embed_batch``
+operations. Provider calls use bounded batches; one operation either returns all
+validated vectors or fails before a caller changes its searchable index.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 import threading
 from importlib import import_module
-from typing import Protocol
+from typing import Iterator, Protocol, Sequence
+
+
+EMBEDDING_BATCH_MAX_ITEMS = 64
+EMBEDDING_BATCH_MAX_BYTES = 128 * 1024
+EMBEDDING_MAX_DIM = 16_384
+EMBEDDING_RESPONSE_MAX_BYTES = 32 * 1024 * 1024
 
 
 class Embedder(Protocol):
@@ -26,6 +34,71 @@ class Embedder(Protocol):
     dim: int
 
     def embed(self, text: str) -> list[float]: ...
+
+    def embed_batch(self, texts: Sequence[str]) -> list[list[float]]: ...
+
+
+def _text_batches(texts: Sequence[str]) -> Iterator[list[str]]:
+    """Bound provider requests by input count and UTF-8 bytes without truncation.
+
+    Byte bounds limit request size, not a model's token count. A provider can
+    still refuse an individual input exceeding its model's context window.
+    """
+    if isinstance(texts, (str, bytes)):
+        raise ValueError("Embedding inputs must be a sequence of texts")
+    batch: list[str] = []
+    batch_bytes = 0
+    for text in texts:
+        if not isinstance(text, str) or not text:
+            raise ValueError("Embedding inputs must be nonempty text strings")
+        size = len(text.encode("utf-8"))
+        if size > EMBEDDING_BATCH_MAX_BYTES:
+            raise ValueError("An embedding input exceeds the UTF-8 byte limit")
+        if batch and (
+            len(batch) >= EMBEDDING_BATCH_MAX_ITEMS
+            or batch_bytes + size > EMBEDDING_BATCH_MAX_BYTES
+        ):
+            yield batch
+            batch, batch_bytes = [], 0
+        batch.append(text)
+        batch_bytes += size
+    if batch:
+        yield batch
+
+
+def _validate_vectors(
+    value: object,
+    *,
+    count: int,
+    expected_dim: int | None = None,
+) -> list[list[float]]:
+    """Validate provider output without normalizing or changing its values."""
+    if not isinstance(value, list) or len(value) != count:
+        raise ValueError("Embedding provider returned an incomplete batch")
+    vectors: list[list[float]] = []
+    for raw in value:
+        if not isinstance(raw, list) or not 0 < len(raw) <= EMBEDDING_MAX_DIM:
+            raise ValueError("Embedding provider returned an invalid vector dimension")
+        if expected_dim is None:
+            expected_dim = len(raw)
+        if len(raw) != expected_dim:
+            raise ValueError("Embedding provider changed vector dimensions")
+        vector: list[float] = []
+        for item in raw:
+            if isinstance(item, bool) or not isinstance(item, (int, float)):
+                raise ValueError("Embedding provider returned nonnumeric vector values")
+            try:
+                number = float(item)
+            except OverflowError as exc:
+                raise ValueError("Embedding provider returned nonfinite vector values") from exc
+            if not math.isfinite(number):
+                raise ValueError("Embedding provider returned nonfinite vector values")
+            vector.append(number)
+        norm = math.hypot(*vector)
+        if not norm or not math.isfinite(norm):
+            raise ValueError("Embedding provider returned an invalid zero or unbounded vector")
+        vectors.append(vector)
+    return vectors
 
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
@@ -443,6 +516,9 @@ class HashBucketEmbedder:
     name = "hash-bucket-v1"
     dim = 1536
 
+    def embed_batch(self, texts: Sequence[str]) -> list[list[float]]:
+        return [self.embed(text) for batch in _text_batches(texts) for text in batch]
+
     def embed(self, text: str) -> list[float]:
         vec = [0.0] * self.dim
         if not text:
@@ -516,9 +592,19 @@ class OpenAICompatibleEmbedder:
             else config("OPENAI_EMBEDDING_MODEL", default="text-embedding-3-small")
         )
         self.timeout_s = timeout_s
-        self.dim = 1536  # default; refreshed after first call
+        self.dim = 1536  # default until one complete operation establishes the dimension
+        self._observed_dim: int | None = None
+        self._dimension_lock = threading.Lock()
 
     def embed(self, text: str) -> list[float]:
+        return self.embed_batch([text])[0]
+
+    def embed_batch(self, texts: Sequence[str]) -> list[list[float]]:
+        # Validate every input before making a billable provider call. Empty
+        # canonical captures can clear their old index without contacting a model.
+        batches = list(_text_batches(texts))
+        if not batches:
+            return []
         if not self.base_url:
             raise RuntimeError("OPENAI_BASE_URL is not set; cannot use openai-compatible embedder")
         import httpx
@@ -527,21 +613,64 @@ class OpenAICompatibleEmbedder:
             url = f"{self.base_url}/embeddings"
         else:
             url = f"{self.base_url}/v1/embeddings"
-        headers = {"Content-Type": "application/json"}
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "markdown_web_browser-agent (+https://github.com/Dicklesworthstone/markdown_web_browser)",
+        }
         if self.api_key:
             raw_key = self.api_key.strip()
             headers["Authorization"] = (
                 raw_key if raw_key.lower().startswith("bearer ") else f"Bearer {raw_key}"
             )
-        body = {"model": self.model, "input": text}
+        with self._dimension_lock:
+            expected_dim = self._observed_dim
+        vectors: list[list[float]] = []
+        # A client belongs to one operation, so it is closed on success/error
+        # while its connection pool is reused across all request chunks.
         with httpx.Client(timeout=self.timeout_s) as client:
-            response = client.post(url, json=body, headers=headers)
-            response.raise_for_status()
-            data = response.json()
-        embedding = data["data"][0]["embedding"]
-        if len(embedding) != self.dim:
-            self.dim = len(embedding)
-        return list(embedding)
+            for batch in batches:
+                body = {"model": self.model, "input": batch, "encoding_format": "float"}
+                with client.stream("POST", url, json=body, headers=headers) as response:
+                    response.raise_for_status()
+                    content = bytearray()
+                    for chunk in response.iter_bytes():
+                        if len(content) + len(chunk) > EMBEDDING_RESPONSE_MAX_BYTES:
+                            raise ValueError("Embedding provider response exceeds the byte limit")
+                        content.extend(chunk)
+                try:
+                    data = json.loads(content)
+                except (ValueError, UnicodeError) as exc:
+                    raise ValueError("Embedding provider returned invalid JSON") from exc
+                if not isinstance(data, dict) or data.get("model") != self.model:
+                    raise ValueError("Embedding provider returned an unexpected model identity")
+                entries = data.get("data")
+                if not isinstance(entries, list) or len(entries) != len(batch):
+                    raise ValueError("Embedding provider returned an incomplete batch")
+                ordered: list[object] = [None] * len(batch)
+                seen: set[int] = set()
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        raise ValueError("Embedding provider returned an invalid result")
+                    index = entry.get("index")
+                    if type(index) is not int or not 0 <= index < len(batch) or index in seen:
+                        raise ValueError("Embedding provider returned invalid or duplicate indices")
+                    seen.add(index)
+                    ordered[index] = entry.get("embedding")
+                chunk_vectors = _validate_vectors(
+                    ordered,
+                    count=len(batch),
+                    expected_dim=expected_dim,
+                )
+                expected_dim = len(chunk_vectors[0])
+                vectors.extend(chunk_vectors)
+        assert expected_dim is not None
+        with self._dimension_lock:
+            # Two first-use requests may finish concurrently. The losing
+            # dimension must fail, not overwrite the established model space.
+            if self._observed_dim is not None and self._observed_dim != expected_dim:
+                raise ValueError("Embedding provider changed vector dimensions")
+            self._observed_dim = self.dim = expected_dim
+        return vectors
 
 
 # ---------------------------------------------------------------------------
@@ -569,8 +698,23 @@ class SentenceTransformersEmbedder:
             self.dim = 384
 
     def embed(self, text: str) -> list[float]:
-        vec = self._model.encode(text, normalize_embeddings=True)
-        return [float(x) for x in vec.tolist()]
+        return self.embed_batch([text])[0]
+
+    def embed_batch(self, texts: Sequence[str]) -> list[list[float]]:
+        batches = list(_text_batches(texts))
+        vectors: list[list[float]] = []
+        for batch in batches:
+            encoded = self._model.encode(
+                batch,
+                batch_size=min(32, len(batch)),
+                normalize_embeddings=True,
+                convert_to_numpy=True,
+                show_progress_bar=False,
+            )
+            vectors.extend(
+                _validate_vectors(encoded.tolist(), count=len(batch), expected_dim=self.dim)
+            )
+        return vectors
 
 
 # ---------------------------------------------------------------------------

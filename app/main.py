@@ -209,8 +209,8 @@ async def _embed_texts(model: str, texts: list[str]) -> tuple[int, list[list[flo
 
     def _compute() -> tuple[int, list[list[float]]]:
         embedder = get_embedder(model)
-        vectors = [embedder.embed(text) for text in texts]
-        return embedder.dim, vectors
+        vectors = embedder.embed_batch(texts)
+        return len(vectors[0]) if vectors else embedder.dim, vectors
 
     # Cancelling a request cannot stop an already running Python thread. Shield
     # its task and release the permit only on completion, so disconnected callers
