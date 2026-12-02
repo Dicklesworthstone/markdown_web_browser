@@ -10,6 +10,22 @@ import pytest
 from app.queue import capture_writer_lock
 
 
+def test_database_aliases_share_the_same_capture_writer_fence(tmp_path):
+    database = tmp_path / "runs.db"
+    database.touch()
+    alias = tmp_path / "alias.db"
+    alias.symlink_to(database)
+    with capture_writer_lock(database, "same/job", retry_delay=5):
+        with pytest.raises(Retry), capture_writer_lock(alias, "same/job", retry_delay=5):
+            pytest.fail("a database alias bypassed the capture writer fence")
+        with capture_writer_lock(alias, "another/job", retry_delay=5):
+            pass
+    # Releasing the owner makes the exact same identity available via either name.
+    with capture_writer_lock(alias, "same/job", retry_delay=5):
+        with pytest.raises(Retry), capture_writer_lock(database, "same/job", retry_delay=5):
+            pytest.fail("alias acquisition did not fence the canonical database path")
+
+
 async def test_worker_death_releases_only_its_capture_lock(tmp_path):
     database = tmp_path / "runs.db"
     child = await asyncio.create_subprocess_exec(

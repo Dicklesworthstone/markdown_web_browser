@@ -367,7 +367,7 @@ class JobManager:
         self.dispatch_queue = dispatch_queue
         self._submitting = 0
         self._admission_tasks: set[asyncio.Task[JobSnapshot]] = set()
-        self._durable_crawl_children: set[str] = set()
+        self._resumable_jobs: set[str] = set()
         self._capture_started: dict[str, float] = {}
         self.store = store or build_store()
         self._runner = runner or execute_capture_job
@@ -773,12 +773,6 @@ class JobManager:
 
         capture_config.stage_callback = _stage_hook
         capture_config.preview_callback = lambda event, data: self.report_preview(job_id, event, data)
-        try:
-            capture_config.on_stage = lambda stage_name, info=None: self.report_stage(  # type: ignore[attr-defined]
-                job_id, stage_name, info if isinstance(info, Mapping) else None
-            )
-        except Exception:
-            pass
         if combined_tags:
             self._job_tags[job_id] = list(combined_tags)
             snapshot["tags"] = list(combined_tags)
@@ -793,6 +787,10 @@ class JobManager:
             raise
 
         if self._shutdown:
+            if preallocated:
+                # A service shutdown pauses a claimed durable capture. Its
+                # saved request remains available to the next fenced worker.
+                raise asyncio.CancelledError
             self._set_state(job_id, JobState.CANCELLED)
             await self.flush_events()
             return self._snapshot_payload(job_id)
@@ -851,6 +849,8 @@ class JobManager:
             )
         )
         self._tasks[job_id] = task
+        if preallocated:
+            self._resumable_jobs.add(job_id)
         task.add_done_callback(self._job_finished)
         return self._snapshot_payload(job_id)
 
@@ -1002,7 +1002,7 @@ class JobManager:
                     await _await_thread_write(lambda: child_writer.__exit__(None, None, None))
 
             execution = asyncio.create_task(execute())
-            self._durable_crawl_children.add(job_id)
+            self._resumable_jobs.add(job_id)
             self._admission_tasks.add(execution)
             execution.add_done_callback(self._admission_tasks.discard)
 
@@ -1011,7 +1011,7 @@ class JobManager:
                     # A task cancelled before its first instruction never enters
                     # its finally block. This fence exit only closes its FD.
                     child_writer.__exit__(None, None, None)
-                self._durable_crawl_children.discard(job_id)
+                self._resumable_jobs.discard(job_id)
                 if not task.cancelled() and task.exception() is not None:
                     LOGGER.error("Durable crawl child %s failed: %s", job_id, task.exception())
 
@@ -1741,7 +1741,7 @@ class JobManager:
         for job_id, task in list(self._tasks.items()):
             if not task.done():
                 if (
-                    job_id not in self._durable_crawl_children
+                    job_id not in self._resumable_jobs
                     and self._snapshots[job_id].get("state") != JobState.FAILED
                 ):
                     self._set_state(job_id, JobState.CANCELLED)
@@ -1764,13 +1764,13 @@ class JobManager:
                 LOGGER.error("Shutdown deadline exceeded with pending event commits")
 
     async def shutdown(self, *, timeout_s: float = 5.0) -> None:
-        """Pause durable crawl children and cancel other jobs with bounded wait."""
+        """Pause durable captures and cancel transient jobs with bounded wait."""
         await self.stop_watchdog()
         active_tasks = [
             task for task in {*self._tasks.values(), *self._admission_tasks} if not task.done()
         ]
         for job_id in list(self._tasks.keys()):
-            if job_id not in self._durable_crawl_children:
+            if job_id not in self._resumable_jobs:
                 await self.cancel_job(job_id, reason="server shutdown")
         if active_tasks:
             try:
@@ -2092,6 +2092,7 @@ class JobManager:
             finally:
                 self._tasks.pop(job_id, None)
                 self._cache_keys.pop(job_id, None)
+                self._resumable_jobs.discard(job_id)
 
     async def _persist_terminal_state(self, job_id: str, state: JobState) -> JobState:
         effective = JobState(

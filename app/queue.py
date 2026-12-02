@@ -122,6 +122,9 @@ def capture_writer_lock(db_path: Path, job_id: str, *, retry_delay: int) -> Gene
     Keep the lock file's inode stable across attempts. Closing its descriptor,
     including on process death, releases the OS lock without a lease timeout.
     """
+    # Match shared capacity's database identity: a symlinked RUNS_DB_PATH must
+    # not give a second worker a different fence for the same durable capture.
+    db_path = db_path.resolve()
     directory = db_path.parent / (db_path.name + ".capture-locks")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     digest = hashlib.sha256(job_id.encode("utf-8")).hexdigest()

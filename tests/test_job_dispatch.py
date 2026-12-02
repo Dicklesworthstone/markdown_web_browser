@@ -706,7 +706,7 @@ async def test_cancelled_before_durable_execution_starts_releases_writer_and_can
         assert len(interrupted) == 1
         await asyncio.gather(*interrupted, return_exceptions=True)
         assert interrupted[0].cancelled() and calls == []
-        assert not manager._durable_crawl_children
+        assert not manager._resumable_jobs
         # Acquiring the same real lock proves the pre-start callback closed it.
         lease = await _try_capture_lease(store.db_path, snapshot["id"])
         assert lease is not None
@@ -904,4 +904,127 @@ async def test_repeated_durable_cancellation_drains_reason_read_and_publishes_te
     finally:
         release_read.set()
         await manager.shutdown()
+        await store.aclose()
+
+
+@pytest.mark.parametrize("cancel_requested", [False, True], ids=["restart", "user-cancel"])
+async def test_shutdown_preserves_durable_capture_intent_and_event_history(tmp_path, cancel_requested):
+    """A service restart may interrupt execution but must not invent cancellation."""
+    from app.queue import capture_writer_lock
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    api = JobManager(store=store, dispatch_queue=cast(JobQueue, UndeliveredAbortQueue()))
+    entered = asyncio.Event()
+
+    async def interrupted(**kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    worker = JobManager(store=store, runner=interrupted)
+    replacement = JobManager(store=store, runner=_fake_runner)
+    request = JobCreateRequest(url="https://example.com/durable-shutdown", reuse_cache=False)
+    attempt = None
+    try:
+        job_id = (await api.create_job(request))["id"]
+        with capture_writer_lock(store.db_path, job_id, retry_delay=1):
+            attempt = asyncio.create_task(
+                worker.run_queued_capture(job_id, request, retry=False, cache_key=None)
+            )
+            await asyncio.wait_for(entered.wait(), 3)
+            if cancel_requested:
+                assert await api.cancel_job(job_id, reason="user stopped the capture")
+            await worker.shutdown()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(attempt, 3)
+            await worker.flush_events()
+        record = store.fetch_run(job_id)
+        assert record is not None
+        states = [
+            event.get("snapshot", {}).get("state")
+            for event in store.read_job_events(job_id, owner=None)
+        ]
+        if cancel_requested:
+            assert record.status == "CANCELLED"
+            assert store.dispatch_cancel_reason(job_id) == "user stopped the capture"
+            assert states[-1] == "CANCELLED" and "DONE" not in states
+        else:
+            assert record.status == "CAPTURING" and record.finished_at is None
+            assert store.dispatch_cancel_reason(job_id) is None
+            assert not {"CANCELLED", "FAILED", "DONE"}.intersection(states)
+        with capture_writer_lock(store.db_path, job_id, retry_delay=1):
+            resumed = await replacement.run_queued_capture(
+                job_id, request, retry=True, cache_key=None, recover_interrupted=True
+            )
+        if cancel_requested:
+            assert resumed["state"] == "CANCELLED"
+        else:
+            assert resumed["state"] == "DONE"
+            final_states = [
+                event.get("snapshot", {}).get("state")
+                for event in store.read_job_events(job_id, owner=None)
+            ]
+            assert final_states.count("DONE") == 1
+            assert "CANCELLED" not in final_states and "FAILED" not in final_states
+    finally:
+        if attempt is not None:
+            attempt.cancel()
+            await asyncio.gather(attempt, return_exceptions=True)
+        await worker.shutdown()
+        await replacement.shutdown()
+        await api.shutdown()
+        await store.aclose()
+
+
+async def test_shutdown_during_durable_setup_leaves_capture_resumable(tmp_path, monkeypatch):
+    import app.jobs as jobs_module
+    from app.queue import capture_writer_lock
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    api = JobManager(store=store, dispatch_queue=cast(JobQueue, UndeliveredAbortQueue()))
+    worker = JobManager(store=store, runner=_fake_runner)
+    replacement = JobManager(store=store, runner=_fake_runner)
+    request = JobCreateRequest(url="https://example.com/shutdown-during-setup", reuse_cache=False)
+    entered, release = Event(), Event()
+    prepare = jobs_module._build_capture_config
+
+    def blocked_prepare(*args, **kwargs):
+        entered.set()
+        assert release.wait(5), "capture setup must be released"
+        return prepare(*args, **kwargs)
+
+    attempt = None
+    try:
+        job_id = (await api.create_job(request))["id"]
+        with capture_writer_lock(store.db_path, job_id, retry_delay=1):
+            with monkeypatch.context() as patch:
+                patch.setattr(jobs_module, "_build_capture_config", blocked_prepare)
+                attempt = asyncio.create_task(
+                    worker.run_queued_capture(job_id, request, retry=False, cache_key=None)
+                )
+                assert await asyncio.to_thread(entered.wait, 3)
+                await worker.shutdown()
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(attempt, 3)
+                await worker.flush_events()
+        record = store.fetch_run(job_id)
+        assert record is not None and record.status == "CAPTURING"
+        assert store.dispatch_cancel_reason(job_id) is None
+        assert not any(
+            event.get("snapshot", {}).get("state") in {"DONE", "CANCELLED", "FAILED"}
+            for event in store.read_job_events(job_id, owner=None)
+        )
+        with capture_writer_lock(store.db_path, job_id, retry_delay=1):
+            resumed = await replacement.run_queued_capture(
+                job_id, request, retry=True, cache_key=None, recover_interrupted=True
+            )
+        assert resumed["state"] == "DONE"
+    finally:
+        release.set()
+        if attempt is not None:
+            attempt.cancel()
+            await asyncio.gather(attempt, return_exceptions=True)
+        await worker.shutdown()
+        await replacement.shutdown()
+        await api.shutdown()
         await store.aclose()
