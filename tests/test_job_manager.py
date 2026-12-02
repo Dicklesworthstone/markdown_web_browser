@@ -149,6 +149,272 @@ async def _fake_runner(*, job_id: str, url: str, store: Store, config=None, requ
     return CaptureResult(tiles=tiles, manifest=manifest), artifacts
 
 
+@pytest.mark.parametrize("backend", ["hash-bucket-v1", "openai-compatible", "sentence-transformers"])
+async def test_capture_indexing_uses_configured_backend_and_default_semantic_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str,
+) -> None:
+    import hashlib
+    import httpx
+    import app.embedders as embedders
+    import app.main as main
+    from app.schemas import ManifestMetadata
+
+    batches: list[list[str]] = []
+
+    class SemanticEmbedder:
+        name = backend
+        dim = 384
+        model = "capture-semantic-v1"
+        model_name = "capture-semantic-v1"
+        base_url = "https://embeddings.example/v1"
+
+        def embed_batch(self, texts: list[str]) -> list[list[float]]:
+            batches.append(list(texts))
+            return [[1.0] + [0.0] * 383 for _ in texts]
+
+    if backend != "hash-bucket-v1":
+        monkeypatch.setitem(embedders._EMBEDDERS, backend, SemanticEmbedder())
+    settings = replace(
+        jobs_module.global_settings,
+        embedders=replace(jobs_module.global_settings.embedders, default_model=backend),
+    )
+    monkeypatch.setattr(jobs_module, "global_settings", settings)
+    monkeypatch.setattr(main, "settings", settings)
+    monkeypatch.setattr(jobs_module, "append_warning_log", lambda **kwargs: None)
+    config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    storage = Store(config)
+    job_id = "configured-index"
+    url = "https://example.com/guide"
+    storage.allocate_run(job_id=job_id, url=url, started_at=datetime.now())
+    reopened = None
+    try:
+        result, _ = await _fake_runner(job_id=job_id, url=url, store=storage)
+        markdown = "# Authentication\nAPI keys protect requests.\n\n# Billing\nPlans include invoices."
+        jobs_module._persist_capture_artifacts(
+            storage=storage, job_id=job_id, url=url, capture_result=result,
+            markdown=markdown, ocr_links=[],
+        )
+        storage.update_status(job_id=job_id, status="DONE", finished_at=datetime.now())
+        if backend != "hash-bucket-v1":
+            assert batches == [[
+                "Authentication\nAPI keys protect requests.", "Billing\nPlans include invoices.",
+            ]]
+        reopened = Store(config)
+        run = reopened.fetch_run(job_id)
+        assert run is not None
+        dim = 1536 if backend == "hash-bucket-v1" else 384
+        assert (run.embedding_model, run.embedding_dim) == (backend, dim)
+        persisted = reopened.read_manifest(job_id)
+        manifest = ManifestMetadata.model_validate({
+            "environment": settings.manifest_environment(playwright_version=persisted["playwright_version"]),
+            **persisted,
+        })
+        assert manifest.embedding_requested_model == backend
+        assert manifest.embedding_status == "indexed"
+        assert (manifest.embedding_model, manifest.embedding_dim, manifest.sections_embedded) == (
+            backend, dim, 2,
+        )
+        with reopened.session() as session:
+            rows = session.connection().exec_driver_sql(
+                "SELECT model, dim FROM section_embedding_meta WHERE run_id = ?", (job_id,),
+            ).all()
+        assert [tuple(row) for row in rows] == [(backend, dim), (backend, dim)]
+        monkeypatch.setattr(main, "store", reopened)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=main.app), base_url="http://test",
+        ) as client:
+            discovery = (await client.get("/embedders")).json()
+            assert discovery["capture_default"] == backend
+            assert discovery["default"] == "hash-bucket-v1"
+            response = await client.post(
+                "/jobs/search", json={"query": "API keys", "mode": "vector", "job_id": job_id},
+            )
+            assert response.status_code == 200, response.text
+            payload = response.json()
+            assert payload["model"] == backend and payload["dimension"] == dim
+            assert payload["matches"] and not payload["partial"]
+            for hit in payload["matches"]:
+                assert hit["quote"] == markdown[hit["match_start"]:hit["match_end"]]
+                assert hit["markdown_sha256"] == hashlib.sha256(markdown.encode()).hexdigest()
+            if backend != "hash-bucket-v1":
+                explicit = await client.post("/jobs/search", json={
+                    "query": "API keys", "mode": "vector", "job_id": job_id,
+                    "model": "hash-bucket-v1",
+                })
+                assert explicit.status_code == 200, explicit.text
+                assert explicit.json()["model"] == "hash-bucket-v1"
+                assert explicit.json()["matches"] == []
+    finally:
+        if reopened is not None:
+            await reopened.aclose()
+        await storage.aclose()
+
+
+async def test_failed_capture_indexing_preserves_markdown_and_reports_committed_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    import app.embedders as embedders
+    from app.embeddings import embedding_space_id
+    from app.retrieval import RetrievalRequest, retrieve
+
+    storage = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    job_id, url = "failed-index", "https://example.com/article"
+    storage.allocate_run(job_id=job_id, url=url, started_at=datetime.now())
+    manager = JobManager(store=storage)
+    warnings_logged: list[list[str]] = []
+    observed: list[tuple[str | None, list[str], str]] = []
+    old_embedder = embedders.get_embedder()
+
+    class BrokenEmbedder:
+        def embed_batch(self, texts: list[str]) -> list[list[float]]:
+            raise RuntimeError("secret-api-key private-provider-payload")
+
+    try:
+        result, _ = await _fake_runner(job_id=job_id, url=url, store=storage)
+        storage.write_markdown(job_id=job_id, content="# Obsolete\nOld searchable content.\n")
+        storage.update_status(job_id=job_id, status="DONE", finished_at=datetime.now())
+        assert manager._cache_record_reusable(storage.fetch_run(job_id))
+        monkeypatch.setattr(jobs_module, "global_settings", replace(
+            jobs_module.global_settings,
+            embedders=replace(jobs_module.global_settings.embedders, default_model="openai-compatible"),
+        ))
+        monkeypatch.setitem(embedders._EMBEDDERS, "openai-compatible", BrokenEmbedder())
+        markdown = "# Current\nThe new capture remains readable."
+
+        async def capture(config):
+            return result
+
+        async def ocr(**kwargs):
+            return markdown, 10, 5, []
+
+        monkeypatch.setattr(jobs_module, "capture_tiles", capture)
+        monkeypatch.setattr(jobs_module, "_run_ocr_pipeline", ocr)
+        monkeypatch.setattr(jobs_module, "append_warning_log", lambda **kwargs: warnings_logged.append(
+            [warning.code for warning in kwargs["manifest"].warnings]
+        ))
+        monkeypatch.setattr(jobs_module.metrics, "observe_manifest_metrics", lambda manifest: observed.append((
+            manifest.embedding_status, [warning.code for warning in manifest.warnings],
+            storage.read_markdown(job_id),
+        )))
+        completed, artifacts = await jobs_module.execute_capture_job(job_id=job_id, url=url, store=storage)
+        assert completed is result and artifacts
+        assert storage.read_markdown(job_id) == markdown
+        manifest = storage.read_manifest(job_id)
+        assert manifest["embedding_status"] == "failed"
+        assert manifest["embedding_requested_model"] == "openai-compatible"
+        assert manifest["sections_embedded"] == 0
+        assert manifest["embedding_model"] is None and manifest["embedding_dim"] is None
+        run = storage.fetch_run(job_id)
+        assert run is not None and (run.embedding_model, run.embedding_dim) == (None, None)
+        assert not manager._cache_record_reusable(run)
+        with storage.session() as session:
+            count = session.connection().exec_driver_sql(
+                "SELECT COUNT(*) FROM section_embedding_meta WHERE run_id = ?", (job_id,),
+            ).scalar_one()
+        assert count == 1  # A provider failure did not destructively replace the old index.
+        query = old_embedder.embed("Old searchable content")
+        response = await retrieve(
+            storage, RetrievalRequest(query="Old searchable content", mode="vector"), owner=None,
+            query_vector=query,
+            embedding_space=embedding_space_id("hash-bucket-v1", old_embedder, dim=len(query)),
+        )
+        assert response.matches == []
+        assert response.stale + response.incompatible + response.unindexed > 0
+        assert warnings_logged == [["embedding-failed"]]
+        assert observed == [("failed", ["embedding-failed"], markdown)]
+        assert "secret-api-key" not in caplog.text + str(manifest)
+        assert "private-provider-payload" not in caplog.text + str(manifest)
+    finally:
+        await manager.shutdown()
+        await storage.aclose()
+
+
+@pytest.mark.parametrize("markdown", ["", " \n\t", "[hidden]: https://metadata.example/only"])
+async def test_empty_capture_indexing_clears_old_vectors_without_loading_a_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, markdown: str,
+) -> None:
+    import app.embedders as embedders
+
+    storage = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    job_id, url = "empty-index", "https://example.com/empty"
+    storage.allocate_run(job_id=job_id, url=url, started_at=datetime.now())
+    monkeypatch.setattr(jobs_module, "append_warning_log", lambda **kwargs: None)
+    monkeypatch.setattr(jobs_module, "global_settings", replace(
+        jobs_module.global_settings,
+        embedders=replace(jobs_module.global_settings.embedders, default_model="openai-compatible"),
+    ))
+    try:
+        result, _ = await _fake_runner(job_id=job_id, url=url, store=storage)
+        storage.write_markdown(job_id=job_id, content="# Old\nPreviously indexed text.\n")
+
+        def unexpected_model(name):
+            raise AssertionError("An empty document must not load a model")
+
+        monkeypatch.setattr(embedders, "get_embedder", unexpected_model)
+        jobs_module._persist_capture_artifacts(
+            storage=storage, job_id=job_id, url=url, capture_result=result,
+            markdown=markdown, ocr_links=[],
+        )
+        assert storage.read_markdown(job_id) == markdown
+        manifest = storage.read_manifest(job_id)
+        assert manifest["embedding_status"] == "empty" and manifest["sections_embedded"] == 0
+        assert manifest["embedding_model"] is None and manifest["embedding_dim"] is None
+        assert not manifest["warnings"]
+        run = storage.fetch_run(job_id)
+        assert run is not None and (run.embedding_model, run.embedding_dim) == (None, None)
+        with storage.session() as session:
+            count = session.connection().exec_driver_sql(
+                "SELECT COUNT(*) FROM section_embedding_meta WHERE run_id = ?", (job_id,),
+            ).scalar_one()
+        assert count == 0
+    finally:
+        await storage.aclose()
+
+
+def test_capture_cache_identity_tracks_embedding_space_but_not_credentials() -> None:
+    settings = jobs_module.global_settings
+    config = CaptureConfig(url="https://example.com/guide")
+
+    def seed(active):
+        return jobs_module._build_cache_seed(config=config, settings=active)
+
+    local = replace(settings, embedders=replace(settings.embedders, default_model="sentence-transformers"))
+    remote = replace(settings, embedders=replace(
+        settings.embedders, default_model="openai-compatible",
+        openai_base_url="https://provider.example/v1", openai_embedding_model="semantic-v1",
+    ))
+    assert len({seed(settings), seed(local), seed(remote)}) == 3
+    for change in (
+        {"openai_embedding_model": "semantic-v2"},
+        {"openai_base_url": "https://another-provider.example/v1"},
+        {"openai_base_url": "https://provider.example/another-deployment/v1"},
+    ):
+        assert seed(replace(remote, embedders=replace(remote.embedders, **change))) != seed(remote)
+    rotated = replace(remote, embedders=replace(
+        remote.embedders, openai_api_key="rotated-key",
+        openai_base_url="https://user:secret@provider.example/v1/?credential=rotated#secret",
+    ))
+    assert seed(rotated) == seed(remote)
+
+
+@pytest.mark.parametrize("backend", ["hash-bucket-v1", "openai-compatible", "sentence-transformers", "invalid"])
+def test_capture_embedding_setting_validates_supported_backends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str,
+) -> None:
+    from app.settings import get_settings
+
+    monkeypatch.setenv("EMBEDDING_MODEL", backend)
+    get_settings.cache_clear()
+    try:
+        if backend == "invalid":
+            with pytest.raises(ValueError, match="EMBEDDING_MODEL"):
+                get_settings(str(tmp_path / "capture.env"))
+        else:
+            assert get_settings(str(tmp_path / "capture.env")).embedders.default_model == backend
+    finally:
+        get_settings.cache_clear()
+
+
 @pytest.mark.parametrize(("markdown", "section_count"), [
     ("Introductory paragraph.\n\n# Earlier articles\nRead more.\n\n## Last article\nLast.\n", 3),
     ("[hidden]: https://metadata.example/only\n", 0),

@@ -191,6 +191,8 @@ class CaptureManifest:
     embedding_model: str | None = None
     embedding_dim: int | None = None
     sections_embedded: int | None = None
+    embedding_requested_model: str | None = None
+    embedding_status: str | None = None
     network_policy: dict[str, object] = field(default_factory=dict)
 
     def metadata_checklist(self) -> dict[str, Any]:

@@ -147,6 +147,7 @@ source or damaged export. Missing/wrong-version binaries return an actionable
 | `OPENAI_BASE_URL` | *(empty)* | Base URL for the OpenAI-compatible text embedder and native OpenAI OCR. Native OCR uses `https://api.openai.com/v1` when empty; configure a base without userinfo, query, or fragment. |
 | `OPENAI_API_KEY` | *(empty)* | Credential for the OpenAI-compatible text embedder and native OpenAI OCR. Native OCR never falls back to `OLMOCR_API_KEY`. |
 | `OPENAI_EMBEDDING_MODEL` | `text-embedding-3-small` | Model identifier for `openai-compatible` text embedder. |
+| `EMBEDDING_MODEL` | `hash-bucket-v1` | Backend used to index completed captures automatically: `hash-bucket-v1`, `openai-compatible`, or `sentence-transformers`. Real embedding models require their configured service or optional local dependencies. |
 | `MDWB_SERVER_IMPL` | `uvicorn` | API server runtime used by `scripts/run_server.py` (`uvicorn` for dev, `granian` for higher throughput). |
 | `MDWB_SERVER_WORKERS` | `1` | Worker processes for the launcher (set higher in production or when using Granian). |
 | `MDWB_GRANIAN_RUNTIME_THREADS` | `1` | Runtime threads per worker when running under Granian. |
@@ -581,10 +582,32 @@ fields are rejected. `long_side_px` may lower a policy's size limit. Manifests
 record requested policy, selected model and any served model reported by the
 provider; an omitted provider model remains unknown.
 
-The optional embedding backend reads `OPENAI_BASE_URL`, `OPENAI_API_KEY` and
-`OPENAI_EMBEDDING_MODEL` (default `text-embedding-3-small`). Semantic processing
-uses `SEMANTIC_POST_ENDPOINT`, `SEMANTIC_POST_MODEL`, and `SEMANTIC_POST_API_KEY`.
-These use the same python-decouple loader as the application.
+`EMBEDDING_MODEL` selects automatic capture indexing: `hash-bucket-v1` (the
+default, without model weights), `openai-compatible`, or `sentence-transformers`.
+The remote backend reads `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and
+`OPENAI_EMBEDDING_MODEL` (default `text-embedding-3-small`). The local semantic
+backend requires the optional sentence-transformers package and model weights.
+Remote inputs are batched up to 64 sections and 128 KiB of UTF-8 text per request;
+connections are reused, and all outputs are validated before replacing an index.
+
+Canonical Markdown is saved before indexing, including empty output. A provider
+failure preserves that artifact and records an `embedding-failed` warning.
+Manifests record the capture-time `embedding_requested_model`, `embedding_status`
+(`indexed`, `empty`, or `failed`), and the actual committed model, dimension, and
+section count. Failed automatic indexing prevents capture-cache reuse. These
+manifest fields describe the capture-time attempt; a later explicit reindex
+updates the current index without rewriting that historical outcome.
+
+`GET /embedders` exposes `capture_default` separately from the text/index APIs'
+`default`. Vector and hybrid `POST /jobs/search` requests use the configured
+capture backend when `model` is omitted; an explicit model selects another
+backend. Explicit text embedding and reindex requests retain their own default
+of `hash-bucket-v1`. Backend, remote model, and endpoint changes participate in
+capture cache identity; credential rotation does not.
+
+Semantic Markdown processing uses `SEMANTIC_POST_ENDPOINT`,
+`SEMANTIC_POST_MODEL`, and `SEMANTIC_POST_API_KEY`. All of these settings use the
+application's python-decouple loader.
 
 Queue configuration reads `REDIS_URL` and `QUEUE_MAX_JOBS` (10),
 `MAX_CONCURRENT_BROWSERS` (4), `QUEUE_JOB_TIMEOUT` (3600 seconds),

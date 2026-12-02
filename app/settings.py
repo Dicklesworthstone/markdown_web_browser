@@ -193,6 +193,7 @@ class SemanticPostConfig:
 class EmbedderConfig:
     """Configuration for OpenAI-compatible and local embedding backends."""
 
+    default_model: str = "hash-bucket-v1"
     openai_base_url: str = ""
     openai_api_key: str = ""
     openai_embedding_model: str = "text-embedding-3-small"
@@ -608,6 +609,7 @@ def get_settings(env_path: str = ".env") -> Settings:
         max_chars=_optional_int(cfg, "SEMANTIC_POST_MAX_CHARS"),
     )
     embedders_cfg = EmbedderConfig(
+        default_model=str(cfg("EMBEDDING_MODEL", default="hash-bucket-v1")).strip(),
         openai_base_url=str(cfg("OPENAI_BASE_URL", default="") or "").strip(),
         openai_api_key=str(cfg("OPENAI_API_KEY", default="") or "").strip(),
         openai_embedding_model=str(
@@ -615,6 +617,12 @@ def get_settings(env_path: str = ".env") -> Settings:
             or "text-embedding-3-small"
         ).strip(),
     )
+    if embedders_cfg.default_model not in {
+        "hash-bucket-v1", "openai-compatible", "sentence-transformers"
+    }:
+        raise ValueError(
+            "EMBEDDING_MODEL must be hash-bucket-v1, openai-compatible, or sentence-transformers"
+        )
 
     # Authentication & rate-limit settings
     require_api_key = _bool(cfg, "REQUIRE_API_KEY", default=False)
@@ -723,6 +731,7 @@ def resolve_openai_embedder_settings(
         or "text-embedding-3-small"
     ).strip()
     return EmbedderConfig(
+        default_model=s.embedders.default_model,
         openai_base_url=base_url,
         openai_api_key=api_key,
         openai_embedding_model=model,

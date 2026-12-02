@@ -675,10 +675,14 @@ async def health_beads() -> dict:
 
 @app.get("/embedders", tags=["embed"])
 async def list_embedders_endpoint() -> dict[str, Any]:
-    """List available embedders + which one is the default."""
+    """List embedding APIs' default and the configured capture/search backend."""
     from app.embedders import list_embedders
 
-    return {"embedders": list_embedders(), "default": "hash-bucket-v1"}
+    return {
+        "embedders": list_embedders(),
+        "default": "hash-bucket-v1",
+        "capture_default": settings.embedders.default_model,
+    }
 
 
 @app.get("/schema", tags=["observability"])
@@ -1199,21 +1203,23 @@ async def search_jobs(
         from app.embedders import get_embedder, list_embedders
         from app.embeddings import embedding_space_id
 
-        if request.model not in list_embedders():
+        model = request.model or settings.embedders.default_model
+        if model not in list_embedders():
             raise HTTPException(status_code=400, detail="Unknown embedding model")
         try:
-            _, vectors = await _embed_texts(request.model, [request.query])
+            _, vectors = await _embed_texts(model, [request.query])
             vector = vectors[0]
             space = embedding_space_id(
-                request.model, get_embedder(request.model), dim=len(vector)
+                model, get_embedder(model), dim=len(vector)
             )
         except Exception as exc:
             LOGGER.warning("Search query embedding failed: %s", type(exc).__name__)
             raise HTTPException(
                 status_code=503,
-                detail={"code": "embedding-unavailable", "model": request.model},
+                detail={"code": "embedding-unavailable", "model": model},
             ) from exc
         options = request.model_dump()
+        options["model"] = model
         options["state"] = request.state or "DONE"
         try:
             return await retrieve(
@@ -2450,7 +2456,7 @@ async def admin_stats() -> AdminStatsResponse:
         total=len(rows),
         by_state=by_state,
         by_day=by_day,
-        embedder_default="hash-bucket-v1",
+        embedder_default=settings.embedders.default_model,
         embedder_counts=embedder_counts,
         cache_hits=cache_hits,
         generated_at=datetime.now(timezone.utc).isoformat(),
@@ -2726,7 +2732,7 @@ async def metrics_embedders() -> EmbedderStatsResponse:
             counts[m] = counts.get(m, 0) + 1
     return EmbedderStatsResponse(
         available=list_embedders(),
-        default="hash-bucket-v1",
+        default=settings.embedders.default_model,
         counts=counts,
     )
 

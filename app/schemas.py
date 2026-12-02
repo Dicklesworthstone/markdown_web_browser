@@ -555,6 +555,14 @@ class ManifestMetadata(BaseModel):
         default=None,
         description="Number of sections embedded and persisted for this capture",
     )
+    embedding_requested_model: str | None = Field(
+        default=None,
+        description="Server-selected embedding backend requested for this capture",
+    )
+    embedding_status: Literal["indexed", "empty", "failed"] | None = Field(
+        default=None,
+        description="Outcome of automatic indexing; capture Markdown survives indexing failure",
+    )
 
     @model_validator(mode="after")
     def _normalize_backend_fields(self) -> ManifestMetadata:
@@ -984,7 +992,10 @@ class JobSearchRequest(BaseModel):
 
     query: str = Field(..., min_length=1, max_length=512)
     mode: Literal["lexical", "vector", "hybrid"] = "lexical"
-    model: str = Field(default="hash-bucket-v1", min_length=1, max_length=128)
+    model: str | None = Field(
+        default=None, min_length=1, max_length=128,
+        description="Embedding backend; defaults to the configured capture backend for semantic search",
+    )
     job_id: str | None = Field(default=None, description="Search one owned capture only")
     state: str | None = Field(
         default=None, description="State filter; defaults to DONE for vector/hybrid, any for lexical"

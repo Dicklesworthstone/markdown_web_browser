@@ -63,7 +63,7 @@ from app.schemas import JobCreateRequest, ManifestMetadata
 from app.settings import Settings, load_config, resolve_semantic_post_settings, settings as global_settings
 from app.store import (
     PREVIEW_TILE_BYTES, PREVIEW_TILE_LIMIT, DispatchCapacityError, Store,
-    _extract_sections_for_embedding, WEBHOOK_DELIVERY_SLOTS, WEBHOOK_REGISTRATIONS_PER_JOB, WebhookDelivery, build_store,
+    WEBHOOK_DELIVERY_SLOTS, WEBHOOK_REGISTRATIONS_PER_JOB, WebhookDelivery, build_store,
 )
 from app.queue import JobQueue
 from app.semantic_post import SemanticPostSettings, apply_semantic_post
@@ -502,6 +502,8 @@ class JobManager:
             if not isinstance(manifest, Mapping):
                 return False
         if manifest.get("validation_failures") or manifest.get("error"):
+            return False
+        if manifest.get("embedding_status") == "failed":
             return False
         sweep_stats = manifest.get("sweep_stats")
         if isinstance(sweep_stats, Mapping) and bool(sweep_stats.get("truncated_by_max_steps")):
@@ -2710,7 +2712,6 @@ async def execute_capture_job(
         capture_result.manifest.stitch_ms = stitch_ms
         capture_config.report_stage("PERSISTING")
         _refresh_manifest_cache_key(capture_result.manifest)
-        metrics.observe_manifest_metrics(capture_result.manifest)
         tile_artifacts = await _await_thread_write(
             _persist_capture_artifacts,
             storage=storage,
@@ -2720,6 +2721,7 @@ async def execute_capture_job(
             markdown=markdown,
             ocr_links=ocr_links,
         )
+        metrics.observe_manifest_metrics(capture_result.manifest)
     except Exception:
         raise
 
@@ -2736,7 +2738,6 @@ def _persist_capture_artifacts(
     ocr_links: Sequence[LinkRecord],
 ) -> list[dict[str, object]]:
     """Write one capture's artifacts in order outside the API event loop."""
-    append_warning_log(job_id=job_id, url=url, manifest=capture_result.manifest)
     dom_snapshot = getattr(capture_result, "dom_snapshot", None)
     dom_path = None
     dom_links: Sequence[LinkRecord] = []
@@ -2799,22 +2800,40 @@ def _persist_capture_artifacts(
             tile_artifacts = storage.write_tiles(job_id=job_id, tiles=capture_result.tiles)
     else:
         tile_artifacts = storage.write_tiles(job_id=job_id, tiles=capture_result.tiles)
-    if markdown and markdown.strip():
-        if hasattr(capture_result.manifest, "embedding_model") and not getattr(
-            capture_result.manifest, "embedding_model", None
-        ):
-            capture_result.manifest.embedding_model = "hash-bucket-v1"
-        if hasattr(capture_result.manifest, "embedding_dim") and not getattr(
-            capture_result.manifest, "embedding_dim", None
-        ):
-            capture_result.manifest.embedding_dim = 1536
-        if hasattr(capture_result.manifest, "sections_embedded"):
-            capture_result.manifest.sections_embedded = len(
-                _extract_sections_for_embedding(markdown, job_id=job_id)
-            )
-    storage.write_manifest(job_id=job_id, manifest=capture_result.manifest)
-    if markdown:
-        storage.write_markdown(job_id=job_id, content=markdown)
+    manifest = capture_result.manifest
+    manifest.embedding_requested_model = global_settings.embedders.default_model
+    manifest.embedding_model = None
+    manifest.embedding_dim = None
+    manifest.sections_embedded = 0
+    manifest.embedding_status = "empty"
+    # Persist even an empty document: result.md and bundles still need their
+    # canonical artifact. An empty index clears old vectors without loading a
+    # model or contacting a provider.
+    storage.write_markdown(job_id=job_id, content=markdown, index_sections=False)
+    try:
+        count = storage.index_markdown(
+            job_id=job_id, markdown=markdown,
+            model=manifest.embedding_requested_model, tiles_total=manifest.tiles_total,
+        )
+        if count:
+            run = storage.fetch_run(job_id)
+            if run is None or run.embedding_model is None or run.embedding_dim is None:
+                raise RuntimeError("Committed embedding metadata is missing")
+            manifest.embedding_model = run.embedding_model
+            manifest.embedding_dim = run.embedding_dim
+            manifest.sections_embedded = count
+            manifest.embedding_status = "indexed"
+    except Exception as exc:
+        # Provider exception text can contain credentials or captured input.
+        LOGGER.warning("Capture indexing failed for %s: error=%s", job_id, type(exc).__name__)
+        manifest.embedding_status = "failed"
+        manifest.warnings.append(CaptureWarningEntry(
+            code="embedding-failed",
+            message="Markdown was saved, but automatic section indexing failed; retry indexing.",
+            count=1, threshold=1,
+        ))
+    append_warning_log(job_id=job_id, url=url, manifest=manifest)
+    storage.write_manifest(job_id=job_id, manifest=manifest)
     if blended_links:
         serialized_links = serialize_links(blended_links)
         write_links = getattr(storage, "write_links", None)
@@ -3357,6 +3376,7 @@ def _build_cache_seed(*, config: CaptureConfig, settings: Settings) -> str:
         "ocr_use_fp8": settings.ocr.use_fp8,
         "ocr_prompt_version": _OCR_PROMPT_VERSION,  # Bump when OCR prompt/model changes
         "ocr_max_concurrency": settings.ocr.max_concurrency,
+        "embedding_backend": settings.embedders.default_model,
         "semantic_post": {
             "enabled": config.semantic_post_enabled,
             "max_chars": config.semantic_post_max_chars,
@@ -3365,6 +3385,17 @@ def _build_cache_seed(*, config: CaptureConfig, settings: Settings) -> str:
         "owner_key": current_owner(),
         "network_policy": network_policy(settings, owner=current_owner()).summary(),
     }
+    if settings.embedders.default_model == "openai-compatible":
+        # Credentials do not define a vector space. Model and endpoint changes
+        # do, so they must not reuse a capture with the old semantic index.
+        endpoint = urlparse(settings.embedders.openai_base_url)
+        payload["embedding_provider"] = {
+            "model": settings.embedders.openai_embedding_model,
+            "endpoint": urlunparse((
+                endpoint.scheme, endpoint.netloc.rsplit("@", 1)[-1],
+                endpoint.path.rstrip("/"), "", "", "",
+            )),
+        }
     if settings.ocr.backend == "focr":
         payload["focr_executable"] = settings.ocr.focr_executable
         payload["focr_model"] = settings.ocr.focr_model

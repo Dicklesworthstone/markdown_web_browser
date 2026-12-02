@@ -1648,10 +1648,13 @@ class Store:
         job_id: str,
         content: str,
         embed_model: str | None = None,
+        index_sections: bool = True,
     ) -> Path:
         paths = self._paths_for_job(job_id)
         paths.markdown_path.parent.mkdir(parents=True, exist_ok=True)
         paths.markdown_path.write_text(content, encoding="utf-8")
+        if not index_sections:
+            return paths.markdown_path
         try:
             self.index_markdown(job_id=job_id, markdown=content, model=embed_model)
         except Exception as exc:  # pragma: no cover - defensive logging
@@ -3460,6 +3463,12 @@ def _apply_manifest_metadata(record: RunRecord, manifest: Mapping[str, object] |
     _set("cache_key", manifest_dict.get("cache_key"))
     _set("embedding_model", manifest_dict.get("embedding_model"))
     _set_int("embedding_dim", manifest_dict.get("embedding_dim"))
+    if manifest_dict.get("embedding_status") in {"empty", "failed"}:
+        # A retried capture may retain an earlier source-bound index. Its rows
+        # stay available for atomic replacement, but they do not describe the
+        # new Markdown revision and must not advertise successful indexing.
+        record.embedding_model = None
+        record.embedding_dim = None
 
     timings = manifest_dict.get("timings")
     if isinstance(timings, Mapping):
