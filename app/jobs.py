@@ -3477,26 +3477,62 @@ def _slugify(text: str) -> str:
 def _parse_markdown_sections(markdown: str) -> list[dict[str, Any]]:
     """Split a stitched Markdown into heading + body sections.
 
-    Returns a list of {level, heading, body, anchor, tile_indices}. Body text
-    is everything between this heading and the next; tile_indices records any
-    ``<!-- source: tile_i ... -->`` provenance comments active for the section.
+    Keep Markdown links and literal code in bodies, but use the same parsed
+    visibility/provenance as retrieval to distinguish real headings and source
+    comments from examples. Preamble content still has no navigation section.
     """
     if not markdown:
         return []
+    import bisect
+
+    from app.citations import _source_evidence
+
+    evidence = _source_evidence(markdown)
     sections: list[dict[str, Any]] = []
     current: dict[str, Any] | None = None
-    active_tile: int | None = None
-    for line in markdown.splitlines():
-        prov_match = _PROVENANCE_COMMENT_RE.search(line)
-        if prov_match:
-            try:
-                active_tile = int(prov_match.group(1))
-            except ValueError:
-                pass
-            stripped_line = _PROVENANCE_COMMENT_RE.sub("", line).strip()
-            if not stripped_line:
-                continue
-        match = _HEADING_LINE_RE.match(line)
+    offset = region_index = visible_index = 0
+    for raw_line in markdown.splitlines(keepends=True):
+        line_start = offset
+        offset += len(raw_line)
+        while region_index < len(evidence.regions) and evidence.regions[region_index][1] <= line_start:
+            region_index += 1
+        fragments: list[str] = []
+        index = region_index
+        while index < len(evidence.regions) and evidence.regions[index][0] < offset:
+            left, right, _, _ = evidence.regions[index]
+            fragments.append(markdown[max(left, line_start):min(right, offset)])
+            index += 1
+        line = "".join(fragments).rstrip("\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029")
+        if not line.strip() and raw_line.strip():
+            continue
+
+        while visible_index < len(evidence.visible) and evidence.visible[visible_index][1] <= line_start:
+            visible_index += 1
+        tiles: list[int] = []
+        index = visible_index
+        while index < len(evidence.visible) and evidence.visible[index][0] < offset:
+            left, right = evidence.visible[index]
+            left, right = max(left, line_start), min(right, offset)
+            if markdown[left:right].strip():
+                source_index = bisect.bisect_right(
+                    evidence.regions, left, key=lambda region: region[0],
+                ) - 1
+                marker = evidence.regions[source_index][2] if source_index >= 0 else ""
+                if prov_match := _PROVENANCE_COMMENT_RE.match(marker):
+                    tile = int(prov_match[1])
+                    if tile not in tiles:
+                        tiles.append(tile)
+            index += 1
+        heading_visible = (
+            visible_index < len(evidence.visible)
+            and evidence.visible[visible_index][0] <= line_start
+        )
+        code_index = bisect.bisect_right(evidence.code, line_start, key=lambda span: span[0])
+        in_code = code_index > 0 and line_start < evidence.code[code_index - 1][1]
+        match = (
+            _HEADING_LINE_RE.match(line)
+            if raw_line.startswith("#") and heading_visible and not in_code else None
+        )
         if match:
             if current is not None:
                 sections.append(current)
@@ -3506,13 +3542,12 @@ def _parse_markdown_sections(markdown: str) -> list[dict[str, Any]]:
                 "heading": heading_text,
                 "body": "",
                 "anchor": _slugify(heading_text),
-                "tile_indices": [active_tile] if active_tile is not None else [],
+                "tile_indices": tiles,
             }
         else:
             if current is None:
                 continue
-            if line.strip() and active_tile is not None and active_tile not in current["tile_indices"]:
-                current["tile_indices"].append(active_tile)
+            current["tile_indices"].extend(tile for tile in tiles if tile not in current["tile_indices"])
             if current["body"]:
                 current["body"] += "\n" + line
             else:

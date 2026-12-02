@@ -680,6 +680,56 @@ def test_parse_markdown_sections_anchor_slug() -> None:
     assert sections[0]["anchor"] == "hello-world"
 
 
+@pytest.mark.parametrize("example", [
+    "```markdown\n# False heading\n<!-- source: tile_9999, example -->\n[literal](https://example.com/literal)\n```\n",
+    "    # False heading\n    <!-- source: tile_9999, example -->\n    [literal](https://example.com/literal)\n",
+    "> ```markdown\n> # False heading\n> <!-- source: tile_9999, example -->\n> [literal](https://example.com/literal)\n> ```\n",
+    "- Example:\n\n  ```markdown\n  # False heading\n  <!-- source: tile_9999, example -->\n  [literal](https://example.com/literal)\n  ```\n",
+    "`# False heading\n<!-- source: tile_9999, example -->\n[literal](https://example.com/literal)`\n",
+    '[entry](https://example.com "title\n# False heading\n<!-- source: tile_9999, example -->\n[literal](https://example.com/literal)\n")\n',
+], ids=["fenced", "indented", "blockquote", "list", "multiline-inline", "link-title"])
+def test_public_sections_ignore_code_headings_and_preserve_real_provenance(
+    client: TestClient, isolated_store, example: str,
+) -> None:
+    from datetime import datetime, timezone
+
+    job_id = f"sections-{len(example)}"
+    markdown = (
+        "Preamble stays outside the sections API.\n\n"
+        "```markdown\n# Preamble example\n```\n\n"
+        "<!-- source: tile_0001, example -->\n# Guide\n"
+        "Read [manual](https://example.com/manual \"Reference\").\n\n"
+        + example + "\n"
+        "<!-- source: tile_0002, example -->\n## Next Steps\nReal instructions.\n"
+        "\n## Links Appendix\n<!-- links-appendix: generated -->\n"
+        "- [Generated link](https://example.com/generated)\n"
+    )
+    isolated_store.allocate_run(
+        job_id=job_id, url="https://example.com/guide", started_at=datetime.now(timezone.utc),
+    )
+    isolated_store.write_markdown(job_id=job_id, content=markdown)
+    isolated_store.write_manifest(job_id=job_id, manifest={"url": "https://example.com/guide"})
+    isolated_store.update_status(job_id=job_id, status="DONE")
+
+    response = client.get(f"/jobs/{job_id}/result.json")
+    assert response.status_code == 200, response.text
+    sections = response.json()["sections"]
+    assert [(section["level"], section["heading"], section["anchor"]) for section in sections] == [
+        (1, "Guide", "guide"), (2, "Next Steps", "next-steps"),
+    ]
+    assert [section["tile_indices"] for section in sections] == [[1], [2]]
+    body = sections[0]["body"]
+    assert example.rstrip("\n") in body
+    assert '[manual](https://example.com/manual "Reference")' in body
+    assert "Preamble stays" not in body and "Generated link" not in sections[1]["body"]
+    navigation = client.get(f"/jobs/{job_id}/sections")
+    assert navigation.status_code == 200, navigation.text
+    assert [section["anchor"] for section in navigation.json()["sections"]] == ["guide", "next-steps"]
+    heading = client.get(f"/jobs/{job_id}/headings/Guide")
+    assert heading.status_code == 200, heading.text
+    assert heading.json()["body"] == body
+
+
 def test_extract_markdown_links_unique() -> None:
     md = "See [a](https://example.com) and [b](https://example.com) and [c](https://other.com)"
     out = _extract_markdown_links(md)
