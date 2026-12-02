@@ -8,7 +8,7 @@ The database and this directory must live on a filesystem supporting OS locks.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 import errno
 import math
@@ -168,12 +168,13 @@ class SharedResourceCapacity:
 @asynccontextmanager
 async def async_capacity_slot(
     capacity: SharedResourceCapacity, *, poll_interval: float = 0.05
-) -> AsyncIterator[None]:
+) -> AsyncGenerator[None, None]:
     """Wait off-loop for a slot and retain it through the admitted operation.
 
     The caller supplies its operation deadline and drains child work before
-    leaving the context. Cancellation during acquisition waits for its executor
-    thread and closes any descriptor it acquired, even after repeated cancels.
+    leaving the context. Acquisition and release both run off-loop and drain
+    their executor threads before cancellation propagates, even after repeated
+    cancels. A release may wait on another admission's filesystem operations.
     """
     if not math.isfinite(poll_interval) or poll_interval <= 0:
         raise ValueError("Capacity poll interval must be finite and positive")
@@ -204,4 +205,13 @@ async def async_capacity_slot(
         yield
     finally:
         if lease is not None:
-            lease.close()
+            release = asyncio.create_task(asyncio.to_thread(lease.close))
+            cancelled = False
+            while not release.done():
+                try:
+                    await asyncio.shield(release)
+                except asyncio.CancelledError:
+                    cancelled = True
+            release.result()
+            if cancelled:
+                raise asyncio.CancelledError

@@ -232,6 +232,61 @@ async def test_waiting_ocr_capacity_is_cancellable_without_provider_work(tmp_pat
         capacity.close()
 
 
+async def test_ocr_release_keeps_loop_responsive_and_drains_repeated_cancellation(
+    tmp_path, monkeypatch
+):
+    from app.worker_capacity import CapacityLease
+
+    database = tmp_path / "runs.db"
+    capacity = SharedResourceCapacity(database, 1, resource="ocr")
+    contender = SharedResourceCapacity(database, 1, resource="ocr")
+    close_entered, allow_close, close_finished = Event(), Event(), Event()
+    original_close = CapacityLease.close
+
+    def slow_close(lease):
+        if lease._capacity is not capacity:
+            return original_close(lease)
+        close_entered.set()
+        try:
+            assert allow_close.wait(5), "OCR release barrier was not released"
+        finally:
+            original_close(lease)
+            close_finished.set()
+
+    monkeypatch.setattr(CapacityLease, "close", slow_close)
+
+    async def submit():
+        async with async_capacity_slot(capacity):
+            pass
+
+    submission = asyncio.create_task(submit())
+    try:
+        assert await asyncio.to_thread(close_entered.wait, 2)
+        ticked = asyncio.Event()
+        asyncio.get_running_loop().call_soon(ticked.set)
+        await asyncio.wait_for(ticked.wait(), 1)
+        assert not submission.done() and not close_finished.is_set()
+        assert contender.try_acquire() is None
+        submission.cancel()
+        await asyncio.sleep(0)
+        submission.cancel()
+        await asyncio.sleep(0)
+        assert not submission.done() and not close_finished.is_set()
+        assert contender.try_acquire() is None
+        allow_close.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(submission, 5)
+        assert close_finished.is_set()
+        replacement = contender.try_acquire()
+        assert replacement is not None
+        replacement.close()
+    finally:
+        allow_close.set()
+        await asyncio.gather(submission, return_exceptions=True)
+        capacity.close()
+        contender.close()
+
+
 @pytest.mark.parametrize("value", ["0", "-1", "invalid", "1.5"])
 def test_global_ocr_limit_rejects_invalid_configuration(tmp_path, monkeypatch, value):
     from app.settings import get_settings
@@ -328,7 +383,13 @@ async def test_http_requests_and_focr_inference_share_one_ocr_budget(
 ):
     import httpx
     from app.focr import FocrBatchResult
-    from app.ocr_client import OCRRequest, healthcheck_ocr_backend, submit_tiles
+    from app.ocr_client import (
+        OCRBackendHealth,
+        OCRRequest,
+        SubmitTilesResult,
+        healthcheck_ocr_backend,
+        submit_tiles,
+    )
 
     settings = replace(
         ocr_capacity_settings,
@@ -377,9 +438,12 @@ async def test_http_requests_and_focr_inference_share_one_ocr_budget(
             remote_result, local_result = await asyncio.wait_for(asyncio.gather(remote, local), 5)
             assert remote_result.markdown_chunks == ["# HTTP"]
             if operation == "batch":
+                assert isinstance(local_result, SubmitTilesResult)
                 assert local_result.markdown_chunks == ["# Local"] * 3
             else:
+                assert isinstance(local_result, OCRBackendHealth)
                 assert local_result.healthy
+                assert local_result.local_service is not None
                 assert local_result.local_service["model_inference_verified"] is True
             assert batch_entered.is_set()
         finally:
