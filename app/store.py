@@ -2714,29 +2714,13 @@ def build_store(config: StorageConfig | None = None) -> Store:
     return Store(config=config)
 
 
-_SEARCH_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
-_SEARCH_APPENDIX = re.compile(r"^## Links Appendix\r?\n<!-- links-appendix:", re.MULTILINE)
-_SEARCH_LINK_DESTINATION = re.compile(r"\]\(([^)\n]*)\)")
-
-
 def _markdown_search_hit(
     markdown: str, patterns: Sequence[re.Pattern[str]], context_chars: int
 ) -> dict[str, Any] | None:
     """Match captured content without inventing spans across provenance metadata."""
-    appendix = _SEARCH_APPENDIX.search(markdown)
-    end = appendix.start() if appendix is not None else len(markdown)
-    excluded = [match.span() for match in _SEARCH_COMMENT.finditer(markdown, 0, end)]
-    excluded.extend(
-        match.span(1) for match in _SEARCH_LINK_DESTINATION.finditer(markdown, 0, end)
-    )
-    segments: list[tuple[int, int]] = []
-    cursor = 0
-    for left, right in sorted(excluded):
-        if cursor < left:
-            segments.append((cursor, left))
-        cursor = max(cursor, right)
-    if cursor < end:
-        segments.append((cursor, end))
+    from app.citations import _visible_source_regions
+
+    segments = _visible_source_regions(markdown)
 
     first_matches: list[tuple[int, int, int, int]] = []
     for pattern in patterns:

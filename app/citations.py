@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import math
 import re
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote, urlencode
 
+from mistune import BlockParser, BlockState, InlineParser, InlineState
 from PIL import Image
 from pydantic import BaseModel
 
-from app.store import Store
+if TYPE_CHECKING:
+    from app.store import Store
 
 
 class SpanCitation(BaseModel):
@@ -41,18 +44,16 @@ class CitationError(ValueError):
 _SOURCE = re.compile(r"<!-- source: tile_(\d{1,10}),")
 _SOURCE_HASH = re.compile(r", sha256=([a-f0-9]{64})(?=,| )")
 _SOURCE_COMMENT = re.compile(r"<!-- source:[\s\S]*?-->")
-_LINK_DESTINATION = re.compile(r"\]\(([^)\n]*)\)")
 _MARKDOWN_CONTROL = re.compile(
     r"(?P<appendix>^## Links Appendix\r?\n<!-- links-appendix:)"
-    r"|(?P<fence>^ {0,3}(?P<run>`{3,}|~{3,})(?P<info>[^\r\n]*)(?:\r?\n|\Z))"
-    r"|(?P<indented>^(?: {4}|\t)[^\r\n]*(?:\r?\n|\Z))"
-    r"|(?P<inline>`+)"
     r"|(?P<comment><!--[\s\S]*?(?:-->|\Z))",
     re.MULTILINE,
 )
 
 
-def _citation_regions(markdown: str) -> tuple[list[tuple[int, int, str, int]], list[tuple[int, int]]]:
+def _citation_regions(
+    markdown: str, *, code_ranges: list[tuple[int, int]], hidden_ranges: list[tuple[int, int]],
+) -> list[tuple[int, int, str, int]]:
     """Keep exact offsets while distinguishing source metadata from visible code.
 
     Source comments split evidence regions. Fenced/indented code and inline code
@@ -60,49 +61,207 @@ def _citation_regions(markdown: str) -> tuple[list[tuple[int, int, str, int]], l
     text. Unclosed fences protect the remainder of the document the same way.
     """
     regions: list[tuple[int, int, str, int]] = []
-    code: list[tuple[int, int]] = []
     cursor = visible_start = 0
     marker = ""
     marker_start = 0
     document_end = len(markdown)
     while match := _MARKDOWN_CONTROL.search(markdown, cursor):
         cursor = match.end()
+        protected = False
+        for ranges in (code_ranges, hidden_ranges):
+            if not ranges:
+                continue
+            index = bisect.bisect_right(ranges, match.start(), key=lambda item: item[0])
+            if index and match.start() < ranges[index - 1][1]:
+                cursor = ranges[index - 1][1]
+                protected = True
+                break
+        if protected:
+            continue
         if match["appendix"] is not None:
             document_end = match.start()
             break
-        if match["fence"] is not None:
-            run = match["run"]
-            if run[0] == "`" and "`" in match["info"]:
-                # Backticks in an opener's info string make it an inline run.
-                opening = match.start("run")
-                cursor = match.end("run")
-            else:
-                closing = re.compile(
-                    rf"^ {{0,3}}{re.escape(run[0])}{{{len(run)},}}[ \t]*(?:\r?\n|\Z)",
-                    re.MULTILINE,
-                ).search(markdown, cursor)
-                cursor = closing.end() if closing else len(markdown)
-                code.append((match.start(), cursor))
-                continue
-        elif match["inline"] is not None:
-            run, opening = match["inline"], match.start()
-        elif match["indented"] is not None:
-            code.append((match.start(), cursor))
-            continue
-        else:
-            regions.append((visible_start, match.start(), marker, marker_start))
-            comment = match["comment"]
-            if comment.startswith("<!-- source:"):
-                marker = comment
-                marker_start = match.start()
-            visible_start = cursor
-            continue
-        closing = re.compile(rf"(?<!`){re.escape(run)}(?!`)").search(markdown, cursor)
-        if closing:
-            cursor = closing.end()
-            code.append((opening, cursor))
+        regions.append((visible_start, match.start(), marker, marker_start))
+        if match["comment"].startswith("<!-- source:"):
+            marker = match["comment"]
+            marker_start = match.start()
+        visible_start = cursor
     regions.append((visible_start, document_end, marker, marker_start))
-    return regions, code
+    return regions
+
+
+class _EvidenceBlockState(BlockState):
+    """Retain source coordinates when Mistune strips list/blockquote prefixes."""
+
+    def __init__(self, parent: _EvidenceBlockState | None = None) -> None:
+        super().__init__(parent)
+        self.child_cursor = 0
+        self.source_lines: list[tuple[int, int, int]] = []
+
+    def child_state(self, src: str, lazy_line_starts: set[int] | None = None) -> _EvidenceBlockState:
+        child = _EvidenceBlockState(self)
+        child.process(src)
+        child.lazy_line_starts = lazy_line_starts or set()
+        offset = 0
+        for line in src.splitlines(keepends=True):
+            # Container parsing only removes indentation/markers. Match each
+            # remaining line in order; never search backwards for repeated text.
+            text = line.lstrip(" \t").rstrip("\r\n")
+            start = self.src.find(text, self.child_cursor) if text else -1
+            if start >= 0:
+                left = offset + len(line) - len(line.lstrip(" \t"))
+                child.source_lines.append((left, left + len(text), start))
+                self.child_cursor = start + len(text)
+            offset += len(line)
+        return child
+
+    def original_span(self, start: int, end: int) -> tuple[int, int] | None:
+        if self.parent is None:
+            return start, end
+        parts: list[tuple[int, int]] = []
+        cursor = start
+        for left, right, source in self.source_lines:
+            if right <= start:
+                continue
+            if left >= end:
+                break
+            if self.src[cursor:max(cursor, left)].strip():
+                break
+            parts.append((source + max(start, left) - left, source + min(end, right) - left))
+            cursor = min(end, right)
+        if not parts or self.src[cursor:end].strip():
+            # A parser transformation with no exact source mapping cannot
+            # establish visual evidence. Refuse rather than invent coordinates.
+            return None
+        return self.parent.original_span(parts[0][0], parts[-1][1])
+
+
+class _EvidenceBlockParser(BlockParser):
+    state_cls = _EvidenceBlockState
+
+    def parse_method(self, m: re.Match[str], state: BlockState) -> int | None:
+        assert isinstance(state, _EvidenceBlockState)
+        state.child_cursor = m.start()
+        count = len(state.tokens)
+        end = super().parse_method(m, state)
+        if end is not None and len(state.tokens) > count and state.last_token()["type"] == "block_code":
+            self._record_span(state, "code_blocks", m.start(), end)
+        return end
+
+    def _parse_indent_code_fast(self, state: BlockState) -> int | None:
+        # Mistune's optimized indented-code path bypasses parse_method.
+        count = len(state.tokens)
+        end = super()._parse_indent_code_fast(state)
+        if end is not None and len(state.tokens) > count and state.last_token()["type"] == "block_code":
+            assert isinstance(state, _EvidenceBlockState)
+            self._record_span(state, "code_blocks", state.cursor, end)
+        return end
+
+    @staticmethod
+    def _record_span(state: _EvidenceBlockState, kind: str, start: int, end: int) -> None:
+        span = state.original_span(start, end)
+        if span is None:
+            state.env["hidden_links"].append((0, state.env["source_length"]))
+        else:
+            state.env[kind].append(span)
+
+    def parse_ref_link(self, m: re.Match[str], state: BlockState) -> int | None:
+        assert isinstance(state, _EvidenceBlockState)
+        # A definition cannot interrupt a paragraph. The parent implementation
+        # may consume that line as paragraph text without defining any link.
+        previous = state.last_token()
+        paragraph = previous is not None and previous["type"] == "paragraph"
+        end = super().parse_ref_link(m, state)
+        if end is not None and not paragraph:
+            self._record_span(state, "hidden_links", m.start(), end)
+        return end
+
+
+class _EvidenceInlineParser(InlineParser):
+    def parse_codespan(self, m: re.Match[str], state: InlineState) -> int:
+        end = super().parse_codespan(m, state)
+        if state.tokens[-1]["type"] == "codespan":
+            state.env["code_blocks"].append((m.start(), end))
+        return end
+
+    def parse_link_close(self, m: re.Match[str], state: InlineState) -> int:
+        end = super().parse_link_close(m, state)
+        if end > m.end():
+            # Mistune has recognized a real link/image and consumed its entire
+            # destination/title or reference suffix, including balanced escapes.
+            state.env["hidden_links"].append((m.end(), end))
+        return end
+
+
+def _parse_link_evidence(markdown: str) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Locate nonvisual link syntax with the Markdown parser, preserving offsets.
+
+    Link destinations can contain nested/escaped parentheses, angle brackets,
+    titles and newlines. Reference definitions can appear in containers. A
+    regular expression stopping at the first ')' can turn these invisible
+    strings into purported screenshot evidence.
+    """
+    # Preserve every character position while treating CRLF as one line break.
+    source = markdown.replace("\r\n", " \n").replace("\r", "\n")
+    # Match Markdown.parse's EOF convention; the sentinel has no source span.
+    if not source.endswith("\n"):
+        source += "\n"
+    state = _EvidenceBlockState()
+    state.process(source)
+    state.env["hidden_links"] = []
+    state.env["code_blocks"] = []
+    state.env["source_length"] = len(markdown)
+    _EvidenceBlockParser().parse(state)
+    hidden: list[tuple[int, int]] = state.env["hidden_links"]
+    code: list[tuple[int, int]] = state.env["code_blocks"]
+    # References are already parsed. Prevent code examples and definitions from
+    # contributing inline links while keeping the parser's source coordinates.
+    masked: list[str] = []
+    cursor = 0
+    for left, right in sorted([*code, *hidden]):
+        left = max(cursor, left)
+        if right <= left:
+            continue
+        masked.append(source[cursor:left])
+        masked.append(re.sub(r"[^\n]", " ", source[left:right]))
+        cursor = right
+    masked.append(source[cursor:])
+    inline_state = InlineState(state.env)
+    inline_state.src = "".join(masked)
+    _EvidenceInlineParser().parse(inline_state)
+    # Merge nested/adjacent ranges so consumers can scan monotonically.
+    ranges: list[tuple[int, int]] = []
+    for left, right in sorted(hidden):
+        right = min(right, len(markdown))
+        if right <= left:
+            continue
+        if ranges and left <= ranges[-1][1]:
+            ranges[-1] = (ranges[-1][0], max(right, ranges[-1][1]))
+        else:
+            ranges.append((left, right))
+    return ranges, sorted(code)
+
+
+def _visible_source_regions(markdown: str) -> list[tuple[int, int]]:
+    """Return exact visible source intervals shared by both retrieval backends."""
+    hidden, code = _parse_link_evidence(markdown)
+    regions = _citation_regions(markdown, code_ranges=code, hidden_ranges=hidden)
+    result: list[tuple[int, int]] = []
+    hidden_index = 0
+    for start, end, _, _ in regions:
+        while hidden_index < len(hidden) and hidden[hidden_index][1] <= start:
+            hidden_index += 1
+        cursor = start
+        index = hidden_index
+        while index < len(hidden) and hidden[index][0] < end:
+            left, right = hidden[index]
+            if cursor < left:
+                result.append((cursor, min(left, end)))
+            cursor = max(cursor, right)
+            index += 1
+        if cursor < end:
+            result.append((cursor, end))
+    return result
 
 
 def _locate_span(
@@ -118,8 +277,17 @@ def _locate_span(
             raise CitationError(422, "invalid_offset", "Character offset must be a nonnegative integer")
         if markdown[start_char : start_char + len(span)] != span:
             raise CitationError(409, "span_mismatch", "Span does not match the requested character offset")
-    regions, code = _citation_regions(markdown)
+    hidden, code = _parse_link_evidence(markdown)
+    regions = _citation_regions(markdown, code_ranges=code, hidden_ranges=hidden)
+
+    def nonvisual(position: int) -> bool:
+        index = bisect.bisect_right(hidden, position, key=lambda item: item[1])
+        return index < len(hidden) and hidden[index][0] < position + len(span)
+
+    if start_char is not None and nonvisual(start_char):
+        raise CitationError(409, "source_unavailable", "Link metadata is not visual evidence")
     position: int | None = None
+    hidden_match = False
     region_start = 0
     source = ""
     for start, end, marker, marker_start in regions:
@@ -127,23 +295,22 @@ def _locate_span(
             hit = start_char if start <= start_char and start_char + len(span) <= end else -1
         else:
             hit = markdown.find(span, start, end)
-        if hit != -1:
-            if start_char is None and (
-                position is not None or markdown.find(span, hit + 1, end) != -1
-            ):
+        while hit != -1:
+            if nonvisual(hit):
+                hidden_match = True
+            elif position is not None:
                 raise CitationError(409, "ambiguous_span", "Span appears more than once")
-            position, source, region_start = hit, marker, marker_start
+            else:
+                position, source, region_start = hit, marker, marker_start
+            if start_char is not None:
+                break
+            hit = markdown.find(span, hit + 1, end)
     if position is None:
+        if hidden_match:
+            raise CitationError(409, "source_unavailable", "Link metadata is not visual evidence")
         if start_char is not None:
             raise CitationError(409, "source_unavailable", "Selected span crosses or contains generated metadata")
         raise CitationError(404, "span_not_found", "Span absent from captured Markdown")
-    if any(
-        match.start(1) < position + len(span) and match.end(1) > position
-        and not any(start <= match.start() < end for start, end in code)
-        for match in _LINK_DESTINATION.finditer(markdown)
-    ):
-        # Destinations may have been resolved or replaced using the DOM.
-        raise CitationError(409, "source_unavailable", "Link destinations are not visual evidence")
     index = _SOURCE.match(source)
     digest = _SOURCE_HASH.search(source)
     if not index or not digest:
@@ -155,14 +322,14 @@ def _locate_span(
         for code_start, code_end in code:
             if code_end <= region_start or code_start >= position + len(span):
                 continue
-            for hidden in _SOURCE_COMMENT.finditer(markdown, max(code_start, region_start), code_end):
-                hidden_index = _SOURCE.match(hidden[0])
-                hidden_digest = _SOURCE_HASH.search(hidden[0])
-                if not hidden_index or not hidden_digest or hidden.start() >= position + len(span):
+            for boundary in _SOURCE_COMMENT.finditer(markdown, max(code_start, region_start), code_end):
+                hidden_index = _SOURCE.match(boundary[0])
+                hidden_digest = _SOURCE_HASH.search(boundary[0])
+                if not hidden_index or not hidden_digest or boundary.start() >= position + len(span):
                     continue
                 identity = (int(hidden_index[1]), hidden_digest[1])
                 if identity in known_sources and (
-                    identity != (int(index[1]), digest[1]) or hidden.end() > position
+                    identity != (int(index[1]), digest[1]) or boundary.end() > position
                 ):
                     raise CitationError(
                         409, "source_unavailable",

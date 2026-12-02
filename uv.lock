@@ -1605,7 +1605,7 @@ requires-dist = [
     { name = "httpcore", extras = ["asyncio", "http2"], specifier = ">=1.0.9,<2" },
     { name = "httpx", extras = ["http2"], specifier = ">=0.27" },
     { name = "jinja2", specifier = ">=3.1" },
-    { name = "mistune", specifier = ">=3.3" },
+    { name = "mistune", specifier = ">=3.4" },
     { name = "numpy", specifier = ">=2.0" },
     { name = "olmocr", marker = "extra == 'local-ocr'", specifier = ">=0.4.0" },
     { name = "opentelemetry-exporter-otlp", marker = "extra == 'observability'", specifier = ">=1.28" },

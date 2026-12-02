@@ -19,7 +19,7 @@ from typing import Any, Literal, Sequence
 from pydantic import BaseModel, Field, field_validator
 from sqlmodel import col
 
-from app.citations import _LINK_DESTINATION, _citation_regions
+from app.citations import _visible_source_regions
 from app.embeddings import (
     DEFAULT_EMBEDDING_MODEL,
     _validate_finite_nonzero,
@@ -129,35 +129,6 @@ def _patterns(query: str) -> list[re.Pattern[str]]:
         re.compile(re.escape(term), re.IGNORECASE)
         for term in dict.fromkeys(terms) if term.strip()
     ]
-
-
-def _visible_regions(markdown: str) -> list[tuple[int, int]]:
-    """Exclude metadata and generated link targets while retaining literal code."""
-    regions, code = _citation_regions(markdown)
-    hidden = [
-        (match.start(1), match.end(1))
-        for match in _LINK_DESTINATION.finditer(markdown)
-        if not (
-            (index := bisect.bisect_right(code, match.start(), key=lambda item: item[0]))
-            and code[index - 1][0] <= match.start() < code[index - 1][1]
-        )
-    ]
-    result: list[tuple[int, int]] = []
-    hidden_index = 0
-    for start, end, _, _ in regions:
-        while hidden_index < len(hidden) and hidden[hidden_index][1] <= start:
-            hidden_index += 1
-        cursor = start
-        index = hidden_index
-        while index < len(hidden) and hidden[index][0] < end:
-            left, right = hidden[index]
-            if cursor < left:
-                result.append((cursor, min(left, end)))
-            cursor = max(cursor, right)
-            index += 1
-        if cursor < end:
-            result.append((cursor, end))
-    return result
 
 
 def _section_excerpt(
@@ -302,7 +273,7 @@ def _retrieve(
             digest = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
             sections = _extract_sections_for_embedding(markdown, job_id=run.id)
             by_id = {str(section["section_id"]): section for section in sections}
-            regions = _visible_regions(markdown)
+            regions = _visible_source_regions(markdown)
             newlines = [match.start() for match in re.finditer("\n", markdown)]
             scores: dict[str, float] = {}
             unindexed = stale = incompatible = False

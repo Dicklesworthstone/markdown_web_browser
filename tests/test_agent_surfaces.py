@@ -157,6 +157,25 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     assert client.get(citation["highlight"]).status_code == 200
     assert client.get(f"/jobs/{job_id}/artifact/{citation['path']}").content == png.getvalue()
 
+    # A matching tile digest must not turn invisible link metadata into visual
+    # evidence. Exercise the public handler against actual persisted artifacts.
+    for body in (
+        "[Visible label](https://example.org/(group)/hiddenfact)",
+        "[Visible label][ref]\n\n[ref]: https://example.org/hiddenfact",
+    ):
+        source = stitch_markdown([body], [tile], job_id=job_id).markdown
+        isolated_store.write_markdown(job_id=job_id, content=source)
+        refused = client.post(f"/jobs/{job_id}/cite", json={
+            "span": "hiddenfact", "start_char": source.index("hiddenfact"),
+            "markdown_sha256": hashlib.sha256(source.encode()).hexdigest(),
+        })
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"]["code"] == "source_unavailable"
+        visible = client.post(f"/jobs/{job_id}/cite", json={"span": "Visible label"})
+        assert visible.status_code == 200, visible.text
+        assert visible.json()["tile_sha256"] == tile.sha256
+    isolated_store.write_markdown(job_id=job_id, content=markdown)
+
     # Exercise capture submission and continuation through the real HTTP
     # handlers. Only browser execution is replaced by this persisted fixture.
     from app import main
@@ -478,6 +497,82 @@ def test_citation_code_examples_do_not_replace_real_provenance(body):
     markdown = f"<!-- source: tile_0, sha256={digest} -->\n\n" + body.format(fake=fake)
     assert _locate_span(markdown, "Still literal.")[1:3] == (0, digest)
     assert _locate_span(markdown, fake)[1:3] == (0, digest)
+
+
+@pytest.mark.parametrize("body,hidden", [
+    ("[Visible label](https://example.org/(group)/hiddenfact)", "hiddenfact"),
+    (r"[Visible label](https://example.org/a\)hiddenfact)", "hiddenfact"),
+    ('[Visible label](https://example.org "a (nested) hiddentitle")', "hiddentitle"),
+    ('[Visible label](<https://example.org/(a)/hiddenfact>)', "hiddenfact"),
+    ('[Visible label](https://example.org/a`b`hiddenfact)', "hiddenfact"),
+    ('[Visible label](https://example.org "a `code` hiddentitle")', "hiddentitle"),
+    ("[Visible label][ref]\n\n[ref]: https://example.org/hiddenfact", "hiddenfact"),
+    ('[Visible label][ref]\n\n[ref]:\n  <https://example.org>\n  "hiddentitle"', "hiddentitle"),
+    ("> [Visible label][ref]\n>\n> [ref]: https://example.org/hiddenfact", "hiddenfact"),
+    ("- [Visible label][ref]\n\n  [ref]: https://example.org/hiddenfact", "hiddenfact"),
+])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_citation_does_not_treat_link_metadata_as_visible_source(body, hidden, newline):
+    from app.citations import CitationError, _locate_span
+
+    digest = "a" * 64
+    markdown = (f"<!-- source: tile_0, sha256={digest} -->\n\n" + body).replace("\n", newline)
+    for offset in (None, markdown.index(hidden)):
+        with pytest.raises(CitationError) as refused:
+            _locate_span(markdown, hidden, start_char=offset)
+        assert refused.value.code in {"source_unavailable", "span_not_found"}
+    assert _locate_span(markdown, "Visible label")[:3] == (
+        markdown.index("Visible label"), 0, digest,
+    )
+    # The same bytes printed as code are actual visible evidence.
+    literal = f"<!-- source: tile_0, sha256={digest} -->\n\n~~~~markdown\n{body}\n~~~~\n"
+    assert _locate_span(literal, hidden)[:3] == (literal.index(hidden), 0, digest)
+
+
+def test_visible_citation_is_not_ambiguous_with_an_invisible_link_destination():
+    from app.citations import _locate_span
+
+    digest = "a" * 64
+    markdown = (
+        f"<!-- source: tile_0, sha256={digest} -->\n\n"
+        "[Visible result](https://example.org/(group)/needle)\n"
+        "The only visible needle.\n"
+    )
+    assert _locate_span(markdown, "needle")[:3] == (markdown.rindex("needle"), 0, digest)
+
+
+@pytest.mark.parametrize("body", [
+    "    [label](https://example.org/literalfact)\n    [ref]: https://example.org/other\n",
+    "\t[label](https://example.org/literalfact)\n",
+    "> ```markdown\n> [label](https://example.org/literalfact)\n> ```\n",
+    "- ```markdown\n  [label](https://example.org/literalfact)\n  ```\n",
+    ">     [label](https://example.org/literalfact)\n",
+    "`[label](https://example.org/literalfact)`\n",
+    "[label](https://example.org/literalfact\n",
+    r"\[label](https://example.org/literalfact)",
+    "A paragraph.\n[ref]: https://example.org/literalfact\n",
+])
+def test_citation_preserves_visible_link_syntax_in_code_and_invalid_markdown(body):
+    from app.citations import _locate_span
+
+    digest = "a" * 64
+    markdown = f"<!-- source: tile_0, sha256={digest} -->\n\n" + body
+    assert _locate_span(markdown, "literalfact")[:3] == (markdown.index("literalfact"), 0, digest)
+
+
+@pytest.mark.parametrize("prefix", ["> ", "  "])
+def test_container_code_markers_do_not_replace_citation_provenance(prefix):
+    from app.citations import _locate_span
+
+    digest = "a" * 64
+    fake = f"<!-- source: tile_99, sha256={'b' * 64} -->"
+    lines = ["```markdown", fake, "## Links Appendix", "<!-- links-appendix: example -->", "```"]
+    code = "\n".join(prefix + line for line in lines)
+    if prefix == "  ":
+        code = "- " + code[2:]
+    markdown = f"<!-- source: tile_0, sha256={digest} -->\n\n{code}\n\nActual article text.\n"
+    for span in (fake, "Actual article text."):
+        assert _locate_span(markdown, span)[:3] == (markdown.index(span), 0, digest)
 
 
 def test_batch_job_request_minimum() -> None:

@@ -128,6 +128,42 @@ def test_text_search_does_not_match_generated_metadata(needle):
     assert _markdown_search_hit(markdown, [re.compile(needle)], 80) is None
 
 
+@pytest.mark.asyncio
+async def test_public_lexical_search_respects_link_syntax_and_literal_code(search_store, monkeypatch):
+    from app import main
+
+    markdown = (
+        "# Café 🌍\r\n"
+        "[Visible label](https://example.org/(group)/hiddenfact)\r\n"
+        '[More text](https://example.org "a (nested) hiddentitle")\r\n'
+        "[Reference label][ref]\r\n\r\n"
+        "[ref]: https://example.org/hiddenreference\r\n\r\n"
+        "~~~~markdown\r\n<!-- literal-comment -->\r\n"
+        "## Links Appendix\r\n<!-- links-appendix: literal-appendix -->\r\n"
+        "[Literal label](https://example.org/(group)/codefact)\r\n~~~~\r\n"
+    )
+    with search_store.session() as session:
+        session.add(_run_record(search_store, "links", markdown))
+        session.commit()
+    monkeypatch.setattr(main, "settings", replace(main.settings, REQUIRE_API_KEY=False))
+    monkeypatch.setattr(main, "store", search_store)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=main.app), base_url="http://fixture"
+    ) as client:
+        for needle in ("hiddenfact", "hiddentitle", "hiddenreference"):
+            response = await client.post("/jobs/search", json={"query": needle, "mode": "lexical"})
+            assert response.status_code == 200, response.text
+            assert response.json()["matches"] == [], needle
+        for needle in ("Visible label", "Reference label", "codefact", "literal-comment", "literal-appendix"):
+            response = await client.post("/jobs/search", json={
+                "query": f'"{needle}"', "mode": "lexical", "context_chars": 0,
+            })
+            assert response.status_code == 200, response.text
+            hit = response.json()["matches"][0]
+            assert hit["quote"] == needle
+            assert markdown[hit["match_start"]:hit["match_end"]] == needle
+
+
 def test_text_search_keeps_unicode_offsets_and_verbatim_quote():
     markdown = "<!-- source: tile_0, sha256=metadata -->\n# Résultats\nİstanbul revenue grew 12%.\n"
     patterns = [re.compile("istanbul", re.IGNORECASE), re.compile("12%")]

@@ -229,16 +229,14 @@ async def test_changed_section_binding_is_rejected(store: Store, field: str) -> 
 async def test_incompatible_spaces_are_reported_and_never_ranked(store: Store, difference: str) -> None:
     _capture(store, "bound", "# Topic\nneedle\n")
     _bind(store, "bound", _vector(1))
-    options = {}
-    if difference == "model":
-        options["model"] = "sentence-transformers"
-    elif difference == "dimension":
-        options["vector"] = _vector(1, dim=384)
-    else:
-        options["space"] = embedding_space_id(
+    model = "sentence-transformers" if difference == "model" else "hash-bucket-v1"
+    vector = _vector(1, dim=384) if difference == "dimension" else None
+    space = (
+        embedding_space_id(
             "hash-bucket-v1", SimpleNamespace(model="replacement-model"), dim=EMBEDDING_DIM,
-        )
-    result = await _search(store, "needle", mode="vector", **options)
+        ) if difference == "provider_model" else None
+    )
+    result = await _search(store, "needle", mode="vector", model=model, vector=vector, space=space)
     assert result.matches == [] and result.incompatible == 1 and result.partial
 
 
@@ -276,6 +274,27 @@ async def test_excerpts_preserve_unicode_crlf_offsets_and_skip_generated_metadat
         assert (await _search(store, query, mode="lexical")).matches == []
     code = await _search(store, "literalcode", mode="lexical", context_chars=0)
     assert code.matches[0].quote == "literalcode"
+
+
+@pytest.mark.asyncio
+async def test_search_excludes_parsed_link_metadata_but_keeps_labels_and_code(store: Store) -> None:
+    markdown = (
+        "# Café 🌍\r\n"
+        "[Visible label](https://example.org/(group)/hiddenfact)\r\n"
+        '[More text](https://example.org "a (nested) hiddentitle")\r\n'
+        "[Reference label][ref]\r\n\r\n"
+        "[ref]: https://example.org/hiddenreference\r\n\r\n"
+        "~~~~markdown\r\n[Literal label](https://example.org/(group)/codefact)\r\n~~~~\r\n"
+    )
+    _capture(store, "links", markdown)
+    for query in ("hiddenfact", "hiddentitle", "hiddenreference"):
+        result = await _search(store, query, mode="lexical", context_chars=0)
+        assert result.matches == [], query
+    for query in ("Visible label", "Reference label", "codefact"):
+        result = await _search(store, f'"{query}"', mode="lexical", context_chars=0)
+        hit = result.matches[0]
+        assert hit.quote == query
+        assert markdown[hit.match_start:hit.match_end] == query
 
 
 @pytest.mark.asyncio
