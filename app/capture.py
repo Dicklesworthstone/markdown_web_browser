@@ -219,6 +219,7 @@ class CaptureResult:
     dom_snapshot: bytes | None = None
     abandoned_tiles: List[TileSlice] = field(default_factory=list)
     dom_overlay: list[dict[str, object]] = field(default_factory=list)
+    document_url: str | None = None
 
 
 def resolve_browser_transport(transport: str) -> str:
@@ -478,6 +479,7 @@ async def capture_tiles(config: CaptureConfig) -> CaptureResult:
         dom_snapshot=dom_snapshot,
         abandoned_tiles=list(extra_artifacts.get("abandoned_tiles") or []),
         dom_overlay=list(extra_artifacts.get("dom_overlay") or []),
+        document_url=extra_artifacts.get("document_url"),
     )
 
 
@@ -546,7 +548,7 @@ async def _perform_viewport_sweeps(
     abandoned_tiles: List[TileSlice] = []
     attempt_history: list[dict[str, object]] = []
     dom_overlay_entries: list[dict[str, object]] = []
-    seen_overlay_keys: set[tuple[str, str, int]] = set()
+    seen_overlay_keys: set[tuple[str, str, int, str]] = set()
     validation_failures: list[str] = []
     viewport_step = max(1, config.viewport_height - viewport_overlap_px)
 
@@ -655,6 +657,7 @@ async def _perform_viewport_sweeps(
                 str(box_entry.get("tag") or ""),
                 str(box_entry.get("text") or ""),
                 css_y,
+                str(box_entry.get("resolved_href") or box_entry.get("href") or ""),
             )
             if dedup_key not in seen_overlay_keys:
                 seen_overlay_keys.add(dedup_key)
@@ -785,6 +788,7 @@ async def _perform_viewport_sweeps(
 
     user_agent = await page.evaluate("navigator.userAgent")
     dom_html = await page.content()
+    document_url = page.url
     await page.close()
 
     stats = SweepStats(
@@ -812,6 +816,7 @@ async def _perform_viewport_sweeps(
     if _artifacts_out is not None:
         _artifacts_out["abandoned_tiles"] = abandoned_tiles
         _artifacts_out["dom_overlay"] = dom_overlay_entries
+        _artifacts_out["document_url"] = document_url
     return (
         tiles,
         stats,
@@ -1105,8 +1110,10 @@ async def _harvest_viewport_dom_overlay(
     const rect = el.getBoundingClientRect();
     if (!rect || rect.width <= 0 || rect.height <= 0) continue;
     if (rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw) continue;
+    const tag = (el.tagName || '').toLowerCase();
+    const href = tag === 'a' ? (el.getAttribute('href') || null) : null;
     const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
-    if (!text) continue;
+    if (!text && !href) continue;
     const cssX = Math.round((rect.left + scrollX) * 10) / 10;
     const cssY = Math.round((rect.top + scrollY) * 10) / 10;
     const cssW = Math.round(rect.width * 10) / 10;
@@ -1121,15 +1128,24 @@ async def _harvest_viewport_dom_overlay(
       el.setAttribute('data-mdwb-src-y', String(srcY));
       el.setAttribute('data-mdwb-src-h', String(srcH));
     } catch (_e) {}
-    const tag = (el.tagName || '').toLowerCase();
     const role = el.getAttribute('role');
     const source = role === 'heading' ? "[role='heading']" : tag;
-    const href = tag === 'a' ? (el.getAttribute('href') || null) : null;
+    let resolvedHref = null;
+    if (href) {
+      try {
+        const targetUrl = new URL(href, document.baseURI).href;
+        if (targetUrl.length <= 16384) resolvedHref = targetUrl;
+      } catch (_e) {}
+    }
     results.push({
       tag,
       source,
       text: text.slice(0, 500),
       href,
+      resolved_href: resolvedHref,
+      document_url: document.URL,
+      rel: tag === 'a' ? (el.getAttribute('rel') || '') : '',
+      target: tag === 'a' ? (el.getAttribute('target') || null) : null,
       sweep_index: sweepIndex,
       viewport_y_offset: yOffset,
       css_box: { x: cssX, y: cssY, width: cssW, height: cssH },

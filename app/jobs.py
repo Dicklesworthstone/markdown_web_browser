@@ -43,6 +43,7 @@ from app.dom_links import (
     extract_dom_text_overlays,
     extract_headings_from_html,
     extract_links_from_dom,
+    extract_links_from_dom_boxes,
     extract_links_from_markdown,
     overlays_from_dom_boxes,
     resolve_markdown_links,
@@ -60,7 +61,10 @@ from app.ocr_client import OCRRequest, SubmitTilesResult, resolve_ocr_backend, s
 from app.ocr_policy import resolve_model_policy, settings_for_policy
 from app.schemas import JobCreateRequest, ManifestMetadata
 from app.settings import Settings, load_config, resolve_semantic_post_settings, settings as global_settings
-from app.store import PREVIEW_TILE_BYTES, PREVIEW_TILE_LIMIT, DispatchCapacityError, Store, build_store
+from app.store import (
+    PREVIEW_TILE_BYTES, PREVIEW_TILE_LIMIT, DispatchCapacityError, Store,
+    _extract_sections_for_embedding, build_store,
+)
 from app.queue import JobQueue
 from app.semantic_post import SemanticPostSettings, apply_semantic_post
 from app.stitch import StitchResult, stitch_markdown
@@ -2593,7 +2597,10 @@ def _persist_capture_artifacts(
     dom_snapshot = getattr(capture_result, "dom_snapshot", None)
     dom_path = None
     dom_links: Sequence[LinkRecord] = []
-    base_url = getattr(capture_result.manifest, "url", None) or url
+    base_url = (
+        getattr(capture_result, "document_url", None)
+        or getattr(capture_result.manifest, "url", None) or url
+    )
     if dom_snapshot:
         dom_path = storage.write_dom_snapshot(job_id=job_id, html=dom_snapshot)
     dom_overlay = getattr(capture_result, "dom_overlay", None)
@@ -2609,6 +2616,13 @@ def _persist_capture_artifacts(
             dom_links = list(extract_links_from_dom(dom_source, base_url=base_url))
         except Exception as exc:  # pragma: no cover - log and continue
             LOGGER.warning("Failed to extract DOM links for %s: %s", job_id, exc)
+    if dom_overlay:
+        # The final DOM can have recycled earlier visible anchors. Keep those
+        # observed targets; let the final snapshot supply fuller metadata for
+        # duplicate URLs when the existing blend deduplicates them.
+        dom_links = [
+            *extract_links_from_dom_boxes(dom_overlay, base_url=base_url), *dom_links,
+        ]
     if markdown and (dom_links or base_url):
         try:
             markdown = resolve_markdown_links(
@@ -2652,8 +2666,9 @@ def _persist_capture_artifacts(
         ):
             capture_result.manifest.embedding_dim = 1536
         if hasattr(capture_result.manifest, "sections_embedded"):
-            parsed_sections = _parse_markdown_sections(markdown)
-            capture_result.manifest.sections_embedded = max(1, len(parsed_sections))
+            capture_result.manifest.sections_embedded = len(
+                _extract_sections_for_embedding(markdown, job_id=job_id)
+            )
     storage.write_manifest(job_id=job_id, manifest=capture_result.manifest)
     if markdown:
         storage.write_markdown(job_id=job_id, content=markdown)

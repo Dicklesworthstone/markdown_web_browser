@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, List, Literal, Mapping, Sequence
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urldefrag, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
@@ -267,6 +267,72 @@ def extract_links_from_dom(
         )
 
     return records
+
+
+def extract_links_from_dom_boxes(
+    boxes: Sequence[Mapping[str, Any]], *, base_url: str | None = None,
+) -> list[LinkRecord]:
+    """Retain actual links observed in earlier viewports of a changing DOM.
+
+    The browser-resolved target belongs to that observation: a later redirect
+    or change to ``<base>`` must not reinterpret it. Older boxes without that
+    field use their recorded document URL, or the caller's document URL.
+    """
+    records: dict[str, LinkRecord] = {}
+    for item in boxes:
+        if item.get("tag") != "a":
+            continue
+        raw = item.get("href")
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        raw = raw.strip()
+        if len(raw) > 16_384 or any(ord(char) < 32 or ord(char) == 127 for char in raw):
+            continue
+        observed_url = item.get("document_url")
+        document_url = observed_url if isinstance(observed_url, str) else base_url
+        resolved = item.get("resolved_href")
+        if isinstance(resolved, str):
+            target = resolved.strip()
+        elif "resolved_href" in item:
+            # An explicitly missing resolution is not permission to guess one.
+            continue
+        else:
+            target = _resolve_href(raw, document_url)
+        if (
+            not target or len(target) > 16_384
+            or any(ord(char) < 32 or ord(char) == 127 for char in target)
+        ):
+            continue
+        try:
+            parsed = urlparse(target)
+            if not target.startswith("#"):
+                if parsed.scheme.lower() not in {"http", "https", "mailto", "tel"}:
+                    continue
+                if parsed.scheme.lower() in {"http", "https"} and not parsed.hostname:
+                    continue
+            if (
+                raw.startswith("#") and document_url
+                and urldefrag(target).url == urldefrag(document_url).url
+            ):
+                target = raw
+            domain = _derive_domain(target)
+        except ValueError:
+            continue
+        if target in records:
+            continue
+        text = item.get("text")
+        target_window = item.get("target")
+        records[target] = LinkRecord(
+            text=text[:500].strip() if isinstance(text, str) else "",
+            href=target,
+            source="DOM",
+            delta="✓",
+            rel=_normalize_rel(item.get("rel")),
+            target=target_window if isinstance(target_window, str) else None,
+            kind="anchor",
+            domain=domain,
+        )
+    return list(records.values())
 
 
 _MARKDOWN_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(([^)\s]+)\)")

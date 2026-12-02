@@ -149,6 +149,96 @@ async def _fake_runner(*, job_id: str, url: str, store: Store, config=None, requ
     return CaptureResult(tiles=tiles, manifest=manifest), artifacts
 
 
+@pytest.mark.parametrize(("markdown", "section_count"), [
+    ("Introductory paragraph.\n\n# Earlier articles\nRead more.\n\n## Last article\nLast.\n", 3),
+    ("[hidden]: https://metadata.example/only\n", 0),
+])
+async def test_persisted_sweep_links_survive_virtualized_dom_and_expand_crawl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, markdown: str, section_count: int,
+) -> None:
+    """Real artifacts, SQLite indexing and crawler; browser observations are authored fixtures."""
+    from app.crawler import CrawlConfig, CrawlOrchestrator
+
+    requested_url = "https://start.example/original"
+    document_url = "https://site.example/docs/index.html"
+    job_id = "virtualized-links"
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    store.allocate_run(job_id=job_id, url=requested_url, started_at=datetime.now())
+    monkeypatch.setattr(jobs_module, "append_warning_log", lambda **kwargs: None)
+    try:
+        result, _ = await _fake_runner(job_id=job_id, url=requested_url, store=store)
+        result.document_url = document_url
+        result.dom_snapshot = (
+            b'<base href="../latest/">'
+            b'<a href="last" rel="noopener" target="_blank">Last article</a>'
+        )
+        result.dom_overlay = [
+            {
+                "tag": "a", "text": "Read more", "href": "article",
+                "resolved_href": "https://site.example/earlier/article",
+                "document_url": "https://site.example/feed",
+            },
+            {
+                "tag": "a", "text": "Read more", "href": "article",
+                "resolved_href": "https://site.example/later/article",
+                "document_url": "https://site.example/feed",
+            },
+            {
+                "tag": "a", "text": "Last", "href": "last",
+                "resolved_href": "https://site.example/latest/last",
+                "document_url": document_url,
+            },
+            {"tag": "a", "text": "", "href": "/cover"},
+            {
+                "tag": "a", "text": "Same document", "href": "#toc",
+                "resolved_href": "https://site.example/feed#toc",
+                "document_url": "https://site.example/feed",
+            },
+            {"tag": "a", "text": "Outside scope", "href": "https://outside.example/article"},
+            {"tag": "a", "text": "Email", "href": "mailto:help@site.example"},
+            {"tag": "a", "text": "Script", "href": "javascript:alert(1)"},
+            {"tag": "p", "text": "https://site.example/guessed", "href": "/guessed"},
+        ]
+        jobs_module._persist_capture_artifacts(
+            storage=store, job_id=job_id, url=requested_url,
+            capture_result=result, markdown=markdown, ocr_links=[],
+        )
+
+        persisted = store.read_links(job_id)
+        assert isinstance(persisted, list)
+        hrefs = [link["href"] for link in persisted]
+        expected_pages = [
+            "https://site.example/earlier/article",
+            "https://site.example/later/article",
+            "https://site.example/latest/last",
+            "https://site.example/cover",
+        ]
+        assert hrefs == [*expected_pages, "#toc", "https://outside.example/article", "mailto:help@site.example"]
+        last = next(link for link in persisted if link["href"] == expected_pages[2])
+        assert last["text"] == "Last article"
+        assert last["rel"] == ["noopener"] and last["target"] == "_blank"
+        saved_markdown = store.read_markdown(job_id)
+        assert "## Links Appendix" in saved_markdown
+        assert all(target in saved_markdown for target in expected_pages)
+        assert "guessed" not in saved_markdown and "javascript:" not in saved_markdown
+
+        crawler = CrawlOrchestrator(store=store)
+        candidates = await crawler._extract_links(job_id=job_id, base_url=requested_url)
+        assert candidates == [*expected_pages, "https://outside.example/article"]
+        config = CrawlConfig(seed_url=requested_url, domain_allowlist=["site.example"])
+        assert [target for target in candidates if crawler._should_crawl(target, config, 1)] == expected_pages
+        assert not any(crawler._should_crawl(target, config, 2) for target in candidates)
+
+        with store.session() as session:
+            actual_sections = session.connection().exec_driver_sql(
+                "SELECT COUNT(*) FROM section_embeddings WHERE run_id = :run_id",
+                {"run_id": job_id},
+            ).scalar_one()
+        assert store.read_manifest(job_id)["sections_embedded"] == actual_sections == section_count
+    finally:
+        store.engine.dispose()
+
+
 async def test_job_route_runs_explicit_focr_batches_and_never_reuses_unverified_weights(
     tmp_path, monkeypatch
 ):

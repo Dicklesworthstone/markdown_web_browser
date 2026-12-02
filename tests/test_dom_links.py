@@ -1,14 +1,97 @@
 from __future__ import annotations
 
+import pytest
+
 from app.dom_links import (
     LinkRecord,
     blend_dom_with_ocr,
     extract_dom_text_overlays,
     extract_headings_from_html,
+    extract_links_from_dom_boxes,
     extract_links_from_markdown,
     overlays_from_dom_boxes,
     serialize_links,
 )
+
+
+def test_observed_links_keep_their_original_targets_and_anchor_metadata() -> None:
+    first = {
+        "tag": "a", "text": "Read more", "href": "article",
+        "resolved_href": "https://example.com/first/article",
+        "document_url": "https://example.com/feed", "rel": "NoFollow noopener",
+        "target": "_blank",
+    }
+    links = extract_links_from_dom_boxes(
+        [
+            first,
+            {**first, "resolved_href": "https://example.com/second/article"},
+            first,  # Overlapping sweeps see the same anchor again.
+            {"tag": "a", "text": "", "href": "/cover", "document_url": "https://example.com/feed"},
+            {"tag": "a", "text": "x" * 600, "href": "/long-label"},
+            {"tag": "p", "text": "https://example.com/guessed", "href": "/guessed"},
+            {"tag": "a", "text": "No target"},
+        ],
+        base_url="https://later.example/changed-base/",
+    )
+
+    assert [link.href for link in links] == [
+        "https://example.com/first/article",
+        "https://example.com/second/article",
+        "https://example.com/cover",
+        "https://later.example/long-label",
+    ]
+    assert links[0].text == links[1].text == "Read more"
+    assert links[0].rel == ("nofollow", "noopener")
+    assert links[0].target == "_blank"
+    assert links[0].domain == "example.com"
+    assert links[2].text == ""  # A visible image-only anchor is still navigable.
+    assert len(links[3].text) == 500
+
+
+def test_observed_fragments_use_the_document_url_at_observation_time() -> None:
+    links = extract_links_from_dom_boxes(
+        [
+            {
+                "tag": "a", "text": "Local", "href": "#local",
+                "document_url": "https://example.com/earlier#top",
+                "resolved_href": "https://example.com/earlier#local",
+            },
+            {
+                "tag": "a", "text": "Another document via base", "href": "#remote",
+                "document_url": "https://example.com/earlier",
+                "resolved_href": "https://example.com/other#remote",
+            },
+            {"tag": "a", "text": "Legacy fragment", "href": "#legacy"},
+            {"tag": "a", "text": "Email", "href": "mailto:help@example.com"},
+            {"tag": "a", "text": "Phone", "href": "tel:+15551234"},
+        ],
+        base_url="https://example.com/other",
+    )
+
+    assert [link.href for link in links] == [
+        "#local", "https://example.com/other#remote", "#legacy",
+        "mailto:help@example.com", "tel:+15551234",
+    ]
+
+
+@pytest.mark.parametrize("resolved", [
+    None, "", "relative", "javascript:alert(1)", "data:text/plain,hello",
+    "vbscript:run()", "https://", "https://[", "https://example.com/a\nb",
+    "https://example.com/" + "a" * 16_384,
+])
+def test_observed_invalid_targets_cannot_fall_back_to_an_invented_link(resolved) -> None:
+    assert extract_links_from_dom_boxes(
+        [{"tag": "a", "text": "Looks valid", "href": "/valid", "resolved_href": resolved}],
+        base_url="https://example.com/",
+    ) == []
+
+
+@pytest.mark.parametrize("raw", ["#a\nb", "#" + "a" * 16_384])
+def test_invalid_raw_fragment_cannot_replace_a_valid_resolved_target(raw: str) -> None:
+    assert extract_links_from_dom_boxes([{
+        "tag": "a", "href": raw, "resolved_href": "https://example.com/#safe",
+        "document_url": "https://example.com/",
+    }]) == []
 
 
 def test_extract_links_from_markdown_parses_basic_links() -> None:

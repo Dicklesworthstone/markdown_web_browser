@@ -22,6 +22,7 @@ class _FakePage:
         self._current_height = scroll_heights[0]
         self.dom_html = dom_html
         self.user_agent = "FakeAgent/1.0"
+        self.url = "about:blank"
         self.scroll_calls: list[float] = []
         self.scroll_x = 0.0
         self.scroll_y = 0.0
@@ -34,7 +35,7 @@ class _FakePage:
         return None
 
     async def goto(self, url: str, wait_until: str = "load", **kwargs: Any) -> None:  # noqa: ARG002
-        return None
+        self.url = url
 
     def locator(self, selector: str) -> _FakeLocator:
         return _FakeLocator(selector)

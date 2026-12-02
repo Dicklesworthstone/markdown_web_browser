@@ -158,6 +158,64 @@ async def test_real_scroll_snap_uses_observed_offsets_without_inventing_overlap(
         assert current.seam_top_hash is None
 
 
+async def test_sweeps_retain_observed_link_targets_after_base_and_dom_change(
+    browser_context: BrowserContext, tmp_path: Path,
+) -> None:
+    fixture = tmp_path / "recycled-links.html"
+    fixture.write_text(
+        '<html><head><base href="https://example.org/early/"></head>'
+        '<body style="margin:0;height:480px">'
+        '<div id="panel" style="position:fixed;top:16px;left:16px">'
+        '<a href="guide" rel="nofollow" target="_blank">Read more</a> '
+        '<a href="other" rel="nofollow" target="_blank">Read more</a>'
+        '<a href="icon" style="display:block;width:24px;height:24px">'
+        '<svg width="24" height="24"><circle cx="12" cy="12" r="10" /></svg></a></div>'
+        '<script>addEventListener("scroll", () => {'
+        'if (scrollY <= 0) return;'
+        'document.querySelector("base").href = "https://example.org/later/";'
+        'document.getElementById("panel").innerHTML = '
+        '\'<a href="guide" rel="nofollow" target="_blank">Read more</a>\';'
+        '});</script></body></html>',
+        encoding="utf-8",
+    )
+    artifacts: dict = {}
+    await _perform_viewport_sweeps(
+        browser_context,
+        CaptureConfig(
+            url=fixture.as_uri(), viewport_width=320, viewport_height=240,
+            device_scale_factor=1,
+        ),
+        viewport_overlap_px=60,
+        tile_overlap_px=60,
+        target_long_side_px=1288,
+        settle_ms=10,
+        max_steps=10,
+        mask_selectors=[],
+        shrink_retry_limit=1,
+        blocklist_config=BlocklistConfig("fixture-v1", (), {}),
+        warning_settings=WarningSettings(2, 2, 1, 0.5, 0.95, 4),
+        _artifacts_out=artifacts,
+    )
+    anchors = [
+        item for item in artifacts["dom_overlay"]
+        if item["tag"] == "a" and item["href"] == "guide"
+    ]
+    assert {item["resolved_href"] for item in anchors} == {
+        "https://example.org/early/guide", "https://example.org/later/guide",
+    }
+    assert all(item["href"] == "guide" for item in anchors)
+    assert all(item["document_url"] == fixture.as_uri() for item in anchors)
+    assert all(item["rel"] == "nofollow" and item["target"] == "_blank" for item in anchors)
+    icons = [item for item in artifacts["dom_overlay"] if item["href"] == "icon"]
+    assert len(icons) == 1 and icons[0]["text"] == ""
+    assert icons[0]["resolved_href"] == "https://example.org/early/icon"
+    same_label = [item for item in artifacts["dom_overlay"] if item["href"] == "other"]
+    assert len(same_label) == 1 and same_label[0]["text"] == "Read more"
+    assert same_label[0]["css_box"]["y"] == anchors[0]["css_box"]["y"]
+    assert same_label[0]["resolved_href"] == "https://example.org/early/other"
+    assert artifacts["document_url"] == fixture.as_uri()
+
+
 @pytest.mark.parametrize("masked", [False, True])
 async def test_screenshot_mask_changes_pixels_without_hiding_surrounding_content(
     browser_context: BrowserContext, tmp_path: Path, masked: bool
