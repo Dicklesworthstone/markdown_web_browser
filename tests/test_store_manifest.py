@@ -1603,6 +1603,127 @@ def test_retention_delete_and_admin_prune_preserve_shared_cache_and_cleanup_db_r
 
 
 @pytest.mark.asyncio
+async def test_async_connections_preserve_sqlite_settings_and_vector_queries(tmp_path: Path) -> None:
+    from sqlalchemy import text
+
+    store = _storage(tmp_path)
+    try:
+        async with store.async_session() as session:
+            assert await session.scalar(text("PRAGMA journal_mode")) == "wal"
+            assert await session.scalar(text("PRAGMA synchronous")) == 1
+            assert await session.scalar(text("PRAGMA busy_timeout")) == 30000
+            assert await session.scalar(text("SELECT vec_length('[1,2,3]')")) == 3
+            # The driver must also work with SQLAlchemy's registered functions.
+            assert await session.scalar(text("SELECT 'capture-42' REGEXP '^capture-[0-9]+$'")) == 1
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_step", ["connect", "configure"])
+async def test_async_connection_cancellation_drains_initialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocked_step: str,
+) -> None:
+    """A cancelled pool checkout must not abandon a native connection or worker."""
+    import asyncio
+    import sqlite3
+    import threading
+
+    store = _storage(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    closed = threading.Event()
+    workers: list[threading.Thread] = []
+    native_connect = sqlite3.connect
+
+    def block() -> None:
+        started.set()
+        assert release.wait(5), "test must release connection initialization"
+
+    class ObservedConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if blocked_step == "configure" and sql == "PRAGMA journal_mode=WAL":
+                block()
+            return super().execute(sql, parameters)
+
+        def close(self) -> None:
+            try:
+                super().close()
+            finally:
+                closed.set()
+
+    def connect(*args, **kwargs):
+        connection = native_connect(*args, **kwargs, factory=ObservedConnection)
+        workers.append(threading.current_thread())
+        if blocked_step == "connect":
+            block()
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    query = asyncio.create_task(store.afetch_run("missing"))
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        query.cancel()
+        await asyncio.sleep(0)
+        query.cancel()
+        await asyncio.sleep(0)
+        # Cancellation must retain ownership until native setup can be drained.
+        assert not query.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(query, 2)
+        assert closed.is_set()
+        assert not store._active_task_sessions
+        for worker in workers:
+            await asyncio.to_thread(worker.join, 2)
+            assert not worker.is_alive()
+    finally:
+        release.set()
+        await asyncio.gather(query, return_exceptions=True)
+        await store.aclose()
+
+
+@pytest.mark.asyncio
+async def test_async_connection_initialization_failure_closes_native_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import sqlite3
+    import threading
+    import sqlite_vec
+    from sqlalchemy.exc import OperationalError
+
+    store = _storage(tmp_path)
+    closed = threading.Event()
+    workers: list[threading.Thread] = []
+    native_connect = sqlite3.connect
+
+    class ObservedConnection(sqlite3.Connection):
+        def close(self) -> None:
+            try:
+                super().close()
+            finally:
+                closed.set()
+
+    def connect(*args, **kwargs):
+        workers.append(threading.current_thread())
+        return native_connect(*args, **kwargs, factory=ObservedConnection)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    monkeypatch.setattr(sqlite_vec, "loadable_path", lambda: str(tmp_path / "missing-vector-extension"))
+    try:
+        with pytest.raises(OperationalError):
+            await store.afetch_run("missing")
+        assert closed.is_set()
+        assert not store._active_task_sessions
+        for worker in workers:
+            await asyncio.to_thread(worker.join, 2)
+            assert not worker.is_alive()
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.asyncio
 async def test_async_session_task_isolation_cancellation_and_engine_disposal(
     tmp_path: Path,
 ) -> None:

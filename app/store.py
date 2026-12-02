@@ -12,20 +12,17 @@ import hashlib
 import json
 import logging
 import os
-import queue
 import re
 from enum import Enum
 from pathlib import Path
-import sqlite3
-import sys
 import tempfile
 from uuid import UUID, uuid4, uuid5
 import tarfile
 import threading
 import time
-import types
 from typing import Any, AsyncIterator, Callable, Generator, Iterable, Mapping, Sequence
 
+import aiosqlite
 import sqlite_vec
 import zstandard as zstd
 from sqlalchemy import Column, UniqueConstraint, event, func, or_, text
@@ -2911,179 +2908,58 @@ def _cache_segments(cache_key: str) -> tuple[str, str]:
     return bucket, normalized
 
 
-class _AsyncSqliteCursor:
-    """Async cursor adapter backed by a dedicated SQLite connection worker thread."""
+async def _open_async_sqlite(db_path: Path) -> aiosqlite.Connection:
+    """Own native connection setup until it is pooled or explicitly closed."""
 
-    def __init__(self, conn: _AsyncSqliteConnection, raw_cursor: sqlite3.Cursor) -> None:
-        self._conn = conn
-        self._cursor = raw_cursor
-
-    @property
-    def description(self) -> Any:
-        return self._cursor.description
-
-    @property
-    def lastrowid(self) -> int | None:
-        return self._cursor.lastrowid
-
-    @property
-    def rowcount(self) -> int:
-        return self._cursor.rowcount
-
-    async def execute(self, sql: str, parameters: Any = None) -> _AsyncSqliteCursor:
-        if parameters is None:
-            await self._conn._submit(partial(self._cursor.execute, sql))
-        else:
-            await self._conn._submit(partial(self._cursor.execute, sql, parameters))
-        return self
-
-    async def executemany(self, sql: str, seq_of_parameters: Any) -> _AsyncSqliteCursor:
-        await self._conn._submit(partial(self._cursor.executemany, sql, seq_of_parameters))
-        return self
-
-    async def fetchall(self) -> list[Any]:
-        return await self._conn._submit(self._cursor.fetchall)
-
-    async def fetchone(self) -> Any:
-        return await self._conn._submit(self._cursor.fetchone)
-
-    async def fetchmany(self, size: int | None = None) -> list[Any]:
-        if size is None:
-            return await self._conn._submit(self._cursor.fetchmany)
-        return await self._conn._submit(partial(self._cursor.fetchmany, size))
-
-    async def close(self) -> None:
-        await self._conn._submit(self._cursor.close)
-
-
-class _AsyncSqliteConnection(threading.Thread):
-    """Thread-isolated async SQLite connection compatible with SQLAlchemy sqlite+aiosqlite."""
-
-    def __init__(self, connector: Callable[[], sqlite3.Connection]) -> None:
-        super().__init__(daemon=True)
-        self._connector = connector
-        self._conn: sqlite3.Connection | None = None
-        self._tx: queue.Queue[tuple[asyncio.Future[Any], Callable[[], Any]] | None] = queue.Queue()
-        self._running = True
-
-    def run(self) -> None:
-        while self._running:
-            item = self._tx.get()
-            if item is None:
-                break
-            fut, fn = item
+    async def initialize() -> aiosqlite.Connection:
+        connection = await aiosqlite.connect(db_path, check_same_thread=False, timeout=30.0)
+        try:
+            await connection.enable_load_extension(True)
             try:
-                res = fn()
-            except BaseException as exc:
-                try:
-                    if not fut.done():
-                        fut.get_loop().call_soon_threadsafe(fut.set_exception, exc)
-                except RuntimeError:
-                    pass
-            else:
-                try:
-                    if not fut.done():
-                        fut.get_loop().call_soon_threadsafe(fut.set_result, res)
-                except RuntimeError:
-                    pass
-
-    def _submit(self, fn: Callable[[], Any]) -> asyncio.Future[Any]:
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[Any] = loop.create_future()
-        self._tx.put_nowait((fut, fn))
-        return fut
-
-    def __await__(self) -> Generator[Any, None, _AsyncSqliteConnection]:
-        async def _connect() -> _AsyncSqliteConnection:
-            self.start()
-
-            def _open() -> _AsyncSqliteConnection:
-                conn = self._connector()
-                conn.enable_load_extension(True)
-                sqlite_vec.load(conn)
-                conn.execute("PRAGMA journal_mode=WAL").fetchone()
-                conn.execute("PRAGMA synchronous=NORMAL").fetchone()
-                conn.execute("PRAGMA busy_timeout=30000").fetchone()
-                self._conn = conn
-                return self
-
-            return await self._submit(_open)
-
-        return _connect().__await__()
-
-    @property
-    def isolation_level(self) -> str | None:
-        return self._conn.isolation_level if self._conn is not None else None
-
-    async def cursor(self) -> _AsyncSqliteCursor:
-        assert self._conn is not None
-        raw_cur = await self._submit(self._conn.cursor)
-        return _AsyncSqliteCursor(self, raw_cur)
-
-    async def execute(self, sql: str, parameters: Any = None) -> _AsyncSqliteCursor:
-        cur = await self.cursor()
-        return await cur.execute(sql, parameters)
-
-    async def create_function(self, *args: Any, **kwargs: Any) -> None:
-        assert self._conn is not None
-        await self._submit(partial(self._conn.create_function, *args, **kwargs))
-
-    async def commit(self) -> None:
-        assert self._conn is not None
-        await self._submit(self._conn.commit)
-
-    async def rollback(self) -> None:
-        assert self._conn is not None
-        await self._submit(self._conn.rollback)
-
-    async def close(self) -> None:
-        if not self._running:
-            return
-
-        def _close() -> None:
-            try:
-                if self._conn is not None:
-                    self._conn.close()
+                await connection.load_extension(sqlite_vec.loadable_path())
             finally:
-                self._running = False
+                await connection.enable_load_extension(False)
+            async with connection.execute("PRAGMA journal_mode=WAL") as cursor:
+                result = await cursor.fetchone()
+                if result and result[0].lower() != "wal":
+                    LOGGER.warning("Failed to enable WAL mode, got: %s", result[0])
+            async with connection.execute("PRAGMA synchronous=NORMAL") as cursor:
+                await cursor.fetchone()
+            async with connection.execute("PRAGMA busy_timeout=30000") as cursor:
+                await cursor.fetchone()
+        except BaseException:
+            await connection.close()
+            raise
+        return connection
 
-        await self._submit(_close)
-        self._tx.put_nowait(None)
+    setup = asyncio.create_task(initialize())
+    try:
+        return await asyncio.shield(setup)
+    except asyncio.CancelledError:
+        # Cancelling an await cannot stop sqlite3.connect or a PRAGMA already
+        # running on the driver's thread. Drain it, then close the unclaimed
+        # handle before allowing the pool checkout to finish cancelling.
+        async def discard() -> None:
+            try:
+                connection = await setup
+            except (Exception, asyncio.CancelledError):
+                return
+            await connection.close()
 
-
-def _ensure_aiosqlite_driver() -> None:
-    if "aiosqlite" in sys.modules:
-        return
-    mod = types.ModuleType("aiosqlite")
-    for attr in (
-        "DatabaseError",
-        "Error",
-        "IntegrityError",
-        "NotSupportedError",
-        "OperationalError",
-        "ProgrammingError",
-        "sqlite_version",
-        "sqlite_version_info",
-    ):
-        setattr(mod, attr, getattr(sqlite3, attr))
-    setattr(mod, "Connection", _AsyncSqliteConnection)
-    setattr(mod, "Cursor", _AsyncSqliteCursor)
-    setattr(
-        mod,
-        "connect",
-        lambda *args, **kwargs: _AsyncSqliteConnection(partial(sqlite3.connect, *args, **kwargs)),
-    )
-    sys.modules["aiosqlite"] = mod
+        cleanup = asyncio.create_task(discard())
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                continue
+        cleanup.result()
+        raise
 
 
 def _create_async_engine(db_path: Path) -> AsyncEngine:
-    _ensure_aiosqlite_driver()
     return create_async_engine(
         f"sqlite+aiosqlite:///{db_path}",
-        connect_args={
-            "check_same_thread": False,
-            "timeout": 30.0,
-        },
+        async_creator=partial(_open_async_sqlite, db_path),
     )
 
 
