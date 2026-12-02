@@ -1,4 +1,4 @@
-"""Crash-safe capture and OCR slots for workers sharing the same run database.
+"""Crash-safe worker, browser and OCR slots sharing the same run database.
 
 Files are retained and their inodes reused. Advisory locks, rather than time
 leases, keep a paused worker fenced and release capacity when its process dies.
@@ -91,12 +91,14 @@ class SharedResourceCapacity:
         db_path: Path,
         limit: int,
         *,
-        resource: Literal["capture", "ocr", "ocr-local"] = "capture",
+        resource: Literal["capture", "browser", "ocr", "ocr-local"] = "capture",
     ) -> None:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise CapacityConfigurationError("Shared capacity must be a positive integer")
-        if resource not in {"capture", "ocr", "ocr-local"}:
-            raise CapacityConfigurationError("Shared capacity resource must be capture, ocr or ocr-local")
+        if resource not in {"capture", "browser", "ocr", "ocr-local"}:
+            raise CapacityConfigurationError(
+                "Shared capacity resource must be capture, browser, ocr or ocr-local"
+            )
         database = db_path.resolve()
         suffix = ".worker-capacity" if resource == "capture" else f".{resource}-capacity"
         self.directory = database.parent / (database.name + suffix)
@@ -128,11 +130,12 @@ class SharedResourceCapacity:
                         handle.close()
                     continue
                 if peer_limit != self.limit:
-                    setting = (
-                        "QUEUE_MAX_JOBS or MAX_CONCURRENT_BROWSERS"
-                        if self.resource == "capture"
-                        else "OCR_GLOBAL_MAX_CONCURRENCY"
-                    )
+                    setting = {
+                        "capture": "QUEUE_MAX_JOBS or MAX_CONCURRENT_BROWSERS",
+                        "browser": "MAX_CONCURRENT_BROWSERS",
+                        "ocr": "OCR_GLOBAL_MAX_CONCURRENCY",
+                        "ocr-local": "OCR_GLOBAL_MAX_CONCURRENCY",
+                    }[self.resource]
                     raise CapacityConfigurationError(
                         f"Workers sharing a run database must use the same {self.resource} limit; "
                         f"stop existing workers before changing {setting}"

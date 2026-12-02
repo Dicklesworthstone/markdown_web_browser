@@ -6,6 +6,7 @@ import json
 import pathlib
 from datetime import datetime, timezone
 from typing import Iterator
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -383,12 +384,14 @@ def test_batch_status_returns_compact_records(
             for i in ids
         ]
 
-    _patch_jm(monkeypatch, batch_status=_batch)
+    restore = AsyncMock()
+    _patch_jm(monkeypatch, batch_status=_batch, restore_job_history=restore)
     response = client.post("/jobs/batch/status", json={"job_ids": ["a", "b"]})
     assert response.status_code == 200
     body = response.json()
     assert body["count"] == 2
     assert [s["job_id"] for s in body["statuses"]] == ["a", "b"]
+    assert [call.args for call in restore.await_args_list] == [("a",), ("b",)]
 
 
 # ---------------------------------------------------------------------------

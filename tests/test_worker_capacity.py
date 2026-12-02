@@ -34,7 +34,7 @@ from app.worker_capacity import (
 from tests.test_worker_queue import redis_queue as redis_queue
 
 
-@pytest.mark.parametrize("resource", ["capture", "ocr", "ocr-local"])
+@pytest.mark.parametrize("resource", ["capture", "browser", "ocr", "ocr-local"])
 def test_slots_are_shared_and_live_worker_limits_must_agree(tmp_path, resource):
     database = tmp_path / "runs.db"
     first = SharedResourceCapacity(database, 2, resource=resource)
@@ -77,7 +77,7 @@ def test_invalid_capacity_is_refused(tmp_path, limit):
         SharedResourceCapacity(tmp_path / "runs.db", limit)
 
 
-@pytest.mark.parametrize("resource", ["capture", "ocr", "ocr-local"])
+@pytest.mark.parametrize("resource", ["capture", "browser", "ocr", "ocr-local"])
 async def test_process_death_releases_slots_without_a_lease_timeout(tmp_path, resource):
     database = tmp_path / "runs.db"
     child = await asyncio.create_subprocess_exec(
@@ -152,6 +152,205 @@ def test_ocr_and_capture_budgets_are_independent_and_follow_database_identity(tm
 def test_resource_names_cannot_create_arbitrary_capacity_directories(tmp_path, resource):
     with pytest.raises(ValueError, match="resource must be"):
         SharedResourceCapacity(tmp_path / "runs.db", 1, resource=resource)
+
+
+@pytest.fixture
+def browser_capture_controls(tmp_path, monkeypatch):
+    """Exercise the real capture lifetime with controllable browser boundaries."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    import app.capture as capture_module
+    from app.capture import SweepStats
+    from app.settings import get_settings
+
+    base = get_settings()
+    settings = replace(
+        base,
+        browser=replace(base.browser, max_concurrent_browsers=1),
+        storage=replace(base.storage, db_path=tmp_path / "configured.db"),
+    )
+    control = SimpleNamespace(
+        settings=settings,
+        entered=asyncio.Queue(),
+        closing=asyncio.Queue(),
+        finish=asyncio.Event(),
+        release_close=asyncio.Event(),
+        browsers=[],
+        active=0,
+        peak=0,
+        drivers=0,
+        failure=None,
+    )
+    control.release_close.set()
+
+    @asynccontextmanager
+    async def playwright():
+        control.drivers += 1
+        try:
+            yield object()
+        finally:
+            control.drivers -= 1
+
+    class Browser:
+        version = "130.0.6723.69"
+
+        def __init__(self):
+            self.closed = False
+
+        async def close(self):
+            control.closing.put_nowait(self)
+            await control.release_close.wait()
+            if not self.closed:
+                self.closed = True
+                control.active -= 1
+
+    class Context:
+        def __init__(self, browser):
+            self.browser = browser
+            self.closed = False
+
+        async def close(self):
+            self.closed = True
+
+    async def launch(*args, **kwargs):
+        browser = Browser()
+        control.browsers.append(browser)
+        control.active += 1
+        control.peak = max(control.peak, control.active)
+        return browser, "chromium", "cdp"
+
+    async def context(browser, *args, **kwargs):
+        return Context(browser), None
+
+    async def sweep(context, *args, **kwargs):
+        control.entered.put_nowait(context.browser)
+        await control.finish.wait()
+        if control.failure is not None:
+            raise control.failure
+        return [], SweepStats(1, 600, 0, 0, 0, 0.0), "fixture", {}, [], b"fixture", [], []
+
+    monkeypatch.setattr(capture_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(capture_module, "async_playwright", playwright)
+    monkeypatch.setattr(capture_module, "_launch_browser", launch)
+    monkeypatch.setattr(capture_module, "_build_context", context)
+    monkeypatch.setattr(capture_module, "_perform_viewport_sweeps", sweep)
+    return control
+
+
+async def test_local_capture_budget_is_shared_and_waiters_do_not_start_browsers(
+    tmp_path, browser_capture_controls
+):
+    from app.capture import CaptureConfig, capture_tiles
+
+    control = browser_capture_controls
+    database = tmp_path / "actual-store.db"
+    worker_capacity = SharedResourceCapacity(database, 1)
+    browser_capacity = SharedResourceCapacity(database, 1, resource="browser")
+    worker_slot = worker_capacity.try_acquire()
+    assert worker_slot is not None
+    config = CaptureConfig(url="https://example.com/capacity", capacity_db_path=database)
+    first = asyncio.create_task(capture_tiles(config))
+    tasks = [first]
+    try:
+        await asyncio.wait_for(control.entered.get(), 5)
+        assert browser_capacity.try_acquire() is None
+        # The separate worker slot is already occupied, as it is in an
+        # admitted Arq job; browser admission must not acquire it again.
+        tasks.extend(asyncio.create_task(capture_tiles(config)) for _ in range(4))
+        await asyncio.sleep(0.1)
+        assert control.entered.empty() and len(control.browsers) == 1
+        tasks[1].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(tasks[1], 3)
+        assert len(control.browsers) == 1 and control.active == 1
+        control.finish.set()
+        results = await asyncio.wait_for(asyncio.gather(first, *tasks[2:]), 5)
+        assert control.peak == 1 and control.active == 0 and control.drivers == 0
+        assert len(control.browsers) == 4
+        assert all(result.manifest.browser_max_concurrency == 1 for result in results)
+        waits = [result.manifest.browser_capacity_wait_ms for result in results]
+        assert all(wait is not None and wait >= 0 for wait in waits)
+        assert any(wait is not None and wait >= 50 for wait in waits[1:])
+        replacement = browser_capacity.try_acquire()
+        assert replacement is not None
+        replacement.close()
+    finally:
+        control.finish.set()
+        control.release_close.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        worker_slot.close()
+        worker_capacity.close()
+        browser_capacity.close()
+
+
+async def test_repeated_capture_cancellation_keeps_browser_slot_until_driver_cleanup(
+    browser_capture_controls,
+):
+    from app.capture import CaptureConfig, capture_tiles
+
+    control = browser_capture_controls
+    capacity = SharedResourceCapacity(control.settings.storage.db_path, 1, resource="browser")
+    config = CaptureConfig(url="https://example.com/drain")
+    control.release_close.clear()
+    capture = asyncio.create_task(capture_tiles(config))
+    try:
+        browser = await asyncio.wait_for(control.entered.get(), 5)
+        capture.cancel()
+        assert await asyncio.wait_for(control.closing.get(), 5) is browser
+        capture.cancel()
+        capture.cancel()
+        await asyncio.sleep(0)
+        assert not capture.done() and not browser.closed
+        assert control.drivers == 1 and capacity.try_acquire() is None
+        control.release_close.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(capture, 5)
+        assert browser.closed and control.drivers == 0 and control.active == 0
+        lease = capacity.try_acquire()
+        assert lease is not None
+        lease.close()
+    finally:
+        control.finish.set()
+        control.release_close.set()
+        capture.cancel()
+        await asyncio.gather(capture, return_exceptions=True)
+        capacity.close()
+
+
+async def test_browser_limit_conflict_refuses_before_playwright_and_failure_releases_slot(
+    browser_capture_controls,
+):
+    from app.capture import CaptureConfig, capture_tiles
+
+    control = browser_capture_controls
+    database = control.settings.storage.db_path
+    incompatible = SharedResourceCapacity(database, 2, resource="browser")
+    holder = incompatible.try_acquire()
+    assert holder is not None
+    config = CaptureConfig(url="https://example.com/limit-conflict")
+    try:
+        with pytest.raises(CapacityConfigurationError, match="MAX_CONCURRENT_BROWSERS"):
+            await capture_tiles(config)
+        assert not control.browsers and control.drivers == 0
+    finally:
+        holder.close()
+        incompatible.close()
+
+    control.failure = OSError("controlled capture failure")
+    control.finish.set()
+    with pytest.raises(OSError, match="controlled capture failure"):
+        await capture_tiles(config)
+    assert control.active == 0 and control.drivers == 0
+    capacity = SharedResourceCapacity(database, 1, resource="browser")
+    try:
+        lease = capacity.try_acquire()
+        assert lease is not None
+        lease.close()
+    finally:
+        capacity.close()
 
 
 @pytest.mark.parametrize("occupied", [False, True])

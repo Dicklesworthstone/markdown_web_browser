@@ -3000,9 +3000,15 @@ async def jobs_batch_status(
     """
     if not request.job_ids:
         raise HTTPException(status_code=400, detail="job_ids must be a non-empty list")
-    for jid in request.job_ids:
+    job_ids = [str(jid) for jid in request.job_ids]
+    for jid in dict.fromkeys(job_ids):
         await asyncio.to_thread(check_job_owner_access, http_request, str(jid))
-    statuses = await asyncio.to_thread(JOB_MANAGER.batch_status, [str(i) for i in request.job_ids])
+    # Workers and other API processes publish to the durable journal. A prior
+    # batch poll may have cached QUEUED forever unless this route refreshes the
+    # same committed state that the single-job endpoint reads.
+    for jid in dict.fromkeys(job_ids):
+        await JOB_MANAGER.restore_job_history(jid)
+    statuses = await asyncio.to_thread(JOB_MANAGER.batch_status, job_ids)
     return BatchStatusResponse(
         count=len(statuses),
         statuses=[BatchStatusItem(**s) for s in statuses],

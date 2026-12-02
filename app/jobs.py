@@ -2534,7 +2534,9 @@ async def execute_capture_job(
     """Run the capture pipeline, persisting artifacts + manifest via ``Store``."""
 
     storage = store or build_store()
-    capture_config = config or CaptureConfig(url=url)
+    capture_config = replace(
+        config or CaptureConfig(url=url), capacity_db_path=storage.db_path
+    )
     try:
         capture_result = await capture_tiles(capture_config)
         # Native channel fallbacks carry their observed build into identity.

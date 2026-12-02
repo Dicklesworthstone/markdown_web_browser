@@ -417,6 +417,16 @@ class ManifestMetadata(BaseModel):
         ge=1,
         description="Shared OCR admission limit applied to this capture",
     )
+    browser_max_concurrency: int | None = Field(
+        default=None,
+        ge=1,
+        description="Shared browser limit across local captures and Redis workers",
+    )
+    browser_capacity_wait_ms: int | None = Field(
+        default=None,
+        ge=0,
+        description="Time spent waiting for browser capacity before capture starts",
+    )
     backend_reason_codes: list[str] = Field(
         default_factory=list,
         description="Normalized OCR policy reason codes explaining backend selection",

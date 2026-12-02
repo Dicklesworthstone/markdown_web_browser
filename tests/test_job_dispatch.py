@@ -39,6 +39,93 @@ class UndeliveredAbortQueue:
         pass
 
 
+@pytest.mark.parametrize("failure", [False, True])
+async def test_batch_status_refreshes_worker_progress_and_terminal_outcomes(
+    tmp_path, monkeypatch, failure
+):
+    """Repeated batch polls must not retain another process's QUEUED snapshot."""
+    import app.main as api
+    from app.auth import create_api_key, queued_owner
+
+    storage = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store, worker_store = Store(storage), Store(storage)
+    api_manager = JobManager(store=store, dispatch_queue=cast(JobQueue, UndeliveredAbortQueue()))
+    staged, release = asyncio.Event(), asyncio.Event()
+
+    async def runner(**kwargs):
+        kwargs["config"].report_stage("OCR_WAITING", 1, 3)
+        await worker.flush_events()
+        staged.set()
+        await release.wait()
+        if failure:
+            raise OSError("controlled worker failure")
+        return await _fake_runner(**kwargs)
+
+    worker = JobManager(store=worker_store, runner=runner)
+    monkeypatch.setattr(api, "settings", replace(api.settings, REQUIRE_API_KEY=True))
+    monkeypatch.setattr(api, "store", store)
+    monkeypatch.setattr(api, "JOB_MANAGER", api_manager)
+    with store.session() as session:
+        key, _ = create_api_key(session, name="batch", owner="batch-owner")
+        foreign, _ = create_api_key(session, name="foreign", owner="other-owner")
+    headers = {api.settings.API_KEY_HEADER: key}
+    request = JobCreateRequest(url="https://example.com/batch-status", reuse_cache=False)
+    attempt = None
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+        ) as client:
+            created = await client.post("/jobs", json=request.model_dump(mode="json"), headers=headers)
+            assert created.status_code == 202, created.text
+            job_id = created.json()["id"]
+            payload = {"job_ids": [job_id, job_id]}
+            waiting = await client.post("/jobs/batch/status", json=payload, headers=headers)
+            assert waiting.status_code == 200, waiting.text
+            assert [item["state"] for item in waiting.json()["statuses"]] == ["QUEUED"] * 2
+            denied = await client.post(
+                "/jobs/batch/status", json=payload,
+                headers={api.settings.API_KEY_HEADER: foreign},
+            )
+            assert denied.status_code == 404
+            with queued_owner("owner:batch-owner"):
+                attempt = asyncio.create_task(
+                    worker.run_queued_capture(job_id, request, retry=False, cache_key=None)
+                )
+            await asyncio.wait_for(staged.wait(), 5)
+            running = await client.post("/jobs/batch/status", json=payload, headers=headers)
+            assert running.status_code == 200, running.text
+            assert all(
+                item["state"] == "OCR_WAITING" and item["progress"] == {"done": 1, "total": 3}
+                for item in running.json()["statuses"]
+            )
+            release.set()
+            outcome = await asyncio.wait_for(asyncio.gather(attempt, return_exceptions=True), 5)
+            if failure:
+                error = outcome[0]
+                assert isinstance(error, ExceptionGroup)
+                assert len(error.exceptions) == 1 and isinstance(error.exceptions[0], OSError)
+            else:
+                assert not isinstance(outcome[0], BaseException)
+            completed = await client.post("/jobs/batch/status", json=payload, headers=headers)
+            assert completed.status_code == 200, completed.text
+            assert completed.json()["count"] == 2
+            for item in completed.json()["statuses"]:
+                assert item["state"] == ("FAILED" if failure else "DONE")
+                if failure:
+                    assert item["error"] == "controlled worker failure"
+                else:
+                    assert item["progress"] == {"done": 1, "total": 1}
+    finally:
+        release.set()
+        if attempt is not None:
+            attempt.cancel()
+            await asyncio.gather(attempt, return_exceptions=True)
+        await worker.shutdown()
+        await api_manager.shutdown()
+        await worker_store.aclose()
+        await store.aclose()
+
+
 @pytest.mark.parametrize("final_state", ["DONE", "FAILED"])
 async def test_dispatch_cancel_wins_atomic_terminal_write(tmp_path, final_state):
     config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")

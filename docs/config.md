@@ -611,6 +611,19 @@ queued without consuming retries. OCR tile concurrency still follows the
 selected capture policy and the separate shared OCR request budget described
 above.
 
+`MAX_CONCURRENT_BROWSERS` also limits browser lifetimes across local API
+processes, direct CLI captures and Redis workers that share the run database.
+This separate browser budget is acquired before Playwright starts and released
+only after browser/driver cleanup finishes, including repeated cancellation.
+Waiting captures remain cancellable without launching a browser. Browser slots
+are released before OCR and artifact persistence so slow inference does not
+hold unused browser capacity. Manifests record `browser_max_concurrency` and
+`browser_capacity_wait_ms` separately from `capture_ms`. The executing Store
+defines the database identity for API/worker jobs; direct captures use
+`RUNS_DB_PATH`. Locks live in `<RUNS_DB_PATH>.browser-capacity/`; overlapping
+captures must agree on the limit. The worker-job and browser budgets are
+independent, so a worker never has to reacquire its own job slot.
+
 Execution slots and live-worker registrations use OS file locks in
 `<RUNS_DB_PATH>.worker-capacity/`, next to the resolved database path. All workers
 must share that filesystem and its native locking semantics; separate database

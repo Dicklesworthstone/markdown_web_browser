@@ -28,7 +28,7 @@ from app.capture_warnings import (
 )
 from app.egress import EgressDenied, EgressProxy, network_policy, validate_network_url
 from app.schemas import validate_profile_id
-from app.settings import BrowserSettings, WarningSettings, get_settings
+from app.settings import BrowserSettings, Settings, WarningSettings, get_settings
 from app.tiler import (
     TileSlice,
     align_cross_sweep_overlap,
@@ -36,6 +36,7 @@ from app.tiler import (
     slice_into_tiles,
     validate_tiles,
 )
+from app.worker_capacity import SharedResourceCapacity, async_capacity_slot
 
 LOGGER = logging.getLogger(__name__)
 CAPTURE_PIPELINE_VERSION = "observed-viewport-geometry-v7"
@@ -77,6 +78,9 @@ class CaptureConfig:
     cft_label: str | None = None
     executable_path: Path | str | None = None
     enforce_version_pin: bool | None = None
+    # Internal execution identity, bound by the job's Store rather than a
+    # request option. Direct capture callers use the configured run database.
+    capacity_db_path: Path | None = None
     stage_callback: Callable[[str, int | None, int | None], None] | None = None
     preview_callback: Callable[[str, dict[str, Any]], None] | None = None
 
@@ -154,6 +158,8 @@ class CaptureManifest:
     ocr_max_tiles_in_flight: int | None = None
     backend_reason_codes: list[str] = field(default_factory=list)
     ocr_global_max_concurrency: int | None = None
+    browser_max_concurrency: int | None = None
+    browser_capacity_wait_ms: int | None = None
     backend_reevaluate_after_s: int | None = None
     fallback_chain: list[str] = field(default_factory=list)
     hardware_capabilities: dict[str, object] | None = None
@@ -353,10 +359,51 @@ def _pinned_executable(settings_browser: Any) -> Path | None:
 
 
 async def capture_tiles(config: CaptureConfig) -> CaptureResult:
-    """Run a deterministic viewport sweep and return OCR-ready tiles."""
+    """Capture within the shared browser budget, retaining it through cleanup.
 
+    Local API jobs, CLI captures and Redis workers acquire the same browser
+    slots. Worker-job slots are separate: a Redis worker already owns one and
+    must not acquire it again while it starts a browser. Release browser
+    capacity before OCR starts so slow inference does not hold idle browsers.
+    """
     settings = get_settings()
     validate_network_url(config.url)
+    capacity = SharedResourceCapacity(
+        config.capacity_db_path or settings.storage.db_path,
+        settings.browser.max_concurrent_browsers,
+        resource="browser",
+    )
+    waiting_since = time.perf_counter()
+    try:
+        async with async_capacity_slot(capacity):
+            waited_ms = int((time.perf_counter() - waiting_since) * 1000)
+            # Only one cancellation reaches the browser task. Further caller
+            # cancellation must not interrupt context/browser/driver cleanup
+            # and release a slot while its browser is still running.
+            capture = asyncio.create_task(_capture_tiles(config, settings))
+            try:
+                result = await asyncio.shield(capture)
+            except asyncio.CancelledError:
+                capture.cancel()
+                while not capture.done():
+                    try:
+                        await asyncio.shield(capture)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if not capture.cancelled():
+                    capture.exception()
+                raise
+            result.manifest.browser_max_concurrency = capacity.limit
+            result.manifest.browser_capacity_wait_ms = waited_ms
+            return result
+    finally:
+        await capacity.aclose()
+
+
+async def _capture_tiles(config: CaptureConfig, settings: Settings) -> CaptureResult:
+    """Own the admitted browser and its resources through their final cleanup."""
     start = time.perf_counter()
 
     blocklist_cfg = cached_blocklist(str(settings.browser.blocklist_path))
