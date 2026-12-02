@@ -20,7 +20,7 @@ from arq.jobs import Job, JobStatus
 from arq.worker import Worker, func, get_kwargs
 
 from app.settings import Settings, get_settings, load_config
-from app.worker_capacity import CapacityLease, SharedCaptureCapacity
+from app.worker_capacity import CapacityLease, SharedResourceCapacity
 
 if TYPE_CHECKING:
     from app.jobs import JobManager
@@ -528,7 +528,7 @@ class SharedCaptureWorker(Worker):
         super().__init__(**kwargs)
         self._shared_limit = shared_limit
         self._capacity_db_path = capacity_db_path
-        self._capacity: SharedCaptureCapacity | None = None
+        self._capacity: SharedResourceCapacity | None = None
         self._priority_rotation = priority_rotation
         self._close_task: asyncio.Task[None] | None = None
         self.ctx["_capture_capacity_worker"] = True
@@ -559,7 +559,7 @@ class SharedCaptureWorker(Worker):
                 database = stored_database
             if database is None:
                 database = StorageConfig.from_env().db_path
-            self._capacity = SharedCaptureCapacity(database, self._shared_limit)
+            self._capacity = SharedResourceCapacity(database, self._shared_limit)
         return self._capacity.try_acquire()
 
     async def _acquire_capacity(self) -> CapacityLease | None:

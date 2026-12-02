@@ -44,6 +44,11 @@ from app.remote_ocr import (
     remote_health_url,
     submit_remote_tile,
 )
+from app.worker_capacity import (
+    CapacityConfigurationError,
+    SharedResourceCapacity,
+    async_capacity_slot,
+)
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_ENDPOINT_SUFFIX = "/chat/completions"  # OpenAI-compatible endpoint
@@ -870,21 +875,30 @@ async def healthcheck_ocr_backend(
         png = BytesIO()
         image.save(png, format="PNG")
         started = time.perf_counter()
+        capacity = SharedResourceCapacity(
+            cfg.storage.db_path, cfg.ocr.global_max_concurrency, resource="ocr"
+        )
         try:
-            result = await run_focr_batch(
-                requests=[OCRRequest("health-check", png.getvalue())],
-                executable=probe.endpoint,
-                model=probe.model,
-                timeout_seconds=cfg.ocr.focr_timeout_seconds,
-            )
-        except FocrError as exc:
+            async with (
+                asyncio.timeout(cfg.ocr.focr_timeout_seconds),
+                async_capacity_slot(capacity),
+            ):
+                result = await run_focr_batch(
+                    requests=[OCRRequest("health-check", png.getvalue())],
+                    executable=probe.endpoint,
+                    model=probe.model,
+                    timeout_seconds=cfg.ocr.focr_timeout_seconds,
+                )
+        except (FocrError, CapacityConfigurationError, TimeoutError) as exc:
             return OCRBackendHealth(
                 backend=probe.backend,
                 healthy=False,
                 reason_code="focr-inference-failed",
-                detail=str(exc),
+                detail=str(exc) or "focr health check exceeded its admission/inference deadline",
                 local_service=local_service,
             )
+        finally:
+            capacity.close()
         return OCRBackendHealth(
             backend=probe.backend,
             healthy=True,
@@ -1106,12 +1120,21 @@ async def submit_tiles(
             raise ValueError("A focr batch must use the configured local model")
         reset_preview("focr", 1)
         started = time.perf_counter()
-        batch = await run_focr_batch(
-            requests=requests,
-            executable=cfg.ocr.focr_executable,
-            model=cfg.ocr.model,
-            timeout_seconds=cfg.ocr.focr_timeout_seconds,
+        capacity = SharedResourceCapacity(
+            cfg.storage.db_path, cfg.ocr.global_max_concurrency, resource="ocr"
         )
+        try:
+            async with async_capacity_slot(capacity):
+                batch = await run_focr_batch(
+                    requests=requests,
+                    executable=cfg.ocr.focr_executable,
+                    model=cfg.ocr.model,
+                    timeout_seconds=cfg.ocr.focr_timeout_seconds,
+                )
+        finally:
+            # run_focr_batch drains process creation, execution and staging
+            # before cancellation propagates, so the slot fences real work.
+            capacity.close()
         telemetry = OCRBatchTelemetry(
             tile_ids=tuple(request.tile_id for request in requests),
             latency_ms=int((time.perf_counter() - started) * 1000),
@@ -1250,7 +1273,7 @@ async def submit_tiles(
                 on_progress=report_attempt_progress if callable(on_progress) else None,
                 on_chunk=report_attempt_chunk if on_preview is not None else None,
             )
-        except OCRPreviewError:
+        except (OCRPreviewError, CapacityConfigurationError):
             raise
         except Exception as exc:
             circuit_opened, cooldown_s = _circuit_breaker.record_failure(candidate.backend_id)
@@ -1341,6 +1364,9 @@ async def _submit_tiles_single_backend(
         capabilities=capabilities,
     )
     limiter = _AdaptiveLimiter(_AutotuneController(min_limit=min_limit, max_limit=max_limit))
+    capacity = SharedResourceCapacity(
+        settings.storage.db_path, settings.ocr.global_max_concurrency, resource="ocr"
+    )
     telemetry: list[OCRBatchTelemetry] = []
     markdown_chunks = [""] * len(requests)
     observed_served_models: list[str] = []
@@ -1351,7 +1377,7 @@ async def _submit_tiles_single_backend(
         # Every protocol produces one tile per response. Only encode after a
         # slot opens, including while the adaptive limiter is shrinking.
         for index, request in pending:
-            async with limiter.slot():
+            async with limiter.slot(), async_capacity_slot(capacity):
                 if native_remote:
                     response = await submit_remote_tile(
                         tile_bytes=request.tile_bytes,
@@ -1414,20 +1440,24 @@ async def _submit_tiles_single_backend(
         if native_remote
         else httpx.AsyncClient(timeout=_resolve_request_timeout(backend=backend), http2=True)
     )
-    async with client_context as http_client:
-        try:
-            async with asyncio.TaskGroup() as group:
-                for _ in range(min(len(requests), max_limit)):
-                    group.create_task(submit_worker(http_client))
-        except ExceptionGroup as errors:
-            # Publication failures are never provider failures, even if another
-            # worker failed at the same time. All sibling requests are drained.
-            for error in errors.exceptions:
-                if isinstance(error, OCRPreviewError):
-                    raise error
-            # Preserve the provider exception and HTTP status for failover
-            # telemetry after the task group has drained all sibling requests.
-            raise errors.exceptions[0]
+    try:
+        async with client_context as http_client:
+            try:
+                async with asyncio.TaskGroup() as group:
+                    for _ in range(min(len(requests), max_limit)):
+                        group.create_task(submit_worker(http_client))
+            except ExceptionGroup as errors:
+                # Publication and local admission failures are never provider
+                # failures, even if another request failed at the same time.
+                # All sibling requests and capacity acquisitions are drained.
+                for error in errors.exceptions:
+                    if isinstance(error, (OCRPreviewError, CapacityConfigurationError)):
+                        raise error
+                # Preserve the provider exception and HTTP status for failover
+                # telemetry after the task group has drained all siblings.
+                raise errors.exceptions[0]
+    finally:
+        capacity.close()
 
     quota_status = _quota_tracker.record(
         len(requests), limit=settings.ocr.daily_quota_tiles, ratio=_QUOTA_WARNING_RATIO

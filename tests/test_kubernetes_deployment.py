@@ -14,7 +14,7 @@ import yaml
 from app.queue import JobQueue, QueueConfig, get_redis_settings
 from app.settings import get_settings
 from app.store import StorageConfig, Store
-from app.worker_capacity import SharedCaptureCapacity
+from app.worker_capacity import SharedResourceCapacity
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = (
@@ -140,8 +140,8 @@ def test_manifest_layout_makes_worker_artifacts_and_capacity_visible_to_api(reso
 
     storage = StorageConfig(cache_root=mapped("CACHE_ROOT"), db_path=mapped("RUNS_DB_PATH"))
     worker, api = Store(storage), Store(storage)
-    first = SharedCaptureCapacity(storage.db_path, 4)
-    second = SharedCaptureCapacity(storage.db_path, 4)
+    first = SharedResourceCapacity(storage.db_path, 4)
+    second = SharedResourceCapacity(storage.db_path, 4)
     leases = []
     try:
         worker.allocate_run(

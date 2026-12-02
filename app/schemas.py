@@ -245,6 +245,11 @@ class ManifestEnvironment(BaseModel):
     )
     ocr_use_fp8: bool = Field(description="Whether FP8 acceleration is enabled")
     ocr_concurrency: ConcurrencyWindow = Field(description="Concurrency envelope for OCR requests")
+    ocr_global_max_concurrency: int = Field(
+        default=8,
+        ge=1,
+        description="Shared OCR admission limit across workers using the same run database",
+    )
     ocr_backend_id: str = Field(
         default="olmocr-remote-openai",
         description="Resolved backend identifier used for OCR requests",
@@ -406,6 +411,11 @@ class ManifestMetadata(BaseModel):
         default=None,
         ge=1,
         description="Maximum tiles in flight configured for the selected OCR profile",
+    )
+    ocr_global_max_concurrency: int | None = Field(
+        default=None,
+        ge=1,
+        description="Shared OCR admission limit applied to this capture",
     )
     backend_reason_codes: list[str] = Field(
         default_factory=list,

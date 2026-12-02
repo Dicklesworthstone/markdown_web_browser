@@ -153,6 +153,7 @@ class CaptureManifest:
     ocr_prompt_template: str | None = None
     ocr_max_tiles_in_flight: int | None = None
     backend_reason_codes: list[str] = field(default_factory=list)
+    ocr_global_max_concurrency: int | None = None
     backend_reevaluate_after_s: int | None = None
     fallback_chain: list[str] = field(default_factory=list)
     hardware_capabilities: dict[str, object] | None = None

@@ -2557,6 +2557,7 @@ async def execute_capture_job(
             capture_result=capture_result,
             request=request,
             config=capture_config,
+            capacity_db_path=storage.db_path,
         )
         capture_result.manifest.ocr_ms = ocr_ms
         capture_result.manifest.stitch_ms = stitch_ms
@@ -2764,6 +2765,7 @@ async def _run_ocr_pipeline(
     capture_result: CaptureResult,
     request: JobCreateRequest | None = None,
     config: CaptureConfig | None = None,
+    capacity_db_path: Path | None = None,
 ) -> tuple[str, int | None, int | None, Sequence[LinkRecord]]:
     """Submit tiles to the selected OCR/vision API and stitch the Markdown."""
 
@@ -2780,6 +2782,14 @@ async def _run_ocr_pipeline(
     effective_settings = settings_for_policy(
         global_settings, request.ocr_policy if request else None
     )
+    if capacity_db_path is not None:
+        # The executing Store defines the worker namespace, including isolated
+        # deployments and tests. A global/default database would split capacity
+        # from the capture workers that actually own this job.
+        effective_settings = replace(
+            effective_settings,
+            storage=replace(effective_settings.storage, db_path=capacity_db_path),
+        )
 
     def report_progress(done: int, total: int) -> None:
         if config:
@@ -2866,6 +2876,9 @@ async def _run_ocr_pipeline(
     )
     capture_result.manifest.ocr_model = effective_settings.ocr.model
     capture_result.manifest.ocr_use_fp8 = effective_settings.ocr.use_fp8
+    capture_result.manifest.ocr_global_max_concurrency = (
+        effective_settings.ocr.global_max_concurrency
+    )
     capture_result.manifest.ocr_prompt_template = ocr_output.prompt_template
     capture_result.manifest.served_ocr_models = sorted(
         {batch.served_model for batch in ocr_output.batches if batch.served_model}

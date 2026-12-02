@@ -102,7 +102,8 @@ source or damaged export. Missing/wrong-version binaries return an actionable
 | `OCR_MAX_BATCH_BYTES` | `25000000` | Byte ceiling for a single OCR request; batches exceeding this size are split automatically. |
 | `OCR_DAILY_QUOTA_TILES` | *(unset)* | Optional hosted OCR quota (in tiles). When set, manifests emit warnings at 70 % usage. |
 | `OCR_MIN_CONCURRENCY` | `2` | Minimum OCR concurrency window (`environment.ocr_concurrency.min`). |
-| `OCR_MAX_CONCURRENCY` | `8` | Maximum OCR concurrency window (`environment.ocr_concurrency.max`). Must be ≥ min. |
+| `OCR_MAX_CONCURRENCY` | `8` | Maximum per-capture OCR concurrency window (`environment.ocr_concurrency.max`). Must be ≥ min. |
+| `OCR_GLOBAL_MAX_CONCURRENCY` | `8` | Positive shared OCR request/batch limit across all captures and API/worker processes using the same run database. Independent of the per-capture policy window; recorded as `environment.ocr_global_max_concurrency`. |
 | `CACHE_ROOT` | `.cache` | Root directory for content-addressed artifacts (tiles, manifests, tar bundles) and persistent Chromium profiles (`CACHE_ROOT/profiles/<id>/storage_state.json`). |
 | `RUNS_DB_PATH` | `runs.db` | SQLite file storing `runs`, `links`, and sqlite-vec embeddings. |
 | `CFT_VERSION` | `chrome-130.0.6723.69` | Chrome for Testing label/build pinned for Playwright; log in every manifest. |
@@ -153,6 +154,26 @@ source or damaged export. Missing/wrong-version binaries return an actionable
 
 Add any new variables to `.env.example`, document them here, and update the
 manifest schema if they need to be echoed downstream.
+
+### Shared OCR capacity
+
+`OCR_GLOBAL_MAX_CONCURRENCY` bounds active OCR submissions across all jobs using
+the same `RUNS_DB_PATH`. Each remote tile request, including its retries, holds
+one slot; a local `focr ocr-batch` invocation holds one slot because that adapter
+processes its tiles with concurrency one. Per-capture adaptive concurrency and
+model-policy limits still apply, so neither can raise the shared ceiling. Local
+inference health checks use the same budget and a bounded admission/inference
+deadline.
+
+Waiting submissions yield to the event loop and remain subject to the capture's
+timeout or cancellation. Slots are released after the request or subprocess has
+stopped. Separate OS locks beside the database, in `runs.db.ocr-capacity/`, keep
+OCR admission independent of browser capacity and release immediately on process
+death. Every process sharing a database must use the same limit; incompatible
+live registrations fail explicitly. Stop active OCR work before changing it.
+The shared filesystem must support OS advisory locks, as required for the
+existing browser-capacity locks. Separate run databases have separate budgets;
+set the limits accordingly when they use the same external OCR service.
 
 ### Native remote screenshot-to-Markdown
 

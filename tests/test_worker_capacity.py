@@ -26,22 +26,27 @@ from app.queue import (
     run_arq_workers,
     worker_startup,
 )
-from app.worker_capacity import SharedCaptureCapacity
+from app.worker_capacity import (
+    CapacityConfigurationError,
+    SharedResourceCapacity,
+    async_capacity_slot,
+)
 from tests.test_worker_queue import redis_queue as redis_queue
 
 
-def test_slots_are_shared_and_live_worker_limits_must_agree(tmp_path):
+@pytest.mark.parametrize("resource", ["capture", "ocr"])
+def test_slots_are_shared_and_live_worker_limits_must_agree(tmp_path, resource):
     database = tmp_path / "runs.db"
-    first = SharedCaptureCapacity(database, 2)
-    second = SharedCaptureCapacity(database, 2)
-    incompatible = SharedCaptureCapacity(database, 1)
+    first = SharedResourceCapacity(database, 2, resource=resource)
+    second = SharedResourceCapacity(database, 2, resource=resource)
+    incompatible = SharedResourceCapacity(database, 1, resource=resource)
     first_slot = first.try_acquire()
     second_slot = second.try_acquire()
     assert first_slot is not None and second_slot is not None
     try:
         assert first.try_acquire() is None
         assert second.try_acquire() is None
-        with pytest.raises(ValueError, match="same capture limit"):
+        with pytest.raises(CapacityConfigurationError, match=f"same {resource} limit"):
             incompatible.try_acquire()
         first_slot.close()
         replacement = second.try_acquire()
@@ -49,7 +54,7 @@ def test_slots_are_shared_and_live_worker_limits_must_agree(tmp_path):
         replacement.close()
         # An idle but live worker still fixes the deployment's shared budget.
         second_slot.close()
-        with pytest.raises(ValueError, match="same capture limit"):
+        with pytest.raises(CapacityConfigurationError, match=f"same {resource} limit"):
             incompatible.try_acquire()
         first.close()
         second.close()
@@ -69,29 +74,31 @@ def test_slots_are_shared_and_live_worker_limits_must_agree(tmp_path):
 @pytest.mark.parametrize("limit", [0, -1, True, 1.5])
 def test_invalid_capacity_is_refused(tmp_path, limit):
     with pytest.raises(ValueError, match="positive integer"):
-        SharedCaptureCapacity(tmp_path / "runs.db", limit)
+        SharedResourceCapacity(tmp_path / "runs.db", limit)
 
 
-async def test_process_death_releases_slots_without_a_lease_timeout(tmp_path):
+@pytest.mark.parametrize("resource", ["capture", "ocr"])
+async def test_process_death_releases_slots_without_a_lease_timeout(tmp_path, resource):
     database = tmp_path / "runs.db"
     child = await asyncio.create_subprocess_exec(
         sys.executable,
         "-c",
-        "from app.worker_capacity import SharedCaptureCapacity\n"
+        "from app.worker_capacity import SharedResourceCapacity\n"
         "from pathlib import Path\n"
         "import sys\n"
-        "capacity = SharedCaptureCapacity(Path(sys.argv[1]), 2)\n"
+        "capacity = SharedResourceCapacity(Path(sys.argv[1]), 2, resource=sys.argv[2])\n"
         "first = capacity.try_acquire()\n"
         "second = capacity.try_acquire()\n"
         "assert first is not None and second is not None\n"
         "print('ready', flush=True)\n"
         "sys.stdin.read()\n",
         str(database),
+        resource,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         cwd=Path(__file__).resolve().parents[1],
     )
-    capacity = SharedCaptureCapacity(database, 2)
+    capacity = SharedResourceCapacity(database, 2, resource=resource)
     leases = []
     try:
         assert child.stdout is not None
@@ -114,6 +121,360 @@ async def test_process_death_releases_slots_without_a_lease_timeout(tmp_path):
         for lease in leases:
             lease.close()
         capacity.close()
+
+
+def test_ocr_and_capture_budgets_are_independent_and_follow_database_identity(tmp_path):
+    database = tmp_path / "runs.db"
+    capture = SharedResourceCapacity(database, 1)
+    ocr = SharedResourceCapacity(database, 2, resource="ocr")
+    same_database = SharedResourceCapacity(tmp_path / "." / "runs.db", 2, resource="ocr")
+    other_database = SharedResourceCapacity(tmp_path / "other.db", 1, resource="ocr")
+    leases = []
+    try:
+        for capacity in (capture, ocr, same_database, other_database):
+            lease = capacity.try_acquire()
+            assert lease is not None
+            leases.append(lease)
+        assert capture.try_acquire() is None
+        assert ocr.try_acquire() is None and same_database.try_acquire() is None
+        assert other_database.try_acquire() is None
+        assert capture.directory != ocr.directory
+        assert ocr.directory == same_database.directory
+        assert ocr.directory != other_database.directory
+    finally:
+        for lease in leases:
+            lease.close()
+        for capacity in (capture, ocr, same_database, other_database):
+            capacity.close()
+
+
+@pytest.mark.parametrize("resource", ["../ocr", "", "gpu"])
+def test_resource_names_cannot_create_arbitrary_capacity_directories(tmp_path, resource):
+    with pytest.raises(ValueError, match="resource must be"):
+        SharedResourceCapacity(tmp_path / "runs.db", 1, resource=resource)
+
+
+@pytest.mark.parametrize("occupied", [False, True])
+async def test_ocr_admission_cancellation_drains_the_executor(tmp_path, monkeypatch, occupied):
+    database = tmp_path / "runs.db"
+    holder = SharedResourceCapacity(database, 1, resource="ocr")
+    held = holder.try_acquire() if occupied else None
+    capacity = SharedResourceCapacity(database, 1, resource="ocr")
+    entered, release = Event(), Event()
+    original = capacity.try_acquire
+    executed = False
+
+    def delayed_acquire():
+        lease = original()
+        entered.set()
+        assert release.wait(5), "OCR acquisition barrier was not released"
+        return lease
+
+    monkeypatch.setattr(capacity, "try_acquire", delayed_acquire)
+
+    async def submit():
+        nonlocal executed
+        async with async_capacity_slot(capacity):
+            executed = True
+
+    waiting = asyncio.create_task(submit())
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        waiting.cancel()
+        await asyncio.sleep(0)
+        waiting.cancel()
+        await asyncio.sleep(0)
+        assert not waiting.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(waiting, 5)
+        assert not executed
+    finally:
+        release.set()
+        await asyncio.gather(waiting, return_exceptions=True)
+        capacity.close()
+        if held is not None:
+            held.close()
+        holder.close()
+    # A different ceiling also proves the cancelled participant's live
+    # registration was closed, not merely its active request descriptor.
+    replacement = SharedResourceCapacity(database, 2, resource="ocr")
+    lease = replacement.try_acquire()
+    assert lease is not None
+    lease.close()
+    replacement.close()
+
+
+async def test_waiting_ocr_capacity_is_cancellable_without_provider_work(tmp_path):
+    capacity = SharedResourceCapacity(tmp_path / "runs.db", 1, resource="ocr")
+    held = capacity.try_acquire()
+    assert held is not None
+    entered = asyncio.Event()
+
+    async def submit():
+        async with async_capacity_slot(capacity, poll_interval=0.01):
+            entered.set()
+
+    waiting = asyncio.create_task(submit())
+    try:
+        await asyncio.sleep(0.04)
+        assert not entered.is_set()
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(waiting, 2)
+        held.close()
+        await asyncio.wait_for(submit(), 2)
+        assert entered.is_set()
+    finally:
+        held.close()
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+        capacity.close()
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "invalid", "1.5"])
+def test_global_ocr_limit_rejects_invalid_configuration(tmp_path, monkeypatch, value):
+    from app.settings import get_settings
+
+    monkeypatch.setenv("OCR_GLOBAL_MAX_CONCURRENCY", value)
+    with pytest.raises(ValueError):
+        get_settings(str(tmp_path / "capacity.env"))
+
+
+def test_global_ocr_limit_is_server_owned_and_echoed_in_manifests(tmp_path, monkeypatch):
+    from app.ocr_policy import settings_for_policy
+    from app.settings import get_settings
+
+    monkeypatch.setenv("OCR_GLOBAL_MAX_CONCURRENCY", "3")
+    monkeypatch.setenv("MDWB_FOCR_MODEL", "fixture-model")
+    settings = get_settings(str(tmp_path / "capacity.env"))
+    for policy in ("olmocr-2-7b-1025", "luna", "haiku", "hydrogen", "focr"):
+        selected = settings_for_policy(settings, policy)
+        assert selected.ocr.global_max_concurrency == 3
+        assert selected.manifest_environment().ocr_global_max_concurrency == 3
+
+
+@pytest.fixture
+def ocr_capacity_settings(tmp_path):
+    from app.ocr_client import reset_circuit_breakers, reset_policy_runtime_state, reset_quota_tracker
+    from app.settings import get_settings
+
+    reset_circuit_breakers()
+    reset_policy_runtime_state()
+    reset_quota_tracker()
+    base = get_settings()
+    yield replace(
+        base,
+        storage=replace(base.storage, db_path=tmp_path / "runs.db"),
+        ocr=replace(
+            base.ocr,
+            server_url="https://ocr.capacity.invalid/api",
+            model="olmOCR-2-7B-1025-FP8",
+            api_key="fixture-only",
+            backend="auto",
+            remote_provider=None,
+            local_url=None,
+            min_concurrency=1,
+            max_concurrency=4,
+            global_max_concurrency=2,
+        ),
+    )
+    reset_circuit_breakers()
+    reset_policy_runtime_state()
+    reset_quota_tracker()
+
+
+async def test_simultaneous_capture_submissions_obey_global_ocr_limit(ocr_capacity_settings):
+    import httpx
+    from app.ocr_client import OCRRequest, submit_tiles
+
+    active = peak = calls = 0
+
+    async def provider(request):
+        nonlocal active, peak, calls
+        calls += 1
+        active += 1
+        peak = max(peak, active)
+        try:
+            await asyncio.sleep(0.01)
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": "# Captured"}, "finish_reason": "stop"}],
+            })
+        finally:
+            active -= 1
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+        results = await asyncio.wait_for(asyncio.gather(*(
+            submit_tiles(
+                requests=[OCRRequest(tile_id=f"{job}-{tile}", tile_bytes=b"tile") for tile in range(6)],
+                settings=ocr_capacity_settings,
+                client=client,
+            )
+            for job in range(5)
+        )), 10)
+    assert calls == 30
+    assert peak == 2 and active == 0
+    assert all(result.markdown_chunks == ["# Captured"] * 6 for result in results)
+    replacement = SharedResourceCapacity(ocr_capacity_settings.storage.db_path, 1, resource="ocr")
+    lease = replacement.try_acquire()
+    assert lease is not None
+    lease.close()
+    replacement.close()
+
+
+@pytest.mark.parametrize("operation", ["batch", "healthcheck"])
+async def test_http_requests_and_focr_inference_share_one_ocr_budget(
+    ocr_capacity_settings, monkeypatch, operation
+):
+    import httpx
+    from app.focr import FocrBatchResult
+    from app.ocr_client import OCRRequest, healthcheck_ocr_backend, submit_tiles
+
+    settings = replace(
+        ocr_capacity_settings,
+        ocr=replace(ocr_capacity_settings.ocr, global_max_concurrency=1),
+    )
+    local_settings = replace(settings, ocr=replace(settings.ocr, backend="focr"))
+    http_entered, release_http = asyncio.Event(), asyncio.Event()
+    batch_entered = asyncio.Event()
+
+    async def provider(request):
+        http_entered.set()
+        await release_http.wait()
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": "# HTTP"}, "finish_reason": "stop"}],
+        })
+
+    async def local_batch(**kwargs):
+        batch_entered.set()
+        return FocrBatchResult(["# Local"] * len(kwargs["requests"]), {})
+
+    async def binary_version(**kwargs):
+        return "0.10.0"
+
+    monkeypatch.setattr("app.focr.run_focr_batch", local_batch)
+    monkeypatch.setattr("app.focr.probe_focr_version", binary_version)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+        remote = asyncio.create_task(submit_tiles(
+            requests=[OCRRequest(tile_id="remote", tile_bytes=b"tile")],
+            settings=settings,
+            client=client,
+        ))
+        local = None
+        try:
+            await asyncio.wait_for(http_entered.wait(), 2)
+            local = asyncio.create_task(
+                submit_tiles(
+                    requests=[OCRRequest(tile_id=f"local-{i}", tile_bytes=b"tile") for i in range(3)],
+                    settings=local_settings,
+                )
+                if operation == "batch"
+                else healthcheck_ocr_backend(settings=local_settings)
+            )
+            await asyncio.sleep(0.04)
+            assert not batch_entered.is_set()
+            release_http.set()
+            remote_result, local_result = await asyncio.wait_for(asyncio.gather(remote, local), 5)
+            assert remote_result.markdown_chunks == ["# HTTP"]
+            if operation == "batch":
+                assert local_result.markdown_chunks == ["# Local"] * 3
+            else:
+                assert local_result.healthy
+                assert local_result.local_service["model_inference_verified"] is True
+            assert batch_entered.is_set()
+        finally:
+            release_http.set()
+            tasks = [remote] if local is None else [remote, local]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_incompatible_ocr_ceiling_refuses_before_provider_or_failover(
+    ocr_capacity_settings, monkeypatch
+):
+    import httpx
+    import app.ocr_client as ocr
+
+    capacity = SharedResourceCapacity(ocr_capacity_settings.storage.db_path, 1, resource="ocr")
+    held = capacity.try_acquire()
+    assert held is not None
+    provider_calls, failures = [], []
+
+    def provider(request):
+        provider_calls.append(request)
+        return httpx.Response(500)
+
+    def failed_backend(*args):
+        failures.append(args)
+        return False, None
+
+    monkeypatch.setattr(ocr._circuit_breaker, "record_failure", failed_backend)
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+            with pytest.raises(CapacityConfigurationError, match="OCR_GLOBAL_MAX_CONCURRENCY"):
+                await ocr.submit_tiles(
+                    requests=[ocr.OCRRequest(tile_id="wrong-limit", tile_bytes=b"tile")],
+                    settings=ocr_capacity_settings,
+                    client=client,
+                )
+        assert provider_calls == [] and failures == []
+    finally:
+        held.close()
+        capacity.close()
+
+
+async def test_cancelled_ocr_request_retains_capacity_until_transport_drains(
+    ocr_capacity_settings,
+):
+    import httpx
+    from app.jobs import _await_admitted_task
+    from app.ocr_client import OCRRequest, submit_tiles
+
+    settings = replace(
+        ocr_capacity_settings,
+        ocr=replace(ocr_capacity_settings.ocr, global_max_concurrency=1),
+    )
+    entered, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    contender = SharedResourceCapacity(settings.storage.db_path, 1, resource="ocr")
+    finished = False
+
+    async def provider(request):
+        nonlocal finished
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            draining.set()
+            await _await_admitted_task(asyncio.create_task(release.wait()))
+            finished = True
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+        capture = asyncio.create_task(submit_tiles(
+            requests=[OCRRequest(tile_id="cancelled", tile_bytes=b"tile")],
+            settings=settings,
+            client=client,
+        ))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            capture.cancel()
+            await asyncio.wait_for(draining.wait(), 2)
+            capture.cancel()
+            await asyncio.sleep(0)
+            assert not capture.done() and not finished
+            assert contender.try_acquire() is None
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(capture, 5)
+            assert finished
+            lease = contender.try_acquire()
+            assert lease is not None
+            lease.close()
+        finally:
+            release.set()
+            capture.cancel()
+            await asyncio.gather(capture, return_exceptions=True)
+            contender.close()
 
 
 @pytest.mark.parametrize(("max_jobs", "max_browsers"), [(5, 2), (2, 5)])
@@ -168,7 +529,7 @@ async def test_parallel_workers_share_a_limit_under_fifty_submissions(
 
 async def test_waiting_capacity_never_claims_a_job_or_spends_an_attempt(redis_queue, tmp_path):
     database = tmp_path / "runs.db"
-    holder = SharedCaptureCapacity(database, 1)
+    holder = SharedResourceCapacity(database, 1)
     held = holder.try_acquire()
     assert held is not None
     entered = asyncio.Event()
@@ -212,7 +573,7 @@ async def test_waiting_capacity_never_claims_a_job_or_spends_an_attempt(redis_qu
 
 async def test_cancelled_admission_drains_and_releases_an_acquired_descriptor(tmp_path, monkeypatch):
     entered, release = Event(), Event()
-    original = SharedCaptureCapacity.try_acquire
+    original = SharedResourceCapacity.try_acquire
 
     def gated_acquire(capacity):
         lease = original(capacity)
@@ -223,7 +584,7 @@ async def test_cancelled_admission_drains_and_releases_an_acquired_descriptor(tm
     async def probe(ctx):
         return None
 
-    monkeypatch.setattr(SharedCaptureCapacity, "try_acquire", gated_acquire)
+    monkeypatch.setattr(SharedResourceCapacity, "try_acquire", gated_acquire)
     worker = create_arq_worker(
         QueueConfig(max_jobs=1, max_browsers=1),
         [probe],
@@ -241,7 +602,7 @@ async def test_cancelled_admission_drains_and_releases_an_acquired_descriptor(tm
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(admission, 5)
-        other = SharedCaptureCapacity(tmp_path / "runs.db", 1)
+        other = SharedResourceCapacity(tmp_path / "runs.db", 1)
         lease = other.try_acquire()
         assert lease is not None
         lease.close()
@@ -254,7 +615,7 @@ async def test_cancelled_admission_drains_and_releases_an_acquired_descriptor(tm
 
 async def test_close_during_admission_survives_repeated_cancellation(tmp_path, monkeypatch):
     entered, release = Event(), Event()
-    original = SharedCaptureCapacity.try_acquire
+    original = SharedResourceCapacity.try_acquire
 
     def gated_acquire(capacity):
         lease = original(capacity)
@@ -265,7 +626,7 @@ async def test_close_during_admission_survives_repeated_cancellation(tmp_path, m
     async def probe(ctx):
         return None
 
-    monkeypatch.setattr(SharedCaptureCapacity, "try_acquire", gated_acquire)
+    monkeypatch.setattr(SharedResourceCapacity, "try_acquire", gated_acquire)
     database = tmp_path / "runs.db"
     worker = create_arq_worker(
         QueueConfig(max_jobs=1, max_browsers=1),
@@ -295,7 +656,7 @@ async def test_close_during_admission_survives_repeated_cancellation(tmp_path, m
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(closing, 5)
         # A different limit proves idle worker registration also closed.
-        replacement = SharedCaptureCapacity(database, 2)
+        replacement = SharedResourceCapacity(database, 2)
         lease = replacement.try_acquire()
         assert lease is not None
         lease.close()
@@ -350,7 +711,7 @@ async def test_close_releases_store_pool_and_registration_after_errors(tmp_path,
         await worker.close()
     assert closed == ["store", "pool"]
     assert worker._pool is None
-    replacement = SharedCaptureCapacity(database, 2)
+    replacement = SharedResourceCapacity(database, 2)
     lease = replacement.try_acquire()
     assert lease is not None
     lease.close()
@@ -508,7 +869,7 @@ async def test_supervisor_cancellation_releases_execution_capacity(redis_queue, 
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(supervisor, 5)
         assert finished.is_set()
-        capacity = SharedCaptureCapacity(database, 1)
+        capacity = SharedResourceCapacity(database, 1)
         lease = capacity.try_acquire()
         assert lease is not None
         lease.close()

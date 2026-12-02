@@ -105,6 +105,7 @@ class OCRSettings:
     focr_executable: str = "focr"
     focr_model: str | None = None
     focr_timeout_seconds: int = 300
+    global_max_concurrency: int = 8
 
     def for_focr(self) -> OCRSettings:
         if not self.focr_model:
@@ -258,6 +259,7 @@ class Settings:
             ocr_provider=provider,
             ocr_use_fp8=self.ocr.use_fp8,
             ocr_concurrency=concurrency,
+            ocr_global_max_concurrency=self.ocr.global_max_concurrency,
             ocr_backend_id=backend_id,
             ocr_backend_mode=backend_mode,
             ocr_hardware_path=hardware_path,
@@ -532,6 +534,7 @@ def get_settings(env_path: str = ".env") -> Settings:
         use_fp8=False if remote_provider else _bool(cfg, "OCR_USE_FP8", default=True),
         min_concurrency=_int(cfg, "OCR_MIN_CONCURRENCY", default=2),
         max_concurrency=_int(cfg, "OCR_MAX_CONCURRENCY", default=8),
+        global_max_concurrency=_int(cfg, "OCR_GLOBAL_MAX_CONCURRENCY", default=8),
         max_batch_tiles=_int(cfg, "OCR_MAX_BATCH_TILES", default=3),
         max_batch_bytes=_int(cfg, "OCR_MAX_BATCH_BYTES", default=25_000_000),
         daily_quota_tiles=_optional_int(cfg, "OCR_DAILY_QUOTA_TILES"),
@@ -551,6 +554,8 @@ def get_settings(env_path: str = ".env") -> Settings:
     if ocr.max_concurrency < ocr.min_concurrency:
         msg = "OCR_MAX_CONCURRENCY must be >= OCR_MIN_CONCURRENCY"
         raise ValueError(msg)
+    if ocr.global_max_concurrency < 1:
+        raise ValueError("OCR_GLOBAL_MAX_CONCURRENCY must be >= 1")
     if ocr.local_startup_timeout_s < 1:
         msg = "OCR_LOCAL_STARTUP_TIMEOUT_S must be >= 1"
         raise ValueError(msg)

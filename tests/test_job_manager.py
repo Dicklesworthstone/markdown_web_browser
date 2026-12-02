@@ -1164,6 +1164,7 @@ async def test_native_ocr_pipeline_persists_selected_policy_under_legacy_default
     from app import ocr_client
     from app.ocr_policy import settings_for_policy
     from app.schemas import ManifestOCRBatch
+    from app.worker_capacity import SharedResourceCapacity
     from tests.test_remote_ocr import response_document
 
     legacy = replace(
@@ -1174,6 +1175,7 @@ async def test_native_ocr_pipeline_persists_selected_policy_under_legacy_default
             model="olmOCR-2-7B-1025-FP8",
             use_fp8=True,
             daily_quota_tiles=None,
+            global_max_concurrency=3,
         ),
     )
     monkeypatch.setattr(jobs_module, "global_settings", legacy)
@@ -1249,6 +1251,20 @@ async def test_native_ocr_pipeline_persists_selected_policy_under_legacy_default
 
     async def respond(http_request):
         outgoing.append(http_request)
+        # The provider must run under the executing Store's admission limit,
+        # even when the application's default database points elsewhere.
+        capacity = SharedResourceCapacity(store.db_path, 3, resource="ocr")
+        held = []
+        try:
+            for _ in range(2):
+                lease = capacity.try_acquire()
+                assert lease is not None
+                held.append(lease)
+            assert capacity.try_acquire() is None
+        finally:
+            for lease in held:
+                lease.close()
+            capacity.close()
         return httpx.Response(200, json=document, headers={"x-request-id": "pipeline-response"})
 
     def remote_client(*, settings):
@@ -1301,7 +1317,8 @@ async def test_native_ocr_pipeline_persists_selected_policy_under_legacy_default
         else:
             store.allocate_run(job_id=job_id, url=request.url, started_at=datetime.now())
             markdown, ocr_ms, stitch_ms, _ = await jobs_module._run_ocr_pipeline(
-                job_id=job_id, capture_result=result, request=request, config=config
+                job_id=job_id, capture_result=result, request=request, config=config,
+                capacity_db_path=store.db_path,
             )
             store.write_tiles(job_id=job_id, tiles=result.tiles)
             store.write_manifest(job_id=job_id, manifest=manifest)
@@ -1327,6 +1344,7 @@ async def test_native_ocr_pipeline_persists_selected_policy_under_legacy_default
         assert persisted["selected_ocr_policy"] == model
         assert persisted["selected_ocr_model"] == persisted["ocr_model"] == model
         assert persisted["ocr_use_fp8"] is False
+        assert persisted["ocr_global_max_concurrency"] == 3
         assert persisted["ocr_prompt_template"] == "generic_ocr"
         assert persisted["backend_id"] == f"{provider}-remote-native"
         assert persisted["backend_mode"] == mode
