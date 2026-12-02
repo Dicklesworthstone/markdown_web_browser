@@ -783,7 +783,7 @@ async def worker_startup(ctx: Dict[str, Any]) -> None:
                 "uv run --python 3.13 python scripts/run_worker.py "
                 "so capacity is reserved before Arq claims a job"
             )
-        from app.jobs import _await_admitted_task
+        from app.jobs import JobManager, _await_admitted_task, build_signed_webhook_sender
 
         async def initialize() -> None:
             ctx["capture_store"] = await asyncio.to_thread(build_store)
@@ -794,13 +794,23 @@ async def worker_startup(ctx: Dict[str, Any]) -> None:
         else:
             async with lock:
                 await _await_admitted_task(asyncio.create_task(initialize()))
+        manager = JobManager(
+            store=ctx["capture_store"],
+            webhook_sender=build_signed_webhook_sender(get_settings().webhook_secret),
+        )
+        ctx["webhook_manager"] = manager
+        manager.start_webhook_dispatcher()
     LOGGER.info("Arq worker started")
 
 
 async def worker_shutdown(ctx: Dict[str, Any]) -> None:
     """Called when worker shuts down."""
-    if "capture_store" in ctx:
-        await ctx["capture_store"].aclose()
+    try:
+        if "webhook_manager" in ctx:
+            await ctx["webhook_manager"].stop_webhook_dispatcher()
+    finally:
+        if "capture_store" in ctx:
+            await ctx["capture_store"].aclose()
     LOGGER.info("Arq worker shutdown")
 
 

@@ -654,6 +654,431 @@ async def test_job_manager_webhook_delivery(tmp_path: Path):
     assert sent[-1]["payload"]["state"] == JobState.DONE.value
 
 
+async def test_webhook_outbox_recovers_committed_event_without_live_manager(tmp_path: Path):
+    config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    original = Store(config)
+    job_id = "callback-after-crash"
+    original.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    original.register_webhook(job_id=job_id, url="https://example.com/hook", events=["DONE"])
+    event = original.append_job_event(
+        job_id=job_id, owner=None, entry={
+            "event": "snapshot", "timestamp": "2026-12-02T00:00:00+00:00",
+            "snapshot": {"id": job_id, "state": "DONE", "progress": {"done": 7, "total": 7}},
+        },
+    )
+    before, total = original.list_webhook_deliveries(job_id)
+    assert total == 1 and before[0].status == "pending" and before[0].attempts == 0
+    delivery_id = before[0].id
+    await original.aclose()
+
+    # Reopen the database without any original snapshot, pending event or hook
+    # cache. The new process-equivalent manager must discover the committed work.
+    reopened = Store(config)
+    received = []
+
+    async def sender(url, payload):
+        received.append((url, payload))
+
+    manager = JobManager(store=reopened, webhook_sender=sender)
+    try:
+        assert not manager._snapshots and not manager._webhooks
+        manager.start_webhook_dispatcher()
+        await manager.wait_for_webhooks()
+        assert len(received) == 1
+        assert received[0][1] == {
+            "delivery_id": delivery_id, "job_id": job_id, "state": "DONE",
+            "event_sequence": event["sequence"], "timestamp": event["timestamp"],
+            "snapshot": event["snapshot"],
+        }
+        records, _ = reopened.list_webhook_deliveries(job_id)
+        assert records[0].status == "delivered" and records[0].attempts == 1
+        await manager.wait_for_webhooks()
+        assert len(received) == 1
+    finally:
+        await manager.shutdown()
+        await reopened.aclose()
+
+
+async def test_webhook_outbox_is_atomic_with_event_and_reports_overflow(tmp_path, monkeypatch):
+    import app.store as store_module
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    job_id = "atomic-callback"
+    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    store.register_webhook(job_id=job_id, url="https://example.com/hook", events=["DONE"])
+    entry = {"event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"}}
+    enqueue = store._enqueue_webhooks_in_session
+
+    def fail_after_enqueue(*args, **kwargs):
+        enqueue(*args, **kwargs)
+        raise RuntimeError("injected transaction interruption")
+
+    monkeypatch.setattr(store, "_enqueue_webhooks_in_session", fail_after_enqueue)
+    with pytest.raises(RuntimeError, match="injected transaction"):
+        store.append_job_event(job_id=job_id, owner=None, entry=entry)
+    assert store.read_job_events(job_id, owner=None) == []
+    assert store.list_webhook_deliveries(job_id) == ([], 0)
+    monkeypatch.setattr(store, "_enqueue_webhooks_in_session", enqueue)
+    monkeypatch.setattr(store_module, "WEBHOOK_BACKLOG_LIMIT", 2)
+    for _ in range(3):
+        store.append_job_event(job_id=job_id, owner=None, entry=entry)
+    rows, total = store.list_webhook_deliveries(job_id)
+    assert total == 3
+    assert sum(row.status == "pending" for row in rows) == 2
+    refused = [row for row in rows if row.status == "failed"]
+    assert len(refused) == 1 and refused[0].last_error == "backlog_full"
+    assert refused[0].attempts == 0 and refused[0].finished_at is not None
+    assert len(store.read_job_events(job_id, owner=None)) == 3
+    await store.aclose()
+
+
+@pytest.mark.parametrize("failure_kind", ["http_503", "remote_protocol"])
+async def test_webhook_outbox_retries_transient_failure_with_stable_identity(tmp_path, failure_kind):
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    job_id = "retry-callback"
+    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    received = []
+
+    async def sender(url, payload):
+        received.append(dict(payload))
+        if len(received) == 1:
+            if failure_kind == "remote_protocol":
+                raise jobs_module.httpcore.RemoteProtocolError("peer closed before response")
+            raise jobs_module.WebhookDeliveryError("http_status", retryable=True, status=503)
+
+    manager = JobManager(store=store, webhook_sender=sender)
+    try:
+        manager.register_webhook(job_id, url="https://example.com/hook", events=["DONE"])
+        assert manager.get_snapshot(job_id) is not None
+        manager._set_state(job_id, JobState.DONE)
+        await manager.wait_for_webhooks(timeout_s=5)
+        assert len(received) == 2 and received[0] == received[1]
+        rows, total = store.list_webhook_deliveries(job_id)
+        assert total == 1 and rows[0].status == "delivered" and rows[0].attempts == 2
+        assert rows[0].last_error is None
+    finally:
+        await manager.shutdown()
+        await store.aclose()
+
+
+async def test_webhook_outbox_permanent_failures_and_unsubscribe_do_not_retry(tmp_path):
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    job_id = "refused-callback"
+    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    calls = []
+
+    async def sender(url, payload):
+        calls.append(url)
+        raise jobs_module.WebhookDeliveryError("http_status", retryable=False, status=403)
+
+    manager = JobManager(store=store, webhook_sender=sender)
+    try:
+        manager.register_webhook(job_id, url="https://example.com/refused", events=["DONE"])
+        assert manager.get_snapshot(job_id) is not None
+        manager._set_state(job_id, JobState.DONE)
+        await manager.wait_for_webhooks()
+        rows, _ = store.list_webhook_deliveries(job_id)
+        assert len(calls) == 1 and rows[0].status == "failed"
+        assert rows[0].http_status == 403 and rows[0].attempts == 1
+        store.append_job_event(job_id=job_id, owner=None, entry={
+            "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"},
+        })
+        manager.delete_webhook(job_id, url="https://example.com/refused")
+        await manager.wait_for_webhooks()
+        rows, total = store.list_webhook_deliveries(job_id)
+        assert total == 2 and {row.status for row in rows} == {"cancelled", "failed"}
+        assert calls == ["https://example.com/refused"]
+    finally:
+        await manager.shutdown()
+        await store.aclose()
+
+
+async def test_webhook_outbox_shared_slots_bound_concurrent_managers(tmp_path):
+    config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    stores = [Store(config), Store(config)]
+    job_id = "shared-callback-capacity"
+    stores[0].allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    stores[0].register_webhook(job_id=job_id, url="https://example.com/hook", events=["DONE"])
+    for _ in range(16):
+        stores[0].append_job_event(job_id=job_id, owner=None, entry={
+            "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"},
+        })
+    release, full = asyncio.Event(), asyncio.Event()
+    ids = []
+    active = peak = 0
+
+    async def sender(url, payload):
+        nonlocal active, peak
+        ids.append(payload["delivery_id"])
+        active += 1
+        peak = max(peak, active)
+        if active == 4:
+            full.set()
+        try:
+            await release.wait()
+            await asyncio.sleep(0.01)
+        finally:
+            active -= 1
+
+    managers = [JobManager(store=store, webhook_sender=sender) for store in stores]
+    for manager in managers:
+        manager.start_webhook_dispatcher()
+    drains = [asyncio.create_task(manager.wait_for_webhooks(timeout_s=5)) for manager in managers]
+    try:
+        await asyncio.wait_for(full.wait(), 3)
+        assert peak == 4 and len(ids) == 4
+        release.set()
+        await asyncio.gather(*drains)
+        assert peak == 4 and active == 0
+        assert len(ids) == 16 and len(set(ids)) == 16
+        rows, total = stores[0].list_webhook_deliveries(job_id)
+        assert total == 16 and all(row.status == "delivered" and row.attempts == 1 for row in rows)
+    finally:
+        release.set()
+        await asyncio.gather(*drains, return_exceptions=True)
+        for manager in managers:
+            await manager.shutdown()
+        for store in stores:
+            await store.aclose()
+
+
+async def test_webhook_outbox_recovers_interrupted_attempt_only_after_slot_release(tmp_path):
+    from app.queue import capture_writer_lock
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    job_id = "interrupted-callback"
+    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    store.register_webhook(job_id=job_id, url="https://example.com/hook", events=["DONE"])
+    store.append_job_event(job_id=job_id, owner=None, entry={
+        "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"},
+    })
+    received = []
+
+    async def sender(url, payload):
+        received.append(payload)
+
+    manager = JobManager(store=store, webhook_sender=sender)
+    try:
+        with capture_writer_lock(store.db_path, "webhook-slot:0", retry_delay=1):
+            interrupted = store.claim_webhook_delivery(slot=0)
+            assert interrupted is not None
+            manager.start_webhook_dispatcher()
+            await manager.wait_for_webhooks(timeout_s=0.05)
+            assert received == []
+            rows, _ = store.list_webhook_deliveries(job_id)
+            assert rows[0].status == "sending" and rows[0].attempts == 1
+        # The OS fence is now gone, as on process exit. Retry keeps the identical
+        # request and delivery ID because the former send may have reached its peer.
+        await manager.wait_for_webhooks(timeout_s=3)
+        assert received == [interrupted[1]]
+        rows, _ = store.list_webhook_deliveries(job_id)
+        assert rows[0].status == "delivered" and rows[0].attempts == 2
+    finally:
+        await manager.shutdown()
+        await store.aclose()
+
+
+async def test_webhook_outbox_retries_stop_at_limit_and_ignore_stale_acknowledgement(tmp_path):
+    from app.queue import capture_writer_lock
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    job_id = "exhausted-callback"
+    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    store.register_webhook(job_id=job_id, url="https://example.com/hook", events=["DONE"])
+    store.append_job_event(job_id=job_id, owner=None, entry={
+        "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"},
+    })
+    previous_token = None
+    current = 100.0
+    try:
+        with capture_writer_lock(store.db_path, "webhook-slot:0", retry_delay=1):
+            for attempt in range(1, 6):
+                claimed = store.claim_webhook_delivery(slot=0, now=current)
+                assert claimed is not None
+                delivery, _ = claimed
+                assert delivery.attempts == attempt and delivery.lease_token is not None
+                if previous_token is not None:
+                    store.finish_webhook_delivery(delivery_id=delivery.id, lease_token=previous_token)
+                    assert store.list_webhook_deliveries(job_id)[0][0].status == "sending"
+                store.finish_webhook_delivery(
+                    delivery_id=delivery.id, lease_token=delivery.lease_token,
+                    error="http_status", retryable=True, http_status=503,
+                    retry_after=10000 if attempt == 1 else None, now=current,
+                )
+                row = store.list_webhook_deliveries(job_id)[0][0]
+                if attempt < 5:
+                    delay = 300.0 if attempt == 1 else 2.0 ** (attempt - 1)
+                    assert row.status == "pending" and row.next_attempt_at == current + delay
+                    assert store.claim_webhook_delivery(slot=0, now=current + delay - 0.01) is None
+                    current += delay
+                else:
+                    assert row.status == "failed" and row.attempts == 5
+                    assert row.http_status == 503 and row.last_error == "http_status"
+                    assert row.finished_at is not None
+                previous_token = delivery.lease_token
+            assert store.claim_webhook_delivery(slot=0, now=current + 10000) is None
+            assert store.pending_webhook_deliveries() == 0
+    finally:
+        await store.aclose()
+
+
+async def test_webhook_outbox_recovers_claim_after_real_process_death(tmp_path):
+    import json
+
+    config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store = Store(config)
+    job_id = "process-death-callback"
+    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    store.register_webhook(job_id=job_id, url="https://example.com/hook", events=["DONE"])
+    store.append_job_event(job_id=job_id, owner=None, entry={
+        "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"},
+    })
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", """
+import json, sys
+from pathlib import Path
+from app.store import StorageConfig, Store
+from app.queue import capture_writer_lock
+store = Store(StorageConfig(Path(sys.argv[1]), Path(sys.argv[2])))
+with capture_writer_lock(store.db_path, "webhook-slot:0", retry_delay=1):
+    delivery, payload = store.claim_webhook_delivery(slot=0)
+    print(json.dumps(payload), flush=True)
+    sys.stdin.read()
+""", str(config.cache_root), str(store.db_path), cwd=ROOT,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    received = []
+
+    async def sender(url, payload):
+        received.append(payload)
+
+    manager = JobManager(store=store, webhook_sender=sender)
+    try:
+        assert child.stdout is not None
+        line = await asyncio.wait_for(child.stdout.readline(), 5)
+        assert line, "Delivery claimant did not start"
+        interrupted_payload = json.loads(line)
+        manager.start_webhook_dispatcher()
+        await manager.wait_for_webhooks(timeout_s=0.05)
+        assert received == []
+        child.terminate()
+        assert await asyncio.wait_for(child.wait(), 3) != 0
+        await manager.wait_for_webhooks(timeout_s=3)
+        assert received == [interrupted_payload]
+        row = store.list_webhook_deliveries(job_id)[0][0]
+        assert row.status == "delivered" and row.attempts == 2
+    finally:
+        if child.returncode is None:
+            child.terminate()
+            await child.wait()
+        await manager.shutdown()
+        await store.aclose()
+
+
+async def test_webhook_outbox_subscription_id_reuse_preserves_other_jobs_events(tmp_path):
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    try:
+        for job_id in ("old-subscription", "new-subscription"):
+            store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+        old_hook = store.register_webhook(
+            job_id="old-subscription", url="https://example.com/hook", events=["DONE"]
+        )
+        entry = {"event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"}}
+        assert store.append_job_event(job_id="old-subscription", owner=None, entry=entry)["sequence"] == 0
+        assert store.delete_webhooks(job_id="old-subscription", webhook_id=old_hook.id) == 1
+        new_hook = store.register_webhook(
+            job_id="new-subscription", url="https://example.com/hook", events=["DONE"]
+        )
+        assert new_hook.id == old_hook.id, "Exercise SQLite's reuse of deleted integer IDs"
+        assert store.append_job_event(job_id="new-subscription", owner=None, entry=entry)["sequence"] == 0
+        old_row = store.list_webhook_deliveries("old-subscription")[0][0]
+        new_row = store.list_webhook_deliveries("new-subscription")[0][0]
+        assert old_row.id != new_row.id
+        assert old_row.status == "cancelled" and new_row.status == "pending"
+        assert store.delete_webhooks(job_id="old-subscription", webhook_id=old_hook.id) == 0
+        assert store.list_webhook_deliveries("new-subscription")[0][0].status == "pending"
+        assert len(store.read_job_events("new-subscription", owner=None)) == 1
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.parametrize("managed_job", [False, True])
+async def test_transient_webhook_drain_ignores_unrelated_due_and_delayed_work(tmp_path, managed_job):
+    import time
+    from app.queue import capture_writer_lock
+    from app.store import WebhookDelivery
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    for job_id in ("unrelated-retry", "unhooked-capture"):
+        store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    store.register_webhook(job_id="unrelated-retry", url="https://example.com/hook", events=["DONE"])
+    store.append_job_event(job_id="unrelated-retry", owner=None, entry={
+        "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"},
+    })
+    with capture_writer_lock(store.db_path, "webhook-slot:0", retry_delay=1):
+        claimed = store.claim_webhook_delivery(slot=0)
+        assert claimed is not None and claimed[0].lease_token is not None
+        store.finish_webhook_delivery(
+            delivery_id=claimed[0].id, lease_token=claimed[0].lease_token,
+            error="http_status", retryable=True, http_status=429,
+            retry_after=300, now=time.time(),
+        )
+    sent = []
+
+    async def sender(url, payload):
+        sent.append(payload)
+
+    manager = JobManager(store=store, webhook_sender=sender)
+    try:
+        if managed_job:
+            store.update_status(job_id="unhooked-capture", status=JobState.DONE)
+            assert manager.get_snapshot("unhooked-capture") is not None
+        # Both a finished unhooked capture and failed setup with no snapshots
+        # must release their worker slot promptly despite another job's backoff.
+        await asyncio.wait_for(manager.wait_for_webhooks(timeout_s=10), timeout=1)
+        assert sent == []
+        row = store.list_webhook_deliveries("unrelated-retry")[0][0]
+        assert row.status == "pending" and row.attempts == 1
+        with store.session() as session:
+            due = session.get(WebhookDelivery, row.id)
+            assert due is not None
+            due.next_attempt_at = 0
+            session.add(due)
+            session.commit()
+        # Excluding unrelated work from the count is insufficient: due claims
+        # must use the same scope as the capture's drain.
+        await asyncio.wait_for(manager.wait_for_webhooks(timeout_s=10), timeout=1)
+        assert sent == [] and store.list_webhook_deliveries("unrelated-retry")[0][0].attempts == 1
+        manager.start_webhook_dispatcher()
+        await manager.wait_for_webhooks(timeout_s=3)
+        assert len(sent) == 1
+        assert store.list_webhook_deliveries("unrelated-retry")[0][0].status == "delivered"
+    finally:
+        await manager.shutdown()
+        await store.aclose()
+
+
+async def test_webhook_subscription_limit_applies_before_run_allocation(tmp_path):
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store)
+    job_id = "pending-hook-limit"
+    manager._snapshots[job_id] = {"id": job_id, "url": "https://example.com", "state": "QUEUED"}
+    try:
+        for _ in range(32):
+            manager.register_webhook(job_id, url="https://example.com/hook")
+        with pytest.raises(ValueError, match="subscription limit"):
+            manager.register_webhook(job_id, url="https://example.com/hook")
+        assert len(manager._pending_webhooks[job_id]) == 32
+        store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+        await manager._persist_pending_webhooks(job_id)
+        assert len(store.list_webhooks(job_id)) == 32
+        with pytest.raises(ValueError, match="subscription limit"):
+            manager.register_webhook(job_id, url="https://example.com/hook")
+    finally:
+        await manager.shutdown()
+        await store.aclose()
+
+
 async def test_cold_manager_webhooks_follow_persisted_subscriptions(tmp_path: Path):
     config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
     api_store = Store(config)

@@ -201,6 +201,52 @@ def test_cold_webhook_registration_preserves_owner_boundary(secured_api):
     assert len(store.list_webhooks(job_id)) == 1
 
 
+def test_webhook_delivery_receipts_are_owner_scoped_paginated_and_redacted(secured_api, monkeypatch):
+    import app.store as store_module
+
+    client, store, _, settings, alice, bob, _ = secured_api
+    job_id = "private-callback-receipts"
+    # Refused obligations remain inspectable without admitting network work.
+    monkeypatch.setattr(store_module, "WEBHOOK_BACKLOG_LIMIT", 0)
+    token = AUTH_CONTEXT.set(authenticate(alice, store, settings))
+    try:
+        store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
+        claim_resource(store, f"job:{job_id}")
+        store.register_webhook(
+            job_id=job_id, url="https://example.com/private-hook?token=sensitive", events=["DONE"]
+        )
+        for _ in range(3):
+            store.append_job_event(job_id=job_id, owner="owner:alice", entry={
+                "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z",
+                "snapshot": {"state": "DONE", "private": "private-marker"},
+            })
+    finally:
+        AUTH_CONTEXT.reset(token)
+
+    path = f"/jobs/{job_id}/webhooks/deliveries"
+    headers = {settings.API_KEY_HEADER: alice}
+    first = client.get(path, headers=headers, params={"limit": 1}).json()
+    second = client.get(path, headers=headers, params={"limit": 1, "offset": 1}).json()
+    assert first["total"] == second["total"] == 3
+    assert first["limit"] == second["limit"] == 1 and second["offset"] == 1
+    assert len(first["deliveries"]) == len(second["deliveries"]) == 1
+    row = first["deliveries"][0]
+    assert row["id"] != second["deliveries"][0]["id"]
+    assert row["status"] == "failed" and row["last_error"] == "backlog_full"
+    assert row["attempts"] == 0 and row["finished_at"] is not None
+    assert {"url", "owner_key", "lease_token", "claimed_slot", "snapshot"}.isdisjoint(row)
+    assert "sensitive" not in str(first) and "private-marker" not in str(first)
+    assert client.get(path, headers={settings.API_KEY_HEADER: bob}).status_code == 404
+    assert client.get(path, headers=headers, params={"limit": 0}).status_code == 422
+    assert client.get(path, headers=headers, params={"offset": -1}).status_code == 422
+    token = AUTH_CONTEXT.set(authenticate(bob, store, settings))
+    try:
+        with pytest.raises(KeyError):
+            store.list_webhook_deliveries(job_id)
+    finally:
+        AUTH_CONTEXT.reset(token)
+
+
 def test_browser_cookie_custom_header_csrf_and_revocation(secured_api):
     client, store, _, settings, alice, *_ = secured_api
     config = client.get("/auth/config").json()
@@ -897,7 +943,11 @@ async def test_actual_signed_webhook_obeys_job_owner_and_preserves_signature(
         for owner in ("bob", "alice"):
             token = AUTH_CONTEXT.set(AuthContext(1, owner, "prefix", None, owner))
             try:
-                await sender(url, {"marker": 7319})
+                if owner == "bob":
+                    with pytest.raises(jobs.EgressDenied):
+                        await sender(url, {"marker": 7319})
+                else:
+                    await sender(url, {"marker": 7319})
             finally:
                 AUTH_CONTEXT.reset(token)
         assert len(received) == 1
@@ -910,6 +960,77 @@ async def test_actual_signed_webhook_obeys_job_owner_and_preserves_signature(
         )
         assert "authorization" not in request["headers"]
         assert "x-api-key" not in request["headers"]
+
+
+@pytest.mark.parametrize("status,retryable", [(403, False), (408, True), (425, True), (429, True), (503, True)])
+async def test_webhook_http_refusals_preserve_retry_classification_and_delivery_id(
+    monkeypatch, operator_network_settings, status, retryable
+):
+    from app import jobs
+    import hmac
+
+    monkeypatch.setattr(jobs, "global_settings", operator_network_settings)
+    sender = jobs.build_signed_webhook_sender("controlled-signing-secret")
+    token = AUTH_CONTEXT.set(None)
+    try:
+        async with _controlled_http(response_status=status) as (url, received):
+            with pytest.raises(jobs.WebhookDeliveryError) as refusal:
+                await sender(url, {"delivery_id": "durable-delivery-7319", "marker": 7319})
+            assert refusal.value.status == status and refusal.value.retryable is retryable
+            assert len(received) == 1
+            request = received[0]
+            assert request["headers"]["x-mdwb-delivery-id"] == "durable-delivery-7319"
+            assert request["body"] == b'{"delivery_id":"durable-delivery-7319","marker":7319}'
+            assert hmac.compare_digest(
+                request["headers"]["x-mdwb-signature"],
+                "v1=" + hmac.new(b"controlled-signing-secret", request["body"], hashlib.sha256).hexdigest(),
+            )
+    finally:
+        AUTH_CONTEXT.reset(token)
+
+
+async def test_idle_worker_startup_recovers_signed_webhooks_without_new_captures(
+    tmp_path, monkeypatch, operator_network_settings
+):
+    from app import jobs, queue
+    import app.store as store_module
+    import hmac
+    import json
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    job_id = "worker-startup-callback"
+    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
+    settings = replace(operator_network_settings, webhook_secret="controlled-worker-secret")
+    monkeypatch.setattr(jobs, "global_settings", settings)
+    monkeypatch.setattr(queue, "get_settings", lambda: settings)
+    monkeypatch.setattr(store_module, "build_store", lambda: store)
+    ctx = {"handles_capture": True, "_capture_capacity_worker": True, "capture_timeout": 60}
+    async with _controlled_http() as (url, received):
+        store.register_webhook(job_id=job_id, url=url, events=["DONE"])
+        store.append_job_event(job_id=job_id, owner=None, entry={
+            "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"},
+        })
+        await queue.worker_startup(ctx)
+        manager = ctx["webhook_manager"]
+        try:
+            async with asyncio.timeout(3):
+                while store.pending_webhook_deliveries():
+                    await asyncio.sleep(0.01)
+            assert len(received) == 1
+            assert manager._watchdog_task is None and manager._tasks == {}
+            row = store.list_webhook_deliveries(job_id)[0][0]
+            request = received[0]
+            assert row.status == "delivered" and row.attempts == 1
+            assert request["headers"]["x-mdwb-delivery-id"] == row.id
+            assert json.loads(request["body"])["delivery_id"] == row.id
+            assert hmac.compare_digest(
+                request["headers"]["x-mdwb-signature"],
+                "v1=" + hmac.new(b"controlled-worker-secret", request["body"], hashlib.sha256).hexdigest(),
+            )
+        finally:
+            await queue.worker_shutdown(ctx)
+        assert manager._webhook_dispatcher.done()
+        assert manager._webhook_slots == set() and manager._webhook_tasks == set()
 
 
 @pytest.mark.parametrize("cancel", [False, True])
@@ -966,9 +1087,10 @@ async def test_webhook_total_deadline_and_cancellation_close_trickling_peer(
                 with pytest.raises(asyncio.CancelledError):
                     await sender
             else:
-                # The best-effort sender absorbs its timeout, but must return
-                # without waiting for the peer's per-read deadline.
-                await sender
+                # The outbox needs the timeout to schedule its bounded retry;
+                # the socket must still close before the peer's read deadline.
+                with pytest.raises(TimeoutError):
+                    await sender
             await asyncio.wait_for(closed.wait(), 1)
     finally:
         AUTH_CONTEXT.reset(token)
@@ -1098,7 +1220,9 @@ async def test_webhook_uses_recorded_owner_and_refuses_redirect_credentials(
             _controlled_http(redirect=blocked) as (url, received),
         ):
             sender = jobs.build_signed_webhook_sender(secrets.token_urlsafe(32))
-            await manager._deliver_webhook(sender, "controlled-job", url, {"marker": 7319})
+            with pytest.raises(jobs.WebhookDeliveryError) as refusal:
+                await manager._deliver_webhook(sender, "controlled-job", url, {"marker": 7319})
+            assert refusal.value.retryable is False and refusal.value.status == 302
             assert len(received) == 1 and wrong == []
             event = manager._event_logs["controlled-job"][-1]
             assert event["event"] == "webhook_network_policy"
@@ -1110,7 +1234,8 @@ async def test_webhook_uses_recorded_owner_and_refuses_redirect_credentials(
             )
             assert len(received) == 1 and "x-mdwb-signature" not in received[0]["headers"]
             secret_url = url.replace("http://", "http://name:secret@")
-            await manager._deliver_webhook(sender, "controlled-job", secret_url, {"marker": 7319})
+            with pytest.raises(jobs.EgressDenied):
+                await manager._deliver_webhook(sender, "controlled-job", secret_url, {"marker": 7319})
             assert len(received) == 1
     finally:
         AUTH_CONTEXT.reset(token)
@@ -1150,7 +1275,11 @@ async def test_pinned_webhook_supports_actual_ipv6_without_proxy_authority_rewri
         for owner, count in (("bob", 0), ("alice", 1)):
             token = AUTH_CONTEXT.set(AuthContext(1, owner, "prefix", None, owner))
             try:
-                await jobs._default_webhook_sender(url, {"marker": 7319})
+                if owner == "bob":
+                    with pytest.raises(jobs.EgressDenied):
+                        await jobs._default_webhook_sender(url, {"marker": 7319})
+                else:
+                    await jobs._default_webhook_sender(url, {"marker": 7319})
             finally:
                 AUTH_CONTEXT.reset(token)
             assert len(received) == count

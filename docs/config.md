@@ -634,11 +634,39 @@ immediately; Arq's existing in-progress lease separately determines when a
 crashed job can be redelivered. Graceful shutdown drains admitted work before
 releasing capacity, including when shutdown is cancelled repeatedly.
 
-Redis workers load durable webhook subscriptions, use the configured
-`WEBHOOK_SECRET` for signed callbacks, and wait for bounded best-effort delivery
-before disposing the job manager. Subscriptions survive restarts; callback
-delivery has no durable retry outbox and is not guaranteed across a process
-crash. The default `local` backend runs captures in the API process.
+API and Redis workers commit webhook delivery obligations in the same SQLite
+transaction as each subscribed snapshot event. A background dispatcher starts
+with the API or worker and recovers pending callbacks even when no new captures
+arrive. Publishing capture progress or completion never waits for a network
+callback. Transient capture managers drain only their own jobs' callbacks;
+unrelated retries do not hold their worker capacity.
+
+Each database permits 32 subscriptions per job, 1,024 pending/sending deliveries,
+and four simultaneous delivery attempts across processes. Attempts hold stable
+OS file locks until HTTP and SQLite cleanup finishes. Each delivery permits at
+most five attempts, retrying network/protocol interruptions, timeouts, HTTP 408,
+425, 429 and 5xx responses. Backoff starts at 1 second and doubles; numeric
+`Retry-After` delays are honored up to 300 seconds. Other unsuccessful statuses,
+redirects and network-policy denials fail permanently. Each HTTP attempt has a
+10-second total deadline and uses the stored job owner's network grants and
+pinned transport. The existing `WEBHOOK_SECRET` signs the complete JSON body.
+
+Inspect `GET /jobs/{id}/webhooks/deliveries?limit=100&offset=0` for owner-scoped
+delivery receipts: pending, sending, delivered, failed or cancelled, with attempt
+counts, HTTP status and destination-free error codes. An exhausted backlog
+records `failed` with `last_error=backlog_full` without blocking capture event
+persistence. Removing a subscription cancels its outstanding work; an already
+admitted request may have reached the receiver. Completed receipts remain
+available for inspection.
+
+Every attempt for one event/subscription carries the same JSON `delivery_id`
+and `X-MDWB-Delivery-ID` header. Use `event_sequence` to order observations because
+concurrent attempts and retries can arrive out of order. Receivers should
+deduplicate by the delivery ID: a crash
+after remote acceptance but before local acknowledgment can cause redelivery.
+Delivery therefore has at-least-once crash semantics, subject to the bounded
+retry/backlog limits. The default `local`
+backend runs captures in the API process.
 
 Redis mode acknowledges a job after SQLite atomically records the request, owner
 and initial QUEUED event. An interrupted Redis delivery remains queued; the API

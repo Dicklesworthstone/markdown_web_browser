@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Generator, Itera
 import aiosqlite
 import sqlite_vec
 import zstandard as zstd
-from sqlalchemy import Column, UniqueConstraint, event, func, or_, text
+from sqlalchemy import Column, UniqueConstraint, event, func, or_, text, update
 from sqlalchemy.dialects.sqlite import JSON as SQLITE_JSON
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlmodel import Field, Session, SQLModel, col, create_engine, select
@@ -64,6 +64,13 @@ DEFAULT_JOB_STATE = "BROWSER_STARTING"
 # artifact and must not be used for exports, retrieval, citations, or cache hits.
 PREVIEW_TILE_LIMIT = 64
 PREVIEW_TILE_BYTES = 8192
+
+# Outstanding deliveries are bounded independently of the retained delivery
+# receipts. Overflow is a durable, inspectable failure, never a hidden drop.
+WEBHOOK_BACKLOG_LIMIT = 1024
+WEBHOOK_REGISTRATIONS_PER_JOB = 32
+WEBHOOK_MAX_ATTEMPTS = 5
+WEBHOOK_DELIVERY_SLOTS = 4
 
 _TIMESTAMP_FORMAT = "%Y-%m-%d_%H%M%S"
 _SLUG_PATTERN = re.compile(r"[^a-z0-9]+")
@@ -153,6 +160,34 @@ class WebhookRecord(SQLModel, table=True):
     url: str
     events: list[str] = Field(default_factory=list, sa_column=Column(SQLITE_JSON))
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class WebhookDelivery(SQLModel, table=True):
+    """Durable callback receipt referencing an immutable canonical event.
+
+    A sending row belongs to one OS-fenced slot. Only the process holding that
+    slot may reclaim it, including after a crash; wall-clock lease expiry never
+    permits a second healthy process to send concurrently.
+    """
+
+    __tablename__ = "webhook_deliveries"
+    __table_args__ = (UniqueConstraint("webhook_id", "job_id", "event_sequence"),)
+    id: str = Field(primary_key=True)
+    webhook_id: int = Field(index=True)
+    job_id: str = Field(index=True)
+    event_sequence: int
+    owner_key: str | None = None
+    url: str
+    state: str
+    status: str = "pending"
+    attempts: int = 0
+    next_attempt_at: float = 0.0
+    claimed_slot: int | None = None
+    lease_token: str | None = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    finished_at: datetime | None = None
+    last_error: str | None = None
+    http_status: int | None = None
 
 
 class EventCursorRecord(SQLModel, table=True):
@@ -344,6 +379,8 @@ class Store:
             "CREATE INDEX IF NOT EXISTS idx_runs_cache_path ON runs (cache_path)",
             "CREATE INDEX IF NOT EXISTS idx_links_run_id ON links (run_id)",
             "CREATE INDEX IF NOT EXISTS idx_webhooks_job_id ON webhooks (job_id)",
+            "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due ON webhook_deliveries (status, next_attempt_at)",
+            "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_slot ON webhook_deliveries (status, claimed_slot)",
             "CREATE INDEX IF NOT EXISTS idx_section_embedding_meta_run_model ON section_embedding_meta (run_id, model)",
             "CREATE INDEX IF NOT EXISTS idx_section_embedding_meta_model_dim ON section_embedding_meta (model, dim)",
         )
@@ -1156,9 +1193,15 @@ class Store:
     def register_webhook(self, *, job_id: str, url: str, events: Sequence[str]) -> WebhookRecord:
         normalized_events = list(events)
         with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             run = session.get(RunRecord, job_id)
             if not run:
                 raise KeyError(f"Run {job_id} not found")
+            count = session.exec(
+                select(func.count()).select_from(WebhookRecord).where(WebhookRecord.job_id == job_id)
+            ).one()
+            if count >= WEBHOOK_REGISTRATIONS_PER_JOB:
+                raise ValueError("This job has reached its webhook subscription limit")
             record = WebhookRecord(job_id=job_id, url=url, events=normalized_events)
             session.add(record)
             session.commit()
@@ -1176,6 +1219,193 @@ class Store:
                 .order_by(col(WebhookRecord.created_at))
             )
             return list(session.exec(statement).all())
+
+    def _enqueue_webhooks_in_session(
+        self, session: Session, *, job_id: str, owner: str | None, payload: dict[str, Any]
+    ) -> None:
+        """Commit callback obligations in the same transaction as their event."""
+        snapshot = payload.get("snapshot")
+        if payload.get("event") != "snapshot" or not isinstance(snapshot, dict):
+            return
+        state = snapshot.get("state")
+        if not isinstance(state, str):
+            return
+        hooks = list(session.exec(select(WebhookRecord).where(WebhookRecord.job_id == job_id)))
+        hooks = [hook for hook in hooks if state in hook.events]
+        if not hooks:
+            return
+        pending = session.exec(
+            select(func.count()).select_from(WebhookDelivery).where(
+                col(WebhookDelivery.status).in_(("pending", "sending"))
+            )
+        ).one()
+        for hook in hooks:
+            assert hook.id is not None
+            delivery_id = uuid5(
+                self._event_namespace, f"webhook:{hook.id}:{job_id}:{payload['sequence']}"
+            ).hex
+            if session.get(WebhookDelivery, delivery_id) is not None:
+                continue
+            overflow = pending >= WEBHOOK_BACKLOG_LIMIT
+            session.add(WebhookDelivery(
+                id=delivery_id, webhook_id=hook.id, job_id=job_id,
+                event_sequence=payload["sequence"], owner_key=owner,
+                url=hook.url, state=state,
+                status="failed" if overflow else "pending",
+                last_error="backlog_full" if overflow else None,
+                finished_at=datetime.now(timezone.utc) if overflow else None,
+            ))
+            pending += int(not overflow)
+
+    def claim_webhook_delivery(
+        self, *, slot: int, now: float | None = None,
+        job_ids: Sequence[str] | None = None,
+    ) -> tuple[WebhookDelivery, dict[str, Any]] | None:
+        """Claim one due callback while the caller owns the named OS slot."""
+        if not 0 <= slot < WEBHOOK_DELIVERY_SLOTS:
+            raise ValueError("Invalid webhook delivery slot")
+        current = time.time() if now is None else now
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            # A sending row in this slot can only outlive its former owner after
+            # that owner's OS lock has been released. Recover it before new work.
+            statement = select(WebhookDelivery).where(
+                or_(
+                    (WebhookDelivery.status == "sending") & (WebhookDelivery.claimed_slot == slot),
+                    (WebhookDelivery.status == "pending") & (WebhookDelivery.next_attempt_at <= current),
+                )
+            )
+            if job_ids is not None:
+                statement = statement.where(col(WebhookDelivery.job_id).in_(job_ids))
+            delivery = session.exec(statement.order_by(
+                col(WebhookDelivery.claimed_slot).desc(), WebhookDelivery.created_at, WebhookDelivery.id
+            ).limit(1)).first()
+            if delivery is None:
+                return None
+            run = session.get(RunRecord, delivery.job_id)
+            hook = session.get(WebhookRecord, delivery.webhook_id)
+            event_record = session.exec(
+                select(JobEventRecord).where(
+                    JobEventRecord.job_id == delivery.job_id,
+                    JobEventRecord.sequence == delivery.event_sequence,
+                )
+            ).first()
+            event_payload = event_record.payload if event_record else {}
+            event_snapshot = event_payload.get("snapshot")
+            if (
+                run is None or run.owner_key != delivery.owner_key or hook is None
+                or hook.job_id != delivery.job_id or hook.url != delivery.url
+                or delivery.state not in hook.events or event_record is None
+                or event_record.scope_key != (delivery.owner_key or "")
+                or not isinstance(event_payload.get("timestamp"), str)
+                or not isinstance(event_snapshot, dict)
+                or event_snapshot.get("state") != delivery.state
+            ):
+                delivery.status = "cancelled"
+                delivery.last_error = "subscription_or_capture_unavailable"
+                delivery.finished_at = datetime.now(timezone.utc)
+                delivery.claimed_slot = None
+                delivery.lease_token = None
+                session.add(delivery)
+                session.commit()
+                return None
+            if delivery.attempts >= WEBHOOK_MAX_ATTEMPTS:
+                delivery.status = "failed"
+                delivery.last_error = "attempts_exhausted"
+                delivery.finished_at = datetime.now(timezone.utc)
+                delivery.claimed_slot = None
+                delivery.lease_token = None
+                session.add(delivery)
+                session.commit()
+                return None
+            delivery.status = "sending"
+            delivery.attempts += 1
+            delivery.claimed_slot = slot
+            delivery.lease_token = uuid4().hex
+            session.add(delivery)
+            body = {
+                "delivery_id": delivery.id,
+                "job_id": delivery.job_id,
+                "state": delivery.state,
+                "event_sequence": delivery.event_sequence,
+                "timestamp": event_payload["timestamp"],
+                "snapshot": event_payload["snapshot"],
+            }
+            session.commit()
+            session.refresh(delivery)
+            return delivery, body
+
+    def finish_webhook_delivery(
+        self, *, delivery_id: str, lease_token: str, error: str | None = None,
+        retryable: bool = False, http_status: int | None = None,
+        retry_after: float | None = None, now: float | None = None,
+    ) -> None:
+        """Acknowledge only the current attempt, or retain its bounded retry."""
+        current = time.time() if now is None else now
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            delivery = session.get(WebhookDelivery, delivery_id)
+            if delivery is None or delivery.status != "sending" or delivery.lease_token != lease_token:
+                return
+            delivery.last_error = error
+            delivery.http_status = http_status
+            delivery.claimed_slot = None
+            delivery.lease_token = None
+            if error is None:
+                delivery.status = "delivered"
+                delivery.finished_at = datetime.now(timezone.utc)
+            elif retryable and delivery.attempts < WEBHOOK_MAX_ATTEMPTS:
+                delivery.status = "pending"
+                delay = min(300.0, max(2.0 ** (delivery.attempts - 1), retry_after or 0.0))
+                delivery.next_attempt_at = current + delay
+            else:
+                delivery.status = "failed"
+                delivery.finished_at = datetime.now(timezone.utc)
+            session.add(delivery)
+            session.commit()
+
+    def pending_webhook_deliveries(self, *, job_ids: Sequence[str] | None = None) -> int:
+        with self.session() as session:
+            statement = select(func.count()).select_from(WebhookDelivery).where(
+                col(WebhookDelivery.status).in_(("pending", "sending"))
+            )
+            if job_ids is not None:
+                statement = statement.where(col(WebhookDelivery.job_id).in_(job_ids))
+            return session.exec(statement).one()
+
+    def list_webhook_deliveries(
+        self, job_id: str, *, limit: int = 100, offset: int = 0
+    ) -> tuple[list[WebhookDelivery], int]:
+        if not 1 <= limit <= 1000 or offset < 0:
+            raise ValueError("Invalid webhook delivery pagination")
+        with self.session() as session:
+            run = session.get(RunRecord, job_id)
+            if run is None or (current_owner() is not None and run.owner_key != current_owner()):
+                raise KeyError(f"Run {job_id} not found")
+            scope = WebhookDelivery.job_id == job_id
+            total = session.exec(select(func.count()).select_from(WebhookDelivery).where(scope)).one()
+            rows = session.exec(
+                select(WebhookDelivery).where(scope).order_by(
+                    col(WebhookDelivery.created_at).desc(), col(WebhookDelivery.id).desc()
+                ).offset(offset).limit(limit)
+            ).all()
+            return list(rows), total
+
+    def _cancel_webhook_deliveries_in_session(
+        self, session: Session, *, job_id: str, webhook_ids: Sequence[int]
+    ) -> None:
+        if not webhook_ids:
+            return
+        session.connection().execute(
+            update(WebhookDelivery).where(
+                WebhookDelivery.job_id == job_id,
+                col(WebhookDelivery.webhook_id).in_(webhook_ids),
+                col(WebhookDelivery.status).in_(("pending", "sending")),
+            ).values(
+                status="cancelled", last_error="subscription_removed",
+                finished_at=datetime.now(timezone.utc), claimed_slot=None, lease_token=None,
+            )
+        )
 
     def delete_webhooks(
         self,
@@ -1198,6 +1428,10 @@ class Store:
             records = list(session.exec(statement))
             if not records:
                 return 0
+            self._cancel_webhook_deliveries_in_session(
+                session, job_id=job_id,
+                webhook_ids=[record.id for record in records if record.id is not None]
+            )
             for record in records:
                 session.delete(record)
             session.commit()
@@ -1222,6 +1456,10 @@ class Store:
             if url:
                 statement = statement.where(col(WebhookRecord.url) == url)
             records = session.exec(statement).all()
+            self._cancel_webhook_deliveries_in_session(
+                session, job_id=job_id,
+                webhook_ids=[record.id for record in records if record.id is not None]
+            )
             for record in records:
                 session.delete(record)
             session.commit()
@@ -1926,6 +2164,7 @@ class Store:
                 payload=payload,
             )
         )
+        self._enqueue_webhooks_in_session(session, job_id=job_id, owner=owner, payload=payload)
 
     def recover_terminal_event(self, *, job_id: str, owner: str | None) -> dict[str, Any] | None:
         """Reconcile a terminal run/event crash window without inventing past stages."""
@@ -2169,6 +2408,15 @@ class Store:
                 {"id": job_id},
             )
             session.exec(_delete(LinkRecord).where(col(LinkRecord.run_id) == job_id))
+            session.connection().execute(
+                update(WebhookDelivery).where(
+                    WebhookDelivery.job_id == job_id,
+                    col(WebhookDelivery.status).in_(("pending", "sending")),
+                ).values(
+                    status="cancelled", last_error="capture_removed",
+                    finished_at=datetime.now(timezone.utc), claimed_slot=None, lease_token=None,
+                )
+            )
             session.exec(_delete(WebhookRecord).where(col(WebhookRecord.job_id) == job_id))
             session.exec(_delete(CaptureDispatch).where(col(CaptureDispatch.job_id) == job_id))
             session.exec(

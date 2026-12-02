@@ -655,6 +655,30 @@ class WebhookSubscription(BaseModel):
     created_at: datetime
 
 
+class WebhookDeliveryReceipt(BaseModel):
+    """Owner-visible callback outcome without internal locking credentials."""
+
+    id: str
+    webhook_id: int
+    event_sequence: int
+    state: str
+    status: Literal["pending", "sending", "delivered", "failed", "cancelled"]
+    attempts: int
+    next_attempt_at: float
+    created_at: datetime
+    finished_at: datetime | None = None
+    last_error: str | None = None
+    http_status: int | None = None
+
+
+class WebhookDeliveryList(BaseModel):
+    job_id: str
+    total: int
+    limit: int
+    offset: int
+    deliveries: list[WebhookDeliveryReceipt]
+
+
 class WebhookDeleteRequest(BaseModel):
     """Request body for deleting webhook registrations."""
 

@@ -11,7 +11,7 @@ from pathlib import Path
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Sequence, TypedDict, cast
 from uuid import uuid4
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 
 import hashlib
 import hmac
@@ -63,7 +63,7 @@ from app.schemas import JobCreateRequest, ManifestMetadata
 from app.settings import Settings, load_config, resolve_semantic_post_settings, settings as global_settings
 from app.store import (
     PREVIEW_TILE_BYTES, PREVIEW_TILE_LIMIT, DispatchCapacityError, Store,
-    _extract_sections_for_embedding, build_store,
+    _extract_sections_for_embedding, WEBHOOK_DELIVERY_SLOTS, WEBHOOK_REGISTRATIONS_PER_JOB, WebhookDelivery, build_store,
 )
 from app.queue import JobQueue
 from app.semantic_post import SemanticPostSettings, apply_semantic_post
@@ -81,6 +81,20 @@ _WEBHOOK_DELIVERY_TIMEOUT_SECONDS = 10.0
 _WEBHOOK_NETWORK_POLICY: ContextVar[NetworkPolicy | None] = ContextVar(
     "webhook_network_policy", default=None
 )
+
+
+class WebhookDeliveryError(RuntimeError):
+    """A sanitized callback refusal with an explicit retry classification."""
+
+    def __init__(
+        self, code: str, *, retryable: bool, status: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(code)
+        self.code = code
+        self.retryable = retryable
+        self.status = status
+        self.retry_after = retry_after
 
 
 def _put_bounded(queue: asyncio.Queue[Any], item: Any) -> None:
@@ -396,6 +410,10 @@ class JobManager:
         self._pending_webhooks: Dict[str, List[dict[str, Any]]] = {}
         self._webhook_sender = webhook_sender or _default_webhook_sender
         self._webhook_tasks: set[asyncio.Future[None]] = set()
+        self._webhook_dispatcher: asyncio.Task[None] | None = None
+        self._webhook_wakeup = asyncio.Event()
+        self._webhook_slots: set[int] = set()
+        self._webhook_service = False
         self._cache_keys: Dict[str, str | None] = {}
         self._job_timeout_seconds = int(job_timeout_seconds)
         if shutdown_timeout_seconds <= 0:
@@ -1733,6 +1751,7 @@ class JobManager:
             self._shutdown = False
             self._started_at = datetime.now(timezone.utc)
             self._watchdog_task = asyncio.create_task(self._watchdog_loop())
+            self.start_webhook_dispatcher()
             LOGGER.info("Job watchdog started with %ds timeout", self._job_timeout_seconds)
 
     async def stop_watchdog(self) -> None:
@@ -1742,6 +1761,8 @@ class JobManager:
         active: list[asyncio.Future[Any]] = []
         if self._watchdog_task and not self._watchdog_task.done():
             active.append(self._watchdog_task)
+        if self._webhook_dispatcher and not self._webhook_dispatcher.done():
+            active.append(self._webhook_dispatcher)
         for job_id, task in list(self._tasks.items()):
             if not task.done():
                 if (
@@ -1848,6 +1869,7 @@ class JobManager:
         last_cleanup = datetime.now(timezone.utc)
         while not self._shutdown:
             try:
+                self._start_webhook_dispatcher()
                 try:
                     await self.recover_dispatches()
                 except Exception:
@@ -2214,6 +2236,8 @@ class JobManager:
             # pending registrations; a missing run must not become a phantom job.
             if job_id not in self._snapshots:
                 raise
+            if len(self._pending_webhooks.get(job_id, [])) >= WEBHOOK_REGISTRATIONS_PER_JOB:
+                raise ValueError("This job has reached its webhook subscription limit")
             self._pending_webhooks.setdefault(job_id, []).append(entry)
         self._webhooks.setdefault(job_id, []).append(entry)
 
@@ -2415,89 +2439,201 @@ class JobManager:
             self._record_custom_event(job_id, "dom_assist", summary)
 
     async def _maybe_trigger_webhooks(self, job_id: str, payload: JobSnapshot) -> None:
-        sender = self._webhook_sender
-        if sender is None or self._shutdown:
-            return
-        state = payload.get("state")
-        if not isinstance(state, str):
-            return
-        hooks: list[tuple[str, Sequence[str] | None]]
+        # Store committed callback obligations atomically with this snapshot.
+        # Publication only wakes the dispatcher; it never waits for the network.
+        if isinstance(payload.get("state"), str):
+            self._start_webhook_dispatcher()
+
+    def start_webhook_dispatcher(self) -> None:
+        """Recover durable callbacks continuously, without starting captures."""
+        if self._shutdown:
+            raise RuntimeError("Cannot start callbacks on a shut down job manager")
+        self._webhook_service = True
+        self._start_webhook_dispatcher()
+
+    async def stop_webhook_dispatcher(self) -> None:
+        """Release all delivery fences before the associated Store is closed."""
+        self._webhook_service = False
         try:
-            # Another API process can change subscriptions while this worker
-            # runs. Persistence, not the registering process's cache, is truth.
-            records = await self.store.alist_webhooks(job_id)
-            hooks = [(record.url, record.events) for record in records]
-        except KeyError:
-            hooks = [
-                (hook["url"], hook.get("events"))
-                for hook in self._pending_webhooks.get(job_id, [])
-            ]
-        except Exception as exc:
-            # Callback availability must not break durable job publication.
-            LOGGER.warning("Webhook subscription lookup failed: error=%s", type(exc).__name__)
-            return
+            await self._cancel_webhooks(tuple(self._webhook_tasks))
+        finally:
+            await self.flush_events()
+
+    def _start_webhook_dispatcher(self) -> None:
         if self._shutdown:
             return
-        for url, events in hooks:
-            allowed = events or []
-            if state not in allowed:
-                continue
-            task = asyncio.ensure_future(
-                self._deliver_webhook(
-                    sender,
-                    job_id,
-                    url,
-                    {
-                        "job_id": job_id,
-                        "state": state,
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
-                        "snapshot": payload,
-                    },
-                )
+        self._webhook_wakeup.set()
+        if self._webhook_dispatcher is None or self._webhook_dispatcher.done():
+            # Recovery serves all owners, without inheriting an HTTP identity.
+            self._webhook_dispatcher = asyncio.create_task(
+                self._dispatch_webhooks(), context=Context()
             )
-            self._webhook_tasks.add(task)
-            task.add_done_callback(self._webhook_finished)
+            self._webhook_dispatcher.add_done_callback(self._observe_webhook_dispatcher)
+
+    def _observe_webhook_dispatcher(self, task: asyncio.Task[None]) -> None:
+        if not task.cancelled() and task.exception() is not None:
+            LOGGER.error("Webhook dispatcher failed: error=%s", type(task.exception()).__name__)
+
+    def _webhook_scope(self) -> tuple[str, ...] | None:
+        # Only persistent services recover every job. A transient capture must
+        # not occupy worker capacity draining another job's delayed callbacks.
+        return None if self._webhook_service else tuple(self._snapshots)
+
+    async def _dispatch_webhooks(self) -> None:
+        while not self._shutdown:
+            self._webhook_wakeup.clear()
+            try:
+                pending = await _await_thread_write(
+                    self.store.pending_webhook_deliveries, job_ids=self._webhook_scope()
+                )
+                if not pending:
+                    if not self._webhook_service and not self._webhook_tasks:
+                        return
+                    try:
+                        await asyncio.wait_for(self._webhook_wakeup.wait(), timeout=1.0)
+                    except TimeoutError:
+                        pass
+                    continue
+                for slot in range(WEBHOOK_DELIVERY_SLOTS):
+                    if self._shutdown:
+                        return
+                    if slot in self._webhook_slots:
+                        continue
+                    lease = await _try_capture_lease(self.store.db_path, f"webhook-slot:{slot}")
+                    if lease is None:
+                        continue
+                    try:
+                        claimed = await _await_thread_write(
+                            self.store.claim_webhook_delivery, slot=slot, job_ids=self._webhook_scope()
+                        )
+                        if claimed is None or self._shutdown:
+                            continue
+                        delivery, payload = claimed
+                        self._webhook_slots.add(slot)
+                        started = asyncio.Event()
+                        task = asyncio.create_task(self._deliver_outbox(delivery, payload, lease, started))
+                        self._webhook_tasks.add(task)
+                        task.add_done_callback(self._webhook_finished)
+                        try:
+                            # If shutdown cancels a task before its first turn,
+                            # its coroutine's finally block cannot release a lock.
+                            # Transfer ownership only after it actually starts.
+                            await asyncio.sleep(0)
+                        finally:
+                            if started.is_set():
+                                lease = None
+                            else:
+                                task.cancel()
+                                self._webhook_slots.discard(slot)
+
+                                async def reap_unstarted() -> None:
+                                    await asyncio.gather(task, return_exceptions=True)
+
+                                await _await_admitted_task(asyncio.create_task(reap_unstarted()))
+                    finally:
+                        if lease is not None:
+                            release = lease.__exit__
+                            await _await_thread_write(lambda: release(None, None, None))
+                if not self._webhook_tasks and not self._webhook_service:
+                    pending = await _await_thread_write(
+                        self.store.pending_webhook_deliveries, job_ids=self._webhook_scope()
+                    )
+                    if not pending:
+                        return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # Durable rows remain eligible after a temporary database failure.
+                LOGGER.warning("Webhook recovery deferred: error=%s", type(exc).__name__)
+            try:
+                await asyncio.wait_for(self._webhook_wakeup.wait(), timeout=1.0)
+            except TimeoutError:
+                pass
+
+    async def _deliver_outbox(
+        self, delivery: WebhookDelivery, payload: dict[str, Any], lease: Any,
+        started: asyncio.Event,
+    ) -> None:
+        started.set()
+        error: str | None = None
+        retryable = False
+        http_status: int | None = None
+        retry_after: float | None = None
+        try:
+            self._job_owners[delivery.job_id] = delivery.owner_key
+            try:
+                await self._deliver_webhook(
+                    self._webhook_sender, delivery.job_id, delivery.url, payload
+                )
+            except asyncio.CancelledError:
+                error, retryable = "delivery_interrupted", True
+                raise
+            except WebhookDeliveryError as exc:
+                error, retryable, http_status = exc.code, exc.retryable, exc.status
+                retry_after = exc.retry_after
+            except EgressDenied:
+                error = "network_policy_denied"
+            except (
+                TimeoutError, httpcore.NetworkError, httpcore.TimeoutException,
+                httpcore.RemoteProtocolError, httpx.TransportError, OSError,
+            ):
+                error, retryable = "network_error", True
+            except Exception as exc:
+                error = "delivery_error"
+                LOGGER.warning("Webhook callback failed: error=%s", type(exc).__name__)
+        finally:
+            try:
+                assert delivery.lease_token is not None
+                await _await_thread_write(
+                    self.store.finish_webhook_delivery,
+                    delivery_id=delivery.id, lease_token=delivery.lease_token,
+                    error=error, retryable=retryable, http_status=http_status,
+                    retry_after=retry_after,
+                )
+            finally:
+                release = lease.__exit__
+                try:
+                    await _await_thread_write(lambda: release(None, None, None))
+                finally:
+                    assert delivery.claimed_slot is not None
+                    self._webhook_slots.discard(delivery.claimed_slot)
 
     async def _deliver_webhook(
         self, sender: WebhookSender, job_id: str, url: str, payload: dict[str, Any]
     ) -> None:
-        try:
-            async with asyncio.timeout(_WEBHOOK_DELIVERY_TIMEOUT_SECONDS):
-                owner = self._job_owners.get(job_id)
-                if job_id not in self._job_owners:
-                    record = await self.store.afetch_run(job_id)
-                    if record is None:
-                        return
-                    owner = record.owner_key
-                policy = network_policy(global_settings, owner=owner)
-                token = _WEBHOOK_NETWORK_POLICY.set(policy)
-                try:
-                    self._record_custom_event(job_id, "webhook_network_policy", policy.summary())
-                    await self.flush_events()
-                    await sender(url, payload)
-                finally:
-                    _WEBHOOK_NETWORK_POLICY.reset(token)
-        except TimeoutError:
-            LOGGER.warning("Webhook delivery exceeded its total deadline")
+        async with asyncio.timeout(_WEBHOOK_DELIVERY_TIMEOUT_SECONDS):
+            owner = self._job_owners.get(job_id)
+            if job_id not in self._job_owners:
+                record = await self.store.afetch_run(job_id)
+                if record is None:
+                    raise WebhookDeliveryError("capture_unavailable", retryable=False)
+                owner = record.owner_key
+            policy = network_policy(global_settings, owner=owner)
+            token = _WEBHOOK_NETWORK_POLICY.set(policy)
+            try:
+                self._record_custom_event(job_id, "webhook_network_policy", policy.summary())
+                await self.flush_events()
+                await sender(url, payload)
+            finally:
+                _WEBHOOK_NETWORK_POLICY.reset(token)
 
     async def wait_for_webhooks(self, *, timeout_s: float = 10.0) -> None:
-        """Drain admitted callbacks before a worker releases its manager.
-
-        First drain durable event writes, including writes admitted before
-        cancellation. Then bound delivery waiting by timeout_s. Subscriptions
-        are durable, but delivery is best effort without a crash-retry outbox.
-        """
+        """Drain callbacks within a deadline, retaining unfinished durable work."""
         try:
             await self.flush_events()
-            tasks = tuple(self._webhook_tasks)
-            if not tasks:
-                return
-            _, pending = await asyncio.wait(tasks, timeout=max(0.0, timeout_s))
-            if pending:
-                LOGGER.warning(
-                    "Webhook drain deadline exceeded with %s pending deliveries", len(pending)
+            self._start_webhook_dispatcher()
+            deadline = asyncio.get_running_loop().time() + max(0.0, timeout_s)
+            while True:
+                pending = await _await_thread_write(
+                    self.store.pending_webhook_deliveries, job_ids=self._webhook_scope()
                 )
-                await self._cancel_webhooks(tuple(pending))
+                if not pending and not self._webhook_tasks:
+                    return
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    await self._cancel_webhooks(tuple(self._webhook_tasks))
+                    return
+                await asyncio.sleep(min(0.02, remaining))
         except BaseException:
             # Flushing can admit callbacks before propagating cancellation.
             # Reap the current set, not just tasks observed before the flush.
@@ -2505,18 +2641,23 @@ class JobManager:
             raise
 
     async def _cancel_webhooks(self, tasks: Sequence[asyncio.Future[None]]) -> None:
-        if not tasks:
-            return
-        for task in tasks:
-            task.cancel()
-
         async def reap() -> None:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            dispatcher = self._webhook_dispatcher
+            if dispatcher is not None and not dispatcher.done():
+                dispatcher.cancel()
+                await asyncio.gather(dispatcher, return_exceptions=True)
+            # Include deliveries admitted while the dispatcher was settling.
+            active = {*tasks, *self._webhook_tasks}
+            for task in active:
+                task.cancel()
+            if active:
+                await asyncio.gather(*active, return_exceptions=True)
 
         await _await_admitted_task(asyncio.create_task(reap()))
 
     def _webhook_finished(self, task: asyncio.Future[None]) -> None:
         self._webhook_tasks.discard(task)
+        self._webhook_wakeup.set()
         if not task.cancelled():
             error = task.exception()
             if error is not None:
@@ -2689,9 +2830,12 @@ def _persist_capture_artifacts(
 
 
 async def _default_webhook_sender(url: str, payload: dict[str, Any]) -> None:
-    """Best-effort webhook HTTP POST without signing."""
+    """Webhook HTTP POST without signing; delivery failures propagate."""
     body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    await _post_webhook(url, body, {"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if isinstance(payload.get("delivery_id"), str):
+        headers["X-MDWB-Delivery-ID"] = payload["delivery_id"]
+    await _post_webhook(url, body, headers)
 
 
 async def _post_webhook(url: str, body: bytes, headers: dict[str, str]) -> None:
@@ -2717,11 +2861,20 @@ async def _post_webhook(url: str, body: bytes, headers: dict[str, str]) -> None:
                 extensions={"timeout": {"connect": 10, "read": 10, "write": 10, "pool": 10}},
             ) as response:
                 if not 200 <= response.status < 300:
-                    raise EgressDenied("webhook-nonsuccess-status")
+                    retryable = response.status in {408, 425, 429} or 500 <= response.status < 600
+                    retry_after = None
+                    for name, value in response.headers:
+                        if name.lower() == b"retry-after" and value.isdigit():
+                            retry_after = min(300.0, float(value[:10]))
+                    raise WebhookDeliveryError(
+                        "http_status", retryable=retryable, status=response.status,
+                        retry_after=retry_after,
+                    )
     except Exception as exc:
         LOGGER.warning(
             "Webhook delivery failed: error=%s policy=%s", type(exc).__name__, backend.summary()
         )
+        raise
 
 
 def build_signed_webhook_sender(secret: str, *, version: str = "v1") -> WebhookSender:
@@ -2736,6 +2889,8 @@ def build_signed_webhook_sender(secret: str, *, version: str = "v1") -> WebhookS
             "Content-Type": "application/json",
             "X-MDWB-Signature": f"{version}={signature}",
         }
+        if isinstance(payload.get("delivery_id"), str):
+            headers["X-MDWB-Delivery-ID"] = payload["delivery_id"]
         await _post_webhook(url, body, headers)
 
     return _sender

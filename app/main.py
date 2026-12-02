@@ -125,6 +125,8 @@ from app.schemas import (
     WebhookRegistrationRequest,
     WebhookSubscription,
     WebhookDeleteRequest,
+    WebhookDeliveryList,
+    WebhookDeliveryReceipt,
 )
 from app import bundled_path
 from app.settings import settings
@@ -742,6 +744,7 @@ async def schema_discovery() -> dict[str, Any]:
             "control": {
                 "POST /jobs/{id}/webhooks": "Register a webhook callback. Body: {url, events: ['DONE','FAILED']}.",
                 "GET /jobs/{id}/webhooks": "List active webhook subscriptions.",
+                "GET /jobs/{id}/webhooks/deliveries": "Inspect durable callback receipts, attempts and failures; paginate with limit and offset.",
                 "DELETE /jobs/{id}/webhooks": "Remove a webhook (by id or url).",
             },
             "observability": {
@@ -3305,6 +3308,27 @@ async def delete_webhook(job_id: str, payload: WebhookDeleteRequest) -> dict[str
     if deleted == 0:
         raise HTTPException(status_code=404, detail="Webhook not found")
     return {"job_id": job_id, "deleted": deleted}
+
+
+@app.get("/jobs/{job_id}/webhooks/deliveries", response_model=WebhookDeliveryList)
+async def webhook_deliveries(
+    job_id: str, limit: int = Query(default=100, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+) -> WebhookDeliveryList:
+    """Inspect durable callback attempts, retries and permanent refusals."""
+    try:
+        records, total = await asyncio.to_thread(
+            _active_store().list_webhook_deliveries, job_id, limit=limit, offset=offset
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Job not found") from exc
+    return WebhookDeliveryList(
+        job_id=job_id, total=total, limit=limit, offset=offset,
+        deliveries=[
+            WebhookDeliveryReceipt.model_validate(record, from_attributes=True)
+            for record in records
+        ],
+    )
 
 
 def _snapshot_events(snapshot: JobSnapshot) -> list[tuple[str, str]]:
