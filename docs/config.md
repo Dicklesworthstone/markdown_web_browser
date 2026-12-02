@@ -605,6 +605,13 @@ backend. Explicit text embedding and reindex requests retain their own default
 of `hash-bucket-v1`. Backend, remote model, and endpoint changes participate in
 capture cache identity; credential rotation does not.
 
+Natural-language `POST /jobs/{id}/embeddings/search` queries verify that the
+saved vectors match the current canonical Markdown and the actual embedding
+model, endpoint, and dimension. Stale or unbound indexes return HTTP 409 with
+`embedding-index-conflict`; regenerate them from canonical Markdown with
+`POST /jobs/{id}/embeddings/store` and `replace=true`. Supplied query vectors
+retain the caller's responsibility for embedding-space compatibility.
+
 Semantic Markdown processing uses `SEMANTIC_POST_ENDPOINT`,
 `SEMANTIC_POST_MODEL`, and `SEMANTIC_POST_API_KEY`. All of these settings use the
 application's python-decouple loader.

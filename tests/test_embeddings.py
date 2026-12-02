@@ -907,6 +907,251 @@ def test_across_runs_search_and_http_embedding_endpoints(
     assert stats["counts"].get("hash-bucket-v1", 0) >= 2
 
 
+@pytest.fixture
+def semantic_embedder(monkeypatch: pytest.MonkeyPatch):
+    """Controlled geometry with independently configurable provider identity."""
+    import app.embedders as embedders
+
+    class ConfiguredEmbedder(HashBucketEmbedder):
+        model = "semantic-model-v1"
+        base_url = "https://embeddings.example/v1"
+
+        def embed(self, text: str) -> list[float]:
+            return _vector(1, 0) if "authentication" in text else _vector(0, 1)
+
+    embedder = ConfiguredEmbedder()
+    monkeypatch.setitem(embedders._EMBEDDERS, "openai-compatible", embedder)
+    return embedder
+
+
+@pytest.mark.parametrize(
+    "mismatch", ["model", "endpoint", "revision", "offset", "text_hash", "unbound", "mixed-space"]
+)
+def test_generated_query_refuses_incompatible_index_before_scoring_and_can_reindex(
+    store: Store, monkeypatch: pytest.MonkeyPatch, semantic_embedder, mismatch: str
+) -> None:
+    import app.main as main_mod
+    from sqlalchemy import event
+
+    store.write_markdown(
+        job_id="first",
+        content="# Security\nBearer authentication.\n\n# Pricing\nSubscription cost.\n",
+        embed_model="openai-compatible",
+    )
+    monkeypatch.setattr(main_mod, "store", store)
+    client = TestClient(main_mod.app)
+    url = "/jobs/first/embeddings/search"
+    before = client.post(url, json={"query": "authentication", "top_k": 1})
+    assert before.status_code == 200, before.text
+    assert before.json()["total_sections"] == 2
+    assert before.json()["matches"][0]["section_id"] == "security"
+    assert before.json()["matches"][0]["similarity"] == 1.0
+
+    if mismatch == "model":
+        semantic_embedder.model = "semantic-model-v2"
+    elif mismatch == "endpoint":
+        semantic_embedder.base_url = "https://other-provider.example/v1"
+    elif mismatch == "revision":
+        store.write_markdown(
+            job_id="first",
+            content="# Security\nChanged authentication policy.\n",
+            index_sections=False,
+        )
+    else:
+        statements = {
+            "offset": "UPDATE section_embedding_sources SET start_char = start_char + 1 WHERE run_id = ?",
+            "text_hash": "UPDATE section_embedding_sources SET text_sha256 = ? WHERE run_id = ?",
+            "unbound": "DELETE FROM section_embedding_sources WHERE run_id = ?",
+            "mixed-space": (
+                "UPDATE section_embedding_sources SET embedding_space = ? "
+                "WHERE run_id = ? AND section_id = 'pricing'"
+            ),
+        }
+        parameters = ("0" * 64, "first") if mismatch in {"text_hash", "mixed-space"} else ("first",)
+        with store.session() as session:
+            session.connection().exec_driver_sql(statements[mismatch], parameters)
+            session.commit()
+
+    scored: list[str] = []
+
+    def record_scoring(conn, cursor, statement, parameters, context, executemany):
+        if "vec_distance_cosine" in statement:
+            scored.append(statement)
+
+    event.listen(store.engine, "before_cursor_execute", record_scoring)
+    try:
+        refused = client.post(url, json={"query": "authentication", "top_k": 1})
+    finally:
+        event.remove(store.engine, "before_cursor_execute", record_scoring)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "embedding-index-conflict"
+    assert "embeddings/store" in refused.json()["detail"]["message"]
+    assert scored == [], "A generated query must be refused before scoring incompatible vectors"
+
+    # Explicit vectors continue to use the caller's own compatibility contract.
+    explicit = client.post(url, json={"vector": _vector(1, 0), "top_k": 1})
+    assert explicit.status_code == 200, explicit.text
+    assert explicit.json()["matches"][0]["section_id"] == "security"
+
+    repaired = client.post(
+        "/jobs/first/embeddings/store", json={"model": "openai-compatible", "replace": True}
+    )
+    assert repaired.status_code == 200, repaired.text
+    recovered = client.post(url, json={"query": "authentication", "top_k": 1})
+    assert recovered.status_code == 200, recovered.text
+    assert recovered.json()["matches"][0]["similarity"] == 1.0
+
+
+def test_generated_query_keeps_legacy_query_and_result_limits(
+    store: Store, monkeypatch: pytest.MonkeyPatch, semantic_embedder
+) -> None:
+    import app.main as main_mod
+
+    store.write_markdown(
+        job_id="first",
+        content="\n".join(f"# Section {i:03d}\nauthentication facts {i}.\n" for i in range(201)),
+        embed_model="openai-compatible",
+    )
+    monkeypatch.setattr(main_mod, "store", store)
+    response = TestClient(main_mod.app).post(
+        "/jobs/first/embeddings/search",
+        json={"query": "authentication " * 50, "top_k": 201},
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["total_sections"] == len(result["matches"]) == 201
+    assert [match["section_id"] for match in result["matches"]] == [
+        f"section-{i:03d}" for i in range(201)
+    ]
+    assert all(
+        match["similarity"] == 1.0 and match["distance"] == 0.0 for match in result["matches"]
+    )
+
+
+def test_generated_query_requires_canonical_source_and_preserves_unknown_job_404(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.main as main_mod
+
+    store.upsert_embeddings(
+        run_id="first", sections=[SectionEmbedding("custom", 0, 1, _vector(1, 0))]
+    )
+    monkeypatch.setattr(main_mod, "store", store)
+    client = TestClient(main_mod.app)
+    unavailable = client.post("/jobs/first/embeddings/search", json={"query": "authentication"})
+    assert unavailable.status_code == 409, unavailable.text
+    assert unavailable.json()["detail"]["code"] == "embedding-index-conflict"
+    assert "Canonical Markdown" in unavailable.json()["detail"]["message"]
+    missing = client.post("/jobs/missing/embeddings/search", json={"query": "authentication"})
+    assert missing.status_code == 404, missing.text
+
+
+def test_guarded_search_keeps_one_snapshot_across_validation_and_scoring(
+    store: Store, semantic_embedder
+) -> None:
+    from sqlalchemy import event
+    from app.embeddings import EmbeddingIndexConflict, EmbeddingSource, embedding_space_id
+
+    store.write_markdown(
+        job_id="first",
+        content="# Security\nauthentication policy.\n",
+        embed_model="openai-compatible",
+    )
+    with store.session() as session:
+        saved = (
+            session.connection()
+            .exec_driver_sql(
+                "SELECT markdown_sha256, start_char, end_char, text_sha256 "
+                "FROM section_embedding_sources WHERE run_id = ?",
+                ("first",),
+            )
+            .one()
+        )
+    replacement = SectionEmbedding(
+        "security",
+        0,
+        1,
+        _vector(0, 1),
+        model="openai-compatible",
+        source=EmbeddingSource(*saved, embedding_space="a" * 64),
+    )
+    other = Store(store.config)
+    replaced = False
+
+    def replace_before_scoring(conn, cursor, statement, parameters, context, executemany):
+        nonlocal replaced
+        if not replaced and "vec_distance_cosine" in statement:
+            replaced = True
+            other.upsert_embeddings(
+                run_id="first", sections=[replacement], model="openai-compatible"
+            )
+
+    space = embedding_space_id("openai-compatible", semantic_embedder, dim=1536)
+    event.listen(store.engine, "before_cursor_execute", replace_before_scoring)
+    try:
+        total, matches = store.search_section_embeddings(
+            job_id="first",
+            vector=_vector(1, 0),
+            top_k=1,
+            model="openai-compatible",
+            embedding_space=space,
+        )
+    finally:
+        event.remove(store.engine, "before_cursor_execute", replace_before_scoring)
+        other.engine.dispose()
+    assert replaced
+    assert total == 1
+    assert matches[0].similarity == 1.0
+    with pytest.raises(EmbeddingIndexConflict, match="embedding space"):
+        store.search_section_embeddings(
+            job_id="first",
+            vector=_vector(1, 0),
+            top_k=1,
+            model="openai-compatible",
+            embedding_space=space,
+        )
+
+
+def test_rejected_query_does_not_pin_snapshot_after_reindex(
+    store: Store, semantic_embedder
+) -> None:
+    from app.embeddings import EmbeddingIndexConflict, embedding_space_id
+
+    markdown = "# Security\nauthentication.\n\n# Pricing\nSubscription cost.\n"
+    store.write_markdown(job_id="first", content=markdown, embed_model="openai-compatible")
+    semantic_embedder.model = "semantic-model-v2"
+    space = embedding_space_id("openai-compatible", semantic_embedder, dim=1536)
+    retained_errors: list[Exception] = []
+    try:
+        store.search_section_embeddings(
+            job_id="first",
+            vector=_vector(1, 0),
+            top_k=1,
+            model="openai-compatible",
+            embedding_space=space,
+        )
+    except EmbeddingIndexConflict as exc:
+        # Keep the traceback alive, as a framework or error reporter can do.
+        retained_errors.append(exc)
+    assert len(retained_errors) == 1
+
+    other = Store(store.config)
+    try:
+        other.index_markdown(job_id="first", markdown=markdown, model="openai-compatible")
+    finally:
+        other.engine.dispose()
+    total, matches = store.search_section_embeddings(
+        job_id="first",
+        vector=_vector(1, 0),
+        top_k=1,
+        model="openai-compatible",
+        embedding_space=space,
+    )
+    assert total == 2
+    assert matches[0].section_id == "security"
+    assert matches[0].similarity == 1.0
+
+
 def test_across_runs_single_query_matches_incumbent_and_reduces_sql_statements(
     tmp_path: Path,
 ) -> None:

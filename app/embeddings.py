@@ -9,7 +9,7 @@ import heapq
 import json
 import math
 import re
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
 import sqlite_vec
@@ -30,6 +30,10 @@ class EmbeddingSource:
     end_char: int
     text_sha256: str
     embedding_space: str
+
+
+class EmbeddingIndexConflict(ValueError):
+    """A generated query cannot be compared with the saved source-bound index."""
 
 
 def embedding_space_id(model: str, embedder: object, *, dim: int) -> str:
@@ -419,12 +423,56 @@ def search_embeddings(
     query_vector: Sequence[float],
     top_k: int,
     model: str | None = None,
+    source_bindings: Mapping[str, EmbeddingSource] | None = None,
 ) -> tuple[int, list[EmbeddingMatch]]:
-    """Return the most similar sections for the provided query vector."""
+    """Rank vectors, optionally requiring current source and embedding-space bindings.
+
+    The guarded caller owns a read transaction spanning source validation and
+    scoring. Explicit caller vectors retain the unguarded compatibility contract.
+    """
 
     _validate_top_k(top_k)
     connection = session.connection()
     _ensure_meta_table(connection)
+
+    if source_bindings is not None:
+        # Refusal can leave exception tracebacks alive past the request. Close
+        # the cursor even then, so a pooled connection cannot retain its old
+        # SQLite snapshot while another connection repairs the index.
+        with connection.exec_driver_sql(
+            "SELECT e.section_id, m.model, m.dim, "
+            "s.markdown_sha256, s.start_char, s.end_char, s.text_sha256, s.embedding_space "
+            "FROM section_embeddings AS e "
+            "LEFT JOIN section_embedding_meta AS m "
+            "ON m.run_id = e.run_id AND m.section_id = e.section_id "
+            "LEFT JOIN section_embedding_sources AS s "
+            "ON s.run_id = e.run_id AND s.section_id = e.section_id "
+            "WHERE e.run_id = :run_id",
+            {"run_id": run_id},
+        ) as rows:
+            remediation = " Reindex canonical Markdown through embeddings/store with replace=true."
+            for row in rows.mappings():
+                source = source_bindings.get(str(row["section_id"]))
+                if row["markdown_sha256"] is None:
+                    raise EmbeddingIndexConflict("Saved embeddings lack a source binding." + remediation)
+                if source is None:
+                    raise EmbeddingIndexConflict("Saved embedding sections are stale." + remediation)
+                if (
+                    row["model"] != model or row["dim"] != len(query_vector)
+                    or row["embedding_space"] != source.embedding_space
+                ):
+                    raise EmbeddingIndexConflict(
+                        "Saved embeddings use a different model, dimension or embedding space." + remediation
+                    )
+                if (
+                    row["markdown_sha256"] != source.markdown_sha256
+                    or row["start_char"] != source.start_char
+                    or row["end_char"] != source.end_char
+                    or row["text_sha256"] != source.text_sha256
+                ):
+                    raise EmbeddingIndexConflict(
+                        "Saved embeddings do not match the current Markdown revision." + remediation
+                    )
 
     stored_model, stored_dim = get_run_embedding_meta(session=session, run_id=run_id)
     if model is not None and stored_model is not None and model != stored_model:
@@ -724,6 +772,7 @@ def _deserialize_float32(blob: bytes) -> list[float]:
 __all__ = [
     "SectionEmbedding",
     "EmbeddingSource",
+    "EmbeddingIndexConflict",
     "embedding_space_id",
     "ensure_embedding_sources",
     "iter_retrieval_embeddings",

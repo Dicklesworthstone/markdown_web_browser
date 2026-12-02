@@ -1271,14 +1271,14 @@ class Store:
             # that owner's OS lock has been released. Recover it before new work.
             statement = select(WebhookDelivery).where(
                 or_(
-                    (WebhookDelivery.status == "sending") & (WebhookDelivery.claimed_slot == slot),
-                    (WebhookDelivery.status == "pending") & (WebhookDelivery.next_attempt_at <= current),
+                    (col(WebhookDelivery.status) == "sending") & (col(WebhookDelivery.claimed_slot) == slot),
+                    (col(WebhookDelivery.status) == "pending") & (col(WebhookDelivery.next_attempt_at) <= current),
                 )
             )
             if job_ids is not None:
                 statement = statement.where(col(WebhookDelivery.job_id).in_(job_ids))
             delivery = session.exec(statement.order_by(
-                col(WebhookDelivery.claimed_slot).desc(), WebhookDelivery.created_at, WebhookDelivery.id
+                col(WebhookDelivery.claimed_slot).desc(), col(WebhookDelivery.created_at), col(WebhookDelivery.id)
             ).limit(1)).first()
             if delivery is None:
                 return None
@@ -1398,7 +1398,7 @@ class Store:
             return
         session.connection().execute(
             update(WebhookDelivery).where(
-                WebhookDelivery.job_id == job_id,
+                col(WebhookDelivery.job_id) == job_id,
                 col(WebhookDelivery.webhook_id).in_(webhook_ids),
                 col(WebhookDelivery.status).in_(("pending", "sending")),
             ).values(
@@ -2413,7 +2413,7 @@ class Store:
             session.exec(_delete(LinkRecord).where(col(LinkRecord.run_id) == job_id))
             session.connection().execute(
                 update(WebhookDelivery).where(
-                    WebhookDelivery.job_id == job_id,
+                    col(WebhookDelivery.job_id) == job_id,
                     col(WebhookDelivery.status).in_(("pending", "sending")),
                 ).values(
                     status="cancelled", last_error="capture_removed",
@@ -2643,14 +2643,47 @@ class Store:
         vector: Sequence[float],
         top_k: int,
         model: str | None = None,
+        embedding_space: str | None = None,
     ) -> tuple[int, list[EmbeddingMatch]]:
         with self.session() as session:
+            source_bindings = None
+            if embedding_space is not None:
+                from .embeddings import EmbeddingIndexConflict, EmbeddingSource
+                from .retrieval import _read_markdown
+
+                # Pin the database snapshot before reading canonical Markdown.
+                # A concurrent replacement must not slip between the source
+                # compatibility check and the cosine-distance query.
+                session.connection().exec_driver_sql("BEGIN")
+                record = session.get(RunRecord, job_id)
+                owner = current_owner()
+                if record is None or (owner is not None and record.owner_key != owner):
+                    raise KeyError(f"Run {job_id!r} not found")
+                try:
+                    markdown = _read_markdown(self, job_id, record=record)
+                except (OSError, UnicodeError, ValueError) as exc:
+                    raise EmbeddingIndexConflict(
+                        "Canonical Markdown is unavailable for source verification. "
+                        "Restore the capture and reindex through embeddings/store."
+                    ) from exc
+                document_sha256 = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+                source_bindings = {
+                    str(section["section_id"]): EmbeddingSource(
+                        markdown_sha256=document_sha256,
+                        start_char=section["start_char"],
+                        end_char=section["end_char"],
+                        text_sha256=hashlib.sha256(section["text"].encode("utf-8")).hexdigest(),
+                        embedding_space=embedding_space,
+                    )
+                    for section in _extract_sections_for_embedding(markdown, job_id=job_id)
+                }
             return search_embeddings(
                 session=session,
                 run_id=job_id,
                 query_vector=vector,
                 top_k=top_k,
                 model=model,
+                source_bindings=source_bindings,
             )
 
     def search_embeddings_multi(
@@ -2877,7 +2910,19 @@ class Store:
         vector: Sequence[float],
         top_k: int,
         model: str | None = None,
+        embedding_space: str | None = None,
     ) -> tuple[int, list[EmbeddingMatch]]:
+        if embedding_space is not None:
+            return await self._run_file_io(
+                partial(
+                    self.search_section_embeddings,
+                    job_id=job_id,
+                    vector=vector,
+                    top_k=top_k,
+                    model=model,
+                    embedding_space=embedding_space,
+                )
+            )
         if "search_section_embeddings" in self.__dict__:
             return await asyncio.to_thread(
                 partial(

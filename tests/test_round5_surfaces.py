@@ -87,6 +87,9 @@ def test_embeddings_text_embedder_unavailable_returns_503(
         def embed(self, text):
             raise RuntimeError("not configured")
 
+        def embed_batch(self, texts):
+            raise RuntimeError("not configured")
+
     embedders._EMBEDDERS["broken-v1"] = _Broken()
     try:
         r = client.post("/embeddings/text", json={"text": "x", "model": "broken-v1"})

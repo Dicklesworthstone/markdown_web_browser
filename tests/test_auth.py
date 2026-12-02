@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager, suppress
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import AsyncGenerator
+from typing import Any, AsyncGenerator
 
 import pytest
 from fastapi.testclient import TestClient
@@ -1004,7 +1004,9 @@ async def test_idle_worker_startup_recovers_signed_webhooks_without_new_captures
     monkeypatch.setattr(jobs, "global_settings", settings)
     monkeypatch.setattr(queue, "get_settings", lambda: settings)
     monkeypatch.setattr(store_module, "build_store", lambda: store)
-    ctx = {"handles_capture": True, "_capture_capacity_worker": True, "capture_timeout": 60}
+    ctx: dict[str, Any] = {
+        "handles_capture": True, "_capture_capacity_worker": True, "capture_timeout": 60
+    }
     async with _controlled_http() as (url, received):
         store.register_webhook(job_id=job_id, url=url, events=["DONE"])
         store.append_job_event(job_id=job_id, owner=None, entry={
@@ -1012,6 +1014,7 @@ async def test_idle_worker_startup_recovers_signed_webhooks_without_new_captures
         })
         await queue.worker_startup(ctx)
         manager = ctx["webhook_manager"]
+        assert isinstance(manager, JobManager)
         try:
             async with asyncio.timeout(3):
                 while store.pending_webhook_deliveries():
@@ -1029,7 +1032,7 @@ async def test_idle_worker_startup_recovers_signed_webhooks_without_new_captures
             )
         finally:
             await queue.worker_shutdown(ctx)
-        assert manager._webhook_dispatcher.done()
+        assert manager._webhook_dispatcher is not None and manager._webhook_dispatcher.done()
         assert manager._webhook_slots == set() and manager._webhook_tasks == set()
 
 

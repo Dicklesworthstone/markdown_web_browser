@@ -3186,25 +3186,36 @@ async def job_artifact(job_id: str, artifact_path: str) -> FileResponse:
 async def embeddings_search(
     job_id: str, payload: EmbeddingSearchRequest
 ) -> EmbeddingSearchResponse:
-    """Search section embeddings for a capture run using cosine similarity."""
+    """Search sections, verifying generated queries against the saved index's source and space.
+
+    Callers supplying vectors are responsible for their own embedding-space compatibility.
+    """
+    from app.embeddings import EmbeddingIndexConflict
+
     active_store = _active_store()
     query_vector = payload.vector
     target_model = payload.model
+    embedding_space: str | None = None
     if query_vector is None:
         if not payload.query or not payload.query.strip():
             raise HTTPException(
                 status_code=400,
                 detail="Provide either 'vector' or 'query' for embedding search",
             )
-        from app.embedders import list_embedders
+        from app.embedders import get_embedder, list_embedders
+        from app.embeddings import embedding_space_id
 
         if not target_model:
             try:
                 rec = await _async_fetch_run(active_store, job_id)
-                if rec is not None and getattr(rec, "embedding_model", None):
-                    target_model = str(rec.embedding_model)
-            except Exception:
-                pass
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=503, detail="Capture embedding metadata is unavailable"
+                ) from exc
+            if rec is None:
+                raise HTTPException(status_code=404, detail="Job not found")
+            if getattr(rec, "embedding_model", None):
+                target_model = str(rec.embedding_model)
         target_model = target_model or "hash-bucket-v1"
         if target_model not in list_embedders():
             raise HTTPException(
@@ -3214,6 +3225,9 @@ async def embeddings_search(
         try:
             _, vectors = await _embed_texts(target_model, [payload.query])
             query_vector = vectors[0]
+            embedding_space = embedding_space_id(
+                target_model, get_embedder(target_model), dim=len(query_vector)
+            )
         except Exception as exc:
             raise HTTPException(
                 status_code=503,
@@ -3221,6 +3235,15 @@ async def embeddings_search(
             ) from exc
 
     def _run_search():
+        if embedding_space is not None:
+            # Never fall back to an unguarded search for a generated vector.
+            return active_store.search_section_embeddings(
+                job_id=job_id,
+                vector=query_vector,
+                top_k=payload.top_k,
+                model=target_model,
+                embedding_space=embedding_space,
+            )
         if target_model is not None:
             try:
                 return active_store.search_section_embeddings(
@@ -3238,6 +3261,7 @@ async def embeddings_search(
         )
 
     try:
+        source_options = {"embedding_space": embedding_space} if embedding_space is not None else {}
         if (
             hasattr(active_store, "asearch_section_embeddings")
             and "search_section_embeddings" not in active_store.__dict__
@@ -3247,11 +3271,16 @@ async def embeddings_search(
                 vector=query_vector,
                 top_k=payload.top_k,
                 model=target_model,
+                **source_options,
             )
         else:
             total, matches = await asyncio.to_thread(_run_search)
     except KeyError as exc:  # pragma: no cover - run not found
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except EmbeddingIndexConflict as exc:
+        raise HTTPException(
+            status_code=409, detail={"code": "embedding-index-conflict", "message": str(exc)}
+        ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
