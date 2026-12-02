@@ -12,6 +12,7 @@ import pytest
 from app.hardware import HardwareCapabilitySnapshot, reset_host_capabilities_cache
 from app.ocr_client import (
     OCRRequest,
+    OCRResponseError,
     reset_circuit_breakers,
     reset_policy_runtime_state,
     reset_quota_tracker,
@@ -379,3 +380,142 @@ async def test_preview_publication_failure_never_retries_provider_or_marks_circu
             )
     assert isinstance(failure.value.__cause__, error_type)
     assert attempted == ([] if failed_event == "markdown-reset" else ["localhost"])
+
+
+async def test_incomplete_local_transcription_fails_over_without_publishing_bad_tile(
+    tmp_path, monkeypatch,
+) -> None:
+    settings = get_settings()
+    settings = replace(
+        settings,
+        storage=replace(settings.storage, db_path=tmp_path / "runs.db"),
+        ocr=replace(settings.ocr, server_url="https://remote.example/api",
+                    local_url="http://localhost:8001/v1", model="glm-ocr",
+                    min_concurrency=1, max_concurrency=1),
+    )
+    monkeypatch.setattr("app.ocr_client.get_host_capabilities", _cpu_snapshot)
+    _mock_local_service_status(monkeypatch, healthy=True, status_code=200)
+    attempts = []
+    previews = []
+    progress = []
+
+    async def forbid_repeated_request(delay):
+        pytest.fail("Invalid completion must fail over without repeating a paid request")
+
+    monkeypatch.setattr("app.ocr_client._sleep", forbid_repeated_request)
+
+    def handle(request):
+        backend = "local" if request.url.host == "localhost" else "remote"
+        body = json.loads(request.content)
+        encoded = body["messages"][0]["content"][1]["image_url"]["url"].split(",", 1)[1]
+        index = int(base64.b64decode(encoded))
+        attempts.append((backend, index))
+        incomplete = backend == "local" and index == 1
+        return httpx.Response(200, json={
+            "choices": [{
+                "finish_reason": "length" if incomplete else "stop",
+                "message": {"content": "discarded partial" if incomplete else f"{backend} page {index}"},
+            }],
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        result = await submit_tiles(
+            requests=[OCRRequest(str(i), str(i).encode()) for i in range(3)],
+            settings=settings, client=client,
+            on_preview=lambda event, data: previews.append((event, data.copy())),
+            on_progress=lambda done, total: progress.append((done, total)),
+        )
+    assert attempts == [("local", 0), ("local", 1), ("remote", 0), ("remote", 1), ("remote", 2)]
+    assert result.markdown_chunks == [f"remote page {i}" for i in range(3)]
+    assert all(data.get("markdown") != "discarded partial" for _, data in previews)
+    assert [event for event, _ in previews] == [
+        "markdown-reset", "markdown-chunk", "markdown-reset",
+        "markdown-chunk", "markdown-chunk", "markdown-chunk",
+    ]
+    assert [done for done, _ in progress] == sorted(done for done, _ in progress)
+    assert progress[-1] == (3, 3) and progress.count((3, 3)) == 1
+    assert result.failover_events[0].event == "backend_failed"
+    assert "incomplete" in (result.failover_events[0].detail or "")
+    assert result.backend.backend_id == "glm-ocr-remote-openai"
+
+
+@pytest.mark.parametrize(
+    "bad_output",
+    [
+        {"choices": [{"finish_reason": "length", "message": {"content": "Truncated total 123"}}]},
+        {"choices": [{"finish_reason": "stop", "message": {"content": "Partial", "refusal": "No"}}]},
+        {"markdown": None},
+    ],
+)
+async def test_invalid_ocr_cannot_finish_or_poison_capture_cache(bad_output, tmp_path, monkeypatch):
+    """Real JobManager/SQLite/stitch/cache, with authored browser and HTTP fixtures."""
+    from copy import deepcopy
+    from datetime import datetime, timezone
+
+    from app import jobs
+    from app.jobs import JobManager
+    from app.schemas import JobCreateRequest
+    from app.store import StorageConfig, Store
+    from tests.test_job_manager import _fake_runner
+
+    settings = get_settings()
+    settings = replace(
+        settings,
+        storage=replace(settings.storage, db_path=tmp_path / "runs.db", cache_root=tmp_path / "cache"),
+        ocr=replace(settings.ocr, server_url="https://ocr.example/v1", local_url=None,
+                    min_concurrency=1, max_concurrency=1),
+    )
+    monkeypatch.setattr(jobs, "global_settings", settings)
+    store = Store(StorageConfig(settings.storage.cache_root, settings.storage.db_path))
+    manager = JobManager(store=store)
+    url = "https://example.com/complete-invoice"
+    store.allocate_run(job_id="source-fixture", url=url, started_at=datetime.now(timezone.utc))
+    captured, _ = await _fake_runner(job_id="source-fixture", url=url, store=store)
+    captured.manifest.cft_version = settings.browser.cft_version
+    capture_count = 0
+    provider_calls = 0
+
+    async def capture(config):
+        nonlocal capture_count
+        capture_count += 1
+        return deepcopy(captured)
+
+    def handle(request):
+        nonlocal provider_calls
+        provider_calls += 1
+        return httpx.Response(200, json=bad_output if provider_calls == 1 else {
+            "choices": [{"finish_reason": "stop", "message": {"content": "# Invoice\n\nTotal 123.45"}}],
+        })
+
+    monkeypatch.setattr(jobs, "capture_tiles", capture)
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            async def transcribe(**kwargs):
+                return await submit_tiles(client=client, **kwargs)
+
+            monkeypatch.setattr(jobs, "submit_tiles", transcribe)
+            bad = await manager.create_job(JobCreateRequest(url=url, reuse_cache=True))
+            with pytest.raises(OCRResponseError):
+                await asyncio.wait_for(manager._tasks[bad["id"]], 10)
+            failed = store.fetch_run(bad["id"])
+            assert failed is not None and failed.status == "FAILED"
+            assert store.find_cache_hit(failed.cache_key) is None
+            with pytest.raises(FileNotFoundError):
+                store.read_markdown(bad["id"])
+            events = manager.get_events(bad["id"])
+            assert all(event.get("snapshot", {}).get("state") != "DONE" for event in events)
+            assert all(event.get("event") != "markdown-chunk" for event in events)
+
+            good = await manager.create_job(JobCreateRequest(url=url, reuse_cache=True))
+            await asyncio.wait_for(manager._tasks[good["id"]], 10)
+            complete = store.fetch_run(good["id"])
+            assert complete is not None and complete.status == "DONE"
+            assert "Total 123.45" in store.read_markdown(good["id"])
+            assert capture_count == 2 and provider_calls == 2
+            cached = await manager.create_job(JobCreateRequest(url=url, reuse_cache=True))
+            assert cached["state"] == "DONE" and cached["cache_hit"]
+            assert cached["cache_source_job_id"] == good["id"]
+            assert capture_count == 2 and provider_calls == 2
+    finally:
+        await manager.shutdown()
+        await store.aclose()

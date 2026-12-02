@@ -213,77 +213,119 @@ def build_glm_openai_chat_payload(
     }
 
 
-def extract_glm_openai_markdown(response_json: dict[str, Any]) -> str:
-    """Extract Markdown from OpenAI-compatible GLM OCR responses."""
+class OCRResponseError(ValueError):
+    """A provider returned incomplete or invalid output; contains no response text."""
 
-    choices = response_json.get("choices")
-    if isinstance(choices, list) and choices:
-        first = choices[0]
-        if isinstance(first, dict):
-            message = first.get("message")
-            if isinstance(message, dict):
-                content = _extract_openai_message_content(message.get("content"))
-                if content:
-                    return content
-            fallback_text = first.get("text")
-            if isinstance(fallback_text, str) and fallback_text.strip():
-                return fallback_text.strip()
-    for key in ("markdown", "content", "text"):
-        value = response_json.get(key)
-        if isinstance(value, str) and value.strip():
+
+def _validate_ocr_response(payload: Any) -> None:
+    if not isinstance(payload, dict):
+        raise OCRResponseError("OCR response must be a JSON object")
+    if payload.get("error") or payload.get("errors"):
+        raise OCRResponseError("OCR response contains a provider error")
+    if "finish_reason" in payload and payload["finish_reason"] != "stop":
+        raise OCRResponseError("OCR response is incomplete or refused")
+    if payload.get("refusal") not in (None, ""):
+        raise OCRResponseError("OCR response contains a refusal")
+    if payload.get("tool_calls") or payload.get("function_call"):
+        raise OCRResponseError("OCR response contains a tool call instead of a transcription")
+
+
+def _extract_direct_text(payload: dict[str, Any], keys: Sequence[str]) -> str | None:
+    """An explicit text field must be a string, including a valid blank result."""
+    for key in keys:
+        if key in payload:
+            value = payload[key]
+            if not isinstance(value, str):
+                raise OCRResponseError("OCR response contains malformed transcription text")
             return value.strip()
-    raise ValueError("GLM OpenAI response missing markdown/text content")
+    return None
+
+
+def extract_glm_openai_markdown(response_json: dict[str, Any]) -> str:
+    """Read one complete OpenAI-compatible choice or a direct text response.
+
+    Some local endpoints omit completion metadata. When it is supplied it must
+    affirm a normal stop; a truncated/refused choice cannot fall through to an
+    unrelated top-level text field. Null is never a blank transcription.
+    """
+
+    _validate_ocr_response(response_json)
+    if "choices" in response_json:
+        choices = response_json["choices"]
+        if not isinstance(choices, list) or len(choices) != 1:
+            raise OCRResponseError("OCR response must contain exactly one completion choice")
+        first = choices[0]
+        _validate_ocr_response(first)
+        if "message" in first:
+            message = first["message"]
+            _validate_ocr_response(message)
+            if message.get("role", "assistant") != "assistant":
+                raise OCRResponseError("OCR response is not an assistant message")
+            return _extract_openai_message_content(message.get("content"))
+        content = _extract_direct_text(first, ("text",))
+    else:
+        content = _extract_direct_text(response_json, ("markdown", "content", "text"))
+    if content is not None:
+        return content
+    raise OCRResponseError("GLM OpenAI response missing markdown/text content")
 
 
 def extract_glm_maas_markdown(response_json: dict[str, Any]) -> str:
     """Extract Markdown from GLM MaaS responses.
 
-    The MaaS API may return markdown under top-level keys or nested result/data blocks.
+    The layout_parsing API uses ``md_results``. Configured adapters may also
+    return typed text fields in nested result/data blocks.
     """
 
+    _validate_ocr_response(response_json)
     content = _extract_glm_nested_text(response_json)
-    if content:
+    if content is not None:
         return content
-    raise ValueError("GLM MaaS response missing markdown/text content")
+    raise OCRResponseError("GLM MaaS response missing markdown/text content")
 
 
-def _extract_openai_message_content(content: Any) -> str | None:
-    if isinstance(content, str) and content.strip():
+def _extract_openai_message_content(content: Any) -> str:
+    if isinstance(content, str):
         return content.strip()
-    if not isinstance(content, list):
-        return None
+    if not isinstance(content, list) or not content:
+        raise OCRResponseError("OCR message contains no transcription text")
     parts: list[str] = []
     for item in content:
-        if isinstance(item, dict):
-            text_value = item.get("text")
-            if isinstance(text_value, str) and text_value.strip():
-                parts.append(text_value.strip())
-    if not parts:
-        return None
+        _validate_ocr_response(item)
+        if item.get("type") != "text" or not isinstance(item.get("text"), str):
+            raise OCRResponseError("OCR message contains unexpected or malformed content")
+        parts.append(item["text"].strip())
     return "\n".join(parts)
 
 
 def _extract_glm_nested_text(payload: Any) -> str | None:
     if isinstance(payload, str):
-        text = payload.strip()
-        return text or None
+        return payload.strip()
     if isinstance(payload, list):
+        if not payload:
+            return None
+        parts: list[str] = []
         for entry in payload:
             nested = _extract_glm_nested_text(entry)
-            if nested:
-                return nested
-        return None
+            if nested is None:
+                raise OCRResponseError("GLM MaaS response contains an incomplete result list")
+            parts.append(nested)
+        return "\n\n".join(parts)
     if not isinstance(payload, dict):
         return None
 
-    for key in ("markdown", "content", "text", "result_markdown"):
-        value = payload.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
+    _validate_ocr_response(payload)
+    text = _extract_direct_text(
+        payload, ("md_results", "markdown", "content", "text", "result_markdown")
+    )
+    if text is not None:
+        return text
 
     for key in ("data", "result", "output"):
-        nested = _extract_glm_nested_text(payload.get(key))
-        if nested:
+        if key in payload:
+            nested = _extract_glm_nested_text(payload[key])
+            if nested is None:
+                raise OCRResponseError("GLM MaaS response contains malformed nested output")
             return nested
     return None
 
@@ -1252,9 +1294,9 @@ async def submit_tiles(
 
     if last_error is None:
         last_error = RuntimeError("No OCR backend candidates available")
-    if isinstance(last_error, RemoteOCRError):
-        # Native policies have a single provider and already expose a sanitized,
-        # actionable error. Preserve it after all sibling requests have drained.
+    if isinstance(last_error, (RemoteOCRError, OCRResponseError)):
+        # Validation errors expose a sanitized, actionable explanation. Preserve
+        # it after all candidates failed and sibling requests have drained.
         raise last_error
     raise RuntimeError(
         "OCR failover exhausted all backend candidates: " + ", ".join(chain)
@@ -1495,7 +1537,10 @@ async def _submit_batch(
             response = await http_client.post(endpoint, headers=headers, json=payload)
             status_code = response.status_code
             response.raise_for_status()
-            data = response.json()
+            try:
+                data = response.json()
+            except ValueError as exc:
+                raise OCRResponseError("OCR response is not valid JSON") from exc
             markdown = _extract_markdown_batch(data, tile_ids, backend_mode=backend_mode)
             latency_ms = int((time.perf_counter() - start) * 1000)
             request_id = _extract_request_id(response, data)
@@ -1516,6 +1561,10 @@ async def _submit_batch(
                 served_model=str(served_model) if served_model is not None else None,
                 prompt_template=prompt_template,
             )
+        except OCRResponseError:
+            # An identical request cannot repair refused/truncated/malformed
+            # output. Let the configured failover policy choose another backend.
+            raise
         except httpx.HTTPStatusError as exc:
             status_code = exc.response.status_code
             if _should_try_next_model_alias(
@@ -1537,6 +1586,8 @@ async def _submit_batch(
                     next_model,
                 )
                 continue
+            if status_code not in {408, 409, 429} and status_code < 500:
+                raise
             last_error = exc
             LOGGER.warning(
                 "OCR request failed (mode=%s, status=%s, attempt=%s/%s)",
@@ -1655,59 +1706,38 @@ def _extract_markdown_batch(
 ) -> list[str]:
     """Normalize various olmOCR response formats with multi-input support."""
 
-    if not isinstance(response_json, dict):
-        raise ValueError("OCR response must be a JSON object")
+    _validate_ocr_response(response_json)
 
     if backend_mode == BACKEND_MODE_MAAS:
         if len(tile_ids) != 1:
-            raise ValueError("GLM MaaS response requires exactly one tile id")
+            raise OCRResponseError("GLM MaaS response requires exactly one tile id")
         return [extract_glm_maas_markdown(response_json)]
 
-    # OpenAI-compatible format: {"choices": [{"message": {"content": "..."}}]}
-    try:
-        openai_chunk = extract_glm_openai_markdown(response_json)
-    except ValueError:
-        openai_chunk = None
-    if openai_chunk is not None:
+    # A recognized protocol owns its result, including any validation failure.
+    # Never rescue an incomplete choice with unrelated top-level/batch fields.
+    if "choices" in response_json or any(
+        key in response_json for key in ("markdown", "content", "text")
+    ):
         if len(tile_ids) != 1:
-            raise ValueError("OpenAI-compatible responses require exactly one tile id")
-        return [openai_chunk]
+            raise OCRResponseError("OpenAI-compatible responses require exactly one tile id")
+        return [extract_glm_openai_markdown(response_json)]
 
-    def _extract_from_entry(entry: dict) -> str | None:
-        if not isinstance(entry, dict):
-            return None
-        if "markdown" in entry:
-            return str(entry["markdown"])
-        if "content" in entry:
-            return str(entry["content"])
-        if "text" in entry:
-            return str(entry["text"])
-        return None
-
-    buckets: list[str] = []
-    results = response_json.get("results")
-    data_entries = response_json.get("data")
-    source = None
-    if isinstance(results, list) and len(results) >= len(tile_ids):
-        source = results
-    elif isinstance(data_entries, list) and len(data_entries) >= len(tile_ids):
-        source = data_entries
-
-    if source is not None:
-        for idx, tile_id in enumerate(tile_ids):
-            entry = source[idx]
-            chunk = _extract_from_entry(entry)
+    for key in ("results", "data"):
+        if key not in response_json:
+            continue
+        source = response_json[key]
+        if not isinstance(source, list) or len(source) != len(tile_ids) or not source:
+            raise OCRResponseError("OCR response result count does not match the submitted tiles")
+        chunks: list[str] = []
+        for entry in source:
+            _validate_ocr_response(entry)
+            chunk = _extract_direct_text(entry, ("markdown", "content", "text"))
             if chunk is None:
-                raise ValueError(f"OCR response missing markdown content for tile {tile_id}")
-            buckets.append(chunk)
-        return buckets
+                raise OCRResponseError("OCR response missing markdown content for a tile")
+            chunks.append(chunk)
+        return chunks
 
-    # Single-field fallback for older endpoints
-    single = _extract_from_entry(response_json)
-    if single is not None and len(tile_ids) == 1:
-        return [single]
-
-    raise ValueError("OCR response missing markdown content for batch")
+    raise OCRResponseError("OCR response missing markdown content for batch")
 
 
 def _extract_request_id(response: httpx.Response, payload: dict) -> str | None:

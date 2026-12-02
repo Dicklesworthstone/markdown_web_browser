@@ -25,6 +25,7 @@ from app.hardware import (
 )
 from app.ocr_client import (
     OCRRequest,
+    OCRResponseError,
     build_glm_maas_payload,
     build_glm_openai_chat_payload,
     extract_glm_maas_markdown,
@@ -423,6 +424,138 @@ async def test_custom_remote_preserves_policy_model_and_served_identity(model):
     assert result.batches[0].served_model == "served-fixture-model"
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"choices": [{"finish_reason": "length", "message": {"content": "private-partial-output"}}]},
+        {"choices": [{"finish_reason": "stop", "message": {"content": "partial", "refusal": "private-refusal"}}]},
+        {"markdown": None},
+        {"markdown": {"detail": "private-malformed-output"}},
+        {"error": {"detail": "private-provider-error"}, "text": "partial"},
+        ["private-nonobject-output"],
+        b"private-invalid-json",
+    ],
+)
+async def test_invalid_success_responses_never_publish_or_retry_the_same_request(
+    payload, tmp_path, monkeypatch,
+):
+    settings = get_settings()
+    settings = replace(
+        settings,
+        storage=replace(settings.storage, db_path=tmp_path / "runs.db"),
+        ocr=replace(settings.ocr, server_url="https://ocr.example/v1", local_url=None),
+    )
+    calls = 0
+    sleeps = []
+    progress = []
+    preview = []
+
+    async def record_sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr(ocr_client_module, "_sleep", record_sleep)
+
+    def handle(request):
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, **({"content": payload} if isinstance(payload, bytes) else {"json": payload}))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        with pytest.raises(OCRResponseError) as failure:
+            await submit_tiles(
+                requests=[OCRRequest("tile", b"tile")], settings=settings, client=client,
+                on_progress=lambda done, total: progress.append((done, total)),
+                on_preview=lambda event, data: preview.append(event),
+            )
+    assert "private-" not in str(failure.value)
+    assert calls == 1 and sleeps == []
+    assert progress == [] and preview == ["markdown-reset"]
+
+
+async def test_incomplete_compatible_output_drains_siblings_before_returning(tmp_path):
+    settings = get_settings()
+    settings = replace(
+        settings,
+        storage=replace(settings.storage, db_path=tmp_path / "runs.db"),
+        ocr=replace(settings.ocr, server_url="https://ocr.example/v1", local_url=None,
+                    min_concurrency=2, max_concurrency=2),
+    )
+    sibling_started = asyncio.Event()
+    sibling_drained = asyncio.Event()
+    calls = []
+
+    async def handle(request):
+        payload = json.loads(request.content)
+        encoded = payload["messages"][0]["content"][1]["image_url"]["url"].split(",", 1)[1]
+        index = int(base64.b64decode(encoded))
+        calls.append(index)
+        if index == 0:
+            await asyncio.wait_for(sibling_started.wait(), 2)
+            return httpx.Response(200, json={
+                "choices": [{"finish_reason": "length", "message": {"content": "Partial"}}],
+            })
+        sibling_started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            sibling_drained.set()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        with pytest.raises(OCRResponseError, match="incomplete"):
+            await asyncio.wait_for(submit_tiles(
+                requests=[OCRRequest(str(i), str(i).encode()) for i in range(3)],
+                settings=settings, client=client,
+            ), 5)
+    assert set(calls) == {0, 1} and len(calls) == 2
+    assert sibling_drained.is_set()
+
+
+@pytest.mark.parametrize(
+    "status,retry",
+    [(400, False), (401, False), (403, False), (404, False), (422, False),
+     (408, True), (409, True), (429, True), (500, True), (503, True)],
+)
+async def test_compatible_http_retries_only_transient_failures(status, retry, tmp_path, monkeypatch):
+    settings = get_settings()
+    settings = replace(
+        settings,
+        storage=replace(settings.storage, db_path=tmp_path / "runs.db"),
+        ocr=replace(settings.ocr, server_url="https://ocr.example/v1", local_url=None),
+    )
+    calls = 0
+    sleeps = []
+
+    async def record_sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr(ocr_client_module, "_sleep", record_sleep)
+
+    def handle(request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(status, json={"error": "fixture-error"})
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "stop", "message": {"content": "Complete invoice"}}],
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        submission = submit_tiles(
+            requests=[OCRRequest("tile", b"tile")], settings=settings, client=client,
+        )
+        if retry:
+            result = await submission
+            assert result.markdown_chunks == ["Complete invoice"]
+            assert result.batches[0].attempts == 2
+        else:
+            with pytest.raises(RuntimeError, match="failover exhausted") as failure:
+                await submission
+            assert isinstance(failure.value.__cause__, httpx.HTTPStatusError)
+            assert failure.value.__cause__.response.status_code == status
+    assert calls == (2 if retry else 1)
+    assert sleeps == ([3.0] if retry else [])
+
+
 def test_extract_glm_openai_markdown_from_string_content() -> None:
     response = {"choices": [{"message": {"content": "# Parsed"}}]}
     assert extract_glm_openai_markdown(response) == "# Parsed"
@@ -554,7 +687,10 @@ async def test_submit_tiles_glm_maas_contract_and_telemetry() -> None:
             seen_models.append(None)
             seen_files.append(None)
         idx = len(seen_urls)
-        return httpx.Response(200, json={"request_id": f"maas-{idx}", "markdown": f"# tile {idx}"})
+        return httpx.Response(200, json={
+            "id": f"task-{idx}", "request_id": f"maas-{idx}", "model": "GLM-OCR",
+            "md_results": f"# tile {idx}", "layout_details": [],
+        })
 
     transport = httpx.MockTransport(_handler)
     async with httpx.AsyncClient(transport=transport) as client:
