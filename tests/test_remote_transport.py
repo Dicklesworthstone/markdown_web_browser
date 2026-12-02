@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import shutil
+import signal
 import sys
 import textwrap
 from pathlib import Path
@@ -193,6 +194,99 @@ async def test_cancellation_kills_uncooperative_helper_and_reaps_it(helper, tmp_
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Inherited flock descriptors require POSIX")
+async def test_http_helper_retains_ocr_capacity_after_python_worker_is_killed(helper, tmp_path):
+    from app.worker_capacity import CapacityConfigurationError, SharedResourceCapacity
+
+    database = tmp_path / "runs.db"
+    pid_path = tmp_path / "orphan-http-pid"
+    release_path = tmp_path / "release-http-helper"
+    executable = helper(
+        f"""
+        request = json.load(sys.stdin)
+        with open({str(pid_path)!r}, "w") as output:
+            output.write(str(os.getpid()))
+        while not os.path.exists({str(release_path)!r}):
+            time.sleep(0.01)
+        os._exit(0)
+        """
+    )
+    parent = await asyncio.create_subprocess_exec(
+        sys.executable, "-c",
+        "import asyncio, base64, sys\n"
+        "from dataclasses import replace\n"
+        "from pathlib import Path\n"
+        "from app.settings import get_settings, RemoteOCRSettings\n"
+        "from app.remote_ocr import remote_client, submit_remote_tile\n"
+        "from app.worker_capacity import SharedResourceCapacity\n"
+        "async def run():\n"
+        "    settings = replace(get_settings().ocr, remote=RemoteOCRSettings(\n"
+        "        openai_api_key='fixture-key', runtime_binary=sys.argv[2]))\n"
+        "    capacity = SharedResourceCapacity(Path(sys.argv[1]), 1, resource='ocr')\n"
+        "    tile = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC')\n"
+        "    async with remote_client(settings=settings) as client:\n"
+        "        await submit_remote_tile(tile_bytes=tile, model='fixture-model',\n"
+        "            settings=settings, backend_mode='openai-responses',\n"
+        "            client=client, capacity=capacity)\n"
+        "asyncio.run(run())\n",
+        str(database), executable,
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        cwd=Path(__file__).resolve().parents[1],
+    )
+    native_pid = None
+    native_exited = False
+    try:
+        native_pid = await _wait_pid(pid_path)
+        parent.kill()
+        await asyncio.wait_for(parent.wait(), 5)
+        os.kill(native_pid, 0)
+        capacity = SharedResourceCapacity(database, 1, resource="ocr")
+        lease = None
+        try:
+            lease = capacity.try_acquire()
+            assert lease is None, "inflight native HTTP exchange lost its global OCR slot"
+        finally:
+            if lease is not None:
+                lease.close()
+            capacity.close()
+        incompatible = SharedResourceCapacity(database, 2, resource="ocr")
+        lease = None
+        try:
+            with pytest.raises(CapacityConfigurationError, match="same ocr limit"):
+                lease = incompatible.try_acquire()
+        finally:
+            if lease is not None:
+                lease.close()
+            incompatible.close()
+        release_path.touch()
+        replacement = SharedResourceCapacity(database, 2, resource="ocr")
+        lease = None
+        try:
+            async with asyncio.timeout(5):
+                while lease is None:
+                    try:
+                        lease = replacement.try_acquire()
+                    except CapacityConfigurationError:
+                        pass
+                    if lease is None:
+                        await asyncio.sleep(0.01)
+        finally:
+            if lease is not None:
+                lease.close()
+            replacement.close()
+        native_exited = True
+    finally:
+        release_path.touch()
+        if parent.returncode is None:
+            parent.kill()
+        await parent.wait()
+        if native_pid is not None and not native_exited:
+            try:
+                os.kill(native_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Exercises POSIX process signals")

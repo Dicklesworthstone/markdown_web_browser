@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, nullcontext
 import base64
 import logging
@@ -42,6 +43,7 @@ from app.remote_ocr import (
     remote_endpoint,
     remote_headers,
     remote_health_url,
+    send_with_cleanup,
     submit_remote_tile,
 )
 from app.worker_capacity import (
@@ -86,6 +88,27 @@ GENERIC_OCR_PROMPT = (
     "Extract all visible text from the attached image and return clean Markdown preserving headings, "
     "lists, tables, code blocks, and reading order."
 )
+
+
+@asynccontextmanager
+async def _focr_slot(settings: Settings) -> AsyncGenerator[tuple[int, ...]]:
+    """Count local inference globally and admit only one loaded model at a time."""
+    local = SharedResourceCapacity(settings.storage.db_path, 1, resource="ocr-local")
+    capacity = SharedResourceCapacity(
+        settings.storage.db_path, settings.ocr.global_max_concurrency, resource="ocr"
+    )
+    try:
+        # Wait for the model first, leaving remote requests their global budget.
+        async with (
+            async_capacity_slot(local) as local_lease,
+            async_capacity_slot(capacity) as global_lease,
+        ):
+            yield local_lease.inherited_fds + global_lease.inherited_fds
+    finally:
+        try:
+            await capacity.aclose()
+        finally:
+            await local.aclose()
 
 
 def _matching_model_policy(name: str | None):
@@ -875,19 +898,17 @@ async def healthcheck_ocr_backend(
         png = BytesIO()
         image.save(png, format="PNG")
         started = time.perf_counter()
-        capacity = SharedResourceCapacity(
-            cfg.storage.db_path, cfg.ocr.global_max_concurrency, resource="ocr"
-        )
         try:
             async with (
                 asyncio.timeout(cfg.ocr.focr_timeout_seconds),
-                async_capacity_slot(capacity),
+                _focr_slot(cfg) as inherited_fds,
             ):
                 result = await run_focr_batch(
                     requests=[OCRRequest("health-check", png.getvalue())],
                     executable=probe.endpoint,
                     model=probe.model,
                     timeout_seconds=cfg.ocr.focr_timeout_seconds,
+                    inherited_fds=inherited_fds,
                 )
         except (FocrError, CapacityConfigurationError, TimeoutError) as exc:
             return OCRBackendHealth(
@@ -897,8 +918,6 @@ async def healthcheck_ocr_backend(
                 detail=str(exc) or "focr health check exceeded its admission/inference deadline",
                 local_service=local_service,
             )
-        finally:
-            capacity.close()
         return OCRBackendHealth(
             backend=probe.backend,
             healthy=True,
@@ -1120,21 +1139,14 @@ async def submit_tiles(
             raise ValueError("A focr batch must use the configured local model")
         reset_preview("focr", 1)
         started = time.perf_counter()
-        capacity = SharedResourceCapacity(
-            cfg.storage.db_path, cfg.ocr.global_max_concurrency, resource="ocr"
-        )
-        try:
-            async with async_capacity_slot(capacity):
-                batch = await run_focr_batch(
-                    requests=requests,
-                    executable=cfg.ocr.focr_executable,
-                    model=cfg.ocr.model,
-                    timeout_seconds=cfg.ocr.focr_timeout_seconds,
-                )
-        finally:
-            # run_focr_batch drains process creation, execution and staging
-            # before cancellation propagates, so the slot fences real work.
-            capacity.close()
+        async with _focr_slot(cfg) as inherited_fds:
+            batch = await run_focr_batch(
+                requests=requests,
+                executable=cfg.ocr.focr_executable,
+                model=cfg.ocr.model,
+                timeout_seconds=cfg.ocr.focr_timeout_seconds,
+                inherited_fds=inherited_fds,
+            )
         telemetry = OCRBatchTelemetry(
             tile_ids=tuple(request.tile_id for request in requests),
             latency_ms=int((time.perf_counter() - started) * 1000),
@@ -1377,7 +1389,7 @@ async def _submit_tiles_single_backend(
         # Every protocol produces one tile per response. Only encode after a
         # slot opens, including while the adaptive limiter is shrinking.
         for index, request in pending:
-            async with limiter.slot(), async_capacity_slot(capacity):
+            async with limiter.slot():
                 if native_remote:
                     response = await submit_remote_tile(
                         tile_bytes=request.tile_bytes,
@@ -1385,6 +1397,7 @@ async def _submit_tiles_single_backend(
                         settings=settings.ocr,
                         backend_mode=backend.backend_mode,
                         client=http_client,
+                        capacity=capacity,
                     )
                     tile_ids = (request.tile_id,)
                     batch = _BatchResult(
@@ -1413,6 +1426,7 @@ async def _submit_tiles_single_backend(
                         use_fp8=settings.ocr.use_fp8,
                         backend_mode=backend.backend_mode,
                         backend_id=backend.backend_id,
+                        capacity=capacity,
                     )
                 await limiter.record(batch.telemetry)
             (markdown_chunks[index],) = batch.markdown
@@ -1457,7 +1471,7 @@ async def _submit_tiles_single_backend(
                 # telemetry after the task group has drained all siblings.
                 raise errors.exceptions[0]
     finally:
-        capacity.close()
+        await capacity.aclose()
 
     quota_status = _quota_tracker.record(
         len(requests), limit=settings.ocr.daily_quota_tiles, ratio=_QUOTA_WARNING_RATIO
@@ -1540,6 +1554,7 @@ async def _submit_batch(
     use_fp8: bool,
     backend_mode: str,
     backend_id: str,
+    capacity: SharedResourceCapacity | None = None,
 ) -> _BatchResult:
     payload_bytes = sum(tile.size_bytes for tile in tiles) + 2048
     attempts = 0
@@ -1562,9 +1577,14 @@ async def _submit_batch(
         )
         served_model = payload.get("model") if isinstance(payload, dict) else None
         prompt_template = resolve_prompt_template(model_override or tiles[0].model or served_model)
-        start = time.perf_counter()
         try:
-            response = await http_client.post(endpoint, headers=headers, json=payload)
+            async with async_capacity_slot(capacity) if capacity is not None else nullcontext() as lease:
+                start = time.perf_counter()
+                response = await send_with_cleanup(
+                    http_client, http_client.build_request("POST", endpoint, headers=headers, json=payload),
+                    capacity_lease=lease,
+                )
+                latency_ms = int((time.perf_counter() - start) * 1000)
             status_code = response.status_code
             response.raise_for_status()
             try:
@@ -1572,7 +1592,6 @@ async def _submit_batch(
             except ValueError as exc:
                 raise OCRResponseError("OCR response is not valid JSON") from exc
             markdown = _extract_markdown_batch(data, tile_ids, backend_mode=backend_mode)
-            latency_ms = int((time.perf_counter() - start) * 1000)
             request_id = _extract_request_id(response, data)
             telemetry = OCRBatchTelemetry(
                 tile_ids=tile_ids,
@@ -1591,6 +1610,8 @@ async def _submit_batch(
                 served_model=str(served_model) if served_model is not None else None,
                 prompt_template=prompt_template,
             )
+        except CapacityConfigurationError:
+            raise
         except OCRResponseError:
             # An identical request cannot repair refused/truncated/malformed
             # output. Let the configured failover policy choose another backend.

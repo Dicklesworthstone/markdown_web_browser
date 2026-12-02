@@ -11,6 +11,9 @@ import base64
 from dataclasses import replace
 import io
 import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
 from typing import Iterator
 
 import httpx
@@ -103,6 +106,7 @@ async def test_native_submit_preserves_order_limits_and_manifest_telemetry(alias
 
     settings = _native_settings(alias)
     images = [create_real_test_image(width=256, height=192, text=str(i)) for i in range(3)]
+    both_started = asyncio.Event()
     second_started = asyncio.Event()
     active = peak = 0
     completed = []
@@ -116,6 +120,11 @@ async def test_native_submit_preserves_order_limits_and_manifest_telemetry(alias
         active += 1
         peak = max(peak, active)
         try:
+            # File-lock admission can start either worker first. Force overlap
+            # before deliberately completing tile 1 before tile 0.
+            if active == 2:
+                both_started.set()
+            await asyncio.wait_for(both_started.wait(), timeout=2)
             if index == 0:
                 await asyncio.wait_for(second_started.wait(), timeout=2)
             elif index == 1:
@@ -1124,8 +1133,9 @@ async def test_submit_tiles_local_cpu_latency_uses_hysteresis_suppression(
         use_fp8: bool,
         backend_mode: str,
         backend_id: str,
+        capacity,
     ):
-        del endpoint, headers, http_client, use_fp8, backend_mode, backend_id
+        del endpoint, headers, http_client, use_fp8, backend_mode, backend_id, capacity
         tile_ids = tuple(tile.tile_id for tile in tile_batch)
         telemetry = ocr_client_module.OCRBatchTelemetry(
             tile_ids=tile_ids,
@@ -1261,7 +1271,9 @@ async def test_cancellation_bounds_encoding_and_drains_inflight_ocr(monkeypatch)
         try:
             await asyncio.wait_for(two_inflight.wait(), 2)
             assert encoded == ["0", "1"]
-            assert len(asyncio.all_tasks() - existing_tasks) == 3  # submission and two workers
+            # One submission, two workers, and two cancellation-drained HTTP
+            # tasks; task count remains bounded by concurrency, not tile count.
+            assert len(asyncio.all_tasks() - existing_tasks) == 5
         finally:
             job.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -1822,6 +1834,28 @@ async def test_preview_publication_failure_takes_precedence_over_concurrent_prov
     release = asyncio.Event()
     started = 0
     published = []
+    completed = 0
+    both_completed = asyncio.Event()
+    original_submit = ocr_client_module.submit_remote_tile
+
+    async def complete_together(**kwargs):
+        # Admission cleanup can finish on different executor turns. Align the
+        # actual adapter outcomes so both intended worker failures occur before
+        # TaskGroup cancellation; a merely pending preview is not a failure.
+        nonlocal completed
+        try:
+            outcome = await original_submit(**kwargs)
+        except ocr_client_module.RemoteOCRError as exc:
+            outcome = exc
+        completed += 1
+        if completed == 2:
+            both_completed.set()
+        await both_completed.wait()
+        if isinstance(outcome, ocr_client_module.RemoteOCRError):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(ocr_client_module, "submit_remote_tile", complete_together)
 
     def preview(event, payload):
         if event == "markdown-chunk":
@@ -1868,3 +1902,206 @@ async def test_preview_publication_failure_takes_precedence_over_concurrent_prov
                 job.cancel()
             await asyncio.gather(job, return_exceptions=True)
     assert published == ["publisher"]
+
+
+async def test_ocr_global_budget_across_processes_and_fifty_tiles(tmp_path):
+    """Two actual Python processes send fifty HTTP requests through one budget."""
+    active = peak = completed = 0
+    overlapping = asyncio.Event()
+    connections = set()
+
+    async def handle(reader, writer):
+        nonlocal active, peak, completed
+        task = asyncio.current_task()
+        connections.add(task)
+        try:
+            headers = await reader.readuntil(b"\r\n\r\n")
+            length = next(
+                int(line.split(b":", 1)[1])
+                for line in headers.split(b"\r\n") if line.lower().startswith(b"content-length:")
+            )
+            payload = json.loads(await reader.readexactly(length))
+            assert payload["model"] == "gpt-6-luna"
+            active += 1
+            peak = max(peak, active)
+            if active >= 2:
+                overlapping.set()
+            try:
+                await asyncio.wait_for(overlapping.wait(), 15)
+                await asyncio.sleep(0.02)
+            finally:
+                active -= 1
+            body = json.dumps(_native_response("openai-responses", "gpt-6-luna", "# Tile")).encode()
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                + f"Content-Length: {len(body)}\r\n\r\n".encode() + body
+            )
+            await writer.drain()
+            completed += 1
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            connections.discard(task)
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    address = server.sockets[0].getsockname()
+    image = base64.b64encode(create_real_test_image(width=64, height=64)).decode()
+    program = """
+import asyncio, base64, json, sys
+from dataclasses import replace
+from pathlib import Path
+from app.ocr_client import OCRRequest, submit_tiles
+from app.settings import get_settings
+base = get_settings()
+settings = replace(base,
+    storage=replace(base.storage, db_path=Path(sys.argv[1])),
+    ocr=replace(base.ocr, local_url=None, remote_provider='openai', model='gpt-6-luna',
+        min_concurrency=2, max_concurrency=2, global_max_concurrency=2,
+        remote=replace(base.ocr.remote, transport='httpx', openai_api_key='owned-fixture',
+            openai_base_url=sys.argv[2])))
+async def main():
+    image = base64.b64decode(sys.argv[3])
+    jobs = await asyncio.gather(*(
+        submit_tiles(requests=[OCRRequest(f'{j}-{i}', image) for i in range(5)], settings=settings)
+        for j in range(5)))
+    assert all(result.markdown_chunks == ['# Tile'] * 5 for result in jobs)
+    print(json.dumps({'completed': sum(len(result.markdown_chunks) for result in jobs)}))
+asyncio.run(main())
+"""
+    children = []
+    try:
+        for _ in range(2):
+            children.append(await asyncio.create_subprocess_exec(
+                sys.executable, "-c", program, str(tmp_path / "runs.db"),
+                f"http://127.0.0.1:{address[1]}/v1", image,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                cwd=Path(__file__).resolve().parents[1],
+            ))
+        results = await asyncio.wait_for(
+            asyncio.gather(*(child.communicate() for child in children)), 45
+        )
+        for child, (stdout, stderr) in zip(children, results, strict=True):
+            assert child.returncode == 0, stderr.decode()
+            assert json.loads(stdout) == {"completed": 25}
+        assert completed == 50 and peak == 2 and active == 0
+    finally:
+        for child in children:
+            if child.returncode is None:
+                child.kill()
+            await child.wait()
+        server.close()
+        await server.wait_closed()
+        for task in list(connections):
+            task.cancel()
+        await asyncio.gather(*connections, return_exceptions=True)
+
+
+def _shared_budget_settings(tmp_path, native):
+    settings = _native_settings("luna") if native else get_settings()
+    return replace(
+        settings,
+        storage=replace(settings.storage, db_path=tmp_path / "runs.db"),
+        ocr=replace(
+            settings.ocr, server_url="https://ocr.example/v1", local_url=None,
+            min_concurrency=1, max_concurrency=1, global_max_concurrency=1,
+        ),
+    )
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["compatible", "native"])
+async def test_ocr_shared_slot_is_released_during_retry_backoff(tmp_path, monkeypatch, native):
+    from app import remote_ocr
+
+    settings = _shared_budget_settings(tmp_path, native)
+    sleeping, release = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def sleep_in_backoff(delay):
+        sleeping.set()
+        await release.wait()
+
+    if native:
+        # Keep the capacity poller's sleep intact while gating provider backoff.
+        monkeypatch.setattr(remote_ocr, "asyncio", SimpleNamespace(**{
+            **vars(asyncio), "sleep": sleep_in_backoff,
+        }))
+    else:
+        monkeypatch.setattr(ocr_client_module, "_sleep", sleep_in_backoff)
+
+    async def handle(request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(503)
+        body = (
+            _native_response("openai-responses", "gpt-6-luna", "# Complete")
+            if native else {"choices": [{"message": {"content": "# Complete"}}]}
+        )
+        return httpx.Response(200, json=body)
+
+    requests = [OCRRequest("tile", create_real_test_image(width=64, height=64))]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        first = asyncio.create_task(submit_tiles(requests=requests, settings=settings, client=client))
+        try:
+            await asyncio.wait_for(sleeping.wait(), 5)
+            second = await asyncio.wait_for(
+                submit_tiles(requests=requests, settings=settings, client=client), 5
+            )
+            assert second.markdown_chunks == ["# Complete"] and not first.done()
+            release.set()
+            retried = await asyncio.wait_for(first, 5)
+            assert retried.markdown_chunks == ["# Complete"]
+            assert retried.batches[0].attempts == 2 and calls == 3
+        finally:
+            release.set()
+            if not first.done():
+                first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["compatible", "native"])
+async def test_ocr_shared_slot_retained_until_cancelled_response_drains(tmp_path, native):
+    from app.worker_capacity import SharedResourceCapacity
+
+    settings = _shared_budget_settings(tmp_path, native)
+    reading, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    competitor = SharedResourceCapacity(settings.storage.db_path, 1, resource="ocr")
+
+    class GatedResponse(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            reading.set()
+            await asyncio.Future()
+            yield b"unreachable"
+
+        async def aclose(self):
+            closing.set()
+            await release.wait()
+
+    async def handle(request):
+        return httpx.Response(200, stream=GatedResponse())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        pending = asyncio.create_task(submit_tiles(
+            requests=[OCRRequest("tile", create_real_test_image(width=64, height=64))],
+            settings=settings, client=client,
+        ))
+        try:
+            await asyncio.wait_for(reading.wait(), 5)
+            pending.cancel()
+            await asyncio.wait_for(closing.wait(), 5)
+            pending.cancel()
+            await asyncio.sleep(0)
+            assert not pending.done()
+            assert await asyncio.to_thread(competitor.try_acquire) is None
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(pending, 5)
+            lease = await asyncio.to_thread(competitor.try_acquire)
+            assert lease is not None
+            lease.close()
+        finally:
+            release.set()
+            if not pending.done():
+                pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            await competitor.aclose()

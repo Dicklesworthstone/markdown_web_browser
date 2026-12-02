@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 
 import pytest
@@ -38,6 +39,10 @@ marker = Path(os.environ["MDWB_FOCR_TEST_MARKER"])
 marker.write_text(json.dumps([os.getpid(), str(Path.cwd()), names, model]))
 if mode == "hang":
     time.sleep(90)
+if mode == "hold-capacity":
+    while not marker.with_suffix(".release").exists():
+        time.sleep(0.01)
+    os._exit(0)
 if mode == "missing-model":
     print("model artifact is missing", file=sys.stderr)
     sys.exit(3)
@@ -144,3 +149,100 @@ async def test_stopping_batch_reaps_child_before_removing_inputs(executable, tmp
     assert not Path(directory).exists()
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Inherited flock descriptors require POSIX")
+async def test_native_child_retains_capacity_after_python_worker_is_killed(
+    executable, tmp_path, monkeypatch
+):
+    """A surviving model process must fence slots and configuration until exit."""
+    from app.worker_capacity import CapacityConfigurationError, SharedResourceCapacity
+
+    monkeypatch.setenv("MDWB_FOCR_TEST_MODE", "hold-capacity")
+    database = tmp_path / "runs.db"
+    marker = tmp_path / "observed.json"
+    parent = await asyncio.create_subprocess_exec(
+        sys.executable, "-c",
+        "import asyncio, sys\n"
+        "from dataclasses import replace\n"
+        "from pathlib import Path\n"
+        "from app.settings import get_settings\n"
+        "from app.ocr_client import OCRRequest, submit_tiles\n"
+        "async def run():\n"
+        "    settings = get_settings()\n"
+        "    settings = replace(settings,\n"
+        "        storage=replace(settings.storage, db_path=Path(sys.argv[1])),\n"
+        "        ocr=replace(settings.ocr, backend='focr', model='unlimited-ocr',\n"
+        "            focr_model='unlimited-ocr', focr_executable=sys.argv[2],\n"
+        "            global_max_concurrency=1))\n"
+        "    await submit_tiles(requests=[OCRRequest('tile', b'pixels')], settings=settings)\n"
+        "asyncio.run(run())\n",
+        str(database), str(executable),
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        cwd=Path(__file__).resolve().parents[1],
+    )
+    native_pid = None
+    native_exited = False
+    try:
+        async with asyncio.timeout(15):
+            while native_pid is None:
+                if marker.is_file():
+                    try:
+                        native_pid = json.loads(marker.read_text())[0]
+                    except json.JSONDecodeError:
+                        pass
+                if native_pid is None:
+                    assert parent.returncode is None, "worker exited before native inference"
+                    await asyncio.sleep(0.01)
+        parent.kill()
+        await asyncio.wait_for(parent.wait(), 5)
+        os.kill(native_pid, 0)  # The native model process outlives its Python parent.
+        for resource in ("ocr", "ocr-local"):
+            capacity = SharedResourceCapacity(database, 1, resource=resource)
+            lease = None
+            try:
+                lease = capacity.try_acquire()
+                assert lease is None, f"surviving native process lost its {resource} slot"
+            finally:
+                if lease is not None:
+                    lease.close()
+                capacity.close()
+            # The parent is dead and this test holds no registration. Only the
+            # surviving native process can reject a new deployment's limit.
+            incompatible = SharedResourceCapacity(database, 2, resource=resource)
+            lease = None
+            try:
+                with pytest.raises(CapacityConfigurationError, match=f"same {resource} limit"):
+                    lease = incompatible.try_acquire()
+            finally:
+                if lease is not None:
+                    lease.close()
+                incompatible.close()
+        marker.with_suffix(".release").touch()
+        for resource in ("ocr", "ocr-local"):
+            replacement = SharedResourceCapacity(database, 2, resource=resource)
+            lease = None
+            try:
+                async with asyncio.timeout(5):
+                    while lease is None:
+                        try:
+                            lease = replacement.try_acquire()
+                        except CapacityConfigurationError:
+                            pass
+                        if lease is None:
+                            await asyncio.sleep(0.01)
+            finally:
+                if lease is not None:
+                    lease.close()
+                replacement.close()
+        native_exited = True
+    finally:
+        marker.with_suffix(".release").touch()
+        if parent.returncode is None:
+            parent.kill()
+        await parent.wait()
+        if native_pid is not None and not native_exited:
+            try:
+                os.kill(native_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass

@@ -17,6 +17,7 @@ from typing import TypeVar
 import httpx
 
 PROTOCOL = "mdwb.http.v1"
+CAPACITY_FDS_EXTENSION = "mdwb_capacity_fds"
 MAX_INPUT_BYTES = 32 * 1024 * 1024
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_HEADER_BYTES = 64 * 1024
@@ -126,7 +127,9 @@ class _Child:
         )
 
 
-async def _spawn_child(executable: str, payload: bytes, limit: int) -> _Child:
+async def _spawn_child(
+    executable: str, payload: bytes, limit: int, inherited_fds: tuple[int, ...] = ()
+) -> _Child:
     child_environment = {"PATH": os.pathsep.join(os.get_exec_path())}
     if os.name == "nt" and "SystemRoot" in os.environ:
         child_environment["SystemRoot"] = os.environ["SystemRoot"]
@@ -137,6 +140,7 @@ async def _spawn_child(executable: str, payload: bytes, limit: int) -> _Child:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         env=child_environment,
+        pass_fds=inherited_fds,
     )
     # No await between obtaining the Process and starting all pipe readers.
     return _Child(process, payload, limit)
@@ -217,7 +221,12 @@ class AsupersyncTransport(httpx.AsyncBaseTransport):
             raise httpx.TransportError("Asupersync transport is closed", request=request)
         # JSON may escape each response byte as six ASCII characters.
         limit = self.max_response_bytes * 6 + MAX_HEADER_BYTES * 6 + 4096
-        spawn = asyncio.create_task(_spawn_child(self.executable, payload, limit))
+        inherited_fds = request.extensions.get(CAPACITY_FDS_EXTENSION, ())
+        if not isinstance(inherited_fds, tuple) or any(
+            type(fd) is not int or fd < 0 for fd in inherited_fds
+        ):
+            raise httpx.LocalProtocolError("Invalid local capacity descriptors", request=request)
+        spawn = asyncio.create_task(_spawn_child(self.executable, payload, limit, inherited_fds))
         self._spawns.add(spawn)
         try:
             async with asyncio.timeout(self.timeout_s):

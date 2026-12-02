@@ -161,6 +161,7 @@ query_logs/
 *.db
 *.worker-capacity/
 *.ocr-capacity/
+*.ocr-local-capacity/
 *.sqlite3
 *.db-journal
 *.db-shm

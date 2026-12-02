@@ -34,7 +34,7 @@ from app.worker_capacity import (
 from tests.test_worker_queue import redis_queue as redis_queue
 
 
-@pytest.mark.parametrize("resource", ["capture", "ocr"])
+@pytest.mark.parametrize("resource", ["capture", "ocr", "ocr-local"])
 def test_slots_are_shared_and_live_worker_limits_must_agree(tmp_path, resource):
     database = tmp_path / "runs.db"
     first = SharedResourceCapacity(database, 2, resource=resource)
@@ -77,7 +77,7 @@ def test_invalid_capacity_is_refused(tmp_path, limit):
         SharedResourceCapacity(tmp_path / "runs.db", limit)
 
 
-@pytest.mark.parametrize("resource", ["capture", "ocr"])
+@pytest.mark.parametrize("resource", ["capture", "ocr", "ocr-local"])
 async def test_process_death_releases_slots_without_a_lease_timeout(tmp_path, resource):
     database = tmp_path / "runs.db"
     child = await asyncio.create_subprocess_exec(
@@ -285,6 +285,55 @@ async def test_ocr_release_keeps_loop_responsive_and_drains_repeated_cancellatio
         await asyncio.gather(submission, return_exceptions=True)
         capacity.close()
         contender.close()
+
+
+async def test_ocr_registration_close_stays_responsive_through_repeated_cancellation(
+    tmp_path, monkeypatch
+):
+    database = tmp_path / "runs.db"
+    capacity = SharedResourceCapacity(database, 1, resource="ocr")
+    replacement = SharedResourceCapacity(database, 2, resource="ocr")
+    lease = capacity.try_acquire()
+    assert lease is not None
+    lease.close()
+    close_entered, allow_close, close_finished = Event(), Event(), Event()
+    original_close = capacity.close
+
+    def slow_close():
+        close_entered.set()
+        assert allow_close.wait(5), "OCR registration-close barrier was not released"
+        original_close()
+        close_finished.set()
+
+    monkeypatch.setattr(capacity, "close", slow_close)
+    closing = asyncio.create_task(capacity.aclose())
+    try:
+        assert await asyncio.to_thread(close_entered.wait, 2)
+        ticked = asyncio.Event()
+        asyncio.get_running_loop().call_soon(ticked.set)
+        await asyncio.wait_for(ticked.wait(), 1)
+        assert not closing.done() and not close_finished.is_set()
+        with pytest.raises(CapacityConfigurationError, match="OCR_GLOBAL_MAX_CONCURRENCY"):
+            replacement.try_acquire()
+        closing.cancel()
+        await asyncio.sleep(0)
+        closing.cancel()
+        await asyncio.sleep(0)
+        assert not closing.done() and not close_finished.is_set()
+        with pytest.raises(CapacityConfigurationError, match="OCR_GLOBAL_MAX_CONCURRENCY"):
+            replacement.try_acquire()
+        allow_close.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(closing, 5)
+        assert close_finished.is_set()
+        new_lease = replacement.try_acquire()
+        assert new_lease is not None
+        new_lease.close()
+    finally:
+        allow_close.set()
+        await asyncio.gather(closing, return_exceptions=True)
+        original_close()
+        replacement.close()
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "invalid", "1.5"])

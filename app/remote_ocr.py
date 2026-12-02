@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -21,6 +22,8 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.settings import OCRSettings
+from app.worker_capacity import CapacityLease, SharedResourceCapacity, async_capacity_slot
+from app.remote_transport import CAPACITY_FDS_EXTENSION, _finish_cleanup
 
 NATIVE_REMOTE_MODES = frozenset({"openai-responses", "anthropic-messages", "gemini-interactions"})
 USER_AGENT = "mdwb (+https://github.com/Dicklesworthstone/markdown_web_browser)"
@@ -335,6 +338,41 @@ def _invalid_json_constant(value: str) -> None:
     raise ValueError("Non-JSON number")
 
 
+async def send_with_cleanup(
+    client: httpx.AsyncClient, request: httpx.Request, *,
+    capacity_lease: CapacityLease | None = None, **options: Any,
+) -> httpx.Response:
+    """Cancel a request once and drain its cleanup before releasing admission.
+
+    Repeated caller cancellation must not interrupt HTTPX response cleanup or
+    the Asupersync helper's process reap. A response returned in the cancellation
+    race is closed here because its caller will never receive it.
+    """
+    if capacity_lease is not None:
+        # Transport-local metadata stays out of headers and the provider body.
+        request.extensions[CAPACITY_FDS_EXTENSION] = capacity_lease.inherited_fds
+    task = asyncio.create_task(client.send(request, **options))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        task.cancel()
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not task.cancelled():
+            try:
+                response = task.result()
+            except Exception:
+                pass
+            else:
+                await _finish_cleanup(response.aclose())
+        raise
+
+
 async def submit_remote_tile(
     *,
     tile_bytes: bytes,
@@ -342,12 +380,14 @@ async def submit_remote_tile(
     settings: OCRSettings,
     backend_mode: str,
     client: httpx.AsyncClient,
+    capacity: SharedResourceCapacity | None = None,
 ) -> RemoteOCRResponse:
     payload = _payload(tile_bytes, model, settings, backend_mode)
     endpoint = remote_endpoint(settings=settings, backend_mode=backend_mode)
     headers = remote_headers(settings=settings, backend_mode=backend_mode)
     timeout = _timeout(settings)
     started = time.perf_counter()
+    waiting_s = 0.0
     for attempt in range(1, MAX_ATTEMPTS + 1):
         retry_after = None
         status: int | None = None
@@ -358,38 +398,46 @@ async def submit_remote_tile(
                 "POST", endpoint, headers=headers, content=payload,
                 extensions={"timeout": timeout.as_dict()},
             )
-            async with asyncio.timeout(settings.remote.timeout_s):
-                response = await client.send(request, stream=True, follow_redirects=False, auth=None)
-                try:
-                    status = response.status_code
-                    if 200 <= status < 300:
-                        raw = await _read_response(response)
-                        try:
-                            document = json.loads(raw, parse_constant=_invalid_json_constant)
-                        except (ValueError, UnicodeDecodeError):
-                            raise RemoteOCRError("Native OCR provider returned invalid JSON") from None
-                        if not isinstance(document, dict):
-                            raise RemoteOCRError("Native OCR response must be a JSON object")
-                        markdown = _extract_markdown(document, backend_mode)
-                        served = document.get("model")
-                        request_id = (
-                            response.headers.get("x-request-id") or response.headers.get("request-id")
-                            or response.headers.get("x-goog-request-id") or document.get("id")
-                        )
-                        return RemoteOCRResponse(
-                            markdown=markdown,
-                            requested_model=model,
-                            served_model=served if isinstance(served, str) and served else None,
-                            request_id=request_id if isinstance(request_id, str) and request_id else None,
-                            status_code=status,
-                            payload_bytes=len(payload),
-                            latency_ms=int((time.perf_counter() - started) * 1000),
-                            attempts=attempt,
-                            usage=_usage(document, backend_mode),
-                        )
-                    retry_after = response.headers.get("Retry-After")
-                finally:
-                    await response.aclose()
+            waiting = time.perf_counter()
+            async with async_capacity_slot(capacity) if capacity is not None else nullcontext() as lease:
+                waiting_s += time.perf_counter() - waiting
+                # Capacity wait is not a provider timeout or a latency signal
+                # for the per-capture concurrency controller.
+                async with asyncio.timeout(settings.remote.timeout_s):
+                    response = await send_with_cleanup(
+                        client, request, capacity_lease=lease,
+                        stream=True, follow_redirects=False, auth=None,
+                    )
+                    try:
+                        status = response.status_code
+                        if 200 <= status < 300:
+                            raw = await _read_response(response)
+                            try:
+                                document = json.loads(raw, parse_constant=_invalid_json_constant)
+                            except (ValueError, UnicodeDecodeError):
+                                raise RemoteOCRError("Native OCR provider returned invalid JSON") from None
+                            if not isinstance(document, dict):
+                                raise RemoteOCRError("Native OCR response must be a JSON object")
+                            markdown = _extract_markdown(document, backend_mode)
+                            served = document.get("model")
+                            request_id = (
+                                response.headers.get("x-request-id") or response.headers.get("request-id")
+                                or response.headers.get("x-goog-request-id") or document.get("id")
+                            )
+                            return RemoteOCRResponse(
+                                markdown=markdown,
+                                requested_model=model,
+                                served_model=served if isinstance(served, str) and served else None,
+                                request_id=request_id if isinstance(request_id, str) and request_id else None,
+                                status_code=status,
+                                payload_bytes=len(payload),
+                                latency_ms=int((time.perf_counter() - started - waiting_s) * 1000),
+                                attempts=attempt,
+                                usage=_usage(document, backend_mode),
+                            )
+                        retry_after = response.headers.get("Retry-After")
+                    finally:
+                        await _finish_cleanup(response.aclose())
         except RemoteOCRError as exc:
             exc.attempts = attempt
             exc.status_code = status

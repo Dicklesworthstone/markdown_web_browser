@@ -158,22 +158,36 @@ manifest schema if they need to be echoed downstream.
 ### Shared OCR capacity
 
 `OCR_GLOBAL_MAX_CONCURRENCY` bounds active OCR submissions across all jobs using
-the same `RUNS_DB_PATH`. Each remote tile request, including its retries, holds
-one slot; a local `focr ocr-batch` invocation holds one slot because that adapter
-processes its tiles with concurrency one. Per-capture adaptive concurrency and
-model-policy limits still apply, so neither can raise the shared ceiling. Local
-inference health checks use the same budget and a bounded admission/inference
-deadline.
+the same `RUNS_DB_PATH`. Each HTTP attempt holds one slot through response cleanup.
+Retry backoff and backend failover release the slot, allowing other captures to
+proceed. Admission waits do not count as provider latency or consume a provider
+request timeout. Per-capture adaptive concurrency and model-policy limits still
+apply, so neither can raise the shared ceiling.
+
+A local `focr ocr-batch` invocation also occupies one global slot. A separate
+singleton pool prevents simultaneous local model loads, including when several
+captures or API processes request local inference. Waiting local batches take
+the local slot before the global one, leaving remote requests their budget.
+Local inference health checks use both pools and retain their bounded
+admission/inference deadline.
 
 Waiting submissions yield to the event loop and remain subject to the capture's
 timeout or cancellation. Slots are released after the request or subprocess has
-stopped. Separate OS locks beside the database, in `runs.db.ocr-capacity/`, keep
-OCR admission independent of browser capacity and release immediately on process
-death. Every process sharing a database must use the same limit; incompatible
-live registrations fail explicitly. Stop active OCR work before changing it.
+stopped, including when cancellation repeats during cleanup. On POSIX, local
+inference and native HTTP helper children inherit the slot and registration
+descriptors. If a Python worker is killed, its surviving child retains admission
+until it exits, preventing replacement work from exceeding the ceiling.
+
+Separate OS locks beside the database, in `<RUNS_DB_PATH>.ocr-capacity/` and
+`<RUNS_DB_PATH>.ocr-local-capacity/`, keep OCR admission independent of browser
+capacity. Every process sharing a database must use the same global limit;
+incompatible live registrations fail explicitly without retrying providers or
+marking them unhealthy. Stop active OCR work before changing the limit.
 The shared filesystem must support OS advisory locks, as required for the
 existing browser-capacity locks. Separate run databases have separate budgets;
-set the limits accordingly when they use the same external OCR service.
+set the limits accordingly when they use the same external OCR service. These
+limits bound active requests and batches; they do not impose a daily token or
+spend allowance.
 
 ### Native remote screenshot-to-Markdown
 
@@ -594,7 +608,8 @@ the entire capture or sequential crawl and its callback/cleanup drain. Capacity
 is acquired before Arq takes a job lease, starts its execution timeout, or
 increments its retry counter. Waiting for capacity therefore keeps the job
 queued without consuming retries. OCR tile concurrency still follows the
-selected capture policy; this is not a separate global OCR request/token budget.
+selected capture policy and the separate shared OCR request budget described
+above.
 
 Execution slots and live-worker registrations use OS file locks in
 `<RUNS_DB_PATH>.worker-capacity/`, next to the resolved database path. All workers

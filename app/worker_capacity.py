@@ -8,7 +8,7 @@ The database and this directory must live on a filesystem supporting OS locks.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 import errno
 import math
@@ -20,7 +20,7 @@ from uuid import uuid4
 
 
 class CapacityConfigurationError(ValueError):
-    """Active processes disagree about a server-owned resource ceiling."""
+    """Shared admission is unavailable or its server-owned limits disagree."""
 
 
 def _try_lock(path: Path) -> BinaryIO | None:
@@ -63,6 +63,20 @@ class CapacityLease:
             self._handle.close()
             self._capacity._leases.discard(self)
 
+    @property
+    def inherited_fds(self) -> tuple[int, ...]:
+        """POSIX child descriptors retaining both admission and its live limit.
+
+        Read while owning the lease, then pass through subprocess ``pass_fds``
+        so native work stays fenced even if its Python parent is killed.
+        """
+        registration = self._capacity._registration
+        if self._handle.closed or registration is None or registration.closed:
+            raise RuntimeError("Cannot inherit a released capacity lease")
+        if os.name != "posix":
+            return ()
+        return (self._handle.fileno(), registration.fileno())
+
 
 class SharedResourceCapacity:
     """A process-independent bound with compatible live-worker configuration.
@@ -77,14 +91,14 @@ class SharedResourceCapacity:
         db_path: Path,
         limit: int,
         *,
-        resource: Literal["capture", "ocr"] = "capture",
+        resource: Literal["capture", "ocr", "ocr-local"] = "capture",
     ) -> None:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
-            raise ValueError("Shared capacity must be a positive integer")
-        if resource not in {"capture", "ocr"}:
-            raise ValueError("Shared capacity resource must be capture or ocr")
+            raise CapacityConfigurationError("Shared capacity must be a positive integer")
+        if resource not in {"capture", "ocr", "ocr-local"}:
+            raise CapacityConfigurationError("Shared capacity resource must be capture, ocr or ocr-local")
         database = db_path.resolve()
-        suffix = ".worker-capacity" if resource == "capture" else ".ocr-capacity"
+        suffix = ".worker-capacity" if resource == "capture" else f".{resource}-capacity"
         self.directory = database.parent / (database.name + suffix)
         self.limit = limit
         self.resource = resource
@@ -103,7 +117,9 @@ class SharedResourceCapacity:
                 try:
                     peer_limit = int(path.stem.split("-")[1])
                 except (IndexError, ValueError) as exc:
-                    raise RuntimeError(f"Invalid {self.resource} capacity registration") from exc
+                    raise CapacityConfigurationError(
+                        f"Invalid {self.resource} capacity registration"
+                    ) from exc
                 handle = _try_lock(path)
                 if handle is not None:
                     if reusable is None and peer_limit == self.limit:
@@ -125,7 +141,7 @@ class SharedResourceCapacity:
                 path = self.directory / f"worker-{self.limit}-{uuid4().hex}.lock"
                 reusable = _try_lock(path)
                 if reusable is None:
-                    raise RuntimeError(f"Could not register {self.resource} capacity")
+                    raise CapacityConfigurationError(f"Could not register {self.resource} capacity")
             self._registration = reusable
             reusable = None
         finally:
@@ -164,11 +180,15 @@ class SharedResourceCapacity:
                 self._registration = None
             self._closed = True
 
+    async def aclose(self) -> None:
+        """Release registration off-loop after all admitted work has drained."""
+        await _finish_capacity_io(self.close)
+
 
 @asynccontextmanager
 async def async_capacity_slot(
     capacity: SharedResourceCapacity, *, poll_interval: float = 0.05
-) -> AsyncGenerator[None, None]:
+) -> AsyncGenerator[CapacityLease, None]:
     """Wait off-loop for a slot and retain it through the admitted operation.
 
     The caller supplies its operation deadline and drains child work before
@@ -184,6 +204,10 @@ async def async_capacity_slot(
             admission = asyncio.create_task(asyncio.to_thread(capacity.try_acquire))
             try:
                 lease = await asyncio.shield(admission)
+            except OSError as exc:
+                raise CapacityConfigurationError(
+                    f"Could not access shared {capacity.resource} capacity"
+                ) from exc
             except asyncio.CancelledError:
                 while not admission.done():
                     try:
@@ -202,16 +226,21 @@ async def async_capacity_slot(
                 raise
             if lease is None:
                 await asyncio.sleep(poll_interval)
-        yield
+        yield lease
     finally:
         if lease is not None:
-            release = asyncio.create_task(asyncio.to_thread(lease.close))
-            cancelled = False
-            while not release.done():
-                try:
-                    await asyncio.shield(release)
-                except asyncio.CancelledError:
-                    cancelled = True
-            release.result()
-            if cancelled:
-                raise asyncio.CancelledError
+            await _finish_capacity_io(lease.close)
+
+
+async def _finish_capacity_io(operation: Callable[[], None]) -> None:
+    """Finish descriptor cleanup even when cancellation repeats."""
+    task = asyncio.create_task(asyncio.to_thread(operation))
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    task.result()
+    if cancelled:
+        raise asyncio.CancelledError

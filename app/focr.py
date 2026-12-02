@@ -59,13 +59,17 @@ async def _settle[T](task: asyncio.Task[T]) -> T:
     return task.result()
 
 
-async def _command(binary: str, args: list[str], cwd: Path | None, output_limit: int) -> tuple[int, bytes, str]:
+async def _command(
+    binary: str, args: list[str], cwd: Path | None, output_limit: int,
+    *, inherited_fds: tuple[int, ...] = (),
+) -> tuple[int, bytes, str]:
     # Own the process even if cancellation races with its creation.
     spawning = asyncio.create_task(
         asyncio.create_subprocess_exec(
             binary, *args, cwd=cwd, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             start_new_session=os.name == "posix",
+            pass_fds=inherited_fds,
         )
     )
     cancelled = False
@@ -113,11 +117,17 @@ def _timeout(seconds: float) -> float:
     return seconds
 
 
-async def probe_focr_version(*, executable: str | Path, timeout_seconds: float = 5.0) -> str:
+async def probe_focr_version(
+    *, executable: str | Path, timeout_seconds: float = 5.0,
+    inherited_fds: tuple[int, ...] = (),
+) -> str:
     """Run the installed CLI, checking its machine-readable stdout version line."""
     try:
         async with asyncio.timeout(_timeout(timeout_seconds)):
-            code, output, stderr = await _command(_resolve_binary(executable), ["--version"], None, 1024)
+            code, output, stderr = await _command(
+                _resolve_binary(executable), ["--version"], None, 1024,
+                inherited_fds=inherited_fds,
+            )
     except TimeoutError as exc:
         raise FocrError("focr version probe timed out") from exc
     if code:
@@ -181,7 +191,7 @@ def _parse_batch(
 
 async def run_focr_batch(
     *, requests: Sequence[OCRRequest], executable: str | Path, model: str | Path,
-    timeout_seconds: float,
+    timeout_seconds: float, inherited_fds: tuple[int, ...] = (),
 ) -> FocrBatchResult:
     """Load the local model once for all tiles. Input IDs stay outside filesystem paths."""
     binary = _resolve_binary(executable)
@@ -197,7 +207,9 @@ async def run_focr_batch(
     names = [f"tile-{i:06d}.png" for i in range(len(requests))]
     try:
         async with asyncio.timeout(_timeout(timeout_seconds)):
-            await probe_focr_version(executable=binary, timeout_seconds=timeout_seconds)
+            await probe_focr_version(
+                executable=binary, timeout_seconds=timeout_seconds, inherited_fds=inherited_fds
+            )
             with tempfile.TemporaryDirectory(prefix="mdwb-focr-") as directory:
                 root = Path(directory)
                 staging = asyncio.create_task(asyncio.to_thread(_stage, root, names, requests))
@@ -208,7 +220,7 @@ async def run_focr_batch(
                     raise
                 code, output, stderr = await _command(binary, [
                     "ocr-batch", "--json", "--model", selected_model, "--inputs-from", "inputs.txt"
-                ], root, _MAX_BATCH_OUTPUT)
+                ], root, _MAX_BATCH_OUTPUT, inherited_fds=inherited_fds)
             try:
                 result = await asyncio.to_thread(_parse_batch, output, names, requests, selected_model)
             except FocrError as exc:

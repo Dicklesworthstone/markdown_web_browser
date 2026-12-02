@@ -308,14 +308,22 @@ async def test_complete_serialized_request_budget_includes_prompt_and_utf8(setti
         return httpx.Response(200, json=response_document("openai-responses"))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        args = {"tile_bytes": PNG, "model": "vision-模版", "backend_mode": "openai-responses", "client": client}
-        await submit_remote_tile(settings=settings, **args)
+        await submit_remote_tile(
+            tile_bytes=PNG, model="vision-模版", backend_mode="openai-responses",
+            client=client, settings=settings,
+        )
         wire_bytes = len(calls[0].content)
         assert wire_bytes > len(PNG)
         with pytest.raises(RemoteOCRError, match="byte limit") as error:
-            await submit_remote_tile(settings=replace(settings, max_batch_bytes=wire_bytes - 1), **args)
+            await submit_remote_tile(
+                tile_bytes=PNG, model="vision-模版", backend_mode="openai-responses",
+                client=client, settings=replace(settings, max_batch_bytes=wire_bytes - 1),
+            )
         assert error.value.attempts == 0 and len(calls) == 1
-        await submit_remote_tile(settings=replace(settings, max_batch_bytes=wire_bytes), **args)
+        await submit_remote_tile(
+            tile_bytes=PNG, model="vision-模版", backend_mode="openai-responses",
+            client=client, settings=replace(settings, max_batch_bytes=wire_bytes),
+        )
         assert len(calls) == 2
 
 
