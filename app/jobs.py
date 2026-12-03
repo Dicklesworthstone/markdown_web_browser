@@ -2163,6 +2163,49 @@ class JobManager:
         if jobs_to_clean:
             LOGGER.info("Cleaned up memory for %d completed jobs", len(jobs_to_clean))
 
+    async def _adopt_committed_terminal(self, job_id: str) -> bool:
+        """Let a committed outcome win while its writer finishes returning.
+
+        A terminal RunRecord proves publication finished; a cancellation event
+        alone does not. Reading it must never release the executing task's
+        capacity or writer fence, which remain owned by that task's cleanup.
+        """
+        owner = self._job_owners.get(job_id)
+
+        def read_terminal():
+            record = self.store.fetch_queued_run(job_id, owner=owner)
+            if record is None or not self._is_terminal_value(record.status):
+                return None
+            error = None
+            if record.status != JobState.DONE:
+                events = self.store.read_job_events(job_id, owner=owner, limit=_EVENT_HISTORY_LIMIT)
+                for event in reversed(events):
+                    saved = event.get("snapshot")
+                    if isinstance(saved, dict) and saved.get("state") == record.status:
+                        value = saved.get("error")
+                        error = value if isinstance(value, str) else None
+                        break
+                if record.status == JobState.CANCELLED and error is None:
+                    error = (
+                        self.store.dispatch_cancel_reason(job_id)
+                        or self.store.local_cancel_reason(job_id)
+                    )
+            return record, error
+
+        terminal = await _await_thread_write(read_terminal)
+        if terminal is None:
+            return False
+        record, error = terminal
+        snapshot = self._snapshots.get(job_id)
+        if snapshot is not None:
+            snapshot.update(state=record.status, error=error, manifest_path=record.manifest_path)
+            if record.status == JobState.DONE:
+                snapshot["progress"] = {"done": record.tiles_total or 0, "total": record.tiles_total or 0}
+            self._timed_out_jobs.discard(job_id)
+            # This reflects a persisted outcome, rather than declaring a new
+            # completion or cancelling a task still draining its final write.
+            self._broadcast(job_id)
+        return True
 
     async def _watchdog_loop(self) -> None:
         """Background task that monitors jobs and times out stuck ones.
@@ -2199,6 +2242,12 @@ class JobManager:
                         continue
                     elapsed_seconds = time.monotonic() - started
                     if elapsed_seconds > self._job_timeout_seconds:
+                        if await self._adopt_committed_terminal(job_id):
+                            continue
+                        # The runner can finish while the database read is in
+                        # flight. Never time out a completed or replaced task.
+                        if self._is_terminal(job_id) or self._capture_started.get(job_id) != started:
+                            continue
                         LOGGER.error(
                             "Job %s timed out after %.1fs in state %s",
                             job_id,
@@ -4072,4 +4121,3 @@ def _extract_markdown_links(markdown: str) -> list[str]:
             seen.add(href)
             out.append(href)
     return out
-

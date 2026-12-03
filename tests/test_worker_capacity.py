@@ -1271,7 +1271,7 @@ async def test_watchdog_preserves_completion_committed_before_timeout(tmp_path, 
 
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     api = JobManager(store=store, dispatch_queue=cast(JobQueue, UndeliveredAbortQueue()))
-    worker = JobManager(store=store, runner=_fake_runner, job_timeout_seconds=3600)
+    worker = JobManager(store=store, runner=_fake_runner, job_timeout_seconds=3600, max_active_jobs=1)
     request = JobCreateRequest(url="https://example.com/watchdog-completion", reuse_cache=False)
     job_id = (await api.create_job(request))["id"]
     committed, release = Event(), Event()
@@ -1302,9 +1302,11 @@ async def test_watchdog_preserves_completion_committed_before_timeout(tmp_path, 
             await sleep(delay)
 
     monkeypatch.setattr(store, "update_status", gated_update)
-    attempt = asyncio.create_task(
-        worker.run_queued_capture(job_id, request, retry=False, cache_key=None)
-    )
+    async def deliver():
+        with capture_writer_lock(store.db_path, job_id, retry_delay=1):
+            return await worker.run_queued_capture(job_id, request, retry=False, cache_key=None)
+
+    attempt = asyncio.create_task(deliver())
     watchdog = None
     try:
         assert await asyncio.to_thread(committed.wait, 3)
@@ -1318,15 +1320,21 @@ async def test_watchdog_preserves_completion_committed_before_timeout(tmp_path, 
         # Inspect live state before any accessor can reconcile it from storage.
         assert worker._snapshots[job_id]["state"] == "DONE"
         assert worker._snapshots[job_id]["error"] is None
+        assert not worker._tasks[job_id].cancelling()
+        assert not attempt.done() and worker._capture_slots.locked()
+        with pytest.raises(Retry), capture_writer_lock(store.db_path, job_id, retry_delay=1):
+            pytest.fail("terminal reconciliation released a writer still returning from its commit")
         release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(attempt, 3)
+        completed = await asyncio.wait_for(attempt, 3)
+        assert completed["state"] == "DONE"
+        assert not worker._capture_slots.locked()
+        with capture_writer_lock(store.db_path, job_id, retry_delay=1):
+            pass
         await worker.flush_events()
-        states = [
-            event.get("snapshot", {}).get("state")
-            for event in store.read_job_events(job_id, owner=None)
-        ]
+        events = store.read_job_events(job_id, owner=None)
+        states = [event.get("snapshot", {}).get("state") for event in events]
         assert states[-1] == "DONE" and "FAILED" not in states
+        assert not any(event.get("snapshot", {}).get("error") for event in events)
     finally:
         release.set()
         if watchdog is not None:
@@ -1336,6 +1344,132 @@ async def test_watchdog_preserves_completion_committed_before_timeout(tmp_path, 
         await asyncio.gather(attempt, return_exceptions=True)
         await worker.shutdown()
         await api.shutdown()
+        await store.aclose()
+
+
+@pytest.mark.parametrize("terminal", ["FAILED", "CANCELLED"])
+async def test_watchdog_preserves_committed_failure_or_cancellation_reason(tmp_path, monkeypatch, terminal):
+    from datetime import datetime, timezone
+    import app.jobs as jobs_module
+    from app.jobs import JobManager
+    from app.store import StorageConfig, Store
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store, job_timeout_seconds=1)
+    job_id = f"committed-{terminal.lower()}"
+    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
+    store.update_status(job_id=job_id, status=terminal)
+    reason = "model unavailable" if terminal == "FAILED" else "cancelled by owner"
+    store.append_job_event(
+        job_id=job_id, owner=None,
+        entry={"event": "snapshot", "snapshot": {"id": job_id, "state": terminal, "error": reason}},
+    )
+    manager._snapshots[job_id] = {
+        "id": job_id, "url": "https://example.com", "state": "CAPTURING", "error": None,
+    }
+    manager._capture_started[job_id] = jobs_module.time.monotonic() - 2
+    async def pending_cleanup() -> None:
+        await asyncio.Event().wait()
+
+    idle = asyncio.create_task(pending_cleanup())
+    manager._tasks[job_id] = idle
+    cycle = asyncio.Event()
+    ticks = 0
+    sleep = asyncio.sleep
+
+    async def tick(delay):
+        nonlocal ticks
+        if delay == 60:
+            ticks += 1
+            if ticks > 1:
+                cycle.set()
+                await asyncio.Event().wait()
+        await sleep(0)
+
+    monkeypatch.setattr(jobs_module.asyncio, "sleep", tick)
+    watchdog = asyncio.create_task(manager._watchdog_loop())
+    try:
+        await asyncio.wait_for(cycle.wait(), 3)
+        assert manager._snapshots[job_id]["state"] == terminal
+        assert manager._snapshots[job_id]["error"] == reason
+        assert not idle.cancelling()
+        assert job_id not in manager._timed_out_jobs
+        await manager.flush_events()
+        events = store.read_job_events(job_id, owner=None)
+        assert events[-1]["snapshot"]["state"] == terminal
+        assert events[-1]["snapshot"]["error"] == reason
+    finally:
+        watchdog.cancel()
+        idle.cancel()
+        await asyncio.gather(watchdog, idle, return_exceptions=True)
+        manager._tasks.clear()
+        await manager.shutdown()
+        await store.aclose()
+
+
+async def test_watchdog_actual_timeout_keeps_writer_fenced_until_cleanup_finishes(tmp_path, monkeypatch):
+    import app.jobs as jobs_module
+    from app.jobs import JobManager
+    from app.schemas import JobCreateRequest
+    from app.store import StorageConfig, Store
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    entered, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def running(**kwargs):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+
+    manager = JobManager(store=store, runner=running, job_timeout_seconds=3600, max_active_jobs=1)
+    created = await manager.create_job(JobCreateRequest(url="https://example.com/timeout", reuse_cache=False))
+    job_id = created["id"]
+    attempt = manager._tasks[job_id]
+    await asyncio.wait_for(entered.wait(), 3)
+    manager._job_timeout_seconds = 1
+    manager._capture_started[job_id] = jobs_module.time.monotonic() - 2
+    cycle = asyncio.Event()
+    ticks = 0
+    sleep = asyncio.sleep
+
+    async def tick(delay):
+        nonlocal ticks
+        if delay == 60:
+            ticks += 1
+            if ticks > 1:
+                cycle.set()
+                await asyncio.Event().wait()
+        await sleep(0)
+
+    monkeypatch.setattr(jobs_module.asyncio, "sleep", tick)
+    watchdog = asyncio.create_task(manager._watchdog_loop())
+    try:
+        await asyncio.wait_for(cycle.wait(), 3)
+        await asyncio.wait_for(cleaning.wait(), 3)
+        assert not attempt.done() and manager._capture_slots.locked()
+        error = manager._snapshots[job_id]["error"]
+        assert isinstance(error, str) and "timeout" in error.lower()
+        record = store.fetch_run(job_id)
+        assert record is not None and record.status == "CAPTURING"
+        with pytest.raises(Retry), capture_writer_lock(store.db_path, job_id, retry_delay=1):
+            pytest.fail("watchdog released capture ownership before cleanup drained")
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(attempt, 3)
+        record = store.fetch_run(job_id)
+        assert record is not None and record.status == "FAILED"
+        assert manager._snapshots[job_id]["state"] == "FAILED"
+        assert not manager._capture_slots.locked()
+        with capture_writer_lock(store.db_path, job_id, retry_delay=1):
+            pass
+    finally:
+        release.set()
+        watchdog.cancel()
+        await asyncio.gather(watchdog, attempt, return_exceptions=True)
+        await manager.shutdown()
         await store.aclose()
 
 
