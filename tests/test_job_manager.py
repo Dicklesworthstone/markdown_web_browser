@@ -683,7 +683,8 @@ async def test_job_manager_event_log_records_history(tmp_path: Path):
     history = manager.get_events(job_id)
 
     assert history
-    assert history[0]["snapshot"]["state"] == JobState.BROWSER_STARTING.value
+    assert history[0]["snapshot"]["state"] == JobState.QUEUED.value
+    assert any(event.get("snapshot", {}).get("state") == "BROWSER_STARTING" for event in history)
     assert history[-1]["snapshot"]["state"] == JobState.DONE.value
 
 
@@ -894,7 +895,7 @@ async def test_cache_key_respects_overrides(tmp_path: Path, monkeypatch: pytest.
     different_override = await manager.create_job(
         JobCreateRequest(url="https://example.com/override", viewport_width=1200)
     )
-    assert different_override["state"] == JobState.BROWSER_STARTING
+    assert different_override["state"] == JobState.QUEUED
     await manager._tasks[different_override["id"]]
 
 
@@ -2605,7 +2606,9 @@ async def test_job_manager_shutdown_cancels_active_tasks(tmp_path: Path):
     assert manager._tasks == {}
     final_snap = manager.get_snapshot(job_id)
     assert final_snap is not None
-    assert final_snap["state"] == JobState.CANCELLED.value
+    assert final_snap["state"] == JobState.CAPTURING.value
+    assert store.dispatch_backend(job_id) == "local"
+    assert store.dispatch_cancel_reason(job_id) is None
 
 
 @pytest.mark.asyncio
@@ -3204,8 +3207,11 @@ async def test_pending_webhook_persistence_stays_off_loop_and_drains_before_canc
     store = GatedStore(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     manager = JobManager(store=store, runner=_fake_runner, webhook_sender=sender)
     monkeypatch.setattr(main, "JOB_MANAGER", manager)
-    snapshot = await manager.create_job(
-        JobCreateRequest(url="https://example.com/pending-hook", reuse_cache=False)
+    # Explicit unreserved deliveries still exercise pending registration;
+    # default local HTTP admissions now allocate atomically before returning.
+    snapshot = await manager._submit_job(
+        JobCreateRequest(url="https://example.com/pending-hook", reuse_cache=False),
+        job_id="pending-webhook-delivery", tags=None, owner=None,
     )
     job_id = snapshot["id"]
     task = manager._tasks[job_id]
@@ -3299,7 +3305,8 @@ async def test_capture_artifact_write_keeps_api_responsive_and_drains_before_can
         if cancel:
             assert await manager.cancel_job(job_id)
             await asyncio.sleep(0)
-            assert not await manager.cancel_job(job_id)  # API cancellation is idempotent.
+            assert await manager.cancel_job(job_id)  # Durable intent remains acknowledged.
+            assert store.dispatch_cancel_reason(job_id) == "cancelled by user"
             task.cancel()  # Shutdown may cancel an already draining task again.
             await asyncio.sleep(0)
             assert not task.done() and not finished.is_set()
@@ -3438,7 +3445,7 @@ async def test_event_publication_waits_for_commit_and_pending_memory_is_bounded(
 
 async def test_failed_event_commit_refuses_admission_and_never_broadcasts_success(tmp_path):
     class FailingStore(Store):
-        def append_job_event(self, **kwargs):
+        def _append_event_in_session(self, *args, **kwargs):
             raise OSError("controlled event disk failure")
 
     store = FailingStore(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
@@ -3451,7 +3458,10 @@ async def test_failed_event_commit_refuses_admission_and_never_broadcasts_succes
             )
         assert manager._tasks == {} and global_queue.empty()
         assert store.read_global_events(owner=None)[2] == []
-        assert manager._event_writer is not None and manager._event_writer.done()
+        assert manager._event_writer is None
+        assert manager._submitting == 0
+        assert store.pending_dispatches(backend="local") == []
+        assert store.list_runs()[1] == 0
     finally:
         manager.unsubscribe_all(global_queue)
         store.engine.dispose()
@@ -4048,8 +4058,9 @@ async def test_cancellation_during_allocation_leaves_no_queued_ghost(tmp_path: P
 
     store = DelayedStore(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     manager = JobManager(store=store, runner=_fake_runner)
-    snapshot = await manager.create_job(
-        JobCreateRequest(url="https://example.com/allocation", reuse_cache=False)
+    snapshot = await manager._submit_job(
+        JobCreateRequest(url="https://example.com/allocation", reuse_cache=False),
+        job_id="unreserved-allocation", tags=None, owner=None,
     )
     job_id = snapshot["id"]
     task = manager._tasks[job_id]
@@ -4073,8 +4084,9 @@ async def test_allocation_failure_surfaces_without_stuck_task(tmp_path: Path):
 
     store = FailingStore(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     manager = JobManager(store=store, runner=_fake_runner)
-    snapshot = await manager.create_job(
-        JobCreateRequest(url="https://example.com/failure", reuse_cache=False)
+    snapshot = await manager._submit_job(
+        JobCreateRequest(url="https://example.com/failure", reuse_cache=False),
+        job_id="unreserved-allocation-failure", tags=None, owner=None,
     )
     job_id = snapshot["id"]
     with pytest.raises(OSError, match="controlled allocation failure"):
@@ -4277,7 +4289,8 @@ async def test_shutdown_deadline_prevents_late_success_from_cancellation_swallow
         with pytest.raises(asyncio.CancelledError):
             await task
     record = store.fetch_run(snapshot["id"])
-    assert record is not None and record.status == JobState.CANCELLED
+    assert record is not None and record.status == JobState.CAPTURING
+    assert store.dispatch_cancel_reason(snapshot["id"]) is None
     assert manager._tasks == {}
     store.engine.dispose()
 

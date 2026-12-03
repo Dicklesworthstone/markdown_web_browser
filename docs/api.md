@@ -176,8 +176,13 @@ A crash after a terminal run write but before its event commit is reconciled
 under the same SQLite write lock. The journal records one new current snapshot
 with `data.reason: terminal-record-recovery`; it does not invent missing earlier
 stages. An already acknowledged cancellation/failure reconciles the run's
-terminal status without duplicating its event. Durable job admission, requeueing
-interrupted captures and worker recovery remain separate unfinished queue work.
+terminal status without duplicating its event. New uncached captures persist
+their request, owner, execution backend and initial event before admission is
+acknowledged. The API recovers local captures after restart; Redis captures
+retain their separate worker delivery. Recovery keeps the job ID and starts a
+fresh artifact directory after obtaining the exclusive writer lock. An active
+peer process is never treated as an abandoned capture merely because its last
+event is old.
 
 ### Health Check
 
@@ -550,8 +555,9 @@ admitted storage work, and final events have drained. Cache-hit copies and
 captures waiting on an in-flight cache source follow the same rule. Cancelling
 a cache follower does not cancel its source capture.
 
-For Redis-dispatched captures, the durable request is recorded before attempting
-abort delivery and survives a lost abort or Redis outage. An accepted request
+For both durable backends, cancellation is recorded before notifying the
+executor. Redis abort delivery is an optimization; the intent survives a lost
+abort or Redis outage. An accepted request
 emits a `cancellation_requested` journal entry and prevents a late result from
 changing that capture to `DONE`. Repeated requests preserve the original reason.
 Completion and cancellation are ordered by their database transactions: a
@@ -632,10 +638,12 @@ retain their separate execution lifetime while the API recovers its traversal.
 Processes must share the runs database, artifact storage, and capture lock paths;
 Redis alone does not replicate those files.
 
-Graceful service shutdown pauses durable crawls and locally owned durable child
-captures without requesting user cancellation. Completed results and unvisited
-URLs remain available after restart. Profile access and owner-scoped capture
-policy still apply to resumed work.
+Graceful service shutdown pauses durable crawls and durable local captures,
+including ordinary `/jobs` submissions and crawl children, without requesting
+user cancellation. Completed results and unvisited URLs remain available after
+restart. Profile access and owner-scoped capture policy still apply to resumed
+work. A changed capture configuration that disagrees with the admitted identity
+fails the capture rather than producing a different result under the same ID.
 
 **Response 200 OK**:
 ```json

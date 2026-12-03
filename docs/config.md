@@ -695,17 +695,39 @@ concurrent attempts and retries can arrive out of order. Receivers should
 deduplicate by the delivery ID: a crash
 after remote acceptance but before local acknowledgment can cause redelivery.
 Delivery therefore has at-least-once crash semantics, subject to the bounded
-retry/backlog limits. The default `local`
-backend runs captures in the API process.
+retry/backlog limits.
 
-Redis mode acknowledges a job after SQLite atomically records the request, owner
-and initial QUEUED event. An interrupted Redis delivery remains queued; the API
-checks for undelivered requests on startup and every minute. Outstanding Redis
-captures across API processes share a limit of `QUEUE_MAX_JOBS + QUEUE_MAX_WAITING`.
-This admission limit is distinct from the shared worker execution limit above.
+The default `MDWB_JOB_BACKEND=local` runs captures in the API process. Both local
+and Redis modes commit an uncached job's complete normalized request, owner,
+capture identity, execution backend and initial `QUEUED` event atomically in
+SQLite before acknowledging admission. Ordinary local captures therefore survive
+API restart without requiring Redis. A completed cache hit still returns through
+the immediate cache path.
 
-The built-in API dispatcher allows `QUEUE_MAX_JOBS` simultaneous captures per
-process and up to `QUEUE_MAX_WAITING` additional submissions (default 64).
-Waiting runs appear as `QUEUED` and can be cancelled before Chromium starts.
-On saturation, an individual submission receives HTTP 503 with `Retry-After`.
-Each API process has its own limits.
+The API checks local requests on startup, after local work completes, and at
+one-second intervals. Recovery is bounded and skips captures whose writer lock
+is held by a live process. An interrupted capture keeps its job ID, owner, tags
+and requested options, and restarts in a fresh artifact directory; the previous
+partial files remain intact. Recovery uses the saved owner's current grants and
+checks the saved capture identity against the current configuration. A changed
+profile or incompatible capture configuration fails the request instead of
+silently changing its meaning. Redis-owned requests remain assigned to Redis;
+the API checks their delivery on startup and every minute.
+
+Graceful shutdown pauses unfinished durable local captures. An explicit cancel
+request remains durable and wins over a later result. Captures coalesced onto an
+in-flight cache source retain independent job IDs and cancellation; their saved
+source relationship also survives restart. Historical ordinary local jobs whose
+requests were never persisted remain readable and cancellable, but cannot be
+automatically reconstructed. Existing Redis admissions retain their backend
+when the database is upgraded.
+
+Unfinished durable captures across API processes and both backends share an
+admission limit of `QUEUE_MAX_JOBS + QUEUE_MAX_WAITING` (`QUEUE_MAX_WAITING`
+defaults to 64). Recovery setup counts toward the local process's admitted work,
+so a restart does not create an unbounded task backlog. The local dispatcher
+executes up to `QUEUE_MAX_JOBS` captures per process, subject to the separate
+shared browser and OCR budgets above. Waiting runs appear as `QUEUED` and can be
+cancelled before Chromium starts. On saturation, an individual submission
+receives HTTP 503 with `Retry-After`. All participating processes must share the
+run database, artifact storage, lock paths and compatible settings.

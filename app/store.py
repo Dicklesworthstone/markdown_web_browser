@@ -661,6 +661,7 @@ class Store:
         snapshot: dict[str, Any],
         limit: int,
         backend: str = "redis",
+        source_job_id: str | None = None,
     ) -> bool:
         """Commit admission once, or reuse an identical stable child reservation."""
         if backend not in {"local", "redis"}:
@@ -689,6 +690,13 @@ class Store:
             ).scalar_one()
             if count >= limit:
                 raise DispatchCapacityError("Capture queue unavailable, retry later")
+            if source_job_id is not None:
+                source = session.get(RunRecord, source_job_id)
+                if (
+                    backend != "local" or source_job_id == job_id or source is None
+                    or source.owner_key != owner or not request.get("reuse_cache", True)
+                ):
+                    raise ValueError("Capture cache source conflicts with its admission")
             record, paths = self._new_run(
                 job_id,
                 request["url"],
@@ -700,6 +708,7 @@ class Store:
                 None,
             )
             record.status = "QUEUED"
+            record.cache_source_job_id = source_job_id
             session.add(record)
             session.flush()
             session.add(CaptureDispatch(
@@ -724,13 +733,15 @@ class Store:
         return True
 
     def pending_dispatches(
-        self, *, backend: str = "redis", limit: int = 100
+        self, *, backend: str = "redis", limit: int = 100, offset: int = 0
     ) -> list[tuple[str, str | None, dict[str, Any], str]]:
         """Read a bounded, oldest-first page for exactly one execution backend."""
         if backend not in {"local", "redis"}:
             raise ValueError("Capture backend must be local or redis")
         if not 1 <= limit <= 1000:
             raise ValueError("Dispatch scan limit must be between 1 and 1000")
+        if offset < 0:
+            raise ValueError("Dispatch scan offset must be nonnegative")
         with self.session() as session:
             rows = session.exec(
                 select(
@@ -746,6 +757,7 @@ class Store:
                 )
                 .order_by(col(RunRecord.started_at), col(CaptureDispatch.job_id))
                 .limit(limit)
+                .offset(offset)
             )
             return [(job_id, owner, options, key) for job_id, owner, options, key in rows]
 
@@ -1019,7 +1031,7 @@ class Store:
                     run.purge_at,
                 )
                 for field in RunRecord.model_fields:
-                    if field not in {"id", "owner_key", "started_at"}:
+                    if field not in {"id", "owner_key", "started_at", "cache_source_job_id"}:
                         setattr(run, field, getattr(fresh, field))
                 for table in ("section_embeddings", "section_embedding_meta", "section_embedding_sources", "links"):
                     conn.exec_driver_sql(f"DELETE FROM {table} WHERE run_id = ?", (job_id,))
@@ -1038,6 +1050,18 @@ class Store:
             if run is None:
                 return
             run.tags = list(tags)
+            session.add(run)
+            session.commit()
+
+    def clear_capture_cache_source(self, *, job_id: str) -> None:
+        """A fenced follower falling back to capture no longer reuses its source."""
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            run = session.get(RunRecord, job_id)
+            if run is None or run.status in {"DONE", "FAILED", "CANCELLED"}:
+                return
+            run.cache_source_job_id = None
+            run.cache_hit = False
             session.add(run)
             session.commit()
 
@@ -1144,6 +1168,10 @@ class Store:
                     col(RunRecord.finished_at).is_not(None),
                     # Only return cache hits within TTL window
                     col(RunRecord.finished_at) >= cutoff_time,
+                    or_(
+                        col(RunRecord.purge_at).is_(None),
+                        col(RunRecord.purge_at) > datetime.now(timezone.utc).replace(tzinfo=None),
+                    ),
                 )
                 .order_by(col(RunRecord.finished_at).desc())
             )
@@ -1190,7 +1218,12 @@ class Store:
         tags: list[str] | None = None,
         pending: bool = False,
     ) -> None:
-        finished_at = source.finished_at or datetime.now(timezone.utc)
+        finished_at = datetime.now(timezone.utc)
+        source_finished = source.finished_at or source.started_at
+        source_finished = (
+            source_finished.replace(tzinfo=timezone.utc) if source_finished.tzinfo is None
+            else source_finished.astimezone(timezone.utc)
+        )
         cloned = RunRecord(
             id=job_id,
             url=source.url,
@@ -1240,7 +1273,7 @@ class Store:
             embedding_dim=source.embedding_dim,
             purge_at=source.purge_at
             or (
-                finished_at.astimezone(timezone.utc) + timedelta(hours=self.cache_ttl_hours)
+                source_finished + timedelta(hours=self.cache_ttl_hours)
                 if self.cache_ttl_hours > 0
                 else None
             ),
@@ -1250,6 +1283,20 @@ class Store:
             existing = session.get(RunRecord, job_id)
             if existing is not None and existing.status in {"DONE", "FAILED", "CANCELLED"}:
                 return
+            dispatch = session.get(CaptureDispatch, job_id)
+            if existing is not None:
+                if existing.owner_key != cloned.owner_key:
+                    raise ValueError("Capture cache source conflicts with its reserved run")
+                for field in RunRecord.model_fields:
+                    if field not in {"id", "url", "owner_key", "started_at", "tags"}:
+                        setattr(existing, field, getattr(cloned, field))
+                if tags is not None:
+                    existing.tags = list(tags)
+                cloned = existing
+                if pending and dispatch is not None:
+                    # A durable clone remains claimable after interruption;
+                    # PERSISTING is an event stage, not a completed delivery.
+                    cloned.status = "CAPTURING"
             if not pending and self._local_cancel_reason(session, job_id) is not None:
                 cloned.status = "CANCELLED"
             session.add(cloned)
