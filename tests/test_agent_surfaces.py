@@ -1298,6 +1298,8 @@ const browserSandbox = {
       if (!browserElements[id]) browserElements[id] = makeEl();
       return browserElements[id];
     },
+    // This sanitizer/refresh harness has no saved-login manager mounted.
+    querySelector() { return null; },
     addEventListener() {},
   },
   localStorage: {
@@ -1797,7 +1799,7 @@ const elements = {
   'run-job': element(),
   'job-url': element('  https://example.com/article  '),
   'job-id': element('demo'),
-  'profile': element('default'),
+  'profile': element(process.argv[3] || ''),
   'ocr-policy': element(process.argv[2]),
 };
 const root = element();
@@ -1832,11 +1834,16 @@ const context = vm.createContext({
 });
 (async () => {
   const client = new vm.SyntheticModule(
-    ['renderSafeHtml', 'safeLink', 'setupAuthentication'],
+    ['renderSafeHtml', 'safeLink', 'setupAuthentication', 'setupProfiles'],
     function() {
       this.setExport('renderSafeHtml', () => { throw new Error('Unexpected renderer call'); });
       this.setExport('safeLink', () => { throw new Error('Unexpected link renderer call'); });
       this.setExport('setupAuthentication', async () => {});
+      this.setExport('setupProfiles', ({ select, host }) => {
+        assert.equal(select, null, 'Controls are mounted after module startup');
+        assert.equal(host, null, 'This submission-only harness has no profile manager');
+        return { reset() {}, refresh() {} };
+      });
     },
     { context },
   );
@@ -1869,9 +1876,9 @@ const context = vm.createContext({
 });
 """
 
-    def run(selected_value: str):
+    def run(selected_value: str, profile: str = ""):
         result = subprocess.run(
-            [node_bin, "--experimental-vm-modules", "-e", node_script, str(app_js), selected_value],
+            [node_bin, "--experimental-vm-modules", "-e", node_script, str(app_js), selected_value, profile],
             check=True, capture_output=True, text=True, timeout=15,
         )
         return json.loads(result.stdout)
@@ -1901,6 +1908,11 @@ def test_frontend_capture_policy_submission_matches_public_schema(policy, run_st
     validated = JobCreateRequest.model_validate(payload)
     assert payload == {"url": "https://example.com/article", **({"ocr_policy": policy} if policy else {})}
     assert validated.ocr_policy == policy and validated.profile_id is None
+
+
+def test_frontend_named_default_profile_is_in_capture_payload(run_stream_controls_in_node):
+    payload = run_stream_controls_in_node("", "default")
+    assert payload == {"url": "https://example.com/article", "profile_id": "default"}
 
 
 
@@ -2076,12 +2088,13 @@ async function exercisePreviewUi(browserSource, appSource) {
   const browserWindow = { location: { search: "", href: "http://test/browser" } };
   let browserFetch = async () => { throw new Error("Unexpected browser fetch"); };
   const makeBrowser = new Function(
-    "document", "window", "renderSafeHtml", "setupAuthentication", "fetch", "console",
+    "document", "window", "renderSafeHtml", "setupAuthentication", "setupProfiles", "fetch", "console",
     "setTimeout", "clearTimeout", "AbortController", "marked",
     executable(browserSource) + "\nreturn { state, elements, displayMarkdownPreview, displayMarkdown, pollJobCompletion };"
   );
   const browser = makeBrowser(
-    browserDocument, browserWindow, safeRender, async () => {}, (...args) => browserFetch(...args),
+    browserDocument, browserWindow, safeRender, async () => {}, () => ({ reset() {}, refresh() {} }),
+    (...args) => browserFetch(...args),
     quiet, callback => setTimeout(callback, 0), clearTimeout, Controller, marked
   );
   for (const key of Object.keys(browser.elements)) browser.elements[key] = node();
@@ -2185,13 +2198,13 @@ async function exercisePreviewUi(browserSource, appSource) {
     return { ok: true, status: 200, json: async () => url.includes("manifest") ? {} : [] };
   };
   const makeApp = new Function(
-    "document", "window", "renderSafeHtml", "safeLink", "setupAuthentication", "fetch", "console",
+    "document", "window", "renderSafeHtml", "safeLink", "setupAuthentication", "setupProfiles", "fetch", "console",
     "setTimeout", "clearTimeout", "AbortController", "EventSource", "marked",
     executable(appSource) + "\nreturn { initSseHandlers };"
   );
   const app = makeApp(
     appDocument, { location: { search: "", href: "http://test/" } }, safeRender, value => value,
-    async () => {}, appFetch, quiet, callback => setTimeout(callback, 0), clearTimeout,
+    async () => {}, () => ({ reset() {}, refresh() {} }), appFetch, quiet, callback => setTimeout(callback, 0), clearTimeout,
     Controller, EventSource, marked
   );
   const settle = async () => { for (let index = 0; index < 25; index++) await Promise.resolve(); };

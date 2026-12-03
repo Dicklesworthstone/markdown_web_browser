@@ -30,6 +30,7 @@ from app.capture import (
     CaptureConfig,
     CaptureManifest,
     CaptureResult,
+    bind_profile_snapshot,
     capture_tiles,
     effective_screenshot_hash,
     resolve_browser_transport,
@@ -59,6 +60,7 @@ from app.egress import (
 )
 from app.ocr_client import OCRRequest, SubmitTilesResult, resolve_ocr_backend, submit_tiles
 from app.ocr_policy import resolve_model_policy, settings_for_policy
+from app.profiles import read_profile
 from app.schemas import JobCreateRequest, ManifestMetadata
 from app.settings import Settings, load_config, resolve_semantic_post_settings, settings as global_settings
 from app.store import (
@@ -755,6 +757,7 @@ class JobManager:
         def prepare() -> tuple[Settings, CaptureConfig, str]:
             active_settings = settings_for_policy(global_settings, request.ocr_policy)
             capture_config = _build_capture_config(request, active_settings)
+            bind_profile_snapshot(capture_config, active_settings.storage.profiles_root)
             capture_config.cache_seed = _build_cache_seed(
                 config=capture_config, settings=active_settings
             )
@@ -2160,6 +2163,7 @@ class JobManager:
         if jobs_to_clean:
             LOGGER.info("Cleaned up memory for %d completed jobs", len(jobs_to_clean))
 
+
     async def _watchdog_loop(self) -> None:
         """Background task that monitors jobs and times out stuck ones.
 
@@ -2985,12 +2989,16 @@ async def execute_capture_job(
         config or CaptureConfig(url=url), capacity_db_path=storage.db_path
     )
     try:
-        capture_result = await capture_tiles(capture_config)
-        # Native channel fallbacks carry their observed build into identity.
-        # They cannot alias artifacts captured under an unexercised CfT pin.
         capture_settings = settings_for_policy(
             global_settings, request.ocr_policy if request else None
         )
+        await _await_thread_write(
+            bind_profile_snapshot, config=capture_config,
+            profiles_root=capture_settings.storage.profiles_root,
+        )
+        capture_result = await capture_tiles(capture_config)
+        # Native channel fallbacks carry their observed build into identity.
+        # They cannot alias artifacts captured under an unexercised CfT pin.
         observed_settings = replace(
             capture_settings,
             browser=replace(
@@ -3655,6 +3663,7 @@ def _build_cache_seed(*, config: CaptureConfig, settings: Settings) -> str:
     """Build the capture and requested OCR configuration identity."""
 
     normalized_url = _normalize_url(config.url)
+    owner = config.owner if config.owner is not None else current_owner()
     payload: dict[str, Any] = {
         "url": normalized_url,
         "capture_pipeline_version": CAPTURE_PIPELINE_VERSION,
@@ -3686,8 +3695,8 @@ def _build_cache_seed(*, config: CaptureConfig, settings: Settings) -> str:
             "max_chars": config.semantic_post_max_chars,
         },
         "profile_id": config.profile_id or "",
-        "owner_key": current_owner(),
-        "network_policy": network_policy(settings, owner=current_owner()).summary(),
+        "owner_key": owner,
+        "network_policy": network_policy(settings, owner=owner).summary(),
     }
     if settings.embedders.default_model == "openai-compatible":
         # Credentials do not define a vector space. Model and endpoint changes
@@ -3727,29 +3736,17 @@ def _build_cache_seed(*, config: CaptureConfig, settings: Settings) -> str:
             payload["blocklist_selectors"] = list(blocklist.selectors_for_url(config.url))
     except Exception:
         pass
-    try:
-        from pathlib import Path
-
-        from app.capture import _profile_storage_state_path
-
-        if config.profile_id:
-            profiles_root = getattr(getattr(settings, "storage", None), "profiles_root", None)
-            if profiles_root:
-                try:
-                    state_path = _profile_storage_state_path(
-                        Path(profiles_root),
-                        config.profile_id,
-                    )
-                except TypeError:
-                    state_path = _profile_storage_state_path(
-                        Path(profiles_root),
-                        config.profile_id,
-                        owner=getattr(config, "owner", None) or current_owner(),
-                    )
-                if state_path.exists():
-                    payload["profile_state_sha256"] = hashlib.sha256(state_path.read_bytes()).hexdigest()
-    except Exception:
-        pass
+    if config.profile_id:
+        # Admission and capture bind one immutable authentication revision.
+        # Finalization adds the observed browser build without rereading state
+        # refreshed by this capture, another worker, or a concurrent import.
+        snapshot = (
+            bind_profile_snapshot(config, settings.storage.profiles_root)
+            if config.profile_snapshot is not None
+            else read_profile(settings.storage.profiles_root, config.profile_id, owner=owner)
+        )
+        assert snapshot is not None
+        payload["profile_state_sha256"] = snapshot.revision
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -4075,3 +4072,4 @@ def _extract_markdown_links(markdown: str) -> list[str]:
             seen.add(href)
             out.append(href)
     return out
+

@@ -1,4 +1,4 @@
-import { renderSafeHtml, safeLink, setupAuthentication } from './client.js';
+import { renderSafeHtml, safeLink, setupAuthentication, setupProfiles } from './client.js';
 
 const MAX_EVENT_ROWS = 50;
 const EVENTS_RETRY_INTERVAL_MS = 2000;
@@ -2391,7 +2391,7 @@ function initStreamControls(sse) {
     }
 
     const payload = { url: urlValue };
-    if (profileSelect?.value && profileSelect.value !== 'default') {
+    if (profileSelect?.value) {
       payload.profile_id = profileSelect.value;
     }
     if (ocrSelect?.value) {
@@ -2480,8 +2480,14 @@ function init() {
   setupTabs();
   const sse = initSseHandlers();
   initStreamControls(sse);
+  const profiles = setupProfiles({
+    select: document.getElementById('profile'),
+    host: document.querySelector('[data-profile-manager]'),
+    headers: authHeaders,
+  });
   setupAuthentication(() => {
     apiKeyOverride = '';
+    profiles.reset();
     document.querySelectorAll('[data-sse-field]').forEach(el => { el.textContent = ''; });
     sse?.connect('demo', { accountChanged: true });
   }).catch(error => console.error('Authentication settings unavailable', error));

@@ -1,5 +1,5 @@
 // Markdown Web Browser - Main logic
-import { renderSafeHtml, setupAuthentication } from './client.js';
+import { renderSafeHtml, setupAuthentication, setupProfiles } from './client.js';
 
 // ============================================================================
 // CONSTANTS & CONFIGURATION
@@ -438,6 +438,7 @@ const elements = {
     goBtn: null,
     stopCaptureBtn: null,
     captureControlStatus: null,
+    profileSelect: null,
 
     // View toggle
     renderedBtn: null,
@@ -505,6 +506,7 @@ function init() {
     elements.goBtn = document.getElementById('go-btn');
     elements.stopCaptureBtn = document.getElementById('stop-capture-btn');
     elements.captureControlStatus = document.getElementById('capture-control-status');
+    elements.profileSelect = document.getElementById('profile');
 
     elements.renderedBtn = document.getElementById('rendered-btn');
     elements.rawBtn = document.getElementById('raw-btn');
@@ -538,8 +540,27 @@ function init() {
     // Set initial state
     updateNavigationButtons();
     setStatus('Ready');
+    const profiles = setupProfiles({
+        select: elements.profileSelect,
+        host: document.querySelector('[data-profile-manager]'),
+        headers: authHeaders,
+        onChange: () => {
+            navigationController?.abort();
+            resetCaptureControls();
+            state.cache.clear();
+            state.currentJobId = null;
+            state.currentMarkdown = null;
+            state.currentPreview = null;
+            clearExports();
+            elements.renderedContent.textContent = '';
+            elements.rawContent.textContent = '';
+            setLoading(false);
+            setStatus('Saved login changed. Load a page to continue.');
+        },
+    });
     setupAuthentication(() => {
         apiKeyOverride = '';
+        profiles.reset();
         navigationController?.abort();
         resetCaptureControls();
         state.cache.clear();
@@ -743,7 +764,9 @@ async function loadUrl(url, options = {}) {
     hideError();
 
     // Check cache first
-    const cached = reuseCache ? state.getCached(url) : null;
+    // Profile state may be refreshed by another tab or capture. Let the server
+    // compare the current revision before reusing an authenticated result.
+    const cached = reuseCache && !elements.profileSelect?.value ? state.getCached(url) : null;
     if (cached) {
         state.currentJobId = cached.jobId;
         setStatus(`Loaded from cache: ${url}`);
@@ -804,12 +827,14 @@ async function loadUrl(url, options = {}) {
 // ============================================================================
 
 async function submitCaptureJob(url, reuseCache, signal) {
+    const payload = { url, reuse_cache: reuseCache };
+    if (elements.profileSelect?.value) payload.profile_id = elements.profileSelect.value;
     const response = await fetch('/jobs', {
         method: 'POST',
         headers: authHeaders({
             'Content-Type': 'application/json'
         }),
-        body: JSON.stringify({ url, reuse_cache: reuseCache }),
+        body: JSON.stringify(payload),
         signal,
     });
 

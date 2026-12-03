@@ -27,6 +27,7 @@ from typing import (
     Generator,
     Iterable,
     Mapping,
+    NoReturn,
     Literal,
     Optional,
     Sequence,
@@ -83,7 +84,143 @@ cli.add_typer(admin_cli, name="admin")
 beads_cli = typer.Typer(help="Bead (issue) helpers: health snapshots, weekly reports.")
 cli.add_typer(beads_cli, name="beads")
 
+profiles_cli = typer.Typer(help="Import and inspect owner-scoped saved browser logins.")
+cli.add_typer(profiles_cli, name="profiles")
+
 OutputFormat = Literal["json", "toon"]
+
+
+def _profile_public_metadata(value: Any) -> dict[str, Any]:
+    """Keep credential-bearing or malformed API fields out of command output."""
+    from app.schemas import validate_profile_id
+
+    if not isinstance(value, dict):
+        raise ValueError("Invalid profile metadata")
+    profile_id = value["id"]
+    if not isinstance(profile_id, str):
+        raise ValueError("Invalid profile identifier")
+    validate_profile_id(profile_id)
+    revision = value["revision"]
+    if not isinstance(revision, str) or len(revision) != 64 or any(c not in "0123456789abcdef" for c in revision):
+        raise ValueError("Invalid profile revision")
+    updated_at = value["updated_at"]
+    datetime.fromisoformat(updated_at)
+    counts = {key: value[key] for key in ("cookie_count", "origin_count")}
+    if any(type(count) is not int or count < 0 for count in counts.values()):
+        raise ValueError("Invalid profile counts")
+    return {"id": profile_id, "revision": revision, "updated_at": updated_at, **counts}
+
+
+def _profile_command_error(code: str, message: str, json_output: bool) -> NoReturn:
+    if json_output:
+        typer.echo(json.dumps({"error": {"code": code, "message": message}}))
+    else:
+        typer.echo(message, err=True)
+    raise typer.Exit(1)
+
+
+def _profile_api_request(
+    method: str, path: str, *, api_base: str | None, json_output: bool,
+    payload: dict[str, Any] | None = None,
+) -> Any:
+    try:
+        with _client_ctx(_resolve_settings(api_base)) as client:
+            response = client.request(method, path, json=payload)
+            response.raise_for_status()
+            result = response.json()
+        if path == "/profiles":
+            return {"profiles": [_profile_public_metadata(item) for item in result["profiles"]]}
+        return _profile_public_metadata(result)
+    except httpx.HTTPStatusError as exc:
+        messages = {
+            401: "Sign in with a valid API key to manage saved logins.",
+            403: "This request is not allowed for the current account.",
+            404: "Saved login not found for this account.",
+            409: "Profile changed or already exists; inspect its revision before replacing it.",
+            413: "Profile storage state exceeds the 2 MiB limit.",
+            422: "Invalid profile ID, revision, or Playwright storage state.",
+            503: "Saved login storage is temporarily unavailable.",
+        }
+        _profile_command_error(
+            f"http_{exc.response.status_code}",
+            messages.get(exc.response.status_code, f"Profile request failed (HTTP {exc.response.status_code})."),
+            json_output,
+        )
+    except httpx.RequestError:
+        _profile_command_error("unavailable", "Could not reach the profile API.", json_output)
+    except (ValueError, TypeError, KeyError):
+        _profile_command_error("invalid_response", "The API returned invalid profile metadata.", json_output)
+
+
+def _print_profile_metadata(result: dict[str, Any], json_output: bool) -> None:
+    if json_output:
+        typer.echo(json.dumps(result, ensure_ascii=False))
+        return
+    rows = result.get("profiles", [result])
+    if not rows:
+        typer.echo("No saved logins. Import Playwright storage state with mdwb profiles import.")
+    for row in rows:
+        typer.echo(f"{row['id']}: {row['cookie_count']} cookies, {row['origin_count']} origins; updated {row['updated_at']}")
+        typer.echo(f"  revision: {row['revision']}")
+
+
+@profiles_cli.command("list")
+def profiles_list(
+    api_base: Optional[str] = typer.Option(None, "--api-base"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """List this account's saved login metadata, without credentials."""
+    result = _profile_api_request("GET", "/profiles", api_base=api_base, json_output=json_output)
+    _print_profile_metadata(result, json_output)
+
+
+@profiles_cli.command("show")
+def profiles_show(
+    profile_id: str = typer.Argument(...),
+    api_base: Optional[str] = typer.Option(None, "--api-base"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Inspect the revision needed to replace a saved login."""
+    result = _profile_api_request(
+        "GET", f"/profiles/{quote(profile_id, safe='')}", api_base=api_base, json_output=json_output,
+    )
+    _print_profile_metadata(result, json_output)
+
+
+@profiles_cli.command("import")
+def profiles_import(
+    profile_id: str = typer.Argument(...),
+    state_file: Path = typer.Argument(..., help="Playwright storage-state JSON, including cookies and origins."),
+    expected_revision: Optional[str] = typer.Option(None, "--expected-revision", help="Current SHA-256 required to replace an existing login."),
+    api_base: Optional[str] = typer.Option(None, "--api-base"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Create a saved login, or replace exactly the revision you inspected."""
+    from app.profiles import MAX_PROFILE_STATE_BYTES
+    from app.schemas import validate_profile_id
+
+    try:
+        validate_profile_id(profile_id)
+        if expected_revision is not None and (
+            len(expected_revision) != 64 or any(c not in "0123456789abcdef" for c in expected_revision)
+        ):
+            raise ValueError
+        with state_file.expanduser().open("rb") as handle:
+            encoded = handle.read(MAX_PROFILE_STATE_BYTES + 1)
+        if len(encoded) > MAX_PROFILE_STATE_BYTES:
+            _profile_command_error("too_large", "Profile storage state exceeds the 2 MiB limit.", json_output)
+        state = json.loads(encoded)
+        if not isinstance(state, dict):
+            raise ValueError
+    except (OSError, ValueError, RecursionError):
+        _profile_command_error(
+            "invalid_input", "Use a valid profile ID, revision, and readable Playwright storage-state JSON file.", json_output,
+        )
+    result = _profile_api_request(
+        "PUT", f"/profiles/{quote(profile_id, safe='')}", api_base=api_base, json_output=json_output,
+        payload={"storage_state": state, "expected_revision": expected_revision},
+    )
+    _print_profile_metadata(result, json_output)
 
 
 @cli.command("ocr-doctor")
@@ -2299,17 +2436,6 @@ def agent_search(
                     )
                 )
     _run_agent("search", operation, json_output=json_output, api_base=api_base)
-
-
-def _agent_read_article(
-    client: httpx.Client, outcome: dict[str, Any], job_id: str
-) -> str | None:
-    snapshot = _agent_snapshot(client.get(f"/jobs/{quote(job_id, safe='')}"), job_id)
-    _agent_capture_result(client, outcome, snapshot, follow=False, timeout=60.0, poll_interval=1.0)
-    markdown = outcome["data"].pop("markdown", None)
-    if markdown is not None:
-        outcome["data"].update(url=snapshot["url"])
-    return markdown
 
 
 def _agent_article_extraction(
@@ -5082,5 +5208,3 @@ def _print_webhook_list_error(
 
 if __name__ == "__main__":
     cli()
-
-

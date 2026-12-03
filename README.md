@@ -338,9 +338,44 @@ mdwb fetch https://finviz.com --watch
    - CLI example: `uv run python scripts/mdwb_cli.py fetch https://example.com --watch`
 
 ### Persistent Chromium profiles
-- The UI profile dropdown and CLI `--profile <id>` flag reuse login/storage state under `CACHE_ROOT/profiles/<id>/storage_state.json`. Pick distinct IDs for red/blue teams or authenticated personas.
-- Profiles are recorded in `manifest.profile_id`, surfaced via `/jobs/{id}`/SSE/CLI diagnostics, and stored in `runs.db` so ops can audit which captures used which credentials.
-- Storage directories are slugged automatically (`[A-Za-z0-9._-]`), so feel free to pass human-friendly names (e.g., `agent.alpha`).
+
+Import a saved Playwright login, then select it in either browser view or pass
+`--profile <id>` when capturing. The **Import saved login** control accepts a
+storage-state JSON file; the dropdown lists only profiles belonging to the
+signed-in API owner. A profile named `default` is a real saved login; select
+**No saved login** for a fresh browser context.
+
+```bash
+# On a machine with an interactive browser, sign in and then close the browser.
+uv run playwright codegen --save-storage=login.json https://example.com
+uv run --frozen mdwb profiles import research login.json --json
+uv run --frozen mdwb fetch https://example.com/private --profile research --watch
+uv run --frozen mdwb profiles list --json
+uv run --frozen mdwb profiles show research --json
+```
+
+For applications that authenticate through IndexedDB, export from a logged-in
+Playwright context with `context.storage_state(path="login.json", indexed_db=True)`.
+Cookies, local storage, and IndexedDB are preserved; nonempty passkey and OPFS
+state are explicitly unsupported. Exported login files contain credentials and
+belong outside version control.
+
+Import creates a profile by default. To replace one, inspect its current
+`revision` and pass `--expected-revision <sha256>` to `profiles import`. The UI
+uses the revision it last displayed. A concurrent change returns a conflict
+and requires a refresh before replacement. Captures take a private snapshot of
+their input revision, and their refreshed login state cannot overwrite a newer
+import or another capture's update.
+
+State is limited to 2 MiB and stored atomically with mode `0600` beneath
+`CACHE_ROOT/profiles/<owner-sha256>/<id>/storage_state.json` (`anonymous` when
+API authentication is disabled). Metadata endpoints never return the stored
+credentials. IDs accept `[A-Za-z0-9._-]`, start with a letter, digit, underscore,
+or hyphen, contain at most 128 characters, and cannot end in a period.
+Manifests record `profile_id`, the input `profile_state_sha256`, and the refresh
+`profile_state_status`; cache identity uses the input revision. Queued work
+reconstructed in another process refuses a changed profile revision rather
+than switching the accepted request to different credentials.
 
 ### Links tab (domain grouping + actions)
 - Links now stream into domain-grouped sections so it is easy to scan anchors/forms per host (relative URLs and fragments fall into `(relative)` / `(fragment)` buckets).

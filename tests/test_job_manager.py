@@ -2703,6 +2703,8 @@ def test_cache_key_sensitive_to_style_blocklist_prompt_semantic_and_profile_stat
     tmp_path: Path,
 ) -> None:
     """Verify cache seed/key changes across all capture, blocklist, OCR, semantic-post, and profile inputs."""
+    import json
+
     from app.blocklist import cached_blocklist
     from app.cache import compute_cache_key_from_config
     from app.capture import CaptureConfig, _profile_storage_state_path
@@ -2722,7 +2724,14 @@ def test_cache_key_sensitive_to_style_blocklist_prompt_semantic_and_profile_stat
     profiles_root = tmp_path / "profiles"
     profile_state_file = _profile_storage_state_path(profiles_root, "prof1")
     profile_state_file.parent.mkdir(parents=True, exist_ok=True)
-    profile_state_file.write_text('{"cookies": [{"name": "sid", "value": "111"}]}', encoding="utf-8")
+    profile_state = {
+        "cookies": [{
+            "name": "sid", "value": "111", "domain": "example.com", "path": "/",
+            "expires": -1, "httpOnly": True, "secure": True, "sameSite": "Lax",
+        }],
+        "origins": [],
+    }
+    profile_state_file.write_text(json.dumps(profile_state), encoding="utf-8")
 
     base_settings = replace(
         jobs_module.global_settings,
@@ -2776,7 +2785,8 @@ def test_cache_key_sensitive_to_style_blocklist_prompt_semantic_and_profile_stat
     assert key_sem1 != key_sem2
 
     # 6. Profile storage_state.json mutation on disk
-    profile_state_file.write_text('{"cookies": [{"name": "sid", "value": "222"}]}', encoding="utf-8")
+    profile_state["cookies"][0]["value"] = "222"
+    profile_state_file.write_text(json.dumps(profile_state), encoding="utf-8")
     assert compute_cache_key_from_config(base_cfg, base_settings) != base_key
 
 

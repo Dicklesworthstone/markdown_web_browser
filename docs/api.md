@@ -261,6 +261,63 @@ Check if the service is healthy. No authentication required.
 
 ---
 
+### Saved Browser Logins
+
+The following endpoints use the current API owner's profile namespace. An
+administrator's key does not expose another owner's login state. Responses
+contain metadata and set `Cache-Control: private, no-store`.
+
+| Method | Path | Result |
+| --- | --- | --- |
+| `GET` | `/profiles` | `{"profiles": [...]}` with this owner's saved logins |
+| `GET` | `/profiles/{id}` | Metadata for one saved login, or `404` |
+| `PUT` | `/profiles/{id}` | Import Playwright storage state and return metadata |
+
+An import accepts `Content-Type: application/json` and this body:
+
+```json
+{
+  "storage_state": {"cookies": [], "origins": []},
+  "expected_revision": null
+}
+```
+
+Omitting `expected_revision` (or setting it to `null`) creates a new profile.
+To replace an existing profile, supply the exact `revision` returned by its
+metadata endpoint. Comparison and atomic publication share one process-safe
+profile lock; a concurrent change returns `409` without replacing the current
+state. A successful import returns:
+
+```json
+{
+  "id": "research",
+  "revision": "<64 lowercase hexadecimal SHA-256 characters>",
+  "updated_at": "2026-01-01T00:00:00+00:00",
+  "cookie_count": 0,
+  "origin_count": 0
+}
+```
+
+Imported state supports cookies, local storage, and IndexedDB, with a 2 MiB
+canonical JSON limit and bounded nesting/entry counts. Empty newer Playwright
+OPFS/passkey placeholders are accepted, but nonempty unsupported state returns
+`422`. Invalid state/IDs/revisions return `422`, oversized state returns `413`,
+and unavailable storage returns `503`. Validation errors never echo the
+submitted cookies or tokens. No endpoint exports stored credentials.
+
+Use the saved ID in `POST /jobs` as `profile_id`, or with CLI `--profile`.
+Each active capture keeps a private copy of the input state. Its manifest
+records the input `profile_state_sha256` and a refresh status of `saved`,
+`conflict`, `invalid_state`, `invalid_profile`, `too_large`, or `unavailable`. A late capture cannot replace
+newer state, and its cache identity continues to describe the login it used.
+Credentials are not copied into durable dispatch payloads. If a queued request
+is reconstructed after its profile changes, input-identity verification rejects
+it; resubmit under the new revision.
+
+CLI equivalents are `mdwb profiles list --json`, `mdwb profiles show <id> --json`,
+and `mdwb profiles import <id> <state.json> --json`. Replacement additionally
+requires `--expected-revision <revision>`.
+
 ### Create Capture Job
 
 ```http

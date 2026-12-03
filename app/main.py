@@ -8,6 +8,7 @@ import json
 import logging
 import re
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Mapping, cast
@@ -33,6 +34,13 @@ from app.queue import JobQueue
 from app.crawler import CrawlConfig, get_crawler
 from app.dom_links import blend_dom_with_ocr, demo_dom_links, demo_ocr_links, serialize_links
 from app.extraction import TextExtraction, extract_markdown, extract_source_todos, summarize_source
+from app.profiles import (
+    MAX_PROFILE_STATE_BYTES,
+    ProfileError,
+    import_profile,
+    list_profiles,
+    profile_metadata,
+)
 from app.rendering import (
     HTML_CSP,
     ExportDownload,
@@ -51,6 +59,7 @@ from app.jobs import (
     JobManager,
     JobSnapshot,
     JobState,
+    _await_thread_write,
     _parse_markdown_sections,
     build_signed_webhook_sender,
     request_from_manifest,
@@ -404,6 +413,81 @@ async def access_control(request: Request, call_next):
 @app.get("/auth/config")
 async def auth_config() -> dict[str, Any]:
     return {"required": settings.REQUIRE_API_KEY, "header": settings.API_KEY_HEADER}
+
+
+@app.exception_handler(ProfileError)
+async def profile_error_response(request: Request, exc: ProfileError) -> JSONResponse:
+    codes = {"not_found": 404, "conflict": 409, "too_large": 413, "unavailable": 503}
+    return JSONResponse(
+        status_code=codes.get(exc.code, 422),
+        content={"detail": {"code": exc.code, "message": exc.message}},
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@app.get("/profiles")
+async def browser_profiles(response: Response) -> dict[str, Any]:
+    """List only the authenticated owner's saved login metadata."""
+    profiles = await asyncio.to_thread(list_profiles, settings.storage.profiles_root)
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"profiles": [asdict(profile) for profile in profiles]}
+
+
+@app.get("/profiles/{profile_id}")
+async def browser_profile(profile_id: str, response: Response) -> dict[str, Any]:
+    profile = await asyncio.to_thread(profile_metadata, settings.storage.profiles_root, profile_id)
+    response.headers["Cache-Control"] = "private, no-store"
+    return asdict(profile)
+
+
+@app.put("/profiles/{profile_id}", openapi_extra={
+    "requestBody": {
+        "required": True,
+        "content": {"application/json": {"schema": {
+            "type": "object",
+            "required": ["storage_state"],
+            "additionalProperties": False,
+            "properties": {
+                "storage_state": {"type": "object", "description": "Playwright storage state; at most 2 MiB."},
+                "expected_revision": {
+                    "anyOf": [{"type": "string", "pattern": "^[0-9a-f]{64}$"}, {"type": "null"}],
+                    "description": "Omit to create; use the current revision to replace existing state.",
+                },
+            },
+        }}},
+    },
+})
+async def browser_profile_import(profile_id: str, request: Request, response: Response) -> dict[str, Any]:
+    """Import bounded credentials without echoing them in validation errors."""
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+        raise HTTPException(status_code=415, detail="Use application/json for profile imports")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_PROFILE_STATE_BYTES + 1024:
+            raise ProfileError("too_large", "Profile import exceeds the 2 MiB limit.")
+        body.extend(chunk)
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        raise ProfileError("invalid_state", "Provide a valid JSON storage-state object.") from exc
+    if (
+        not isinstance(payload, dict)
+        or set(payload) - {"storage_state", "expected_revision"}
+        or not isinstance(payload.get("storage_state"), dict)
+    ):
+        raise ProfileError("invalid_state", "Provide storage_state and an optional expected_revision.")
+    revision = payload.get("expected_revision")
+    if revision is not None and (not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision)):
+        raise ProfileError("invalid_state", "expected_revision must be a SHA-256 revision or null.")
+    profile = await _await_thread_write(
+        import_profile,
+        base=settings.storage.profiles_root,
+        profile_id=profile_id,
+        storage_state=payload["storage_state"],
+        expected_revision=revision,
+    )
+    response.headers["Cache-Control"] = "private, no-store"
+    return asdict(profile)
 
 
 @app.post("/auth/session", status_code=204)
@@ -3494,4 +3578,3 @@ def _parse_since(value: str | None) -> datetime | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed
-

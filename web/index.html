@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Markdown Web Browser</title>
     <link rel="stylesheet" href="/static/tailwind.css" />
+    <link rel="stylesheet" href="/static/profiles.css" />
     <script src="/static/purify.min.js" defer></script>
     <script src="/static/htmx.min.js" defer></script>
     <script src="/static/htmx-ext-sse.js" defer></script>
@@ -38,8 +39,7 @@
         <div class="toolbar__group">
           <label class="toolbar__label" for="profile">Profile</label>
           <select id="profile" name="profile_id" class="toolbar__input">
-            <option value="default" selected>Default</option>
-            <option value="research">Research</option>
+            <option value="" selected>No saved login</option>
           </select>
         </div>
         <div class="toolbar__group">
@@ -48,6 +48,7 @@
         </div>
         <button class="toolbar__button" type="button" id="run-job">Run Capture</button>
       </header>
+      <div class="profile-controls" data-profile-manager></div>
       <p class="run-status" data-run-status>Enter a URL and click “Run Capture” to start a new job.</p>
 
       <section class="status-grid">

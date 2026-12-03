@@ -27,7 +27,13 @@ from app.capture_warnings import (
     collect_capture_warnings,
 )
 from app.egress import EgressDenied, EgressProxy, network_policy, validate_network_url
-from app.schemas import validate_profile_id
+from app.profiles import (
+    ProfileError,
+    ProfileSnapshot,
+    profile_state_path,
+    publish_profile,
+    read_profile,
+)
 from app.settings import BrowserSettings, Settings, WarningSettings, get_settings
 from app.tiler import (
     TileSlice,
@@ -81,6 +87,9 @@ class CaptureConfig:
     # Internal execution identity, bound by the job's Store rather than a
     # request option. Direct capture callers use the configured run database.
     capacity_db_path: Path | None = None
+    # Private admission input. Never put this snapshot in requests, manifests,
+    # logs, or durable dispatches: it contains authentication credentials.
+    profile_snapshot: ProfileSnapshot | None = field(default=None, repr=False, compare=False)
     stage_callback: Callable[[str, int | None, int | None], None] | None = None
     preview_callback: Callable[[str, dict[str, Any]], None] | None = None
 
@@ -143,6 +152,8 @@ class CaptureManifest:
     overlap_match_ratio: float | None
     validation_failures: list[str]
     profile_id: str | None
+    profile_state_sha256: str | None = None
+    profile_state_status: str | None = None
     cache_seed: str | None = None
     cache_key: str | None = None
     cache_hit: bool = False
@@ -411,6 +422,7 @@ async def _capture_tiles(config: CaptureConfig, settings: Settings) -> CaptureRe
     blocklist_cfg = cached_blocklist(str(settings.browser.blocklist_path))
     warning_cfg = settings.warnings
     extra_artifacts: dict[str, Any] = {"abandoned_tiles": [], "dom_overlay": []}
+    profile_state_status: str | None = None
 
     async with (
         EgressProxy(network_policy(settings, owner=current_owner())) as egress,
@@ -463,8 +475,9 @@ async def _capture_tiles(config: CaptureConfig, settings: Settings) -> CaptureRe
                 if context is not None:
                     try:
                         if storage_state_path is not None:
-                            storage_state_path.parent.mkdir(parents=True, exist_ok=True)
-                            await context.storage_state(path=str(storage_state_path))
+                            profile_state_status = await _save_profile_context(
+                                context, config, settings.storage.profiles_root
+                            )
                     finally:
                         await context.close()
             finally:
@@ -505,6 +518,8 @@ async def _capture_tiles(config: CaptureConfig, settings: Settings) -> CaptureRe
         overlap_match_ratio=sweep_stats.overlap_match_ratio,
         validation_failures=validation_failures,
         profile_id=config.profile_id,
+        profile_state_sha256=(config.profile_snapshot.revision if config.profile_snapshot else None),
+        profile_state_status=profile_state_status,
         cache_seed=config.cache_seed,
         cache_key=config.cache_key,
         requested_ocr_policy=config.ocr_policy,
@@ -1376,12 +1391,72 @@ async def _build_context(
     }
     storage_state_path: Path | None = None
     if config.profile_id and profiles_root is not None:
-        storage_state_path = _profile_storage_state_path(profiles_root, config.profile_id)
-        storage_state_path.parent.mkdir(parents=True, exist_ok=True)
-        if storage_state_path.exists():
-            options["storage_state"] = storage_state_path
-    context = await browser.new_context(**options)
+        snapshot = await asyncio.to_thread(bind_profile_snapshot, config, profiles_root)
+        assert snapshot is not None
+        storage_state_path = _profile_storage_state_path(
+            profiles_root, config.profile_id, owner=snapshot.owner
+        )
+        state = snapshot.storage_state
+        if state is not None:
+            options["storage_state"] = state
+    try:
+        context = await browser.new_context(**options)
+    except Exception:
+        if config.profile_id:
+            # Browser validation/restore exceptions can quote cookies or tokens.
+            raise ProfileError("unavailable", "Browser could not restore the selected profile") from None
+        raise
     return context, storage_state_path
+
+
+def bind_profile_snapshot(config: CaptureConfig, profiles_root: Path) -> ProfileSnapshot | None:
+    """Bind authentication input once before calculating admission identity."""
+    if not config.profile_id:
+        return None
+    owner = config.owner if config.owner is not None else current_owner()
+    if config.profile_snapshot is None:
+        config.profile_snapshot = read_profile(profiles_root, config.profile_id, owner=owner)
+    elif (config.profile_snapshot.profile_id, config.profile_snapshot.owner) != (config.profile_id, owner):
+        raise ProfileError("invalid_profile", "Profile snapshot does not belong to this capture")
+    return config.profile_snapshot
+
+
+async def _save_profile_context(
+    context: BrowserContext, config: CaptureConfig, profiles_root: Path
+) -> str:
+    """Keep completed capture output even if refreshed state cannot be saved."""
+    snapshot = config.profile_snapshot
+    if snapshot is None:
+        return "unavailable"
+    cancelled = False
+    try:
+        state = await context.storage_state(indexed_db=True)
+        # A cancelled to_thread call keeps writing. Drain it before releasing
+        # the browser slot or completing cleanup, including repeated cancels.
+        task = asyncio.create_task(asyncio.to_thread(publish_profile, profiles_root, snapshot, state))
+        while True:
+            try:
+                published = await asyncio.shield(task)
+                break
+            except asyncio.CancelledError:
+                cancelled = True
+                if task.done():
+                    task.result()
+                    raise
+        if cancelled:
+            raise asyncio.CancelledError
+        return "saved" if published else "conflict"
+    except ProfileError as exc:
+        if cancelled:
+            raise asyncio.CancelledError from None
+        LOGGER.warning("Profile state publication was refused: %s", exc.code)
+        return exc.code
+    except Exception:
+        if cancelled:
+            raise asyncio.CancelledError from None
+        # Never let browser/IO error messages echo authentication contents.
+        LOGGER.warning("Profile state publication was unavailable")
+        return "unavailable"
 
 
 async def _mask_automation(page: Page) -> None:
@@ -1487,14 +1562,7 @@ def _normalize_channel(channel: str) -> str:
 def _profile_storage_state_path(
     base: Path, profile_id: str, *, owner: str | None = None
 ) -> Path:
-    safe = validate_profile_id(profile_id)
-    root = base.resolve()
-    resolved_owner = owner if owner is not None else current_owner()
-    namespace = hashlib.sha256(resolved_owner.encode()).hexdigest() if resolved_owner else "anonymous"
-    target = root / namespace / safe / "storage_state.json"
-    if target.resolve() != target:
-        raise ValueError("Profile storage path escapes its assigned owner or profile")
-    return target
+    return profile_state_path(base, profile_id, owner=owner)
 
 
 def _overlap_match(previous_tile: TileSlice, current_tile: TileSlice) -> Optional[bool]:

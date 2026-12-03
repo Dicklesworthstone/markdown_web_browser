@@ -68,6 +68,10 @@ class UIState(TypedDict):
     release_slow: threading.Event
     event_requests: list[str]
     event_responses: list[tuple[int, list[dict]]]
+    profiles: dict[str, dict[str, dict]]
+    profile_requests: list[dict]
+    profile_owner: str | None
+    auth_required: bool
 
 
 @pytest.fixture
@@ -81,6 +85,10 @@ def ui_server():
         "release_slow": threading.Event(),
         "event_requests": [],
         "event_responses": [],
+        "profiles": {"alice": {}, "bob": {}},
+        "profile_requests": [],
+        "profile_owner": "alice",
+        "auth_required": False,
     }
 
     class Handler(BaseHTTPRequestHandler):
@@ -97,6 +105,10 @@ def ui_server():
                 pass
 
         def do_POST(self):
+            if urlparse(self.path).path == "/auth/session":
+                state["profile_owner"] = "bob" if self.headers.get("X-API-Key") == "bob-key" else "alice"
+                self.send('{"ok":true}')
+                return
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
             state["requests"].append(body)
             job_id = str(len(state["requests"]))
@@ -107,10 +119,47 @@ def ui_server():
             else:
                 self.send(json.dumps({"id": job_id}))
 
+        def do_DELETE(self):
+            if urlparse(self.path).path == "/auth/session":
+                state["profile_owner"] = None
+                self.send('{"ok":true}')
+            else:
+                self.send("missing", status=404)
+
+        def do_PUT(self):
+            path = urlparse(self.path).path
+            owner = state["profile_owner"]
+            if not path.startswith("/profiles/") or owner is None:
+                self.send('{"detail":"Unavailable profile"}', status=401 if owner is None else 404)
+                return
+            profile_id = path.rsplit("/", 1)[1]
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            state["profile_requests"].append({"id": profile_id, "owner": owner, **body})
+            profiles = state["profiles"][owner]
+            expected = profiles.get(profile_id, {}).get("revision")
+            if body.get("expected_revision") != expected:
+                self.send('{"detail":"Profile changed"}', status=409)
+                return
+            storage = body["storage_state"]
+            metadata = {
+                "id": profile_id,
+                "revision": hashlib.sha256(json.dumps(storage, sort_keys=True).encode()).hexdigest(),
+                "cookie_count": len(storage.get("cookies", [])),
+                "origin_count": len(storage.get("origins", [])),
+            }
+            profiles[profile_id] = metadata
+            self.send(json.dumps(metadata))
+
         def do_GET(self):
             path = urlparse(self.path).path
             if path == "/auth/config":
-                self.send('{"required":false,"header":"X-API-Key"}')
+                self.send(json.dumps({"required": state["auth_required"], "header": "X-API-Key"}))
+            elif path == "/profiles":
+                owner = state["profile_owner"]
+                if owner is None:
+                    self.send('{"detail":"Sign in"}', status=401)
+                else:
+                    self.send(json.dumps({"profiles": list(state["profiles"][owner].values())}))
             elif path in {"/", "/browser"}:
                 page = "index.html" if path == "/" else "browser.html"
                 self.send((WEB_ROOT / page).read_text(), "text/html")
@@ -283,6 +332,166 @@ async def test_navigation_cache_refresh_retry_and_keyboard(browser_page, ui_serv
     assert state["requests"][-1]["reuse_cache"] is False
     assert await page.locator("#loading-spinner").is_hidden()
     assert errors == []
+
+
+def _profile_upload(secret="profile-secret-7319"):
+    state = {
+        "cookies": [{
+            "name": "session", "value": secret, "domain": ".example.com", "path": "/",
+            "expires": -1, "httpOnly": True, "secure": True, "sameSite": "Lax",
+        }],
+        "origins": [{
+            "origin": "https://example.com",
+            "localStorage": [{"name": "token", "value": secret}],
+        }],
+    }
+    return state, {"name": "login.json", "mimeType": "application/json", "buffer": json.dumps(state).encode()}
+
+
+@pytest.mark.parametrize("view", ["/", "/browser"])
+async def test_saved_login_import_named_default_reaches_capture_without_secret_echo(
+    browser_page, ui_server, view
+):
+    """Authored storage state and API responses; this asserts native UI behavior only."""
+    page, errors = browser_page
+    base, state = ui_server
+    await page.goto(base + view)
+    profile = page.locator("#profile")
+    await expect(profile).to_be_enabled()
+    await page.locator("summary").filter(has_text="Import saved login").click()
+    await page.get_by_label("Profile name", exact=True).fill("default")
+    storage, upload = _profile_upload()
+    await page.get_by_label("Storage-state file", exact=True).set_input_files(upload)
+    await page.get_by_role("button", name="Import login", exact=True).click()
+    await expect(profile).to_have_value("default")
+    await expect(page.locator(".profile-message")).to_have_text("Saved login default imported.")
+    assert state["profile_requests"] == [{
+        "id": "default", "owner": "alice", "storage_state": storage, "expected_revision": None,
+    }]
+    assert await page.get_by_label("Storage-state file", exact=True).evaluate("el => el.files.length") == 0
+    assert "profile-secret-7319" not in await page.content()
+    assert not await page.evaluate(
+        "Object.values(localStorage).concat(Object.values(sessionStorage)).some(value => value.includes('profile-secret-7319'))"
+    )
+    if view == "/browser":
+        await page.evaluate("window.mdwbBrowser.loadUrl('https://example.com/profile')")
+        await page.evaluate("window.mdwbBrowser.loadUrl('https://example.com/profile')")
+        assert len(state["requests"]) == 2, "Profile captures must let the server check the saved revision"
+        assert all(request["profile_id"] == "default" for request in state["requests"])
+        await page.locator("#export-preview-frame").evaluate("el => el.srcdoc = '<p>Old export</p>'")
+        await profile.select_option("")
+        assert await page.evaluate("window.mdwbBrowser.state.cache.size") == 0
+        assert await page.evaluate("window.mdwbBrowser.state.currentJobId") is None
+        assert await page.evaluate("window.mdwbBrowser.state.currentMarkdown") is None
+        await expect(page.locator("#rendered-content")).to_have_text("")
+        await expect(page.locator("#raw-content")).to_have_text("")
+        assert await page.locator("#export-preview-frame").evaluate("el => el.srcdoc") == ""
+        await expect(page.locator("#preview-html-btn")).to_be_disabled()
+        await expect(page.locator("#export-pdf-btn")).to_be_disabled()
+    else:
+        await page.locator("#job-url").fill("https://example.com/profile")
+        await page.locator("#run-job").click()
+        await expect(page.locator("[data-run-status]")).to_contain_text("submitted")
+        assert state["requests"][-1]["profile_id"] == "default"
+    assert errors == []
+
+
+async def test_saved_login_replacement_requires_reviewed_revision(browser_page, ui_server):
+    page, errors = browser_page
+    _, state = ui_server
+    metadata = {"id": "research", "revision": "a" * 64, "cookie_count": 1, "origin_count": 1}
+    state["profiles"]["alice"]["research"] = metadata
+    await page.get_by_role("button", name="Refresh profiles", exact=True).click()
+    await expect(page.locator("#profile option[value=research]")).to_have_count(1)
+    await page.locator("#profile").select_option("research")
+    await page.locator("summary").filter(has_text="Import saved login").click()
+    _, upload = _profile_upload()
+    await page.get_by_label("Storage-state file", exact=True).set_input_files(upload)
+    state["profiles"]["alice"]["research"] = {**metadata, "revision": "b" * 64}
+    await page.get_by_role("button", name="Import login", exact=True).click()
+    await expect(page.locator(".profile-message")).to_contain_text("This profile changed")
+    assert len(state["profile_requests"]) == 1
+    assert state["profile_requests"][0]["expected_revision"] == "a" * 64
+    assert state["profiles"]["alice"]["research"]["revision"] == "b" * 64
+    assert await page.get_by_label("Storage-state file", exact=True).evaluate("el => el.files.length") == 1
+    await page.get_by_role("button", name="Refresh profiles", exact=True).click()
+    await expect(page.locator(".profile-message")).to_have_text("1 saved login.")
+    await page.get_by_role("button", name="Import login", exact=True).click()
+    await expect(page.locator(".profile-message")).to_have_text("Saved login research imported.")
+    assert len(state["profile_requests"]) == 2
+    assert state["profile_requests"][1]["expected_revision"] == "b" * 64
+    assert errors == []
+
+
+async def test_refreshing_changed_saved_login_clears_previous_result(browser_page, ui_server):
+    page, errors = browser_page
+    _, state = ui_server
+    metadata = {"id": "shared", "revision": "a" * 64, "cookie_count": 1, "origin_count": 1}
+    state["profiles"]["alice"]["shared"] = metadata
+    await page.get_by_role("button", name="Refresh profiles", exact=True).click()
+    await expect(page.locator("#profile option[value=shared]")).to_have_count(1)
+    await page.locator("#profile").select_option("shared")
+    await page.evaluate("window.mdwbBrowser.loadUrl('https://example.com/shared')")
+    assert await page.evaluate("window.mdwbBrowser.state.cache.size") == 1
+    state["profiles"]["alice"]["shared"] = {**metadata, "revision": "b" * 64}
+    await page.get_by_role("button", name="Refresh profiles", exact=True).click()
+    await expect(page.locator("#profile")).to_be_enabled()
+    await expect(page.locator("#profile")).to_have_value("shared")
+    await expect(page.locator("#rendered-content")).to_have_text("")
+    assert await page.evaluate("window.mdwbBrowser.state.cache.size") == 0
+    assert await page.evaluate("window.mdwbBrowser.state.currentJobId") is None
+    await expect(page.locator("#preview-html-btn")).to_be_disabled()
+    assert errors == []
+
+
+async def test_account_change_clears_profile_form_and_rejects_late_list(browser_page, ui_server):
+    page, errors = browser_page
+    base, state = ui_server
+    state["auth_required"] = True
+    state["profiles"]["alice"]["alice-login"] = {
+        "id": "alice-login", "revision": "a" * 64, "cookie_count": 1, "origin_count": 1,
+    }
+    await page.goto(base + "/browser")
+    await expect(page.locator("#profile option[value=alice-login]")).to_have_count(1)
+    await page.locator("#profile").select_option("alice-login")
+    await page.locator("summary").filter(has_text="Import saved login").click()
+    _, upload = _profile_upload()
+    await page.get_by_label("Storage-state file", exact=True).set_input_files(upload)
+    ready, release, delivered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def delay_old_account_list(route):
+        if ready.is_set():
+            await route.continue_()
+            return
+        response = await route.fetch()
+        assert (await response.json())["profiles"][0]["id"] == "alice-login"
+        ready.set()
+        await release.wait()
+        try:
+            await route.fulfill(response=response)
+        finally:
+            delivered.set()
+
+    await page.route("**/profiles", delay_old_account_list)
+    try:
+        await page.get_by_role("button", name="Refresh profiles", exact=True).click()
+        await asyncio.wait_for(ready.wait(), 5)
+        await page.get_by_role("textbox", name="API key").fill("bob-key")
+        await page.get_by_role("button", name="Sign in", exact=True).click()
+        await expect(page.locator(".profile-message")).to_have_text("No saved logins yet.")
+        await expect(page.get_by_label("Profile name", exact=True)).to_have_value("")
+        assert await page.get_by_label("Storage-state file", exact=True).evaluate("el => el.files.length") == 0
+        release.set()
+        await asyncio.wait_for(delivered.wait(), 5)
+        await page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        await expect(page.locator("#profile")).to_have_value("")
+        await expect(page.locator("#profile option")).to_have_count(1)
+        await expect(page.locator(".profile-message")).to_have_text("No saved logins yet.")
+        assert state["profile_requests"] == []
+        assert errors == []
+    finally:
+        release.set()
+        await page.unroute("**/profiles", delay_old_account_list)
 
 
 async def test_superseded_navigation_cannot_overwrite_current_page(browser_page, ui_server):

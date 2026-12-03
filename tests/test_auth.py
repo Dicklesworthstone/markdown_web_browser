@@ -56,6 +56,7 @@ def secured_api(tmp_path, monkeypatch):
         REQUIRE_API_KEY=True,
         API_KEY_HEADER="X-Research-Key",
         webhook_secret=secrets.token_urlsafe(32),
+        storage=replace(main.settings.storage, profiles_root=tmp_path / "profiles"),
         telemetry=replace(main.settings.telemetry, prometheus_port=0),
     )
     manager = JobManager(store=store)
@@ -89,6 +90,9 @@ def secured_api(tmp_path, monkeypatch):
         ("POST", "/jobs/private/webhooks", {}),
         ("GET", "/admin/stats", None),
         ("GET", "/metrics", None),
+        ("GET", "/profiles", None),
+        ("GET", "/profiles/research", None),
+        ("PUT", "/profiles/research", {"storage_state": {"cookies": [], "origins": []}}),
         ("POST", "/replay", {"manifest": {}}),
     ],
 )
@@ -124,6 +128,90 @@ def test_key_roundtrip_revocation_and_admin_boundary(secured_api):
     assert alice not in response.text
 
 
+def _login_state(secret="private-session-cookie"):
+    return {
+        "cookies": [{
+            "name": "session", "value": secret, "domain": "example.com", "path": "/",
+            "expires": -1, "httpOnly": True, "secure": True, "sameSite": "Lax",
+        }],
+        "origins": [{"origin": "https://example.com", "localStorage": [{"name": "token", "value": secret}]}],
+    }
+
+
+def test_profile_api_metadata_is_private_and_owner_scoped(secured_api):
+    client, _, _, settings, alice, bob, admin = secured_api
+    headers = {settings.API_KEY_HEADER: alice}
+    body = {"storage_state": _login_state()}
+    created = client.put("/profiles/research", json=body, headers=headers)
+    assert created.status_code == 200, created.text
+    metadata = created.json()
+    assert set(metadata) == {"id", "revision", "updated_at", "cookie_count", "origin_count"}
+    assert metadata["id"] == "research"
+    assert metadata["cookie_count"] == metadata["origin_count"] == 1
+    assert "private-session-cookie" not in created.text
+    assert created.headers["cache-control"] == "private, no-store"
+    listed = client.get("/profiles", headers=headers)
+    assert listed.json() == {"profiles": [metadata]}
+    assert listed.headers["cache-control"] == "private, no-store"
+    assert client.get("/profiles/research", headers=headers).json() == metadata
+    for other in (bob, admin):
+        other_headers = {settings.API_KEY_HEADER: other}
+        assert client.get("/profiles", headers=other_headers).json() == {"profiles": []}
+        assert client.get("/profiles/research", headers=other_headers).status_code == 404
+    bob_created = client.put(
+        "/profiles/research", json={"storage_state": _login_state("bob-session")},
+        headers={settings.API_KEY_HEADER: bob},
+    )
+    assert bob_created.status_code == 200
+    assert bob_created.json()["revision"] != metadata["revision"]
+    assert client.get("/profiles/research", headers=headers).json() == metadata
+    files = list(settings.storage.profiles_root.glob("*/research/storage_state.json"))
+    assert len(files) == 2 and all(file.stat().st_mode & 0o777 == 0o600 for file in files)
+
+
+def test_profile_api_replacement_requires_the_current_revision(secured_api):
+    client, _, _, settings, alice, *_ = secured_api
+    headers = {settings.API_KEY_HEADER: alice}
+    first = client.put("/profiles/default", json={"storage_state": _login_state()}, headers=headers).json()
+    body = {"storage_state": _login_state("renewed-private-session")}
+    assert client.put("/profiles/default", json=body, headers=headers).status_code == 409
+    body["expected_revision"] = first["revision"]
+    updated = client.put("/profiles/default", json=body, headers=headers)
+    assert updated.status_code == 200
+    assert updated.json()["revision"] != first["revision"]
+    assert client.put("/profiles/default", json=body, headers=headers).status_code == 409
+    assert client.get("/profiles/default", headers=headers).json() == updated.json()
+
+
+@pytest.mark.parametrize("payload", [
+    {"storage_state": {"cookies": "private-input-secret", "origins": []}},
+    {"storage_state": _login_state(), "expected_revision": "private-input-secret"},
+    {"storage_state": _login_state(), "extra": "private-input-secret"},
+    {"storage_state": "private-input-secret"},
+])
+def test_profile_api_validation_never_echoes_credentials(secured_api, payload):
+    client, _, _, settings, alice, *_ = secured_api
+    response = client.put("/profiles/research", json=payload, headers={settings.API_KEY_HEADER: alice})
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "invalid_state"
+    assert "private-input-secret" not in response.text
+    assert "private-session-cookie" not in response.text
+    assert not list(settings.storage.profiles_root.glob("*/research/storage_state.json"))
+
+
+def test_profile_api_bounds_streamed_imports_and_malformed_json(secured_api):
+    client, _, _, settings, alice, *_ = secured_api
+    headers = {settings.API_KEY_HEADER: alice, "Content-Type": "application/json"}
+    malformed = client.put("/profiles/research", content=b'{"private-input-secret":', headers=headers)
+    assert malformed.status_code == 422 and "private-input-secret" not in malformed.text
+    chunks = (b"x" * (1024 * 1024) for _ in range(3))
+    oversized = client.put("/profiles/research", content=chunks, headers=headers)
+    assert oversized.status_code == 413
+    wrong_type = client.put("/profiles/research", content=b"{}", headers={settings.API_KEY_HEADER: alice})
+    assert wrong_type.status_code == 415
+    assert not list(settings.storage.profiles_root.glob("*/research/storage_state.json"))
+
+
 def test_valid_job_admission_and_owner_isolation(secured_api):
     client, store, manager, settings, alice, bob, _ = secured_api
     headers = {settings.API_KEY_HEADER: alice}
@@ -135,12 +223,12 @@ def test_valid_job_admission_and_owner_isolation(secured_api):
     assert job_id in manager._snapshots
     token = AUTH_CONTEXT.set(authenticate(alice, store, settings))
     try:
-        paths = store.allocate_run(
-            job_id=job_id,
-            url="https://example.com",
-            started_at=datetime.now(timezone.utc),
-            profile_id="research",
-        )
+        # Admission already persists the run and its tenant before returning.
+        record = store.fetch_run(job_id)
+        assert record is not None and record.owner_key == "owner:alice"
+        assert record.profile_id == "research"
+        paths = store._paths_for_job(job_id)
+        paths.ensure_directories()
         paths.markdown_path.write_text("# Alice private result", encoding="utf-8")
         paths.dom_snapshot_path.write_text("<script>window.marker=1</script>", encoding="utf-8")
     finally:

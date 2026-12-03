@@ -6,6 +6,7 @@
     <title>Markdown Web Browser</title>
     <!-- Load local browser styles (includes markdown typography and syntax token styles) -->
     <link rel="stylesheet" href="/static/browser.css">
+    <link rel="stylesheet" href="/static/profiles.css">
 </head>
 <body>
     <div class="browser-container">
@@ -71,6 +72,11 @@
         </div>
 
         <!-- Status bar (below chrome, above content) -->
+        <div class="profile-controls">
+            <label for="profile">Saved login</label>
+            <select id="profile" name="profile_id"><option value="">No saved login</option></select>
+            <div data-profile-manager></div>
+        </div>
         <div class="status-bar" id="status-bar">
             <div class="status-text" id="status-text" role="status" aria-live="polite">Ready</div>
             <div class="loading-spinner" id="loading-spinner" style="display: none;">

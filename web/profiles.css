@@ -1,0 +1,10 @@
+.profile-controls, [data-profile-manager] { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
+.profile-controls { padding: 0.65rem 1rem; border-bottom: 1px solid var(--color-border, #d1d5db); font-size: 0.875rem; }
+.profile-controls select, .profile-controls input, .profile-controls button { font: inherit; max-width: 100%; }
+.profile-controls select, .profile-controls button { padding: 0.35rem 0.65rem; }
+.profile-import summary { cursor: pointer; }
+.profile-import[open] { flex-basis: 100%; }
+.profile-import form { display: flex; flex-wrap: wrap; align-items: end; gap: 0.75rem; padding: 0.75rem 0; }
+.profile-import p { flex-basis: 100%; max-width: 48rem; }
+.profile-import label { display: flex; flex-direction: column; gap: 0.25rem; }
+.profile-message { overflow-wrap: anywhere; }

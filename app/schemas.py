@@ -500,6 +500,12 @@ class ManifestMetadata(BaseModel):
         default=None,
         description="Browser profile identifier used for the capture, when specified",
     )
+    profile_state_sha256: str | None = Field(
+        default=None, description="Saved login revision supplied to this capture, without credentials",
+    )
+    profile_state_status: str | None = Field(
+        default=None, description="Result of publishing refreshed login state: saved, conflict, invalid_state, invalid_profile, too_large, or unavailable",
+    )
     cache_hit: bool | None = Field(
         default=None,
         description="True when artifacts were reused from cache instead of running a new capture",
@@ -1600,4 +1606,3 @@ class QueueMetricsResponse(BaseModel):
     last_run_at: str | None = None
     in_flight: int
     total_completed: int
-
