@@ -358,13 +358,24 @@ curl http://localhost:8000/jobs/$ID/toc | jq '.sections[].heading, .outbound_lin
 # CLI: mdwb jobs toc <id>
 ```
 
-### One-paragraph natural-language summary
+### Source-grounded article summary and tasks
 
 ```bash
-curl http://localhost:8000/jobs/$ID/summary
-# { "summary": "Captured page at https://x.com. Sections: A, B, C. Found 12 outbound links." }
-# CLI: mdwb jobs summary <id>
+curl "http://localhost:8000/jobs/$ID/summary?sentences=5"
+curl "http://localhost:8000/jobs/$ID/todos?limit=8"
+mdwb agent summarize "$ID" --sentences 5
+mdwb agent todos "$ID" --limit 8
 ```
+
+Summaries select the first visible article sentences. Tasks are unfinished
+checkboxes, explicit task markers, or list items under action headings; generic
+prose and completed tasks are excluded. Both endpoints read the canonical
+Markdown and return `markdown_sha256` plus `sources: [{text, spans: [{quote,
+start_char, end_char, source_line}]}]`. Multiple spans preserve readable text
+without citing hidden link destinations or titles. Pass each span and the
+revision to `/cite`; the canonical commands include those continuation commands.
+Check `partial`/`warnings` before treating capture coverage or task enumeration
+as complete. See [the full extraction contract](api.md#source-grounded-summaries-and-tasks).
 
 ### Embed N texts in one call
 

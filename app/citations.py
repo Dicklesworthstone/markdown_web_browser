@@ -201,7 +201,9 @@ class _EvidenceInlineParser(InlineParser):
         return end
 
 
-def _parse_link_evidence(markdown: str) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+def _parse_link_evidence(
+    markdown: str, *, block_code: list[tuple[int, int]] | None = None,
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
     """Locate nonvisual link syntax with the Markdown parser, preserving offsets.
 
     Link destinations can contain nested/escaped parentheses, angle brackets,
@@ -222,6 +224,8 @@ def _parse_link_evidence(markdown: str) -> tuple[list[tuple[int, int]], list[tup
     _EvidenceBlockParser().parse(state)
     hidden: list[tuple[int, int]] = state.env["hidden_links"]
     code: list[tuple[int, int]] = state.env["code_blocks"]
+    if block_code is not None:
+        block_code.extend(code)
     # References are already parsed. Prevent code examples and definitions from
     # contributing inline links while keeping the parser's source coordinates.
     masked: list[str] = []
@@ -255,11 +259,14 @@ class _SourceEvidence:
     visible: list[tuple[int, int]]
     code: list[tuple[int, int]]
     regions: list[tuple[int, int, str, int]]
+    block_code: list[tuple[int, int]]
+    hidden_links: list[tuple[int, int]]
 
 
 def _source_evidence(markdown: str) -> _SourceEvidence:
     """Parse visibility, literal code and provenance together for indexing/search."""
-    hidden, code = _parse_link_evidence(markdown)
+    block_code: list[tuple[int, int]] = []
+    hidden, code = _parse_link_evidence(markdown, block_code=block_code)
     regions = _citation_regions(markdown, code_ranges=code, hidden_ranges=hidden)
     result: list[tuple[int, int]] = []
     hidden_index = 0
@@ -276,7 +283,7 @@ def _source_evidence(markdown: str) -> _SourceEvidence:
             index += 1
         if cursor < end:
             result.append((cursor, end))
-    return _SourceEvidence(result, code, regions)
+    return _SourceEvidence(result, code, regions, block_code, hidden)
 
 
 def _visible_source_regions(markdown: str) -> list[tuple[int, int]]:

@@ -125,6 +125,64 @@ Successful responses include the verified document/tile SHA-256 values, the sele
 mdwb agent cite --start-char 184 --markdown-sha256 <sha256> -- <job-id> 'Revenue grew 12%.'
 ```
 
+### Source-grounded summaries and tasks
+
+`GET /jobs/{id}/summary?sentences=5` returns the first visible article sentences
+from a completed capture. `sentences` accepts 1–12. The existing `summary` string
+contains the selected prose; URL, section count, character count, outbound-link
+count, embedding model, and generation time remain separate fields. The method
+is explicitly `extractive-first-sentences`: it selects source sentences without
+generating interpretations or new claims. The `summary` query in
+`POST /jobs/{id}/queries` uses the same implementation.
+
+`GET /jobs/{id}/todos?limit=8` extracts unfinished checkboxes, explicit `TODO:` /
+`Task:` / `Action:` markers, and list items beneath task/action headings such as
+“Next Steps.” `limit` accepts 1–200. Completed checkboxes, generic explanatory
+paragraphs, and fenced/indented examples do not become tasks. The `todos` array
+contains only extracted source actions; its method is `source-task-extraction`.
+
+Both responses include the exact `markdown_sha256` revision and a `sources`
+array. Each entry has its display `text` and one or more exact source `spans`:
+
+```json
+{
+  "text": "Revenue grew 12%.",
+  "spans": [
+    {"quote": "Revenue grew 12%.", "start_char": 184, "end_char": 201, "source_line": 7}
+  ]
+}
+```
+
+Offsets count Unicode characters in the original Markdown, including its
+original line endings: `markdown[start_char:end_char] == quote`. Each span
+stays within visible source evidence. A sentence containing a Markdown link may
+have several spans so its hidden destination/title is never presented as visual
+evidence. Real comments, capture provenance, and the generated Links Appendix
+are excluded. Inline code remains literal article text.
+
+Pass a span's `quote` and `start_char`, together with the response's
+`markdown_sha256`, to `POST /jobs/{id}/cite` for tile/DOM verification. An exact
+Markdown binding does not itself claim a DOM highlight; citation verification
+determines the available support and refuses stale or unsupported evidence.
+
+Both endpoints enforce capture ownership and return `409 capture_incomplete`
+until the capture reaches `DONE`. Responses expose `partial` and `warnings` for
+capture truncation, validation failures, overlong clipped quotations, or a task
+limit that omitted additional actions. A summary with no extractable prose is
+empty and partial; a completed capture with no explicit unfinished tasks returns
+an empty `todos` array. Selecting the requested number of summary sentences is
+normal completion. Individual quotations are bounded to 8,192 characters.
+
+```bash
+mdwb agent summarize <job-id> --sentences 5
+mdwb agent todos <job-id> --limit 8
+```
+
+These canonical commands call the same public endpoints, retain the complete
+response in their versioned agent envelope, and include safely quoted,
+revision-bound `cite` continuation commands. Exit 0 means complete, exit 2 means
+partial, and exit 1 means an error or refusal.
+
 ### Job event cursors
 
 `GET /jobs/{id}/events` streams NDJSON entries with a per-job `sequence`.

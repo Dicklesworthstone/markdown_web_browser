@@ -386,6 +386,16 @@ The CLI reads `API_BASE_URL` + `MDWB_API_KEY` from `.env`; override with `--api-
 
 Both helpers reuse the CLI’s auth + HTTP plumbing, accept the same `--api-base/--http2` flags, fall back to existing jobs when you only need post-processing, and now support `--out` so automations can ingest the results directly.
 
+For source-bound automation, use `mdwb agent summarize <job-id> --sentences 5`
+or `mdwb agent todos <job-id> --limit 8`. These commands call the public summary
+and task endpoints and return one `mdwb.agent.v1` JSON envelope containing the
+Markdown revision SHA, exact quotation offsets, and `cite` continuation commands.
+Summaries select the first article sentences; tasks come from unfinished source
+checkboxes, explicit task markers, or lists under action headings. Generated
+metadata and code examples are excluded. Both starters share that extraction
+implementation. Partial captures and omitted tasks are reported explicitly by
+the canonical commands with warnings and exit code 2. See [the API contract](docs/api.md#source-grounded-summaries-and-tasks).
+
 ## Prerequisites & environment
 - **Chrome for Testing pin:** Install the exact `CFT_VERSION` build from [official CfT artifacts](https://github.com/GoogleChromeLabs/chrome-for-testing). Set `CFT_EXECUTABLE` to its executable, or on Linux place it at `~/.cache/mdwb/cft/<four-part-build>/chrome-linux64/chrome`. The capture launcher refuses missing or mismatched builds before OCR; stock Chrome is a separate, explicitly unqualified channel. `.env` remains operator-owned; the installer only removes the colored log lines that installers before 2026-10-14 wrote into it (and resets the `CFT_VERSION` they garbled to the pin), keeping the original as `.env.bak-legacy-cft-<timestamp>`.
 - **Transport + viewport:** Defaults (`PLAYWRIGHT_TRANSPORT=cdp`, viewport 1280×2000, DPR 2) live in `app/settings.py` and must align with PLAN §§3, 19.

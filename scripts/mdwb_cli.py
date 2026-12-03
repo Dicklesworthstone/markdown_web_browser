@@ -2312,6 +2312,38 @@ def _agent_read_article(
     return markdown
 
 
+def _agent_article_extraction(
+    client: httpx.Client, outcome: dict[str, Any], job_id: str, *, endpoint: str,
+    params: dict[str, int], model: Any,
+) -> None:
+    path = f"/jobs/{quote(job_id, safe='')}"
+    snapshot = _agent_snapshot(client.get(path), job_id)
+    outcome["data"] = {"job_id": job_id, "snapshot": snapshot}
+    outcome["next_actions"] = [_agent_command("watch", job_id)]
+    if snapshot["state"] in {"FAILED", "CANCELLED"}:
+        raise _AgentFailure("capture_unavailable", snapshot.get("error") or snapshot["state"])
+    if snapshot["state"] != "DONE":
+        outcome["status"] = "partial"
+        outcome["warnings"].append("Capture is still active; article extraction is not ready.")
+        return
+    data = _agent_json(client.get(f"{path}/{endpoint}", params=params), model)
+    if data["job_id"] != job_id:
+        raise ValueError("Article extraction identity changed")
+    outcome["data"] = data
+    outcome["diagnostics"].update(_agent_observed_diagnostics(snapshot))
+    _agent_capture_warnings(outcome, snapshot)
+    if data.get("partial"):
+        outcome["status"] = "partial"
+    outcome["warnings"] = list(dict.fromkeys([*outcome["warnings"], *data.get("warnings", [])]))
+    outcome["next_actions"] = [
+        _agent_command(
+            "cite", "--markdown-sha256", data["markdown_sha256"],
+            "--start-char", str(span["start_char"]), "--", job_id, span["quote"],
+        )
+        for source in data["sources"] for span in source["spans"]
+    ]
+
+
 @agent_cli.command("summarize")
 def agent_summarize(
     job_id: str = typer.Argument(..., help="Completed capture to summarize"),
@@ -2321,14 +2353,12 @@ def agent_summarize(
 ) -> None:
     """Return an extractive first-sentences summary of captured article text."""
     def operation(outcome: dict[str, Any]) -> None:
-        from scripts.agents.shared import summarize_markdown
+        from app.schemas import JobSummaryResponse
 
         with _client_ctx(_resolve_settings(api_base)) as client:
-            markdown = _agent_read_article(client, outcome, job_id)
-        if markdown is not None:
-            outcome["data"].update(
-                summary=summarize_markdown(markdown, sentences=sentences),
-                method="extractive-first-sentences",
+            _agent_article_extraction(
+                client, outcome, job_id, endpoint="summary", params={"sentences": sentences},
+                model=JobSummaryResponse,
             )
     _run_agent("summarize", operation, json_output=json_output, api_base=api_base)
 
@@ -2342,12 +2372,13 @@ def agent_todos(
 ) -> None:
     """Extract unfinished source tasks without inventing additional actions."""
     def operation(outcome: dict[str, Any]) -> None:
-        from scripts.agents.shared import extract_todos
+        from app.schemas import JobTodosResponse
 
         with _client_ctx(_resolve_settings(api_base)) as client:
-            markdown = _agent_read_article(client, outcome, job_id)
-        if markdown is not None:
-            outcome["data"].update(todos=extract_todos(markdown, max_tasks=limit), method="source-task-extraction")
+            _agent_article_extraction(
+                client, outcome, job_id, endpoint="todos", params={"limit": limit},
+                model=JobTodosResponse,
+            )
     _run_agent("todos", operation, json_output=json_output, api_base=api_base)
 
 
@@ -5051,4 +5082,5 @@ def _print_webhook_list_error(
 
 if __name__ == "__main__":
     cli()
+
 

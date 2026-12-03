@@ -32,7 +32,7 @@ from app.rate_limit import consume_shared
 from app.queue import JobQueue
 from app.crawler import CrawlConfig, get_crawler
 from app.dom_links import blend_dom_with_ocr, demo_dom_links, demo_ocr_links, serialize_links
-from app.extraction import extract_markdown
+from app.extraction import TextExtraction, extract_markdown, extract_source_todos, summarize_source
 from app.rendering import (
     HTML_CSP,
     ExportDownload,
@@ -89,6 +89,7 @@ from app.schemas import (
     JobTocResponse,
     TocEntry,
     JobSummaryResponse,
+    JobTodosResponse,
     JobSearchTextRequest,
     EmbeddingBatchRequest,
     EmbeddingBatchItem,
@@ -741,6 +742,8 @@ async def schema_discovery() -> dict[str, Any]:
                 "GET /jobs/{id}/links.json": "DOM-harvested anchors/forms/headings.",
                 "GET /jobs/{id}/manifest.json": "Full CfT + timings + OCR telemetry + autotune + warnings.",
                 "GET /jobs/{id}/result.md": "Final Markdown output (raw text/markdown).",
+                "GET /jobs/{id}/summary": "Extract first article sentences with Markdown revision and exact source spans; accepts sentences=1..12.",
+                "GET /jobs/{id}/todos": "Extract unfinished source tasks with revision-bound spans; accepts limit=1..200 and reports omitted tasks.",
                 "POST /jobs/{id}/cite": "Resolve a unique literal span to its verified tile and available DOM element bounds.",
                 "GET /jobs/{id}/result.json": "Structured sections (heading + body) + normalized links. Use this when you want a TOC without re-parsing Markdown.",
                 "GET /jobs/{id}/artifact/highlight?tile=...&y0=...&y1=...": "HTML viewer for a tile region referenced by a provenance comment.",
@@ -776,6 +779,8 @@ async def schema_discovery() -> dict[str, Any]:
             "mdwb jobs ocr-metrics <job_id>": "OCR batch telemetry.",
             "mdwb jobs embeddings search <job_id>": "sqlite-vec section search.",
             "mdwb agent cite <job_id> <span>": "Resolve a Markdown quotation to its source tile.",
+            "mdwb agent summarize <job_id> [--sentences 5]": "Source-grounded extractive summary with exact citation continuations.",
+            "mdwb agent todos <job_id> [--limit 8]": "Source tasks with exact citation continuations and explicit partial coverage.",
             "mdwb jobs bundle <job_id> --out file.tar.zst": "Tar+compress job artifacts.",
             "mdwb jobs artifacts manifest <job_id>": "List artifact paths.",
             "mdwb jobs agents bead-summary <plan.md>": "Convert checklist to bead summaries.",
@@ -2171,15 +2176,9 @@ async def batch_queries(job_id: str, request: BatchQueryRequest) -> BatchQueryRe
             structured = {"sections": [], "url": ""}
         sections = structured.get("sections", []) or []
         headings = [s.get("heading") for s in sections if s.get("heading")]
-        url = structured.get("url", "")
-        parts = [f"Captured page at {url}."]
-        if headings:
-            parts.append("Sections: " + ", ".join(headings[:3]) + ".")
         results["summary"] = {
-            "url": url,
             "headings": headings,
-            "summary": " ".join(parts) if parts else "(no summary)",
-            "section_count": len(sections),
+            **(await job_summary(job_id, sentences=5)).model_dump(mode="json"),
         }
     return BatchQueryResponse(job_id=job_id, results=results)
 
@@ -2595,50 +2594,76 @@ async def job_toc(job_id: str, max_links: int = 50) -> JobTocResponse:
     )
 
 
-@app.get("/jobs/{job_id}/summary", response_model=JobSummaryResponse)
-async def job_summary(job_id: str) -> JobSummaryResponse:
-    """Compact natural-language summary of a captured page."""
-    from datetime import datetime, timezone
-
-    structured: dict[str, Any]
+async def _article_extraction_input(job_id: str) -> tuple[Any, str, str, dict[str, Any]]:
+    """Read one completed canonical revision for a source-bound extraction."""
+    active_store = _active_store()
+    record = await _async_fetch_run(active_store, job_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if record.status != "DONE":
+        raise HTTPException(status_code=409, detail={
+            "code": "capture_incomplete", "message": "Extraction requires a completed capture",
+        })
     try:
-        structured = await _async_get_structured(job_id)
+        markdown = await _async_read_markdown(active_store, job_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Job not found") from exc
-    except Exception:
-        structured = {"sections": [], "url": ""}
-    sections = structured.get("sections", []) or []
-    active_store = _active_store()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail={
+            "code": "markdown_unavailable", "message": "Captured Markdown is not available",
+        }) from exc
     try:
-        manifest = (await _async_read_manifest(active_store, job_id)) or {}
-    except Exception:
+        manifest = await _async_read_manifest(active_store, job_id)
+    except (KeyError, FileNotFoundError):
         manifest = {}
+    return active_store, record.url, markdown, manifest if isinstance(manifest, dict) else {}
+
+
+def _article_capture_warnings(result: TextExtraction, manifest: dict[str, Any]) -> None:
+    sweeps = manifest.get("sweep_stats")
+    if isinstance(sweeps, dict) and sweeps.get("truncated_by_max_steps"):
+        result.partial = True
+        result.warnings.append("Capture reached its viewport-sweep limit; the document may be incomplete.")
+    if manifest.get("validation_failures"):
+        result.partial = True
+        result.warnings.append("Capture completed with validation failures; inspect its manifest.")
+
+
+@app.get("/jobs/{job_id}/summary", response_model=JobSummaryResponse)
+async def job_summary(
+    job_id: str, sentences: int = Query(default=5, ge=1, le=12),
+) -> JobSummaryResponse:
+    """Return first article sentences with exact revision-bound source quotations."""
+    active_store, url, markdown, manifest = await _article_extraction_input(job_id)
+    result = await asyncio.to_thread(summarize_source, markdown, sentences=sentences)
+    _article_capture_warnings(result, manifest)
     try:
         links_payload = await _async_read_links(active_store, job_id)
-    except Exception:
+    except (KeyError, FileNotFoundError):
         links_payload = None
-    link_count = len(_normalize_links_anchors(links_payload))
-    headings = [s.get("heading", "") for s in sections if s.get("heading")]
-    summary_parts = []
-    url = structured.get("url") or (manifest.get("url") if isinstance(manifest, dict) else "")
-    if url:
-        summary_parts.append(f"Captured page at {url}.")
-    if headings:
-        first_three = headings[:3]
-        summary_parts.append("Sections: " + ", ".join(first_three) + ".")
-    if link_count:
-        summary_parts.append(f"Found {link_count} outbound link{'s' if link_count != 1 else ''}.")
-    if not summary_parts:
-        summary_parts.append("(no summary available)")
-    summary = " ".join(summary_parts)
     return JobSummaryResponse(
-        job_id=job_id,
-        url=url or "",
-        summary=summary,
-        section_count=len(sections),
-        char_count=sum(len(s.get("body") or "") for s in sections),
-        outbound_link_count=link_count,
-        embedding_model=(manifest.get("embedding_model") if isinstance(manifest, dict) else None),
+        job_id=job_id, url=url, summary=" ".join(result.texts),
+        section_count=result.section_count, char_count=result.char_count,
+        outbound_link_count=len(_normalize_links_anchors(links_payload)),
+        embedding_model=manifest.get("embedding_model"),
+        markdown_sha256=result.markdown_sha256, sources=result.sources,
+        partial=result.partial, warnings=result.warnings,
+        generated_at=datetime.now(timezone.utc).isoformat(),
+    )
+
+
+@app.get("/jobs/{job_id}/todos", response_model=JobTodosResponse)
+async def job_todos(
+    job_id: str, limit: int = Query(default=8, ge=1, le=200),
+) -> JobTodosResponse:
+    """Extract unfinished tasks already present in the captured source."""
+    _, url, markdown, manifest = await _article_extraction_input(job_id)
+    result = await asyncio.to_thread(extract_source_todos, markdown, max_tasks=limit)
+    _article_capture_warnings(result, manifest)
+    return JobTodosResponse(
+        job_id=job_id, url=url, todos=result.texts,
+        markdown_sha256=result.markdown_sha256, sources=result.sources,
+        partial=result.partial, warnings=result.warnings,
         generated_at=datetime.now(timezone.utc).isoformat(),
     )
 
@@ -3469,3 +3494,4 @@ def _parse_since(value: str | None) -> datetime | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed
+

@@ -247,6 +247,88 @@ def test_agent_search_preserves_complete_response_and_builds_safe_revision_bound
     ]
 
 
+def article_response(verb, *, partial=False):
+    text = 'Verify "12%" costs $5; $(echo unsafe) — déjà vu'
+    result = {
+        "job_id": "job", "url": "https://example.org", "markdown_sha256": "b" * 64,
+        "sources": [{"text": text, "spans": [{
+            "quote": text, "start_char": 70, "end_char": 70 + len(text), "source_line": 4,
+        }]}],
+        "partial": partial, "warnings": ["Additional source tasks were omitted."] if partial else [],
+        "generated_at": "2026-01-01T00:00:00+00:00", "future_extension": "preserved",
+    }
+    if verb == "summarize":
+        result.update(
+            summary=text, method="extractive-first-sentences",
+            section_count=2, char_count=200, outbound_link_count=0,
+        )
+    else:
+        result.update(todos=[text], method="source-task-extraction")
+    return result
+
+
+@pytest.mark.parametrize("verb,endpoint,option", [("summarize", "summary", "sentences"), ("todos", "todos", "limit")])
+@pytest.mark.parametrize("partial", [False, True])
+def test_article_agents_use_shared_api_and_offer_revision_bound_citations(monkeypatch, verb, endpoint, option, partial):
+    response = article_response(verb, partial=partial)
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        if request.url.path == "/jobs/job":
+            return httpx.Response(200, json={"id": "job", "state": "DONE", "url": "https://example.org"})
+        assert request.url.path == f"/jobs/job/{endpoint}"
+        assert request.url.params[option] == "2"
+        return httpx.Response(200, json=response)
+
+    result, payload = invoke_agent(monkeypatch, handler, [verb, "job", f"--{option}", "2"])
+    assert result.exit_code == (2 if partial else 0), result.output
+    assert payload["status"] == ("partial" if partial else "complete")
+    assert payload["data"] == response and payload["warnings"] == response["warnings"]
+    assert calls == ["/jobs/job", f"/jobs/job/{endpoint}"]
+    assert shlex.split(payload["next_actions"][0]) == [
+        "mdwb", "agent", "cite", "--markdown-sha256", "b" * 64,
+        "--start-char", "70", "--", "job", response["sources"][0]["spans"][0]["quote"],
+    ]
+
+
+@pytest.mark.parametrize("verb", ["summarize", "todos"])
+@pytest.mark.parametrize("state,exit_code", [("OCR", 2), ("FAILED", 1), ("CANCELLED", 1)])
+def test_article_agents_refuse_unfinished_or_failed_capture(monkeypatch, verb, state, exit_code):
+    def handler(request):
+        assert request.url.path == "/jobs/job"
+        return httpx.Response(200, json={"id": "job", "state": state, "url": "https://example.org"})
+
+    result, payload = invoke_agent(monkeypatch, handler, [verb, "job"])
+    assert result.exit_code == exit_code, result.output
+    assert payload["next_actions"] == ["mdwb agent watch job"]
+    assert "sources" not in payload["data"]
+
+
+@pytest.mark.parametrize("verb", ["summarize", "todos"])
+@pytest.mark.parametrize("corruption", ["revision", "offset", "unbound_text", "identity"])
+def test_article_agents_refuse_invalid_source_bindings(monkeypatch, verb, corruption):
+    response = article_response(verb)
+    if corruption == "revision":
+        response.pop("markdown_sha256")
+    elif corruption == "offset":
+        response["sources"][0]["spans"][0]["end_char"] += 1
+    elif corruption == "unbound_text":
+        response["sources"][0]["text"] = "Different unsupported claim"
+    else:
+        response["job_id"] = "other"
+
+    def handler(request):
+        if request.url.path == "/jobs/job":
+            return httpx.Response(200, json={"id": "job", "state": "DONE", "url": "https://example.org"})
+        return httpx.Response(200, json=response)
+
+    result, payload = invoke_agent(monkeypatch, handler, [verb, "job"])
+    assert result.exit_code == 1
+    assert payload["diagnostics"]["error"]["code"] == "invalid_response"
+    assert "sources" not in payload["data"]
+
+
 @pytest.mark.parametrize("truncated", [True, False])
 @pytest.mark.parametrize("verb", ["watch", "extract"])
 def test_watch_and_extract_flag_incomplete_capture_evidence(monkeypatch, truncated, verb):

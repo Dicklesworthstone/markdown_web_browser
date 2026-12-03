@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 import time
 from dataclasses import dataclass
 import json
@@ -12,6 +11,7 @@ import httpx
 import typer
 from rich.console import Console
 
+from app.extraction import extract_source_todos, summarize_source
 from scripts import mdwb_cli
 
 console = Console(stderr=True)
@@ -167,100 +167,9 @@ def capture_markdown(
             shared_client.close()
 
 
-def _article_markdown(markdown: str) -> str:
-    """Keep article content while excluding generated metadata and fenced code."""
-
-    lines: list[str] = []
-    fence_char: str | None = None
-    fence_length = 0
-    in_comment = False
-    for raw_line in markdown.splitlines():
-        fence = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", raw_line)
-        if fence_char is not None:
-            if (
-                fence
-                and fence[1][0] == fence_char
-                and len(fence[1]) >= fence_length
-                and not fence[2].strip()
-            ):
-                fence_char = None
-            continue
-        if (
-            not in_comment
-            and lines
-            and lines[-1] == "## Links Appendix"
-            and raw_line.startswith("<!-- links-appendix:")
-        ):
-            lines.pop()
-            break
-        fragments: list[str] = []
-        position = 0
-        while position < len(raw_line):
-            if in_comment:
-                end = raw_line.find("-->", position)
-                if end == -1:
-                    break
-                position = end + 3
-                in_comment = False
-            else:
-                start = raw_line.find("<!--", position)
-                if start == -1:
-                    fragments.append(raw_line[position:])
-                    break
-                fragments.extend((raw_line[position:start], " "))
-                position = start + 4
-                in_comment = True
-        line = "".join(fragments)
-        fence = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
-        if fence:
-            fence_char, fence_length = fence[1][0], len(fence[1])
-            continue
-        lines.append(line)
-    return "\n".join(lines)
-
-
-def _strip_markdown(markdown: str) -> str:
-    """Coarsely strip visible article Markdown to help extractive summaries."""
-
-    text = _article_markdown(markdown)
-    text = re.sub(r"`([^`]+)`", r"\1", text)
-    text = re.sub(r"!\[[^\]]*\]\([^)]+\)", " ", text)
-    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
-    text = re.sub(r"^>+\s*", "", text, flags=re.M)
-    text = re.sub(r"^#{1,6}\s*", "", text, flags=re.M)
-    text = re.sub(r"\*{1,3}([^*]+)\*{1,3}", r"\1", text)
-    text = re.sub(r"_([^_]+)_", r"\1", text)
-    text = re.sub(r"~{2}([^~]+)~{2}", r"\1", text)
-    return re.sub(r"\s+", " ", text).strip()
-
-
 def summarize_markdown(markdown: str, *, sentences: int = 5) -> str:
-    """Return the first N visible article sentences, without generated metadata."""
-
-    if sentences <= 0:
-        return ""
-    plain = _strip_markdown(markdown)
-    if not plain:
-        return ""
-    chunks = re.split(r"(?<=[.!?])\s+", plain)
-    return " ".join(chunks[:sentences]).strip()
-
-
-def _normalize_task_line(line: str, *, under_task_heading: bool = False) -> Optional[str]:
-    stripped = line.strip()
-    if not stripped or re.fullmatch(r"[-_* ]{3,}", stripped):
-        return None
-    bullet = re.match(r"^(?:[-*+]|\d+[.)])\s+(.*)$", stripped)
-    body = bullet[1] if bullet else stripped
-    checkbox = re.match(r"^\[([ xX])\]\s*(.*)$", body)
-    if checkbox:
-        return checkbox[2].strip() if checkbox[1] == " " else None
-    keyword = re.match(r"^(?:todo|task|next|action):\s*(.*)$", body, re.I)
-    if keyword:
-        return keyword[1].strip()
-    if under_task_heading:
-        return body
-    return None
+    """Use the same source-grounded sentence selection as GET /jobs/{id}/summary."""
+    return " ".join(summarize_source(markdown, sentences=sentences).texts)
 
 
 def extract_todos(
@@ -269,40 +178,10 @@ def extract_todos(
     max_tasks: int = 8,
     heading_keywords: Optional[Sequence[str]] = None,
 ) -> list[str]:
-    """Extract unfinished tasks explicitly marked or inside an action section."""
-
-    if max_tasks <= 0:
-        return []
-    keywords = tuple(heading_keywords or ("todo", "task", "next", "action", "action-item"))
-    tasks: list[str] = []
-    seen: set[str] = set()
-    headings: list[tuple[int, bool]] = []
-
-    for raw_line in _article_markdown(markdown).splitlines():
-        line = raw_line.strip()
-        heading = re.match(r"^(#{1,6})\s+(.+)$", line)
-        if heading:
-            depth = len(heading[1])
-            while headings and headings[-1][0] >= depth:
-                headings.pop()
-            actionable = any(
-                re.search(rf"(?<!\w){re.escape(keyword)}s?(?!\w)", heading[2], re.I)
-                for keyword in keywords
-                if keyword
-            )
-            headings.append((depth, actionable))
-            continue
-        candidate = _normalize_task_line(
-            line, under_task_heading=any(actionable for _, actionable in headings)
-        )
-        if candidate:
-            cleaned = candidate.rstrip(".").strip()
-            if cleaned and cleaned not in seen:
-                tasks.append(cleaned)
-                seen.add(cleaned)
-        if len(tasks) >= max_tasks:
-            break
-    return tasks
+    """Use the same explicit task selection as GET /jobs/{id}/todos."""
+    return extract_source_todos(
+        markdown, max_tasks=max_tasks, heading_keywords=heading_keywords,
+    ).texts
 
 
 def save_text(path: Path, content: str) -> None:

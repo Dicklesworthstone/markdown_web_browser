@@ -1251,8 +1251,30 @@ class TocEntry(BaseModel):
     body_chars: int = 0
 
 
+class ExtractedSourceSpan(BaseModel):
+    """One exact visible quotation in the original, revision-bound result.md."""
+
+    quote: str = Field(min_length=1, max_length=8192)
+    start_char: int = Field(ge=0, strict=True, description="Inclusive Unicode character offset")
+    end_char: int = Field(gt=0, strict=True, description="Exclusive Unicode character offset")
+    source_line: int = Field(ge=1, strict=True)
+
+    @model_validator(mode="after")
+    def matching_span_length(self) -> ExtractedSourceSpan:
+        if self.end_char - self.start_char != len(self.quote):
+            raise ValueError("Source offsets must cover the exact quotation")
+        return self
+
+
+class GroundedText(BaseModel):
+    """Display text with separate citeable spans around hidden Markdown metadata."""
+
+    text: str = Field(min_length=1)
+    spans: list[ExtractedSourceSpan] = Field(min_length=1)
+
+
 class JobSummaryResponse(BaseModel):
-    """Response for GET /jobs/{id}/summary — 1-paragraph natural-language summary."""
+    """First visible article sentences, with exact source bindings; no generated claims."""
 
     job_id: str
     url: str
@@ -1262,6 +1284,37 @@ class JobSummaryResponse(BaseModel):
     outbound_link_count: int
     embedding_model: str | None = None
     generated_at: str
+    method: Literal["extractive-first-sentences"] = "extractive-first-sentences"
+    markdown_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    sources: list[GroundedText] = Field(default_factory=list)
+    partial: bool = False
+    warnings: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def matching_summary_sources(self) -> JobSummaryResponse:
+        if self.summary != " ".join(source.text for source in self.sources):
+            raise ValueError("Every summary sentence must have its source bindings")
+        return self
+
+
+class JobTodosResponse(BaseModel):
+    """Unfinished tasks explicitly marked in the captured source, never invented."""
+
+    job_id: str
+    url: str
+    todos: list[str] = Field(default_factory=list)
+    method: Literal["source-task-extraction"] = "source-task-extraction"
+    markdown_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    sources: list[GroundedText] = Field(default_factory=list)
+    partial: bool = False
+    warnings: list[str] = Field(default_factory=list)
+    generated_at: str
+
+    @model_validator(mode="after")
+    def matching_todo_sources(self) -> JobTodosResponse:
+        if self.todos != [source.text for source in self.sources]:
+            raise ValueError("Every task must have its source bindings")
+        return self
 
 
 class JobSearchTextRequest(BaseModel):
@@ -1547,3 +1600,4 @@ class QueueMetricsResponse(BaseModel):
     last_run_at: str | None = None
     in_flight: int
     total_completed: int
+

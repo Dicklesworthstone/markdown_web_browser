@@ -11,6 +11,27 @@ auth or job orchestration.
 - `generate_todos`: capture/reuse and emit TODO-style bullets (checkboxes, bullet
   lists, headings such as “Next Steps” or “Action Items”). Supports `--json`.
 
+Both starters use the same extractors as the public `/jobs/{id}/summary` and
+`/jobs/{id}/todos` endpoints. Summaries select article sentences; task extraction
+keeps unfinished checkboxes, explicit task markers, and lists under action
+headings. Completed tasks, ordinary descriptive paragraphs, generated metadata,
+and fenced/indented examples are excluded from task output.
+
+For automation that needs provenance and complete/partial/error status, use the
+canonical commands instead of the starters' text-oriented output:
+
+```bash
+mdwb agent summarize job_abc123 --sentences 4
+mdwb agent todos job_abc123 --limit 8
+```
+
+Each canonical response contains the same extracted text plus its original
+Markdown SHA-256, exact source quotations and character offsets, and safe `cite`
+continuations. A sentence/task can have several source spans around hidden link
+destinations. Exit 0 means complete; exit 2 means partial coverage or more tasks
+than the requested limit; exit 1 means an error or refusal. These are deterministic
+extractors: they do not invent actions or infer conclusions from the source.
+
 ## Usage
 
 ```bash
