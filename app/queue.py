@@ -215,6 +215,7 @@ async def process_capture_job(
                         retry=ctx["job_try"] > 1,
                         cache_key=cache_key,
                         recover_interrupted=True,
+                        expected_backend="redis",
                     )
             except TimeoutError as exc:
                 message = f"Job timeout after {ctx['capture_timeout']}s"

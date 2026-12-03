@@ -16,6 +16,47 @@ import pytest
 from app.queue import JobPriority, JobQueue, QueueConfig, create_arq_worker
 
 
+async def test_redis_worker_refuses_a_capture_reserved_for_local_execution(tmp_path, monkeypatch):
+    from app import jobs
+    from app.auth import queued_owner
+    from app.queue import process_capture_job
+    from app.schemas import JobCreateRequest
+    from app.store import StorageConfig, Store
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    owner = "owner:local-capture"
+    job_id = "local-only-capture"
+    request = JobCreateRequest(url="https://example.com/local", reuse_cache=False)
+    options = request.model_dump(mode="json")
+    called = []
+
+    async def must_not_capture(**kwargs):
+        called.append(kwargs["job_id"])
+        raise AssertionError("Redis must not execute a locally owned capture")
+
+    monkeypatch.setattr(jobs, "execute_capture_job", must_not_capture)
+    with queued_owner(owner):
+        store.reserve_dispatch(
+            job_id=job_id, owner=owner, request=options, cache_key="local-config",
+            snapshot={"id": job_id, "url": request.url, "state": "QUEUED"},
+            limit=4, backend="local",
+        )
+    before = store.read_job_events(job_id, owner=owner)
+    try:
+        with pytest.raises(ValueError, match="admission"):
+            await process_capture_job(
+                {"job_id": job_id, "job_try": 1, "capture_store": store, "capture_timeout": 30},
+                job_id, request.url, request_options=options, owner=owner,
+            )
+        record = store.fetch_run(job_id)
+        assert record is not None and record.status == "QUEUED"
+        assert called == []
+        assert store.fetch_dispatch(job_id, owner=owner) == (options, "local-config")
+        assert store.read_job_events(job_id, owner=owner) == before
+    finally:
+        await store.aclose()
+
+
 @pytest.fixture
 async def redis_queue(tmp_path):
     executable = shutil.which("redis-server")

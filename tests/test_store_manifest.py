@@ -1,21 +1,23 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import hashlib
 import io
 import json
+import sqlite3
 import tarfile
 
 import pytest
-from sqlmodel import select
+from sqlmodel import Session, SQLModel, create_engine, select
 import zstandard as zstd
 
-from app.store import LinkRecord, StorageConfig, Store, _build_runtime_cache_key
+from app.store import CaptureDispatch, LinkRecord, RunRecord, StorageConfig, Store, _build_runtime_cache_key
 from app.tiler import TileSlice
 from app.schemas import (
     ConcurrencyWindow,
+    JobCreateRequest,
     ManifestEnvironment,
     ManifestMetadata,
     ManifestOCRBatch,
@@ -503,6 +505,215 @@ def _allocate_run(
         cache_key=cache_key,
     )
     return job_id, paths.root
+
+
+def _reserve_capture_dispatch(store: Store, job_id: str, *, backend: str = "redis") -> dict:
+    request = JobCreateRequest(
+        url=f"https://example.com/{job_id}", tags=["retained"], reuse_cache=False
+    ).model_dump(mode="json")
+    assert store.reserve_dispatch(
+        job_id=job_id,
+        owner="alice",
+        request=request,
+        cache_key=f"key-{job_id}",
+        snapshot={"id": job_id, "url": request["url"], "state": "QUEUED"},
+        limit=1000,
+        backend=backend,
+    )
+    return request
+
+
+def test_dispatch_backend_migrates_existing_table_and_preserves_legacy_rows(tmp_path):
+    config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    options = {"url": "https://example.com/legacy", "tags": ["legacy"], "reuse_cache": False}
+    legacy_engine = create_engine(f"sqlite:///{config.db_path}")
+    # Build the previous schema directly: create_all does not add columns to it.
+    SQLModel.metadata.tables["runs"].create(legacy_engine)
+    with Session(legacy_engine) as session:
+        session.add(RunRecord(
+            id="legacy", url=options["url"], started_at=datetime.now(timezone.utc),
+            status="CAPTURING", cache_path=str(tmp_path / "legacy"),
+            manifest_path=str(tmp_path / "legacy" / "manifest.json"), owner_key="alice",
+        ))
+        session.commit()
+    legacy_engine.dispose()
+    with sqlite3.connect(config.db_path) as connection:
+        connection.execute(
+            "CREATE TABLE capture_dispatch ("
+            "job_id VARCHAR NOT NULL PRIMARY KEY REFERENCES runs(id), "
+            "request JSON NOT NULL, cancel_reason VARCHAR, cache_key VARCHAR NOT NULL)"
+        )
+        connection.execute(
+            "INSERT INTO capture_dispatch VALUES (?, ?, ?, ?)",
+            ("legacy", json.dumps(options), "operator requested stop", "original-key"),
+        )
+    for _ in range(2):
+        store = Store(config)
+        try:
+            assert store.dispatch_backend("legacy") == "redis"
+            assert store.pending_dispatches() == [("legacy", "alice", options, "original-key")]
+            assert store.pending_dispatches(backend="local") == []
+            with store.session() as session:
+                dispatch = session.get(CaptureDispatch, "legacy")
+                assert dispatch is not None
+                assert dispatch.request == options
+                assert dispatch.cache_key == "original-key"
+                assert dispatch.cancel_reason == "operator requested stop"
+                columns = session.connection().exec_driver_sql(
+                    "PRAGMA table_info(capture_dispatch)"
+                ).fetchall()
+                backend_columns = [column for column in columns if column[1] == "backend"]
+                assert len(backend_columns) == 1
+                assert backend_columns[0][3:5] == (1, "'redis'")
+        finally:
+            store.engine.dispose()
+
+
+@pytest.mark.parametrize("backend", ["local", "redis"])
+def test_dispatch_backend_persists_and_stable_id_cannot_switch_executor(tmp_path, backend):
+    store = _storage(tmp_path)
+    request = _reserve_capture_dispatch(store, "stable-child", backend=backend)
+    original = store.fetch_run("stable-child")
+    assert original is not None
+    before = original.model_dump()
+    events = store.read_job_events("stable-child", owner="alice")
+    store.engine.dispose()
+    reopened = Store(store.config)
+    try:
+        assert reopened.dispatch_backend("stable-child") == backend
+        assert reopened.dispatch_backend("missing") is None
+        snapshot = {}
+        assert not reopened.reserve_dispatch(
+            job_id="stable-child", owner="alice", request=request,
+            cache_key="must-not-replace-original", snapshot=snapshot, limit=0, backend=backend,
+        )
+        assert snapshot == {"manifest_path": before["manifest_path"], "state": "QUEUED"}
+        with pytest.raises(ValueError, match="conflicts"):
+            reopened.reserve_dispatch(
+                job_id="stable-child", owner="alice", request=request,
+                cache_key="must-not-replace-original", snapshot={}, limit=1000,
+                backend="redis" if backend == "local" else "local",
+            )
+        assert reopened.fetch_dispatch("stable-child", owner="alice") == (
+            request, "key-stable-child"
+        )
+        retained = reopened.fetch_run("stable-child")
+        assert retained is not None
+        assert retained.model_dump() == before
+        assert reopened.read_job_events("stable-child", owner="alice") == events
+        assert len(events) == 1
+    finally:
+        reopened.engine.dispose()
+
+
+def test_pending_dispatches_isolates_backends_and_bounds_oldest_first_scan(tmp_path):
+    store = _storage(tmp_path)
+    started = datetime(2025, 11, 8, tzinfo=timezone.utc)
+    requests = {}
+    entries = [
+        ("local-new", "local", 4, "QUEUED"),
+        ("redis-active", "redis", 1, "CAPTURING"),
+        ("local-b", "local", 2, "CAPTURING"),
+        ("local-a", "local", 2, "QUEUED"),
+        ("redis-old", "redis", 0, "QUEUED"),
+        ("local-done", "local", -1, "DONE"),
+        ("redis-cancelled", "redis", -1, "CANCELLED"),
+        ("local-failed", "local", -2, "FAILED"),
+    ]
+    try:
+        for job_id, backend, age, state in entries:
+            requests[job_id] = _reserve_capture_dispatch(store, job_id, backend=backend)
+            with store.session() as session:
+                run = session.get(RunRecord, job_id)
+                assert run is not None
+                run.started_at = started + timedelta(seconds=age)
+                run.status = state
+                session.add(run)
+                session.commit()
+
+        def expected(*job_ids):
+            return [(job_id, "alice", requests[job_id], f"key-{job_id}") for job_id in job_ids]
+
+        assert store.pending_dispatches() == expected("redis-old", "redis-active")
+        assert store.pending_dispatches(backend="local") == expected("local-a", "local-b", "local-new")
+        assert store.pending_dispatches(backend="local", limit=1) == expected("local-a")
+        assert store.pending_dispatches(backend="local", limit=2) == expected("local-a", "local-b")
+        assert store.pending_dispatches(backend="redis", limit=1) == expected("redis-old")
+        for invalid_limit in (0, 1001):
+            with pytest.raises(ValueError, match="limit"):
+                store.pending_dispatches(backend="local", limit=invalid_limit)
+        with pytest.raises(ValueError, match="backend"):
+            store.pending_dispatches(backend="other")
+    finally:
+        store.engine.dispose()
+
+
+@pytest.mark.parametrize("backend", ["local", "redis"])
+@pytest.mark.parametrize("cancel_requested", [False, True])
+def test_wrong_backend_claim_preserves_active_attempt_and_cancellation(tmp_path, backend, cancel_requested):
+    store = _storage(tmp_path)
+    request = _reserve_capture_dispatch(store, "active", backend=backend)
+    try:
+        assert store.claim_dispatch(
+            job_id="active", owner="alice", request=request,
+            recover_interrupted=True, expected_backend=backend,
+        )
+        links_path = store.write_links(
+            job_id="active", links=[{"href": "https://example.com/source", "text": "Retain me"}]
+        )
+        markdown_path = store.write_markdown(
+            job_id="active", content="# Partial capture\nRetain this attempt.\n", index_sections=False
+        )
+        if cancel_requested:
+            assert store.request_dispatch_cancel(job_id="active", owner="alice", reason="user stopped")
+        active = store.fetch_run("active")
+        assert active is not None
+        before = active.model_dump()
+        events = store.read_job_events("active", owner="alice")
+        files = {path.relative_to(tmp_path) for path in tmp_path.rglob("*")}
+        with store.session() as session:
+            dispatch = session.get(CaptureDispatch, "active")
+            assert dispatch is not None
+            dispatch_before = dispatch.model_dump()
+            links_before = [row.model_dump() for row in session.exec(select(LinkRecord))]
+        assert len(links_before) == 1
+        wrong_backend = "redis" if backend == "local" else "local"
+        with pytest.raises(ValueError, match="conflicts"):
+            store.claim_dispatch(
+                job_id="active", owner="alice", request=request,
+                recover_interrupted=True, expected_backend=wrong_backend,
+            )
+        retained = store.fetch_run("active")
+        assert retained is not None
+        assert retained.model_dump() == before
+        assert store.read_job_events("active", owner="alice") == events
+        assert {path.relative_to(tmp_path) for path in tmp_path.rglob("*")} == files
+        assert markdown_path.read_text() == "# Partial capture\nRetain this attempt.\n"
+        assert json.loads(links_path.read_text())[0]["text"] == "Retain me"
+        with store.session() as session:
+            dispatch = session.get(CaptureDispatch, "active")
+            assert dispatch is not None
+            assert dispatch.model_dump() == dispatch_before
+            assert [row.model_dump() for row in session.exec(select(LinkRecord))] == links_before
+        claimed = store.claim_dispatch(
+            job_id="active", owner="alice", request=request,
+            recover_interrupted=True, expected_backend=backend,
+        )
+        after = store.fetch_run("active")
+        assert after is not None
+        if cancel_requested:
+            assert not claimed
+            assert after.status == "CANCELLED"
+            assert after.cache_path == before["cache_path"]
+        else:
+            assert claimed
+            assert after.status == "CAPTURING"
+            assert after.cache_path != before["cache_path"]
+            assert after.cache_key == "key-active"
+            assert after.started_at == before["started_at"]
+        assert markdown_path.read_text() == "# Partial capture\nRetain this attempt.\n"
+    finally:
+        store.engine.dispose()
 
 
 def test_allocate_run_uses_cache_key_path(tmp_path: Path) -> None:

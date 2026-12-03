@@ -1159,6 +1159,7 @@ class JobManager:
         retry: bool,
         cache_key: str | None,
         recover_interrupted: bool = False,
+        expected_backend: str = "redis",
     ) -> JobSnapshot:
         """Run a claimed Arq capture and wait for its durable terminal result."""
         owner = current_owner()
@@ -1174,6 +1175,7 @@ class JobManager:
                 job_id=job_id,
                 owner=owner,
                 request=request.model_dump(mode="json"),
+                expected_backend=expected_backend,
                 # The worker holds the per-capture writer lock. A reconstructed
                 # Redis queue starts at try 1 even for an interrupted SQLite run.
                 recover_interrupted=recover_interrupted,

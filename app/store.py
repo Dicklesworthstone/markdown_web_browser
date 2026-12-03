@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Generator, Itera
 import aiosqlite
 import sqlite_vec
 import zstandard as zstd
-from sqlalchemy import Column, UniqueConstraint, event, func, or_, text, update
+from sqlalchemy import Column, String, UniqueConstraint, event, func, or_, text, update
 from sqlalchemy.dialects.sqlite import JSON as SQLITE_JSON
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlmodel import Field, Session, SQLModel, col, create_engine, select
@@ -200,13 +200,17 @@ class EventCursorRecord(SQLModel, table=True):
 
 
 class CaptureDispatch(SQLModel, table=True):
-    """Validated request retained across API and Redis restarts."""
+    """Validated request retained for its explicitly selected execution backend."""
 
     __tablename__ = "capture_dispatch"
     job_id: str = Field(primary_key=True, foreign_key="runs.id")
     request: dict[str, Any] = Field(sa_column=Column(SQLITE_JSON, nullable=False))
     cancel_reason: str | None = None
     cache_key: str
+    backend: str = Field(
+        default="redis",
+        sa_column=Column(String, nullable=False, server_default="redis", index=True),
+    )
 
 
 class DispatchCapacityError(RuntimeError):
@@ -341,6 +345,7 @@ class Store:
         SQLModel.metadata.create_all(self.engine)
         self._ensure_vec_table()
         self._ensure_run_columns()
+        self._ensure_dispatch_columns()
         self._ensure_indexes()
         with self.engine.begin() as conn:
             columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(api_keys)")}
@@ -474,6 +479,22 @@ class Store:
 
                     # Safe to use f-string now that inputs are validated
                     conn.exec_driver_sql(f"ALTER TABLE runs ADD COLUMN {column} {ddl}")
+
+    def _ensure_dispatch_columns(self) -> None:
+        """Retain existing Redis admissions when adding explicit local delivery."""
+        with self.engine.begin() as conn:
+            # Store construction can race across API and worker processes.
+            # Serialize the schema check and additive migration together.
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(capture_dispatch)")}
+            if "backend" not in columns:
+                conn.exec_driver_sql(
+                    "ALTER TABLE capture_dispatch ADD COLUMN backend "
+                    "TEXT NOT NULL DEFAULT 'redis'"
+                )
+            conn.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_capture_dispatch_backend ON capture_dispatch (backend)"
+            )
 
     @contextmanager
     def session(self) -> Generator[Session, None, None]:
@@ -637,8 +658,11 @@ class Store:
         cache_key: str,
         snapshot: dict[str, Any],
         limit: int,
+        backend: str = "redis",
     ) -> bool:
         """Commit admission once, or reuse an identical stable child reservation."""
+        if backend not in {"local", "redis"}:
+            raise ValueError("Capture backend must be local or redis")
         now = datetime.now(timezone.utc)
         with self.session() as session:
             conn = session.connection()
@@ -651,6 +675,7 @@ class Store:
                     or dispatch is None
                     or existing.owner_key != owner
                     or dispatch.request != request
+                    or dispatch.backend != backend
                 ):
                     raise ValueError("Stable capture ID conflicts with an existing run")
                 snapshot["manifest_path"] = existing.manifest_path
@@ -675,7 +700,9 @@ class Store:
             record.status = "QUEUED"
             session.add(record)
             session.flush()
-            session.add(CaptureDispatch(job_id=job_id, request=request, cache_key=cache_key))
+            session.add(CaptureDispatch(
+                job_id=job_id, request=request, cache_key=cache_key, backend=backend
+            ))
             if owner:
                 session.add(ResourceOwner(resource=f"job:{job_id}", owner_key=owner))
             session.flush()
@@ -694,7 +721,14 @@ class Store:
 
         return True
 
-    def pending_dispatches(self) -> list[tuple[str, str | None, dict[str, Any], str]]:
+    def pending_dispatches(
+        self, *, backend: str = "redis", limit: int = 100
+    ) -> list[tuple[str, str | None, dict[str, Any], str]]:
+        """Read a bounded, oldest-first page for exactly one execution backend."""
+        if backend not in {"local", "redis"}:
+            raise ValueError("Capture backend must be local or redis")
+        if not 1 <= limit <= 1000:
+            raise ValueError("Dispatch scan limit must be between 1 and 1000")
         with self.session() as session:
             rows = session.exec(
                 select(
@@ -704,13 +738,23 @@ class Store:
                     CaptureDispatch.cache_key,
                 )
                 .join(RunRecord, col(RunRecord.id) == CaptureDispatch.job_id)
-                .where(col(RunRecord.status).in_(("QUEUED", "CAPTURING")))
+                .where(
+                    CaptureDispatch.backend == backend,
+                    col(RunRecord.status).in_(("QUEUED", "CAPTURING")),
+                )
+                .order_by(col(RunRecord.started_at), col(CaptureDispatch.job_id))
+                .limit(limit)
             )
             return [(job_id, owner, options, key) for job_id, owner, options, key in rows]
 
     def has_dispatch(self, job_id: str) -> bool:
         with self.session() as session:
             return session.get(CaptureDispatch, job_id) is not None
+
+    def dispatch_backend(self, job_id: str) -> str | None:
+        with self.session() as session:
+            dispatch = session.get(CaptureDispatch, job_id)
+            return dispatch.backend if dispatch is not None else None
 
     def fetch_dispatch(
         self, job_id: str, *, owner: str | None
@@ -938,8 +982,11 @@ class Store:
                 session.commit()
 
     def claim_dispatch(
-        self, *, job_id: str, owner: str | None, request: dict[str, Any], recover_interrupted: bool
+        self, *, job_id: str, owner: str | None, request: dict[str, Any], recover_interrupted: bool,
+        expected_backend: str = "redis",
     ) -> bool:
+        if expected_backend not in {"local", "redis"}:
+            raise ValueError("Capture backend must be local or redis")
         with self.session() as session:
             conn = session.connection()
             conn.exec_driver_sql("BEGIN IMMEDIATE")
@@ -947,7 +994,10 @@ class Store:
             if not dispatch:
                 return False
             run = session.get(RunRecord, job_id)
-            if run is None or run.owner_key != owner or dispatch.request != request:
+            if (
+                run is None or run.owner_key != owner or dispatch.request != request
+                or dispatch.backend != expected_backend
+            ):
                 raise ValueError("Queued capture conflicts with its admission")
             if run.status not in {"QUEUED", "CAPTURING"}:
                 return False
