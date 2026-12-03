@@ -1668,23 +1668,24 @@ def crawl(
                 )
             return
         crawl_id = initial["crawl_id"]
-        typer.echo(
-            f"crawl_id={crawl_id} seed={initial['seed_url']} "
-            f"queued={initial.get('queued_urls', [])}"
-        )
+        if not json_output:
+            typer.echo(
+                f"crawl_id={crawl_id} seed={initial['seed_url']} "
+                f"queued={initial.get('queued_urls', [])}"
+            )
         last_status: str | None = None
         while True:
             poll = client.get(f"{api_root}/crawl/{crawl_id}")
             poll.raise_for_status()
             snap = poll.json()
             status = snap.get("status")
-            if status != last_status:
+            if status != last_status and not json_output:
                 typer.echo(
                     f"[{snap.get('visited', 0)} visited / {snap.get('completed', 0)} done / "
                     f"{snap.get('failed', 0)} failed / {snap.get('pending', 0)} pending] status={status}"
                 )
                 last_status = status
-            if status in {"completed", "failed"}:
+            if status in {"completed", "failed", "cancelled"}:
                 if json_output:
                     typer.echo(json.dumps(snap, indent=2))
                 else:
@@ -1692,6 +1693,8 @@ def crawl(
                         typer.echo(
                             f"  - [{r.get('status'):>7}] {r.get('url')} job_id={r.get('job_id')}"
                         )
+                if status in {"failed", "cancelled"}:
+                    raise typer.Exit(1)
                 return
             time.sleep(poll_interval)
 

@@ -364,6 +364,7 @@ mdwb fetch https://finviz.com --watch
 - `fetch <url> --no-cache` — force a fresh capture even if an identical cache entry exists.
 - `fetch <url> --resume [--resume-root path]` — skip URLs already recorded in `done_flags/` (optionally `work_index_list.csv.zst`) under the chosen root; the CLI auto-enables `--watch` so completed jobs write their flag/index entries. Override locations via `--resume-index/--resume-done-dir`.
 - `fetch <url> --webhook-url https://... [--webhook-event DONE --webhook-event FAILED]` — register callbacks right after the job is created.
+- `crawl <url> --watch --json` — wait for a completed, failed, or cancelled crawl and emit one final JSON object. The command exits with code 0 for `completed` and code 1 for `failed` or `cancelled`; inspect the per-URL results for individual capture outcomes. `--no-watch --json` returns only the initial admission response without polling.
 - `show <job-id> [--ocr-metrics]` — dump the latest job snapshot, optionally with OCR batch/quota telemetry.
 - `stream <job-id>` — follow the SSE feed.
 - `watch <job-id>` / `events <job-id> --follow --since <ISO>` — tail the `/jobs/{id}/events` NDJSON log (use `--on EVENT=COMMAND` for hooks; add `--no-progress` to suppress the percent/ETA overlay, `--reuse-session` to keep a single HTTP client). DOM-assist events now print counts/reasons so you immediately see when hybrid recovery patched a tile.

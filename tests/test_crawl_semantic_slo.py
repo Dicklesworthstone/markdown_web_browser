@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
+from typer.testing import CliRunner
 
 from app.main import _compute_live_slo_summary, app
 from app.schemas import JobCreateRequest
+from scripts import mdwb_cli
 
 
 @pytest.fixture
@@ -93,6 +97,112 @@ def test_crawl_endpoint_returns_crawl_id(
 def test_crawl_status_endpoint_returns_not_found(client: TestClient) -> None:
     response = client.get("/crawl/does-not-exist")
     assert response.status_code == 404
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+@pytest.mark.parametrize(("terminal", "exit_code"), [
+    ("completed", 0), ("failed", 1), ("cancelled", 1),
+])
+def test_crawl_cli_stops_at_terminal_state_and_keeps_json_clean(
+    monkeypatch, json_output, terminal, exit_code,
+):
+    """Exercise the public CLI over controlled HTTP; no live capture is claimed."""
+    url = "https://example.org/start"
+    result_status = {"completed": "success", "failed": "failed", "cancelled": "cancelled"}[terminal]
+    final = {
+        "crawl_id": "crawl-fixture", "seed_url": url, "status": terminal,
+        "started_at": "2026-01-01T00:00:00Z", "finished_at": "2026-01-01T00:01:00Z",
+        "error": "capture failed" if terminal == "failed" else None,
+        "cancel_requested": terminal == "cancelled", "max_pages": 3, "max_depth": 1,
+        "visited": 1, "completed": int(terminal == "completed"),
+        "failed": int(terminal == "failed"), "pending": 0, "queued_urls": [],
+        "results": [{
+            "url": url, "status": result_status, "job_id": "capture-fixture",
+            "depth": 0, "discovered_links": 0, "error": None,
+        }],
+    }
+    snapshots = [{
+        **final, "status": "running", "finished_at": None, "error": None,
+        "visited": 0, "completed": 0, "failed": 0, "pending": 1,
+        "queued_urls": [url], "results": [],
+    }, final]
+    calls = []
+    sleeps = []
+
+    def serve(request):
+        calls.append((request.method, request.url.path))
+        if request.method == "POST":
+            assert request.url.path == "/jobs/crawl"
+            assert json.loads(request.content) == {
+                "url": url, "max_pages": 3, "max_depth": 1,
+                "domain_allowlist": ["example.org"], "respect_robots_txt": True,
+                "crawl_delay_ms": 500, "reuse_cache": False,
+                "profile_id": "research", "ocr_policy": "focr",
+            }
+            return httpx.Response(202, json={
+                "crawl_id": "crawl-fixture", "seed_url": url,
+                "status": "running", "queued_urls": [url],
+            })
+        assert request.method == "GET" and request.url.path == "/crawl/crawl-fixture"
+        # An extra request raises immediately instead of hanging the regression.
+        assert snapshots, "The CLI polled after observing a terminal crawl"
+        return httpx.Response(200, json=snapshots.pop(0))
+
+    settings = mdwb_cli.APISettings(
+        base_url="https://api.example", api_key=None, warning_log_path=Path("warnings"),
+    )
+    client = httpx.Client(transport=httpx.MockTransport(serve))
+    monkeypatch.setattr(mdwb_cli, "_resolve_settings", lambda *args: settings)
+    monkeypatch.setattr(mdwb_cli, "_client", lambda *args, **kwargs: client)
+    monkeypatch.setattr(mdwb_cli, "time", SimpleNamespace(sleep=sleeps.append))
+    arguments = [
+        "crawl", url, "--watch", "--max-pages", "3", "--domain-allowlist", "example.org",
+        "--profile", "research", "--ocr-policy", "focr", "--no-cache", "--poll-interval", "0.01",
+    ]
+    if json_output:
+        arguments.append("--json")
+    result = CliRunner().invoke(mdwb_cli.cli, arguments)
+    assert result.exit_code == exit_code, result.output
+    assert calls == [
+        ("POST", "/jobs/crawl"), ("GET", "/crawl/crawl-fixture"), ("GET", "/crawl/crawl-fixture"),
+    ]
+    assert sleeps == [0.01] and not snapshots
+    assert client.is_closed
+    if json_output:
+        # Parsing ALL stdout rejects both initial/progress text and extra JSON.
+        assert json.loads(result.stdout) == final
+        assert result.stderr == ""
+    else:
+        assert "status=running" in result.stdout
+        assert f"status={terminal}" in result.stdout
+        assert f"[{result_status:>7}] {url} job_id=capture-fixture" in result.stdout
+
+
+def test_crawl_cli_no_watch_returns_only_admission_json(monkeypatch):
+    initial = {
+        "crawl_id": "crawl-fixture", "seed_url": "https://example.org/start",
+        "status": "running", "queued_urls": ["https://example.org/start"],
+    }
+    calls = []
+
+    def serve(request):
+        calls.append((request.method, request.url.path))
+        assert request.method == "POST" and request.url.path == "/jobs/crawl"
+        return httpx.Response(202, json=initial)
+
+    settings = mdwb_cli.APISettings(
+        base_url="https://api.example", api_key=None, warning_log_path=Path("warnings"),
+    )
+    client = httpx.Client(transport=httpx.MockTransport(serve))
+    monkeypatch.setattr(mdwb_cli, "_resolve_settings", lambda *args: settings)
+    monkeypatch.setattr(mdwb_cli, "_client", lambda *args, **kwargs: client)
+    result = CliRunner().invoke(mdwb_cli.cli, [
+        "crawl", initial["seed_url"], "--no-watch", "--json",
+    ])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == initial
+    assert calls == [("POST", "/jobs/crawl")]
+    assert client.is_closed
 
 
 # ---------------------------------------------------------------------------
