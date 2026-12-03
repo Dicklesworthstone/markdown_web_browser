@@ -176,6 +176,13 @@ def _parse_batch(
             reason = str(row.get("error") or "invalid result")[:400]
             failures.append(f"{request.tile_id}: {reason}")
             continue
+        if "finish_reason" in row and row["finish_reason"] != "stop":
+            # Schema v1 can return ok=true on a token-limit stop. This is the
+            # whole decode's reason, not a per-page marker such as "eos".
+            # Models without a decode report legitimately omit this field.
+            reason = repr(row["finish_reason"])[:100]
+            failures.append(f"{request.tile_id}: incomplete or invalid finish_reason {reason}")
+            continue
         chunks.append(row["markdown"])
         telemetry.append({"tile_id": request.tile_id, **{
             key: row[key] for key in ("seconds", "finish_reason", "warnings") if key in row

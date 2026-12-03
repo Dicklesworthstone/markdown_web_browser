@@ -47,10 +47,17 @@ if mode == "missing-model":
     print("model artifact is missing", file=sys.stderr)
     sys.exit(3)
 rows = [{"image": name, "ok": True, "markdown": hashlib.sha256(Path(name).read_bytes()).hexdigest(),
-         "seconds": 0.25, "finish_reason": "eos", "warnings": []} for name in reversed(names)]
+         "seconds": 0.25, "finish_reason": "stop", "warnings": []} for name in reversed(names)]
 report = {"schema_version": 1, "command": "ocr-batch", "count": len(names),
           "decode_mode": "conservative_recipe", "results": rows}
-if mode == "row-failure":
+if mode == "finish-reason":
+    rows[0]["finish_reason"] = json.loads(os.environ["MDWB_FOCR_TEST_FINISH_REASON"])
+elif mode == "no-decode-report":
+    for row in rows:
+        row.pop("finish_reason")
+elif mode == "warning":
+    rows[0]["warnings"] = [{"kind": "ignored_lever", "message": "Unsupported tuning ignored"}]
+elif mode == "row-failure":
     rows[0].update(ok=False, error="position limit", markdown="incomplete")
 elif mode == "all-failed":
     for row in rows:
@@ -94,7 +101,7 @@ async def test_batch_correlates_all_images_by_identity(executable, tmp_path):
     assert result.diagnostics["cli_version"] == "0.10.0"
     assert result.diagnostics["requested_model"] == "unlimited-ocr"
     assert result.diagnostics["tiles"] == [
-        {"tile_id": t.tile_id, "seconds": 0.25, "finish_reason": "eos", "warnings": []}
+        {"tile_id": t.tile_id, "seconds": 0.25, "finish_reason": "stop", "warnings": []}
         for t in inputs()
     ]
     _, directory, names, model = json.loads((tmp_path / "observed.json").read_text())
@@ -115,6 +122,32 @@ async def test_refuses_unusable_batch(executable, monkeypatch, mode, message):
     monkeypatch.setenv("MDWB_FOCR_TEST_MODE", mode)
     with pytest.raises(FocrError, match=message):
         await invoke(executable)
+
+
+@pytest.mark.parametrize("finish_reason", [
+    "length", "budget", "cancelled", "runaway", "eos", "unknown", None, False, 0, [], {},
+])
+async def test_refuses_partial_or_malformed_successful_decode(executable, monkeypatch, finish_reason):
+    """Upstream can exit zero with ok=true and partial text alongside complete rows."""
+    monkeypatch.setenv("MDWB_FOCR_TEST_MODE", "finish-reason")
+    monkeypatch.setenv("MDWB_FOCR_TEST_FINISH_REASON", json.dumps(finish_reason))
+    with pytest.raises(FocrError, match="failed 1 of 2 tiles: hello world: .*finish_reason"):
+        await invoke(executable)
+
+
+@pytest.mark.parametrize("mode", ["no-decode-report", "warning"])
+async def test_accepts_models_without_decode_reports_and_informational_warnings(
+    executable, monkeypatch, mode
+):
+    monkeypatch.setenv("MDWB_FOCR_TEST_MODE", mode)
+    result = await invoke(executable)
+    assert result.markdown_chunks == [hashlib.sha256(t.tile_bytes).hexdigest() for t in inputs()]
+    if mode == "no-decode-report":
+        assert all("finish_reason" not in tile for tile in result.diagnostics["tiles"])
+    else:
+        assert result.diagnostics["tiles"][1]["warnings"] == [
+            {"kind": "ignored_lever", "message": "Unsupported tuning ignored"}
+        ]
 
 
 async def test_missing_binary_and_duplicate_ids(tmp_path, executable):
