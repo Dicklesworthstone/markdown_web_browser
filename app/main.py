@@ -202,17 +202,21 @@ _DEFAULT_STORE = store
 JOB_MANAGER.store = store
 _crawler = get_crawler(store=store, job_manager=JOB_MANAGER)
 _EMBEDDER_SEMAPHORE = asyncio.Semaphore(8)
-_EMBEDDER_TASKS: set[asyncio.Task[tuple[int, list[list[float]]]]] = set()
+_EMBEDDER_TASKS: set[asyncio.Task[tuple[int, list[list[float]], str]]] = set()
 
 
-async def _embed_texts(model: str, texts: list[str]) -> tuple[int, list[list[float]]]:
+async def _embed_texts(model: str, texts: list[str]) -> tuple[int, list[list[float]], str]:
     """Load and run an embedder off-loop, retaining admission until work finishes."""
     from app.embedders import get_embedder
+    from app.embeddings import embedding_space_id
 
-    def _compute() -> tuple[int, list[list[float]]]:
+    def _compute() -> tuple[int, list[list[float]], str]:
         embedder = get_embedder(model)
         vectors = embedder.embed_batch(texts)
-        return len(vectors[0]) if vectors else embedder.dim, vectors
+        dim = len(vectors[0]) if vectors else embedder.dim
+        # Bind vectors to the instance that produced them. A second lookup can
+        # load on the event loop or identify a different configured backend.
+        return dim, vectors, embedding_space_id(model, embedder, dim=dim)
 
     # Cancelling a request cannot stop an already running Python thread. Shield
     # its task and release the permit only on completion, so disconnected callers
@@ -226,7 +230,7 @@ async def _embed_texts(model: str, texts: list[str]) -> tuple[int, list[list[flo
         raise
     _EMBEDDER_TASKS.add(worker)
 
-    def _finished(task: asyncio.Task[tuple[int, list[list[float]]]]) -> None:
+    def _finished(task: asyncio.Task[tuple[int, list[list[float]], str]]) -> None:
         _EMBEDDER_TASKS.discard(task)
         semaphore.release()
         if not task.cancelled():
@@ -1200,18 +1204,14 @@ async def search_jobs(
 ) -> JobSearchResponse | RetrievalResponse:
     """Search the complete owned corpus with exact, revision-bound excerpts."""
     if request.mode != "lexical":
-        from app.embedders import get_embedder, list_embedders
-        from app.embeddings import embedding_space_id
+        from app.embedders import list_embedders
 
         model = request.model or settings.embedders.default_model
         if model not in list_embedders():
             raise HTTPException(status_code=400, detail="Unknown embedding model")
         try:
-            _, vectors = await _embed_texts(model, [request.query])
+            _, vectors, space = await _embed_texts(model, [request.query])
             vector = vectors[0]
-            space = embedding_space_id(
-                model, get_embedder(model), dim=len(vector)
-            )
         except Exception as exc:
             LOGGER.warning("Search query embedding failed: %s", type(exc).__name__)
             raise HTTPException(
@@ -1265,7 +1265,7 @@ async def embed_text(request: EmbeddingTextRequest) -> EmbeddingTextResponse:
             detail=f"Unknown embedder {request.model!r}; known: {known}",
         )
     try:
-        _, vectors = await _embed_texts(request.model, [request.text])
+        _, vectors, _ = await _embed_texts(request.model, [request.text])
         vector = vectors[0]
     except Exception as exc:
         raise HTTPException(
@@ -1876,11 +1876,12 @@ async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> Embed
             raise HTTPException(status_code=413, detail=str(exc)) from exc
 
     import hashlib
-    from app.embedders import get_embedder
-    from app.embeddings import EmbeddingSource, SectionEmbedding, embedding_space_id
+    from app.embeddings import EmbeddingSource, SectionEmbedding
 
     try:
-        dim, vectors = await _embed_texts(request.model, [spec["text"] for spec in section_specs])
+        dim, vectors, space = await _embed_texts(
+            request.model, [spec["text"] for spec in section_specs]
+        )
     except Exception as exc:
         raise HTTPException(
             status_code=503, detail=f"embedder {request.model} failed: {exc}"
@@ -1907,9 +1908,7 @@ async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> Embed
                 markdown_sha256=document_sha256,
                 start_char=spec["start_char"], end_char=spec["end_char"],
                 text_sha256=hashlib.sha256(spec["text"].encode("utf-8")).hexdigest(),
-                embedding_space=embedding_space_id(
-                    request.model, get_embedder(request.model), dim=len(vector),
-                ),
+                embedding_space=space,
             ) if document_sha256 is not None else None,
         )
         for spec, vector in zip(section_specs, vectors, strict=True)
@@ -2667,7 +2666,7 @@ async def embed_text_batch(request: EmbeddingBatchRequest) -> EmbeddingBatchResp
             detail=f"Unknown embedder {request.model!r}; known: {list_embedders()}",
         )
     try:
-        dim, raw_vectors = await _embed_texts(request.model, request.texts)
+        dim, raw_vectors, _ = await _embed_texts(request.model, request.texts)
     except Exception as exc:
         raise HTTPException(
             status_code=503, detail=f"embedder {request.model} failed: {exc}"
@@ -3202,8 +3201,7 @@ async def embeddings_search(
                 status_code=400,
                 detail="Provide either 'vector' or 'query' for embedding search",
             )
-        from app.embedders import get_embedder, list_embedders
-        from app.embeddings import embedding_space_id
+        from app.embedders import list_embedders
 
         if not target_model:
             try:
@@ -3223,11 +3221,8 @@ async def embeddings_search(
                 detail=f"Unknown embedder {target_model!r}; known: {list_embedders()}",
             )
         try:
-            _, vectors = await _embed_texts(target_model, [payload.query])
+            _, vectors, embedding_space = await _embed_texts(target_model, [payload.query])
             query_vector = vectors[0]
-            embedding_space = embedding_space_id(
-                target_model, get_embedder(target_model), dim=len(query_vector)
-            )
         except Exception as exc:
             raise HTTPException(
                 status_code=503,

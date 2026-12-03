@@ -924,6 +924,75 @@ def semantic_embedder(monkeypatch: pytest.MonkeyPatch):
     return embedder
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "payload"),
+    [
+        ("/jobs/first/embeddings/store", {"model": "openai-compatible", "replace": True}),
+        ("/jobs/first/embeddings/search", {"query": "authentication", "top_k": 1}),
+        (
+            "/jobs/search",
+            {"query": "authentication", "mode": "vector", "model": "openai-compatible", "limit": 1},
+        ),
+    ],
+)
+async def test_http_embedding_identity_comes_from_the_vector_producer_off_loop(
+    store: Store, monkeypatch: pytest.MonkeyPatch, semantic_embedder, route: str, payload: dict
+) -> None:
+    import asyncio
+    import threading
+    import app.embedders as embedders
+    import app.main as main_mod
+    from app.embeddings import embedding_space_id
+
+    store.write_markdown(
+        job_id="first",
+        content="# Security\nBearer authentication.\n\n# Pricing\nSubscription cost.\n",
+        embed_model="openai-compatible",
+    )
+    store.update_status(job_id="first", status="DONE")
+    expected_space = embedding_space_id("openai-compatible", semantic_embedder, dim=EMBEDDING_DIM)
+    replacement = HashBucketEmbedder()
+    assert embedding_space_id("openai-compatible", replacement, dim=EMBEDDING_DIM) != expected_space
+    loop_thread = threading.get_ident()
+    lookups: list[str] = []
+
+    def changing_lookup(model: str):
+        assert threading.get_ident() != loop_thread, "Model loading must stay off the API loop"
+        lookups.append(model)
+        # A later dispatcher lookup could resolve a different configured model.
+        return semantic_embedder if len(lookups) == 1 else replacement
+
+    monkeypatch.setattr(main_mod, "store", store)
+    monkeypatch.setattr(main_mod, "_EMBEDDER_SEMAPHORE", asyncio.Semaphore(1))
+    monkeypatch.setattr(embedders, "get_embedder", changing_lookup)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=main_mod.app), base_url="http://test"
+        ) as client:
+            response = await client.post(route, json=payload)
+        assert response.status_code == 200, response.text
+        assert lookups == ["openai-compatible"]
+        result = response.json()
+        if route.endswith("/store"):
+            assert result["stored"] == 2
+        else:
+            assert result["matches"][0]["section_id"] == "security"
+            if route == "/jobs/search":
+                assert result["embedding_space"] == expected_space
+                assert result["matches"][0]["vector_similarity"] == 1.0
+            else:
+                assert result["matches"][0]["similarity"] == 1.0
+        with store.session() as session:
+            saved_spaces = session.connection().exec_driver_sql(
+                "SELECT embedding_space FROM section_embedding_sources WHERE run_id = ?",
+                ("first",),
+            ).scalars().all()
+        assert saved_spaces == [expected_space, expected_space]
+    finally:
+        await store.aclose()
+
+
 @pytest.mark.parametrize(
     "mismatch", ["model", "endpoint", "revision", "offset", "text_hash", "unbound", "mixed-space"]
 )
