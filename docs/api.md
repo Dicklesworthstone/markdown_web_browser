@@ -540,14 +540,22 @@ POST /jobs/{job_id}/cancel
 
 Request cancellation of a pending or running job. The response is the current
 job snapshot. A queued capture can become `CANCELLED` immediately; an active
-worker may still report `CAPTURING` while its capture and admitted writes drain.
+capture may still report `CAPTURING` or `PERSISTING` while its capture and admitted writes drain.
 Poll the job or follow its event stream for the final state.
 
-Worker cancellation is stored durably before attempting Redis abort delivery.
-An accepted request survives a lost abort or Redis outage, emits a
-`cancellation_requested` journal entry for an active capture, and prevents a
-late result from changing that capture to `DONE`. Repeated requests preserve
-the original reason. Completed captures keep their terminal state.
+Cancellation is recorded in the shared SQLite journal, including for ordinary
+local captures handled by another API process. The process doing the capture
+observes that intent and holds its per-job writer lock until capture cleanup,
+admitted storage work, and final events have drained. Cache-hit copies and
+captures waiting on an in-flight cache source follow the same rule. Cancelling
+a cache follower does not cancel its source capture.
+
+For Redis-dispatched captures, the durable request is recorded before attempting
+abort delivery and survives a lost abort or Redis outage. An accepted request
+emits a `cancellation_requested` journal entry and prevents a late result from
+changing that capture to `DONE`. Repeated requests preserve the original reason.
+Completion and cancellation are ordered by their database transactions: a
+completed capture keeps its terminal state if completion committed first.
 
 **Response 200 OK** (active capture; additional snapshot fields omitted):
 ```json

@@ -2371,10 +2371,12 @@ async def test_public_cancel_uses_real_manager_and_commits_terminal_events(tmp_p
                 f"/jobs/{job_id}/cancel", params={"reason": "stop this capture"}
             )
             assert response.status_code == 200
-            assert response.json()["state"] == "CANCELLED"
-            assert response.json()["error"] == "stop this capture"
-            # The response is backed by the journal even before a cold reader
-            # reconciles the final run status after a process restart.
+            assert response.json()["state"] in {"CAPTURING", "CANCELLED"}
+            assert store.local_cancel_reason(job_id) == "stop this capture"
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            # Terminal publication follows cleanup; accepted intent is durable
+            # even when the cancel endpoint returns before the writer drains.
             events = store.read_job_events(job_id, owner=None)
             assert events[-1]["snapshot"]["state"] == "CANCELLED"
             assert events[-1]["snapshot"]["error"] == "stop this capture"
@@ -3301,7 +3303,9 @@ async def test_capture_artifact_write_keeps_api_responsive_and_drains_before_can
             task.cancel()  # Shutdown may cancel an already draining task again.
             await asyncio.sleep(0)
             assert not task.done() and not finished.is_set()
-            assert (await main.fetch_job(job_id)).state == "CANCELLED"
+            # Acceptance is durable, but a native artifact write is still
+            # admitted. Terminal state must wait for that writer to drain.
+            assert (await main.fetch_job(job_id)).state == "PERSISTING"
     finally:
         release.set()
     try:
@@ -3338,16 +3342,32 @@ async def test_per_job_event_history_reopens_with_identical_sequences_and_suffix
     tmp_path, terminal
 ):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
-    manager = JobManager(store=store, runner=_fake_runner)
+    entered = asyncio.Event()
+
+    async def runner(**kwargs):
+        entered.set()
+        if terminal == "FAILED":
+            raise OSError("controlled failure before reopening")
+        if terminal == "CANCELLED":
+            await asyncio.Event().wait()
+        return await _fake_runner(**kwargs)
+
+    manager = JobManager(store=store, runner=runner)
     snapshot = await manager.create_job(
         JobCreateRequest(url="https://example.com/restart", reuse_cache=False)
     )
     job_id = snapshot["id"]
-    await manager._tasks[job_id]
-    if terminal != "DONE":
-        store.update_status(job_id=job_id, status=terminal, finished_at=datetime.now())
-        manager._set_state(job_id, JobState(terminal))
-        await manager.flush_events()
+    task = manager._tasks[job_id]
+    await asyncio.wait_for(entered.wait(), 3)
+    if terminal == "CANCELLED":
+        assert await manager.cancel_job(job_id)
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    elif terminal == "FAILED":
+        with pytest.raises(OSError, match="controlled failure before reopening"):
+            await task
+    else:
+        await task
     original = manager.get_events(job_id)
     cursor = original[1]["sequence"]
     reopened_store = Store(store.config)
@@ -4251,7 +4271,7 @@ async def test_shutdown_deadline_prevents_late_success_from_cancellation_swallow
         await asyncio.wait_for(manager.stop_watchdog(), 1)
         assert cancelled.is_set() and not task.done()
         current = manager.get_snapshot(snapshot["id"])
-        assert current is not None and current["state"] == JobState.CANCELLED
+        assert current is not None and current["state"] == JobState.CAPTURING
     finally:
         release.set()
         with pytest.raises(asyncio.CancelledError):

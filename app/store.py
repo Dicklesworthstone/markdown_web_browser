@@ -532,9 +532,59 @@ class Store:
             job_id, url, started_at, profile_id, owner, cache_key, tags, purge_at
         )
         with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             session.add(record)
+            self._record_local_allocation(session, record)
             session.commit()
         return paths
+
+    def _record_local_allocation(self, session: Session, run: RunRecord) -> None:
+        first = session.exec(
+            select(JobEventRecord)
+            .where(JobEventRecord.job_id == run.id, JobEventRecord.sequence == 0)
+        ).first()
+        if first is not None and first.payload.get("data", {}).get("local_admission"):
+            self._append_event_in_session(
+                session, job_id=run.id, owner=run.owner_key,
+                payload={
+                    "event": "run_allocated", "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "data": {},
+                },
+            )
+
+    @staticmethod
+    def _local_admission_snapshot(
+        session: Session, *, job_id: str, owner: str | None
+    ) -> dict[str, Any] | None:
+        first = session.exec(
+            select(JobEventRecord).where(
+                JobEventRecord.job_id == job_id, JobEventRecord.sequence == 0,
+                JobEventRecord.scope_key == (owner or ""),
+            )
+        ).first()
+        if first is None or not first.payload.get("data", {}).get("local_admission"):
+            return None
+        allocated = session.exec(select(JobEventRecord.id).where(
+            JobEventRecord.job_id == job_id,
+            col(JobEventRecord.payload)["event"].as_string() == "run_allocated",
+        ).limit(1)).first()
+        if allocated is not None:
+            return None
+        latest = session.exec(select(JobEventRecord).where(
+            JobEventRecord.job_id == job_id,
+            col(JobEventRecord.payload)["event"].as_string() == "snapshot",
+        ).order_by(col(JobEventRecord.sequence).desc()).limit(1)).first()
+        return dict(latest.payload["snapshot"]) if latest is not None else None
+
+    def read_local_admission(self, *, job_id: str, owner: str | None) -> dict[str, Any] | None:
+        """Expose an admitted job before allocation, without reviving purged runs.
+
+        Allocation closes admission in the same transaction that creates the
+        RunRecord. Its append-only marker survives later metadata deletion.
+        """
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN")
+            return self._local_admission_snapshot(session, job_id=job_id, owner=owner)
 
     def _new_run(
         self,
@@ -733,6 +783,114 @@ class Store:
         with self.session() as session:
             dispatch = session.get(CaptureDispatch, job_id)
             return dispatch.cancel_reason if dispatch is not None else None
+
+    @staticmethod
+    def _local_cancel_reason(session: Session, job_id: str) -> str | None:
+        event = session.exec(
+            select(JobEventRecord)
+            .where(
+                JobEventRecord.job_id == job_id,
+                col(JobEventRecord.payload)["event"].as_string() == "cancellation_requested",
+            )
+            .order_by(col(JobEventRecord.sequence))
+            .limit(1)
+        ).first()
+        return event.payload["data"]["reason"] if event is not None else None
+
+    def local_cancel_reason(self, job_id: str) -> str | None:
+        """Read local cancellation from the canonical journal, without a queue dispatch."""
+        with self.session() as session:
+            return self._local_cancel_reason(session, job_id)
+
+    def request_local_cancel(self, *, job_id: str, owner: str | None, reason: str) -> bool:
+        """Accept local intent without claiming that its artifact writer has stopped.
+
+        An initial snapshot also identifies an admitted capture while allocation
+        or an in-flight cache source is pending. Terminal journal entries prevent
+        a metadata-purged job from being mistaken for such an admission.
+        """
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            run = session.get(RunRecord, job_id)
+            previous = session.exec(
+                select(JobEventRecord)
+                .where(
+                    JobEventRecord.job_id == job_id,
+                    col(JobEventRecord.payload)["event"].as_string() == "snapshot",
+                )
+                .order_by(col(JobEventRecord.sequence).desc())
+                .limit(1)
+            ).first()
+            terminal = {"DONE", "FAILED", "CANCELLED"}
+            if (
+                session.get(CaptureDispatch, job_id) is not None
+                or (run is not None and (run.owner_key != owner or run.status in terminal))
+                or (run is None and (
+                    previous is None
+                    or previous.scope_key != (owner or "")
+                    or previous.payload["snapshot"].get("state") in terminal
+                    or self._local_admission_snapshot(session, job_id=job_id, owner=owner) is None
+                ))
+                or self._local_cancel_reason(session, job_id) is not None
+            ):
+                return False
+            self._append_event_in_session(
+                session, job_id=job_id, owner=owner,
+                payload={
+                    "event": "cancellation_requested",
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "data": {"reason": reason},
+                },
+            )
+            session.commit()
+            return True
+
+    def reconcile_local_cancel(self, *, job_id: str, owner: str | None) -> bool:
+        """Finalize accepted intent only while the caller owns the OS writer fence."""
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            run = session.get(RunRecord, job_id)
+            previous = session.exec(
+                select(JobEventRecord)
+                .where(
+                    JobEventRecord.job_id == job_id,
+                    col(JobEventRecord.payload)["event"].as_string() == "snapshot",
+                )
+                .order_by(col(JobEventRecord.sequence).desc())
+                .limit(1)
+            ).first()
+            if (
+                session.get(CaptureDispatch, job_id) is not None
+                or (run is not None and (
+                    run.owner_key != owner or run.status in {"DONE", "FAILED", "CANCELLED"}
+                ))
+                or previous is None
+                or previous.scope_key != (owner or "")
+                or previous.payload["snapshot"].get("state") in {"DONE", "FAILED", "CANCELLED"}
+                or (run is None and self._local_admission_snapshot(
+                    session, job_id=job_id, owner=owner
+                ) is None)
+            ):
+                return False
+            reason = self._local_cancel_reason(session, job_id)
+            if reason is None:
+                return False
+            now = datetime.now(timezone.utc)
+            if run is not None:
+                run.status = "CANCELLED"
+                run.finished_at = now
+                session.add(run)
+            self._append_event_in_session(
+                session, job_id=job_id, owner=owner,
+                payload={
+                    "event": "snapshot", "timestamp": now.isoformat(),
+                    "snapshot": {
+                        **previous.payload["snapshot"], "state": "CANCELLED", "error": reason,
+                    },
+                },
+            )
+            session.commit()
+            return True
 
     def _finish_dispatch(self, session: Session, run: RunRecord, state: str, error: str) -> None:
         previous = session.exec(
@@ -978,14 +1136,15 @@ class Store:
         source: RunRecord,
         owner: str | None = None,
         tags: list[str] | None = None,
+        pending: bool = False,
     ) -> None:
         finished_at = source.finished_at or datetime.now(timezone.utc)
         cloned = RunRecord(
             id=job_id,
             url=source.url,
             started_at=finished_at,
-            finished_at=finished_at,
-            status="DONE",
+            finished_at=None if pending else finished_at,
+            status="PERSISTING" if pending else "DONE",
             cache_path=source.cache_path,
             manifest_path=source.manifest_path,
             ocr_provider=source.ocr_provider,
@@ -1035,6 +1194,12 @@ class Store:
             ),
         )
         with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            existing = session.get(RunRecord, job_id)
+            if existing is not None and existing.status in {"DONE", "FAILED", "CANCELLED"}:
+                return
+            if not pending and self._local_cancel_reason(session, job_id) is not None:
+                cloned.status = "CANCELLED"
             session.add(cloned)
             conn = session.connection()
             conn.exec_driver_sql(
@@ -1102,6 +1267,7 @@ class Store:
                 "SELECT :job_id, href, text, rel, source FROM links WHERE run_id = :source_id",
                 {"job_id": job_id, "source_id": source.id},
             )
+            self._record_local_allocation(session, cloned)
             session.commit()
 
     def invalidate_cache_key(self, target: str) -> int:
@@ -1492,10 +1658,14 @@ class Store:
             effective = _coerce_state(status)
             dispatch = session.get(CaptureDispatch, job_id)
             terminal = {"DONE", "FAILED", "CANCELLED"}
-            if dispatch is not None:
-                if record.status in terminal:
-                    return record.status
-                if effective in terminal and dispatch.cancel_reason is not None:
+            if record.status in terminal:
+                return record.status
+            if effective in terminal:
+                reason = (
+                    dispatch.cancel_reason if dispatch is not None
+                    else self._local_cancel_reason(session, job_id)
+                )
+                if reason is not None:
                     effective = "CANCELLED"
             record.status = effective
             if finished_at:

@@ -386,6 +386,8 @@ class JobManager:
         self._submitting = 0
         self._admission_tasks: set[asyncio.Task[JobSnapshot]] = set()
         self._resumable_jobs: set[str] = set()
+        self._local_writers: set[str] = set()
+        self._timed_out_jobs: set[str] = set()
         self._capture_started: dict[str, float] = {}
         self.store = store or build_store()
         self._runner = runner or execute_capture_job
@@ -526,7 +528,8 @@ class JobManager:
             snapshot = self._snapshots.get(job_id)
             if snapshot is None:
                 return
-            snapshot["error"] = snapshot.get("error") or message
+            reason = await asyncio.to_thread(self.store.local_cancel_reason, job_id)
+            snapshot["error"] = reason or snapshot.get("error") or message
             terminal = state
             try:
                 terminal = await self._persist_terminal_state(job_id, state)
@@ -553,22 +556,28 @@ class JobManager:
             # data cannot leave a successful RunRecord with no usable snapshot.
             manifest = self.store.read_manifest(cache_record.id)
             artifacts = self.store.read_artifacts(cache_record.id)
-            try:
-                self.store.register_cached_run(
-                    job_id=job_id,
-                    source=cache_record,
-                    owner=owner,
-                    tags=list(tags) if tags else None,
-                )
-            except TypeError:
-                self.store.register_cached_run(job_id=job_id, source=cache_record)
+            self.store.register_cached_run(
+                job_id=job_id,
+                source=cache_record,
+                owner=owner,
+                tags=list(tags) if tags else None,
+                pending=True,
+            )
             return manifest, artifacts
 
         try:
             manifest, artifacts = await _await_thread_write(persist)
+            await self._publish_committed_job_events(job_id)
+            reason = await _await_thread_write(self.store.local_cancel_reason, job_id=job_id)
+            if reason is not None:
+                self._snapshots[job_id]["error"] = reason
+                raise asyncio.CancelledError
             if self._shutdown or (
                 self._is_terminal(job_id) and not self._state_is(job_id, JobState.DONE)
             ):
+                raise asyncio.CancelledError
+            terminal = await self._persist_terminal_state(job_id, JobState.DONE)
+            if terminal != JobState.DONE:
                 raise asyncio.CancelledError
         except asyncio.CancelledError:
             await self._finish_local_admission_error(
@@ -663,15 +672,7 @@ class JobManager:
                 snapshot["cache_source_job_id"] = None
             await self._run_job(job_id=job_id, url=url, config=config, request=request)
         except asyncio.CancelledError:
-            snapshot = self._snapshots.get(job_id)
-            if snapshot is not None and snapshot.get("state") not in (
-                JobState.CANCELLED,
-                JobState.CANCELLED.value,
-                JobState.FAILED,
-                JobState.FAILED.value,
-            ):
-                snapshot["error"] = snapshot.get("error") or "cancelled"
-                self._set_state(job_id, JobState.CANCELLED)
+            await self._finish_local_admission_error(job_id, JobState.CANCELLED, "cancelled")
             raise
         finally:
             try:
@@ -800,7 +801,10 @@ class JobManager:
         if combined_tags:
             self._job_tags[job_id] = list(combined_tags)
             snapshot["tags"] = list(combined_tags)
-        self._broadcast(job_id)
+        self._append_event_entry(job_id, {
+            "event": "snapshot", "snapshot": self._snapshot_payload(job_id),
+            "data": {"local_admission": not preallocated},
+        })
         try:
             await self.flush_events()
         except asyncio.CancelledError:
@@ -820,11 +824,14 @@ class JobManager:
             return self._snapshot_payload(job_id)
 
         if cache_record:
-            await self._complete_as_cache_hit(
-                job_id=job_id,
-                cache_record=cache_record,
-                owner=owner,
-                tags=list(combined_tags) if combined_tags else None,
+            await self._run_local_capture(
+                job_id,
+                lambda: self._complete_as_cache_hit(
+                    job_id=job_id,
+                    cache_record=cache_record,
+                    owner=owner,
+                    tags=list(combined_tags) if combined_tags else None,
+                ),
             )
             self._cache_keys.pop(job_id, None)
             await self.flush_events()
@@ -849,34 +856,110 @@ class JobManager:
                 snapshot["cache_source_job_id"] = inflight_job_id
                 self._snapshots[job_id] = snapshot.copy()
                 task = asyncio.create_task(
-                    self._await_inflight_and_clone(
-                        job_id=job_id,
-                        source_job_id=inflight_job_id,
-                        url=request.url,
-                        config=capture_config,
-                        request=request,
-                        owner=owner,
-                        tags=list(combined_tags) if combined_tags else None,
+                    self._run_local_capture(
+                        job_id,
+                        lambda: self._await_inflight_and_clone(
+                            job_id=job_id,
+                            source_job_id=inflight_job_id,
+                            url=request.url,
+                            config=capture_config,
+                            request=request,
+                            owner=owner,
+                            tags=list(combined_tags) if combined_tags else None,
+                        ),
                     )
                 )
                 self._tasks[job_id] = task
                 task.add_done_callback(self._job_finished)
                 return self._snapshot_payload(job_id)
 
-        task = asyncio.create_task(
-            self._run_job(
+        async def run() -> None:
+            await self._run_job(
                 job_id=job_id,
                 url=request.url,
                 config=capture_config,
                 request=request,
                 allocated=preallocated,
             )
+
+        task = asyncio.create_task(
+            run() if preallocated else self._run_local_capture(job_id, run)
         )
         self._tasks[job_id] = task
         if preallocated:
             self._resumable_jobs.add(job_id)
         task.add_done_callback(self._job_finished)
         return self._snapshot_payload(job_id)
+
+    async def _run_local_capture(
+        self, job_id: str, operation: Callable[[], Awaitable[None]]
+    ) -> None:
+        """Own local writes until cleanup drains, including before run allocation.
+
+        Ordinary captures remain local: their cancellation is journaled, but
+        they never acquire a recoverable Redis dispatch or a queue delivery.
+        """
+        lease = None
+        observer: asyncio.Task[None] | None = None
+        operation_started = False
+        task = asyncio.current_task()
+        assert task is not None
+        try:
+            while lease is None:
+                lease = await _try_capture_lease(self.store.db_path, job_id)
+                if lease is None:
+                    await asyncio.sleep(0.05)
+            self._local_writers.add(job_id)
+            reason = await _await_thread_write(self.store.local_cancel_reason, job_id=job_id)
+            if reason is not None:
+                raise asyncio.CancelledError
+            observer = asyncio.create_task(self._watch_local_cancellation(job_id, task))
+            operation_started = True
+            await operation()
+        except asyncio.CancelledError:
+            if not operation_started:
+                async def finish_admission() -> None:
+                    nonlocal lease
+                    await asyncio.to_thread(
+                        self.store.request_local_cancel, job_id=job_id, owner=current_owner(),
+                        reason="cancelled during job admission",
+                    )
+                    if lease is None:
+                        lease = await _try_capture_lease(self.store.db_path, job_id)
+                        if lease is None:
+                            return
+                    reason = await asyncio.to_thread(self.store.local_cancel_reason, job_id)
+                    await self._finish_local_admission_error(
+                        job_id, JobState.CANCELLED, reason or "cancelled during job admission"
+                    )
+
+                await _await_admitted_task(asyncio.create_task(finish_admission()))
+            raise
+        finally:
+            async def release() -> None:
+                try:
+                    if observer is not None:
+                        observer.cancel()
+                        await asyncio.gather(observer, return_exceptions=True)
+                    await self.flush_events()
+                finally:
+                    self._local_writers.discard(job_id)
+                    self._tasks.pop(job_id, None)
+                    self._cache_keys.pop(job_id, None)
+                    if lease is not None:
+                        await asyncio.to_thread(lease.__exit__, None, None, None)
+
+            await _await_admitted_task(asyncio.create_task(release()))
+
+    async def _watch_local_cancellation(self, job_id: str, task: asyncio.Task[Any]) -> None:
+        while not task.done():
+            reason = await _await_thread_write(self.store.local_cancel_reason, job_id=job_id)
+            if reason is not None:
+                self._snapshots[job_id]["error"] = reason
+                if not task.cancelling():
+                    task.cancel()
+                return
+            await asyncio.sleep(0.25)
 
     @staticmethod
     def _job_finished(task: asyncio.Task[None]) -> None:
@@ -1217,7 +1300,15 @@ class JobManager:
         except KeyError:
             record = self.store.fetch_run(job_id)
             if record is None:
-                return None
+                admission = self.store.read_local_admission(job_id=job_id, owner=owner)
+                if admission is not None:
+                    self._snapshots[job_id] = cast(JobSnapshot, admission)
+                    self._job_owners[job_id] = owner
+                    return self._snapshot_payload(job_id)
+                # Allocation may have committed between the two reads.
+                record = self.store.fetch_run(job_id)
+                if record is None:
+                    return None
             snapshot: JobSnapshot = {
                 "id": record.id,
                 "url": record.url,
@@ -1310,14 +1401,22 @@ class JobManager:
                     None,
                 )
                 if latest is not None:
-                    # Only existing results can be rehydrated. A journal row
-                    # alone must not resurrect a metadata-purged run.
                     record = await asyncio.to_thread(self.store.fetch_run, job_id)
                     if record is not None:
                         self._snapshots[job_id] = cast(JobSnapshot, latest.copy())
                         self._snapshots[job_id]["seam_marker_count"] = record.seam_marker_count
                         self._snapshots[job_id]["seam_hash_count"] = record.seam_hash_count
                         self._job_owners[job_id] = record.owner_key
+                    else:
+                        # A marked local admission remains readable before its
+                        # first allocation. Once allocated, missing metadata
+                        # stays missing even though its journal is retained.
+                        admission = await asyncio.to_thread(
+                            self.store.read_local_admission, job_id=job_id, owner=owner
+                        )
+                        if admission is not None:
+                            self._snapshots[job_id] = cast(JobSnapshot, admission)
+                            self._job_owners[job_id] = owner
         return events
 
     async def flush_events(self) -> None:
@@ -1502,29 +1601,24 @@ class JobManager:
                     )
             await self.restore_job_history(job_id)
             return True
-        snapshot = await asyncio.to_thread(self.get_snapshot, job_id)
-        if snapshot is None or self._is_terminal(job_id):
-            return False
+        accepted = await _await_thread_write(
+            self.store.request_local_cancel, job_id=job_id, owner=current_owner(), reason=reason
+        )
         task = self._tasks.get(job_id)
-        cancelled = False
-        if task is not None and not task.done():
-            task.cancel()
-            cancelled = True
-        snapshot = self._snapshots.get(job_id)
-        if snapshot is not None:
-            snapshot["error"] = reason
-            self._set_state(job_id, JobState.CANCELLED)
-        # The live runner owns its final write, after outstanding artifact or
-        # status writes drain. A cold manager has no runner to do that work.
-        if not cancelled:
-            await _await_thread_write(
-                self.store.update_status,
-                job_id=job_id,
-                status=JobState.CANCELLED,
-                finished_at=datetime.now(timezone.utc).replace(tzinfo=None),
-            )
-        await self.flush_events()
-        return cancelled
+        if accepted and job_id in self._local_writers and task is not None and not task.done():
+            if not task.cancelling():
+                task.cancel()
+        elif job_id not in self._local_writers:
+            lease = await _try_capture_lease(self.store.db_path, job_id)
+            if lease is not None:
+                try:
+                    await _await_thread_write(
+                        self.store.reconcile_local_cancel, job_id=job_id, owner=current_owner()
+                    )
+                finally:
+                    await _await_thread_write(lambda: lease.__exit__(None, None, None))
+        await self.restore_job_history(job_id)
+        return accepted
 
     async def wait_for_job_cleanup(self, job_id: str, *, timeout_s: float = 5.0) -> None:
         """Drain this manager's child task after requesting cancellation.
@@ -1767,11 +1861,6 @@ class JobManager:
             active.append(self._webhook_dispatcher)
         for job_id, task in list(self._tasks.items()):
             if not task.done():
-                if (
-                    job_id not in self._resumable_jobs
-                    and self._snapshots[job_id].get("state") != JobState.FAILED
-                ):
-                    self._set_state(job_id, JobState.CANCELLED)
                 active.append(task)
         active.extend(task for task in self._webhook_tasks if not task.done())
         active.extend(task for task in self._admission_tasks if not task.done())
@@ -1886,7 +1975,7 @@ class JobManager:
 
                 for job_id, snapshot in list(self._snapshots.items()):
                     # Skip already-completed jobs
-                    if self._is_terminal_value(snapshot["state"]):
+                    if self._is_terminal_value(snapshot["state"]) or job_id in self._timed_out_jobs:
                         continue
 
                     # Only the process executing a capture owns its timeout.
@@ -1904,31 +1993,17 @@ class JobManager:
                             snapshot["state"],
                         )
 
-                        # Mark job as failed
                         error_msg = f"Job timeout after {elapsed_seconds:.1f}s (max: {self._job_timeout_seconds}s)"
-                        snapshot["error"] = error_msg
-                        # Fence late progress locally, then publish the outcome
-                        # chosen by the durable cancellation transaction.
-                        snapshot["state"] = JobState.FAILED
-
-                        # Cancel before the watchdog's write to fence further
-                        # capture work. Store preserves an already committed
-                        # durable outcome when choosing the terminal status.
+                        self._timed_out_jobs.add(job_id)
+                        self._set_error(job_id, error_msg)
+                        # Timeout intent fences late progress, but only the
+                        # runner knows when its native writes have drained.
+                        # It owns the final status and event publication.
                         task = self._tasks.get(job_id)
                         if task and not task.done():
-                            task.cancel()
+                            if not task.cancelling():
+                                task.cancel()
                             LOGGER.info("Cancelled task for timed-out job %s", job_id)
-
-                        # Update database status (run in thread to avoid blocking)
-                        # Make naive for SQLite (which strips timezone anyway)
-                        terminal = await self._persist_terminal_state(job_id, JobState.FAILED)
-                        if terminal == JobState.DONE:
-                            # A durable completion that committed before this
-                            # timeout owns the outcome. Lift only this local
-                            # watchdog fence so the terminal snapshot agrees.
-                            snapshot["state"] = terminal
-                            snapshot["error"] = None
-                        self._set_state(job_id, terminal)
             except Exception as exc:  # pragma: no cover
                 LOGGER.exception("Watchdog loop error: %s", exc)
                 # Continue running despite errors
@@ -1943,7 +2018,7 @@ class JobManager:
         snapshot = self._snapshots.get(job_id)
         if snapshot is None:
             return
-        if self._is_terminal_value(snapshot.get("state")):
+        if self._is_terminal_value(snapshot.get("state")) or job_id in self._timed_out_jobs:
             return
         stage_name = stage.value if isinstance(stage, JobState) else str(stage).upper()
         info_dict = dict(info) if isinstance(info, Mapping) else {}
@@ -1981,6 +2056,9 @@ class JobManager:
         profile_id = getattr(config, "profile_id", None)
         cache_key = self._cache_keys.get(job_id)
         durable_dispatch = allocated
+        cancel_reason = (
+            storage.dispatch_cancel_reason if durable_dispatch else storage.local_cancel_reason
+        )
         slot_acquired = False
         try:
             try:
@@ -1995,6 +2073,8 @@ class JobManager:
                         tags=self._job_tags.get(job_id) or None,
                     )
                 allocated = True
+                if not durable_dispatch:
+                    await self._publish_committed_job_events(job_id)
             except asyncio.CancelledError:
                 # The write helper drains allocation even on repeated cancellation.
                 allocated = True
@@ -2010,13 +2090,10 @@ class JobManager:
             )
             if starting_state == JobState.CANCELLED:
                 raise asyncio.CancelledError
-            if durable_dispatch:
-                cancellation = await _await_thread_write(
-                    storage.dispatch_cancel_reason, job_id=job_id
-                )
-                if cancellation is not None:
-                    self._snapshots[job_id]["error"] = cancellation
-                    raise asyncio.CancelledError
+            cancellation = await _await_thread_write(cancel_reason, job_id=job_id)
+            if cancellation is not None:
+                self._snapshots[job_id]["error"] = cancellation
+                raise asyncio.CancelledError
             await self._persist_pending_webhooks(job_id)
             self._set_state(job_id, JobState.CAPTURING)
             runner_coro = self._runner(
@@ -2032,12 +2109,11 @@ class JobManager:
                 )
             else:
                 capture_result, tile_artifacts = await runner_coro
-            if durable_dispatch:
-                cancellation = await asyncio.to_thread(self.store.dispatch_cancel_reason, job_id)
-                if cancellation is not None:
-                    self._snapshots[job_id]["error"] = cancellation
-                    raise asyncio.CancelledError
-            if self._shutdown or self._is_terminal(job_id):
+            cancellation = await _await_thread_write(cancel_reason, job_id=job_id)
+            if cancellation is not None:
+                self._snapshots[job_id]["error"] = cancellation
+                raise asyncio.CancelledError
+            if self._shutdown or self._is_terminal(job_id) or job_id in self._timed_out_jobs:
                 if self._state_is(job_id, JobState.DONE):
                     return
                 raise asyncio.CancelledError
@@ -2080,17 +2156,18 @@ class JobManager:
             self._set_state(job_id, terminal)
         except asyncio.CancelledError:
             async def finalize_cancellation() -> None:
-                if durable_dispatch:
-                    reason = await asyncio.to_thread(self.store.dispatch_cancel_reason, job_id)
-                    if reason is None:
-                        # Interruption without accepted cancellation remains
-                        # resumable under the persisted request and writer fence.
-                        return
+                reason = await asyncio.to_thread(cancel_reason, job_id)
+                timed_out = job_id in self._timed_out_jobs
+                if durable_dispatch and reason is None and not timed_out:
+                    # Interruption without accepted cancellation remains
+                    # resumable under the persisted request and writer fence.
+                    return
+                if reason is not None:
                     self._snapshots[job_id]["error"] = reason
                 current = (self._snapshots.get(job_id) or {}).get("state")
                 terminal = (
                     JobState.FAILED
-                    if current in {JobState.FAILED, JobState.FAILED.value}
+                    if timed_out or current in {JobState.FAILED, JobState.FAILED.value}
                     else JobState.CANCELLED
                 )
                 if allocated:
@@ -2121,8 +2198,10 @@ class JobManager:
                 self._tasks.pop(job_id, None)
                 self._cache_keys.pop(job_id, None)
                 self._resumable_jobs.discard(job_id)
+                self._timed_out_jobs.discard(job_id)
 
     async def _persist_terminal_state(self, job_id: str, state: JobState) -> JobState:
+        await self._publish_committed_job_events(job_id)
         effective = JobState(
             await _await_thread_write(
                 self.store.update_status,
@@ -2133,9 +2212,24 @@ class JobManager:
         )
         if effective == JobState.CANCELLED:
             reason = await asyncio.to_thread(self.store.dispatch_cancel_reason, job_id)
+            if reason is None:
+                reason = await asyncio.to_thread(self.store.local_cancel_reason, job_id)
             if reason is not None:
                 self._snapshots[job_id]["error"] = reason
+        elif effective == JobState.DONE and state != JobState.DONE:
+            self._snapshots[job_id]["error"] = None
         return effective
+
+    async def _publish_committed_job_events(self, job_id: str) -> None:
+        """Include Store-committed admission/intent entries in the local stream."""
+        await self.flush_events()
+        owner = self._job_owners.get(job_id)
+        events = await _await_thread_write(
+            self.store.read_job_events, job_id=job_id, owner=owner, limit=_EVENT_HISTORY_LIMIT
+        )
+        for entry in events:
+            if entry["sequence"] >= self._event_sequences.get(job_id, 0):
+                await self._publish_event(job_id, owner, entry)
 
     def _set_state(self, job_id: str, state: JobState) -> None:
         snapshot = self._snapshots.get(job_id)
