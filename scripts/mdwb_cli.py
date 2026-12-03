@@ -1699,32 +1699,114 @@ def crawl(
             time.sleep(poll_interval)
 
 
-def _watch_jobs_blocking(job_ids: list[str], api_root: str, poll_interval: float = 1.0) -> None:
-    """Poll /jobs/{id} for a list of job ids until all are DONE or FAILED.
+def _watch_jobs_blocking(
+    job_ids: list[str], api_root: str, poll_interval: float = 1.0,
+    *, quiet: bool = False, http2: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Collect terminal snapshots, bounding consecutive status-request failures.
 
-    Used by `mdwb batch` to give the user a single command that captures N
-    pages and waits for every child to finish before exiting.
+    UNAVAILABLE describes an observation failure, not a server-side job state.
+    Permanent HTTP errors and invalid responses stop that job's watch immediately;
+    transport failures, 408/429 and server errors get three consecutive attempts.
+    Other jobs continue even after one capture fails or becomes unavailable.
     """
-    pending: set[str] = {j for j in job_ids if j}
-    while pending:
-        time.sleep(poll_interval)
-        with _client(_resolve_settings(api_root), http2=False, timeout=10.0) as client:
-            still_pending: list[str] = []
+    pending = dict.fromkeys(jid for jid in job_ids if jid)
+    outcomes: dict[str, dict[str, Any]] = {}
+    failures: Counter[str] = Counter()
+    terminal = {"DONE", "FAILED", "CANCELLED"}
+    running = {
+        "PENDING", "QUEUED", "BROWSER_STARTING", "NAVIGATING", "SCROLLING", "CAPTURING",
+        "TILING", "OCR_SUBMITTING", "OCR_WAITING", "STITCHING", "PERSISTING",
+    }
+    if not pending:
+        return outcomes
+    with _client(_resolve_settings(api_root), http2=http2, timeout=10.0) as client:
+        while pending:
             for jid in list(pending):
+                outcome: dict[str, Any]
                 try:
-                    response = client.get(f"{api_root}/jobs/{jid}")
+                    response = client.get(f"{api_root}/jobs/{quote(jid, safe='')}")
                     response.raise_for_status()
                     snap = response.json()
-                    state = str(snap.get("state", "")).upper()
-                    if state in {"DONE", "FAILED", "CANCELLED"}:
-                        pending.discard(jid)
-                        marker = "[green]done[/]" if state == "DONE" else f"[red]{state.lower()}[/]"
-                        console.print(f"  {marker}  {jid}  {snap.get('url', '')[:60]}")
-                    else:
-                        still_pending.append(jid)
-                except Exception:
-                    still_pending.append(jid)
-            pending = set(still_pending)
+                    state = snap.get("state") if isinstance(snap, dict) else None
+                    if not isinstance(state, str) or state.upper() not in terminal | running:
+                        raise ValueError("Missing or unrecognized job state")
+                    if (snap.get("id") or snap.get("job_id") or jid) != jid:
+                        raise ValueError("Job status returned a different job identifier")
+                    state = state.upper()
+                    failures[jid] = 0
+                    if state not in terminal:
+                        continue
+                    outcome = {**snap, "job_id": jid, "state": state}
+                except httpx.HTTPStatusError as exc:
+                    status_code = exc.response.status_code
+                    failures[jid] += 1
+                    if (status_code in {408, 429} or status_code >= 500) and failures[jid] < 3:
+                        continue
+                    outcome = {
+                        "job_id": jid, "state": "UNAVAILABLE", "http_status": status_code,
+                        "error": _agent_http_error(exc.response)["message"],
+                    }
+                except httpx.RequestError as exc:
+                    failures[jid] += 1
+                    if failures[jid] < 3:
+                        continue
+                    outcome = {
+                        "job_id": jid, "state": "UNAVAILABLE",
+                        "error": f"Capture API request failed after 3 attempts ({type(exc).__name__})",
+                    }
+                except ValueError as exc:
+                    outcome = {
+                        "job_id": jid, "state": "UNAVAILABLE",
+                        "error": f"Invalid job status response: {exc}",
+                    }
+                outcomes[jid] = outcome
+                del pending[jid]
+                if not quiet:
+                    detail = str(outcome.get("url") or "")[:60]
+                    if outcome.get("error"):
+                        detail += f"  {outcome['error']}"
+                    console.print(
+                        f"  {outcome['state'].lower()}  {jid}  {detail}",
+                        style="green" if outcome["state"] == "DONE" else "red", markup=False,
+                    )
+            if pending:
+                time.sleep(poll_interval)
+    return outcomes
+
+
+def _complete_job_submissions(
+    items: list[dict[str, Any]], api_root: str, *, quiet: bool, http2: bool,
+) -> dict[str, Any]:
+    """Retain one outcome per submitted URL, including admission failures."""
+    job_ids = [item["job_id"] for item in items
+               if isinstance(item.get("job_id"), str) and item["job_id"] and not item.get("error")]
+    outcomes = _watch_jobs_blocking(job_ids, api_root, quiet=quiet, http2=http2)
+    completed = []
+    for item in items:
+        jid = item.get("job_id")
+        if item.get("error"):
+            completed.append({**item, "state": "FAILED"})
+        elif isinstance(jid, str) and jid in outcomes:
+            completed.append({**item, **outcomes[jid]})
+        else:
+            completed.append({
+                **item, "state": "UNAVAILABLE", "error": "Submission returned no job identifier",
+            })
+    if not completed:
+        completed.append({"state": "UNAVAILABLE", "error": "Submission returned no job outcomes"})
+    counts = Counter(item["state"] for item in completed)
+    summary = {
+        "ok": counts["DONE"] == len(completed), "total": len(completed),
+        "done": counts["DONE"], "failed": counts["FAILED"], "cancelled": counts["CANCELLED"],
+        "unavailable": counts["UNAVAILABLE"], "items": completed,
+    }
+    if not quiet:
+        console.print(
+            f"Completion: {summary['done']} done, {summary['failed']} failed, "
+            f"{summary['cancelled']} cancelled, {summary['unavailable']} unavailable",
+        )
+    return summary
 
 
 @cli.command()
@@ -1743,17 +1825,20 @@ def rerun(
         response = client.post(f"{api_root}/jobs/{job_id}/rerun", params=params)
         response.raise_for_status()
         data = response.json()
-    if json_output:
-        typer.echo(json.dumps(data, indent=2))
-    else:
+    if not json_output:
         console.print(
             f"[green]Rerun submitted[/]: original={data['original_job_id']} "
             f"new={data['new_job_id']}  reuse_cache={data['reuse_cache']}"
         )
     if watch:
-        new_id = data.get("new_job_id", "")
-        if new_id:
-            _watch_jobs_blocking([new_id], api_root)
+        data["completion"] = _complete_job_submissions(
+            [{"job_id": data.get("new_job_id"), "url": data.get("url")}], api_root,
+            quiet=json_output, http2=http2,
+        )
+    if json_output:
+        typer.echo(json.dumps(data, indent=2))
+    if watch and not data["completion"]["ok"]:
+        raise typer.Exit(1)
 
 
 @cli.command()
@@ -2884,7 +2969,9 @@ def batch(
         None, "--tag", help="Tag applied to every job (repeat for multiple)."
     ),
     reuse_cache: bool = typer.Option(True, "--reuse-cache/--no-cache"),
-    watch: bool = typer.Option(True, "--watch/--no-watch", help="Poll each child job until DONE."),
+    watch: bool = typer.Option(
+        True, "--watch/--no-watch", help="Wait for every child outcome; exit nonzero on any failure."
+    ),
     http2: bool = typer.Option(True, "--http2/--no-http2"),
     json_output: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -2924,19 +3011,22 @@ def batch(
         response = client.post(f"{api_root}/jobs/batch", json=body)
         response.raise_for_status()
         result = response.json()
+    if not json_output:
+        console.print(
+            f"[green]Batch submitted[/]: {result['submitted']} URLs "
+            f"({result['cache_hits']} cache hits, {result['queued']} queued, {result['failed']} failed)"
+        )
+        for item in result.get("items", []):
+            marker = "[cyan]hit[/]" if item.get("cache_hit") else "[yellow]new[/]"
+            console.print(f"  {marker}  {item.get('url')} -> {item.get('job_id') or item.get('error')}")
+    if watch:
+        result["completion"] = _complete_job_submissions(
+            result.get("items", []), api_root, quiet=json_output, http2=http2,
+        )
     if json_output:
         typer.echo(json.dumps(result, indent=2))
-        return
-    console.print(
-        f"[green]Batch submitted[/]: {result['submitted']} URLs "
-        f"({result['cache_hits']} cache hits, {result['queued']} queued, {result['failed']} failed)"
-    )
-    for item in result.get("items", []):
-        marker = "[cyan]hit[/]" if item.get("cache_hit") else "[yellow]new[/]"
-        console.print(f"  {marker}  {item.get('url')} -> {item.get('job_id') or item.get('error')}")
-    if watch and result.get("items"):
-        job_ids = [it["job_id"] for it in result["items"] if it.get("job_id")]
-        _watch_jobs_blocking(job_ids, api_root)
+    if watch and not result["completion"]["ok"]:
+        raise typer.Exit(1)
 
 
 @cli.command()
@@ -4761,15 +4851,20 @@ def jobs_retry(
         response = client.post(f"{api_root}/jobs/{job_id}/replay", json=body)
         response.raise_for_status()
         data = response.json()
-    if json_output:
-        typer.echo(json.dumps(data, indent=2))
-    else:
+    if not json_output:
         console.print(
             f"[green]Replay submitted[/]: original={data['original_job_id']} "
             f"new={data['new_job_id']}"
         )
-    if watch and data.get("new_job_id"):
-        _watch_jobs_blocking([data["new_job_id"]], api_root)
+    if watch:
+        data["completion"] = _complete_job_submissions(
+            [{"job_id": data.get("new_job_id"), "url": data.get("url")}], api_root,
+            quiet=json_output, http2=http2,
+        )
+    if json_output:
+        typer.echo(json.dumps(data, indent=2))
+    if watch and not data["completion"]["ok"]:
+        raise typer.Exit(1)
 
 
 @jobs_cli.command("delete")
@@ -4956,3 +5051,4 @@ def _print_webhook_list_error(
 
 if __name__ == "__main__":
     cli()
+
