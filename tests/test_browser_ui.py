@@ -7,11 +7,13 @@ quality or production capture readiness. All shipped renderer assets are loaded.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import io
 import json
 import threading
 import socket
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -20,13 +22,19 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 import uvicorn
-from playwright.async_api import async_playwright
+from PIL import Image, ImageDraw
+from playwright.async_api import Browser, Page, Playwright, async_playwright, expect
 
 from app import main, jobs
 from app.auth import AUTH_CONTEXT, authenticate, claim_resource, create_api_key
+from app.capture import _launch_browser
+from app.crawler import CrawlOrchestrator
 from app.jobs import JobManager
 from app.schemas import JobCreateRequest
+from app.settings import get_settings
+from app.stitch import stitch_markdown
 from app.store import StorageConfig, Store
+from app.tiler import TileSlice
 
 WEB_ROOT = Path(__file__).resolve().parents[1] / "web"
 PAYLOAD = """# Safe content
@@ -163,7 +171,7 @@ def ui_server():
 async def browser_page(ui_server):
     base, _ = ui_server
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(channel="chrome", headless=True)
+        browser = await _launch_ui_browser(playwright)
         context = await browser.new_context()
         page = await context.new_page()
         errors = []
@@ -185,6 +193,21 @@ async def browser_page(ui_server):
         yield page, errors
         await context.close()
         await browser.close()
+
+
+async def _launch_ui_browser(playwright: Playwright) -> Browser:
+    """Use the application's configured browser and its actual build checks."""
+    settings = get_settings().browser
+    browser, channel, transport = await _launch_browser(
+        playwright,
+        settings.playwright_channel,
+        expected_build=settings.cft_version,
+        transport=settings.browser_transport,
+        executable=settings.cft_executable,
+        fontconfig_file=settings.fontconfig_file,
+    )
+    print(f"UI browser build={browser.version}; channel={channel}; transport={transport}")
+    return browser
 
 
 async def assert_safe_render(page, selector):
@@ -279,6 +302,124 @@ async def test_superseded_navigation_cannot_overwrite_current_page(browser_page,
     )
     assert await page.evaluate("window.mdwbBrowser.state.currentJobId") == "2"
     assert await page.locator("#loading-spinner").is_hidden()
+    assert errors == []
+
+
+async def _start_pending_browser_capture(page, control, url):
+    """Expose real browser polling while keeping OCR timing deterministic."""
+
+    async def snapshot(route):
+        await route.fulfill(
+            json={
+                "id": "1",
+                "state": control["state"],
+                "progress": {"done": 1, "total": 2},
+                "error": "Cancelled by user" if control["state"] == "CANCELLED" else None,
+            }
+        )
+
+    async def preview(route):
+        await route.fulfill(
+            json={
+                "job_id": "1",
+                "generation": "pending-capture",
+                "sequence": 2 if control["state"] == "CANCELLED" else 1,
+                "markdown": "# Partial capture\n\nRetained provisional text.",
+                "completed_tiles": 1,
+                "total_tiles": 2,
+                "state": control["state"],
+                "truncated": False,
+            }
+        )
+
+    await page.route("**/jobs/1", snapshot)
+    await page.route("**/jobs/1/preview?*", preview)
+    await page.evaluate("url => { void window.mdwbBrowser.loadUrl(url); }", url)
+    await expect(page.locator("#stop-capture-btn")).to_be_visible()
+    await expect(page.locator("#stop-capture-btn")).to_be_enabled()
+    await expect(page.locator("#rendered-content")).to_contain_text("Retained provisional text.")
+
+
+async def test_stop_capture_waits_for_terminal_state_and_preserves_incomplete_preview(
+    browser_page, ui_server
+):
+    page, errors = browser_page
+    control = {"state": "OCR_WAITING"}
+    cancellations = []
+    url = "https://example.com/pending-capture"
+
+    async def acknowledge_cancel(route):
+        cancellations.append((route.request.method, urlparse(route.request.url).path))
+        await route.fulfill(json={"id": "1", "state": "OCR_WAITING"})
+
+    await page.route("**/jobs/1/cancel", acknowledge_cancel)
+    await _start_pending_browser_capture(page, control, url)
+    await expect(page.locator("#preview-html-btn")).to_be_disabled()
+    async with page.expect_response(lambda response: response.url.endswith("/jobs/1/cancel")):
+        await page.locator("#stop-capture-btn").click()
+    await expect(page.locator("#capture-control-status")).to_contain_text(
+        "Waiting for capture work to stop"
+    )
+    await expect(page.locator("#stop-capture-btn")).to_be_disabled()
+    await expect(page.locator("#stop-capture-btn")).to_have_text("Stopping…")
+    assert await page.evaluate("window.mdwbBrowser.state.captureActive") is True
+    assert await page.evaluate("window.mdwbBrowser.state.currentMarkdown") is None
+
+    control["state"] = "CANCELLED"
+    await expect(page.locator("#status-text")).to_contain_text("Capture stopped:")
+    await expect(page.locator("#stop-capture-btn")).to_be_hidden()
+    await expect(page.locator("#loading-spinner")).to_be_hidden()
+    await expect(page.locator(".capture-preview-notice")).to_have_text(
+        "Incomplete capture. This provisional OCR text was not finalized."
+    )
+    await expect(page.locator("#rendered-content")).to_contain_text("Retained provisional text.")
+    await page.locator("#raw-btn").click()
+    await expect(page.locator("#raw-content")).to_contain_text("Incomplete capture.")
+    await expect(page.locator("#raw-content")).to_contain_text("Retained provisional text.")
+    assert await page.evaluate("window.mdwbBrowser.state.currentMarkdown") is None
+    assert await page.evaluate("url => window.mdwbBrowser.state.getCached(url)", url) is None
+    await expect(page.locator("#preview-html-btn")).to_be_disabled()
+    await expect(page.locator("#export-pdf-btn")).to_be_disabled()
+    assert cancellations == [("POST", "/jobs/1/cancel")]
+    assert errors == []
+
+
+async def test_stop_capture_failure_retries_and_completion_wins_the_race(browser_page, ui_server):
+    page, errors = browser_page
+    control = {"state": "OCR_WAITING"}
+    cancellations = []
+    url = "https://example.com/completing-capture"
+
+    async def cancel_with_retry(route):
+        cancellations.append(route.request.method)
+        if len(cancellations) == 1:
+            await route.fulfill(status=503, json={"detail": "Temporary cancellation failure"})
+        else:
+            control["state"] = "DONE"
+            await route.fulfill(json={"id": "1", "state": "DONE"})
+
+    await page.route("**/jobs/1/cancel", cancel_with_retry)
+    await _start_pending_browser_capture(page, control, url)
+    async with page.expect_response(lambda response: response.url.endswith("/jobs/1/cancel")):
+        await page.locator("#stop-capture-btn").click()
+    await expect(page.locator("#capture-control-status")).to_contain_text(
+        "Could not stop capture: Temporary cancellation failure. You can retry."
+    )
+    await expect(page.locator("#stop-capture-btn")).to_be_enabled()
+    assert await page.evaluate("window.mdwbBrowser.state.cancelRequested") is False
+    await page.locator("#stop-capture-btn").click()
+    await expect(page.locator("#status-text")).to_contain_text("Successfully loaded:")
+    await expect(page.locator("#rendered-content")).to_contain_text(f"URL: {url}")
+    await expect(page.locator("#rendered-content")).to_contain_text("Job: 1")
+    await expect(page.locator(".capture-preview-notice")).to_have_count(0)
+    await expect(page.locator("#stop-capture-btn")).to_be_hidden()
+    await expect(page.locator("#preview-html-btn")).to_be_enabled()
+    await expect(page.locator("#export-pdf-btn")).to_be_enabled()
+    assert await page.evaluate("window.mdwbBrowser.state.currentPreview") is None
+    cached = await page.evaluate("url => window.mdwbBrowser.state.getCached(url)", url)
+    assert cached["jobId"] == "1"
+    assert f"URL: {url}" in cached["markdown"]
+    assert cancellations == ["POST", "POST"]
     assert errors == []
 
 
@@ -404,7 +545,7 @@ async def test_authenticated_browser_uses_real_api_cookie_and_private_cache(tmp_
         assert server.started, "actual API server failed to start"
         base = f"http://127.0.0.1:{port}"
         async with async_playwright() as playwright:
-            browser = await playwright.chromium.launch(channel="chrome", headless=True)
+            browser = await _launch_ui_browser(playwright)
             context = await browser.new_context()
             page = await context.new_page()
 
@@ -528,3 +669,334 @@ async def test_authenticated_browser_uses_real_api_cookie_and_private_cache(tmp_
         listener.close()
         store.engine.dispose()
         assert not thread.is_alive(), "actual API server did not shut down"
+
+
+@dataclass
+class SearchBrowser:
+    page: Page
+    store: Store
+    markdown: dict[str, str]
+    keys: dict[str, str]
+    requests: list[tuple[str, str, object]]
+    errors: list[str]
+    tile: TileSlice
+
+
+def _persist_search_captures(store: Store, settings):
+    """Authored OCR text and PNG evidence, without pretending to qualify OCR."""
+    keys = {}
+    with store.session() as session:
+        for owner in ("alice", "bob"):
+            keys[owner], _ = create_api_key(session, owner, owner=owner, rate_limit=1000)
+    quote = "The monthly invoice costs $19."
+    png = io.BytesIO()
+    image = Image.new("RGB", (320, 160), "white")
+    ImageDraw.Draw(image).text((8, 40), quote, fill="black")
+    image.save(png, "PNG")
+    tile = TileSlice(
+        index=0, png_bytes=png.getvalue(), sha256=hashlib.sha256(png.getvalue()).hexdigest(),
+        width=320, height=160, scale=1.0, source_y_offset=0, viewport_y_offset=0,
+        overlap_px=0, top_overlap_sha256=None, bottom_overlap_sha256=None,
+    )
+    authored = {
+        "alice-pricing": (
+            "alice", "# Plans\n\n" + quote + '\n\n## Examples\n\n```html\n<img src=x onerror="window.searchMarker=7319">\n```',
+        ),
+        "alice-guide": ("alice", "# Guide\n\nAn invoice records paid purchases."),
+        "bob-private": ("bob", "# Private\n\nPrivate invoice secret 7391."),
+    }
+    markdown = {}
+    for job_id, (owner, body) in authored.items():
+        token = AUTH_CONTEXT.set(authenticate(keys[owner], store, settings))
+        try:
+            claim_resource(store, f"job:{job_id}")
+            url = f"https://example.org/{job_id}"
+            paths = store.allocate_run(
+                job_id=job_id, url=url, started_at=datetime.now(timezone.utc),
+            )
+            store.write_tiles(job_id=job_id, tiles=[tile])
+            store.write_manifest(job_id=job_id, manifest={"url": url, "tiles_total": 1})
+            # Deliberately unindexed, so the explicit UI indexing action must
+            # create its real source bindings before vector search can use them.
+            markdown[job_id] = stitch_markdown([body], [tile], job_id=job_id).markdown
+            paths.markdown_path.write_text(markdown[job_id], encoding="utf-8")
+            store.write_links(job_id=job_id, links=[])
+            store.write_dom_overlay(job_id=job_id, overlay=[{
+                "text": quote, "viewport_y_offset": 0,
+                "css_box": {"x": 8, "y": 40, "width": 250, "height": 20},
+            }] if job_id == "alice-pricing" else [])
+            store.update_status(job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc))
+        finally:
+            AUTH_CONTEXT.reset(token)
+    return keys, markdown, tile
+
+
+@pytest.fixture
+async def search_browser(tmp_path, monkeypatch):
+    """Actual authenticated HTTP/SQLite/search/citation with a native browser."""
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    settings = replace(
+        main.settings, REQUIRE_API_KEY=True, API_KEY_HEADER="X-Research-Key",
+        telemetry=replace(main.settings.telemetry, prometheus_port=0),
+        embedders=replace(main.settings.embedders, default_model="hash-bucket-v1"),
+    )
+    manager = JobManager(store=store)
+    monkeypatch.setattr(main, "store", store)
+    monkeypatch.setattr(main, "settings", settings)
+    monkeypatch.setattr(main, "JOB_MANAGER", manager)
+    monkeypatch.setattr(main, "_crawler", CrawlOrchestrator(job_manager=manager))
+    keys, markdown, tile = _persist_search_captures(store, settings)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    base = f"http://127.0.0.1:{listener.getsockname()[1]}"
+    server = uvicorn.Server(uvicorn.Config(main.app, log_level="warning", lifespan="on"))
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        while not server.started and thread.is_alive() and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        assert server.started, "actual search API server failed to start"
+        async with async_playwright() as playwright:
+            browser = await _launch_ui_browser(playwright)
+            context = await browser.new_context()
+            page = await context.new_page()
+            requests, errors = [], []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("request", lambda request: requests.append((
+                request.method, urlparse(request.url).path,
+                request.post_data_json if request.post_data else None,
+            )))
+
+            async def local_only(route):
+                if route.request.url.startswith(base + "/"):
+                    await route.continue_()
+                else:
+                    await route.abort()
+
+            await page.route("**/*", local_only)
+            try:
+                await page.goto(base + "/")
+                await page.get_by_role("textbox", name="API key").fill(keys["alice"])
+                await page.get_by_role("button", name="Sign in", exact=True).click()
+                await page.get_by_role("status").filter(has_text="Signed in").wait_for()
+                await page.locator('[data-tab-target="search"]').click()
+                await page.locator('[data-search-model] option[value="hash-bucket-v1"]').wait_for(
+                    state="attached"
+                )
+                yield SearchBrowser(page, store, markdown, keys, requests, errors, tile)
+            finally:
+                await context.close()
+                await browser.close()
+    finally:
+        server.should_exit = True
+        await asyncio.to_thread(thread.join, 5)
+        listener.close()
+        store.engine.dispose()
+        assert not thread.is_alive(), "actual search API server did not shut down"
+
+
+async def _search_captures(page, query, *, mode="lexical", scope="all"):
+    await page.locator('[data-tab-target="search"]').click()
+    await page.locator("[data-search-query]").fill(query)
+    await page.locator("[data-search-scope]").select_option(scope)
+    await page.locator("[data-search-mode]").select_option(mode)
+    if mode != "lexical":
+        await page.locator("[data-search-model]").select_option("hash-bucket-v1")
+    async with page.expect_response(
+        lambda response: urlparse(response.url).path == "/jobs/search"
+        and response.request.method == "POST"
+    ) as received:
+        await page.locator("[data-search-run]").click()
+    response = await received.value
+    assert response.status == 200, await response.text()
+    result = await response.json()
+    await expect(page.locator("[data-search-result]")).to_have_count(len(result["matches"]))
+    await expect(page.locator("[data-search-run]")).to_be_enabled()
+    for hit in result["matches"]:
+        await expect(page.locator("[data-search-results]")).to_contain_text(hit["quote"])
+    return result
+
+
+async def _attach_search_capture(page, job_id):
+    await page.locator("#job-url").fill("")
+    await page.locator("#job-id").fill(job_id)
+    await page.locator("#run-job").click()
+    await page.locator('[data-tab-target="search"]').click()
+    await expect(page.locator("[data-search-current]")).to_contain_text(job_id)
+    await expect(page.locator("[data-search-index]")).to_be_enabled()
+
+
+async def test_search_owned_captures_and_verify_revision_bound_source(search_browser):
+    fixture = search_browser
+    page = fixture.page
+    result = await _search_captures(page, "invoice")
+    assert {hit["job_id"] for hit in result["matches"]} == {"alice-pricing", "alice-guide"}
+    assert result["total_scanned"] == 2
+    assert "bob-private" not in await page.locator("[data-search-results]").inner_text()
+    for hit in result["matches"]:
+        original = fixture.markdown[hit["job_id"]]
+        assert original[hit["match_start"]:hit["match_end"]] == hit["quote"]
+        assert hit["markdown_sha256"] == hashlib.sha256(original.encode()).hexdigest()
+
+    card = page.locator("[data-search-result]").filter(has_text="https://example.org/alice-pricing")
+    await card.locator("[data-search-open]").click()
+    await expect(page.locator("#job-id")).to_have_value("alice-pricing")
+    await expect(page.locator('[data-sse-field="rendered"]')).to_contain_text("monthly invoice")
+    assert not any(method == "POST" and path == "/jobs" for method, path, _ in fixture.requests)
+    await page.locator('[data-tab-target="search"]').click()
+    current = await _search_captures(page, "invoice", scope="current")
+    assert [hit["job_id"] for hit in current["matches"]] == ["alice-pricing"]
+    assert current["total_scanned"] == 1
+    hit = current["matches"][0]
+    async with page.expect_response(lambda response: response.url.endswith("/alice-pricing/cite")) as received:
+        await page.locator("[data-search-cite]").click()
+    citation_response = await received.value
+    assert citation_response.status == 200
+    citation = await citation_response.json()
+    assert citation["support"] == "dom_element"
+    assert (citation["y0_px"], citation["y1_px"]) == (40, 60)
+    request_body = [body for _, path, body in fixture.requests if path.endswith("/cite")][-1]
+    assert request_body == {
+        "span": hit["quote"], "start_char": hit["match_start"],
+        "markdown_sha256": hit["markdown_sha256"],
+    }
+    source = page.locator("[data-search-source-image]")
+    await expect(source).to_be_visible()
+    await page.wait_for_function("document.querySelector('[data-search-source-image]')?.naturalWidth === 320")
+    assert (await source.get_attribute("src")).startswith("blob:")
+    digest = await source.evaluate("""async image => {
+        const bytes = await (await fetch(image.src)).arrayBuffer();
+        return [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))]
+            .map(value => value.toString(16).padStart(2, '0')).join('');
+    }""")
+    assert digest == fixture.tile.sha256
+    await expect(page.locator("[data-search-source-band]")).to_be_visible()
+
+    # A valid citation cannot authorize different bytes returned afterward.
+    # Keep the stored screenshot intact so the real /cite check still succeeds.
+    altered = io.BytesIO()
+    Image.new("RGB", (320, 160), "red").save(altered, format="PNG")
+    altered_png = altered.getvalue()
+    assert hashlib.sha256(altered_png).hexdigest() != fixture.tile.sha256
+    intercepted = []
+
+    async def corrupt_screenshot_response(route):
+        response = await route.fetch()
+        assert response.status == 200
+        assert hashlib.sha256(await response.body()).hexdigest() == fixture.tile.sha256
+        intercepted.append(route.request.url)
+        await route.fulfill(status=200, content_type="image/png", body=altered_png)
+
+    artifact = "**/jobs/alice-pricing/artifact/artifact/tiles/tile_0000.png"
+    await page.route(artifact, corrupt_screenshot_response)
+    try:
+        async with page.expect_response(lambda response: response.url.endswith("/alice-pricing/cite")) as received:
+            await page.locator("[data-search-cite]").click()
+        assert (await received.value).status == 200
+        await expect(page.locator("[data-search-source-status]")).to_contain_text(
+            "The screenshot changed after source verification"
+        )
+        await expect(page.locator("[data-search-source-image]")).to_have_count(0)
+        await expect(page.locator("[data-search-source-band]")).to_have_count(0)
+        assert len(intercepted) == 1
+    finally:
+        await page.unroute(artifact, corrupt_screenshot_response)
+
+    # A result cannot silently cite a later revision, even when its text still appears.
+    fixture.store.resolve_artifact("alice-pricing", "out.md").write_text(
+        fixture.markdown["alice-pricing"] + "\nChanged after the search.\n", encoding="utf-8"
+    )
+    async with page.expect_response(lambda response: response.url.endswith("/alice-pricing/cite")) as received:
+        await page.locator("[data-search-cite]").click()
+    stale = await received.value
+    assert stale.status == 409
+    assert (await stale.json())["detail"]["code"] == "stale_capture"
+    await expect(page.locator("[data-search-source-status]")).to_contain_text("changed")
+    await expect(page.locator("[data-search-source-image]")).to_have_count(0)
+    assert fixture.errors == []
+
+
+async def test_search_explicit_indexing_hybrid_results_and_literal_excerpts(search_browser):
+    fixture = search_browser
+    page = fixture.page
+    await _attach_search_capture(page, "alice-pricing")
+    missing = await _search_captures(page, "billing", mode="hybrid", scope="current")
+    assert missing["unindexed"] == 1 and missing["partial"]
+    assert missing["matches"] == []
+    await expect(page.locator("[data-search-warnings]")).to_contain_text("index")
+    assert not any(path.endswith("/embeddings/store") for _, path, _ in fixture.requests)
+    async with page.expect_response(lambda response: response.url.endswith("/alice-pricing/embeddings/store")) as received:
+        await page.locator("[data-search-index]").click()
+    indexed = await received.value
+    assert indexed.status == 200
+    assert (await indexed.json())["stored"] >= 2
+    assert [body for _, path, body in fixture.requests if path.endswith("/embeddings/store")] == [
+        {"model": "hash-bucket-v1", "replace": True}
+    ]
+    await expect(page.locator("[data-search-index]")).to_be_enabled()
+    result = await _search_captures(page, "billing", mode="hybrid", scope="current")
+    assert result["unindexed"] == 0 and not result["partial"]
+    assert result["matches"][0]["quote"] == "The monthly invoice costs $19."
+    assert result["matches"][0]["vector_rank"] == 1
+    assert result["matches"][0]["lexical_rank"] is None
+    assert result["matches"][0]["tile_start"] == 0
+
+    # A literal code example is legitimate captured text, never executable HTML.
+    unsafe = await _search_captures(page, "searchMarker", scope="current")
+    assert unsafe["matches"][0]["quote"] == '<img src=x onerror="window.searchMarker=7319">'
+    results = page.locator("[data-search-results]")
+    assert await results.locator("img,script,iframe").count() == 0
+    assert await results.locator("[onerror],[onclick]").count() == 0
+    assert await page.evaluate("window.searchMarker || 0") == 0
+    assert fixture.errors == []
+
+
+async def test_search_discards_responses_after_query_job_and_account_change(search_browser):
+    fixture = search_browser
+    page = fixture.page
+    for change in ("query", "job", "account"):
+        ready, release, delivered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def delay_owned_response(route):
+            response = await route.fetch()
+            body = await response.json()
+            assert response.status == 200
+            assert {hit["job_id"] for hit in body["matches"]} == {"alice-pricing", "alice-guide"}
+            ready.set()
+            await release.wait()
+            try:
+                await route.fulfill(response=response)
+            finally:
+                delivered.set()
+
+        await page.route("**/jobs/search", delay_owned_response)
+        try:
+            await page.locator('[data-tab-target="search"]').click()
+            await page.locator("[data-search-scope]").select_option("all")
+            await page.locator("[data-search-query]").fill("invoice")
+            await page.locator("[data-search-run]").click()
+            await asyncio.wait_for(ready.wait(), 5)
+            if change == "query":
+                await page.locator("[data-search-query]").fill("unmatched replacement")
+            elif change == "job":
+                await _attach_search_capture(page, "alice-guide")
+            else:
+                await page.get_by_role("textbox", name="API key").fill(fixture.keys["bob"])
+                async with page.expect_response(lambda response: response.url.endswith("/auth/session")):
+                    await page.get_by_role("button", name="Sign in", exact=True).click()
+                await expect(page.locator("[data-search-query]")).to_have_value("")
+            release.set()
+            await asyncio.wait_for(delivered.wait(), 5)
+            # Let the fulfilled response and its queued browser callbacks run.
+            await page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+            await expect(page.locator("[data-search-result]")).to_have_count(0)
+            await expect(page.locator("[data-search-source-image]")).to_have_count(0)
+        finally:
+            release.set()
+            await page.unroute("**/jobs/search", delay_owned_response)
+    bob = await _search_captures(page, "invoice")
+    assert [hit["job_id"] for hit in bob["matches"]] == ["bob-private"]
+    assert "alice-" not in await page.locator("[data-search-results]").inner_text()
+    assert fixture.errors == []

@@ -72,7 +72,7 @@
 
         <!-- Status bar (below chrome, above content) -->
         <div class="status-bar" id="status-bar">
-            <div class="status-text" id="status-text">Ready</div>
+            <div class="status-text" id="status-text" role="status" aria-live="polite">Ready</div>
             <div class="loading-spinner" id="loading-spinner" style="display: none;">
                 <div class="spinner"></div>
                 <span id="loading-message">Loading...</span>
@@ -83,6 +83,10 @@
                 </div>
                 <span class="progress-text" id="progress-text">0%</span>
             </div>
+            <button id="stop-capture-btn" class="export-btn stop-capture-btn" type="button" hidden disabled>
+                Stop capture
+            </button>
+            <span id="capture-control-status" class="capture-control-status" role="status" aria-live="polite" hidden></span>
         </div>
 
         <!-- Main content area -->

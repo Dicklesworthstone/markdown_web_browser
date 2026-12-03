@@ -384,6 +384,21 @@ body {
     color: var(--color-primary);
 }
 
+.stop-capture-btn {
+    flex-shrink: 0;
+    margin-left: auto;
+}
+
+.capture-control-status {
+    color: var(--color-text-secondary);
+    overflow-wrap: anywhere;
+}
+
+.stop-capture-btn[hidden],
+.capture-control-status[hidden] {
+    display: none;
+}
+
 .spinner {
     width: 14px;
     height: 14px;

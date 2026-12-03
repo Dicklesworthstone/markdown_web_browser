@@ -358,6 +358,8 @@ class BrowserState {
         this.currentMarkdown = null;
         this.currentPreview = null;
         this.currentUrl = null;
+        this.captureActive = false;
+        this.cancelRequested = false;
     }
 
     canGoBack() {
@@ -421,6 +423,8 @@ let navigationController = null;
 let exportController = null;
 let previewExport = null;
 
+class CaptureStoppedError extends Error {}
+
 // ============================================================================
 // DOM ELEMENTS
 // ============================================================================
@@ -432,6 +436,8 @@ const elements = {
     refreshBtn: null,
     urlInput: null,
     goBtn: null,
+    stopCaptureBtn: null,
+    captureControlStatus: null,
 
     // View toggle
     renderedBtn: null,
@@ -497,6 +503,8 @@ function init() {
     elements.refreshBtn = document.getElementById('refresh-btn');
     elements.urlInput = document.getElementById('url-input');
     elements.goBtn = document.getElementById('go-btn');
+    elements.stopCaptureBtn = document.getElementById('stop-capture-btn');
+    elements.captureControlStatus = document.getElementById('capture-control-status');
 
     elements.renderedBtn = document.getElementById('rendered-btn');
     elements.rawBtn = document.getElementById('raw-btn');
@@ -533,6 +541,7 @@ function init() {
     setupAuthentication(() => {
         apiKeyOverride = '';
         navigationController?.abort();
+        resetCaptureControls();
         state.cache.clear();
         state.currentJobId = null;
         state.currentMarkdown = null;
@@ -551,6 +560,7 @@ function attachEventListeners() {
     elements.forwardBtn.addEventListener('click', handleForward);
     elements.refreshBtn.addEventListener('click', handleRefresh);
     elements.goBtn.addEventListener('click', handleGo);
+    elements.stopCaptureBtn?.addEventListener('click', handleStopCapture);
 
     // URL input
     elements.urlInput.addEventListener('keydown', (e) => {
@@ -643,6 +653,44 @@ async function handleRetry() {
     }
 }
 
+async function handleStopCapture() {
+    const jobId = state.currentJobId;
+    const controller = navigationController;
+    if (!jobId || !state.captureActive || state.cancelRequested || !controller) return;
+    state.cancelRequested = true;
+    updateCaptureControls('Requesting cancellation…');
+    try {
+        const response = await fetch(`/jobs/${encodeURIComponent(jobId)}/cancel`, {
+            method: 'POST',
+            headers: authHeaders(),
+            signal: controller.signal,
+        });
+        if (!response.ok) {
+            let detail;
+            try {
+                const body = await response.json();
+                detail = typeof body.detail === 'string' ? body.detail : body.detail?.message;
+            } catch { /* The HTTP status is sufficient when no error body is available. */ }
+            throw new Error(detail || `HTTP ${response.status}`);
+        }
+        const snapshot = await response.json();
+        controller.signal.throwIfAborted();
+        if (navigationController !== controller || state.currentJobId !== jobId || !state.captureActive) return;
+        if (snapshot.state?.toUpperCase() === 'DONE') {
+            state.captureActive = false;
+            updateCaptureControls('Capture completed before cancellation. Loading the final result…');
+        } else {
+            updateCaptureControls('Cancellation requested. Waiting for capture work to stop…');
+        }
+        // Admitted writes may still be draining. Keep polling the canonical
+        // state instead of treating a cancellation acknowledgement as terminal.
+    } catch (error) {
+        if (controller.signal.aborted || navigationController !== controller || state.currentJobId !== jobId || !state.captureActive) return;
+        state.cancelRequested = false;
+        updateCaptureControls(`Could not stop capture: ${error.message}. You can retry.`);
+    }
+}
+
 // ============================================================================
 // URL PROCESSING
 // ============================================================================
@@ -669,6 +717,7 @@ function normalizeInput(input) {
 async function loadUrl(url, options = {}) {
     const { skipHistory = false, reuseCache = true } = options;
     navigationController?.abort();
+    resetCaptureControls();
     const controller = new AbortController();
     navigationController = controller;
     const signal = controller.signal;
@@ -712,6 +761,8 @@ async function loadUrl(url, options = {}) {
         const jobId = await submitCaptureJob(url, reuseCache, signal);
         signal.throwIfAborted();
         state.currentJobId = jobId;
+        state.captureActive = true;
+        updateCaptureControls();
 
         setStatus(`Job ${jobId} submitted, waiting for completion...`);
 
@@ -728,17 +779,21 @@ async function loadUrl(url, options = {}) {
 
         // Display
         displayMarkdown(markdown);
+        resetCaptureControls();
         setStatus(`Successfully loaded: ${url}`);
         setLoading(false);
 
     } catch (error) {
         if (signal.aborted) return;
-        console.error('Failed to load URL:', error);
+        resetCaptureControls();
+        const stopped = error instanceof CaptureStoppedError;
+        if (!stopped) console.error('Failed to load URL:', error);
         if (state.currentPreview?.markdown) {
             displayMarkdownPreview(state.currentPreview);
-            setStatus('Capture incomplete: ' + error.message);
+            setStatus((stopped ? 'Capture stopped: ' : 'Capture incomplete: ') + error.message);
         } else {
-            showError('Failed to load page', error.message);
+            showError(stopped ? 'Capture stopped' : 'Failed to load page', error.message);
+            if (stopped) setStatus('Capture stopped. No finalized Markdown was saved.');
         }
         setLoading(false);
     }
@@ -789,6 +844,10 @@ async function pollJobCompletion(jobId, signal) {
         const job = await response.json();
         signal?.throwIfAborted();
         const jobState = job.state?.toUpperCase();
+        if (['DONE', 'FAILED', 'CANCELLED'].includes(jobState)) {
+            state.captureActive = false;
+            updateCaptureControls();
+        }
 
         // Update progress
         const progress = job.progress || {};
@@ -820,12 +879,20 @@ async function pollJobCompletion(jobId, signal) {
             }
         }
         if (jobState === 'FAILED' || jobState === 'CANCELLED') {
-            throw new Error(job.error || (jobState === 'CANCELLED' ? 'Job cancelled' : 'Job failed'));
+            if (state.currentPreview?.job_id === jobId) {
+                state.currentPreview = { ...state.currentPreview, state: jobState };
+            }
+            if (jobState === 'CANCELLED') {
+                throw new CaptureStoppedError(job.error || 'Job cancelled');
+            }
+            throw new Error(job.error || 'Job failed');
         }
 
         // Update status message based on current state
         if (jobState) {
-            setLoading(true, `${jobState}: ${done}/${total} tiles`);
+            setLoading(true, state.cancelRequested
+                ? `Stopping capture — ${jobState}: ${done}/${total} tiles`
+                : `${jobState}: ${done}/${total} tiles`);
         }
 
         // Wait before next poll
@@ -1087,6 +1154,24 @@ function updateNavigationButtons() {
 
 function setStatus(text) {
     elements.statusText.textContent = text;
+}
+
+function updateCaptureControls(message = '') {
+    if (elements.stopCaptureBtn) {
+        elements.stopCaptureBtn.hidden = !state.captureActive;
+        elements.stopCaptureBtn.disabled = !state.captureActive || state.cancelRequested;
+        elements.stopCaptureBtn.textContent = state.cancelRequested ? 'Stopping…' : 'Stop capture';
+    }
+    if (elements.captureControlStatus) {
+        elements.captureControlStatus.textContent = message;
+        elements.captureControlStatus.hidden = !message;
+    }
+}
+
+function resetCaptureControls() {
+    state.captureActive = false;
+    state.cancelRequested = false;
+    updateCaptureControls();
 }
 
 function setLoading(isLoading, message = 'Loading...') {

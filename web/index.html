@@ -90,7 +90,7 @@
           <button type="button" role="tab" class="tab" data-tab-target="artifacts">Artifacts</button>
           <button type="button" role="tab" class="tab" data-tab-target="links">Links</button>
           <button type="button" role="tab" class="tab" data-tab-target="manifest">Manifest</button>
-          <button type="button" role="tab" class="tab" data-tab-target="embeddings">Embeddings</button>
+          <button type="button" role="tab" class="tab" data-tab-target="search">Search captures</button>
           <button type="button" role="tab" class="tab" data-tab-target="events">Events</button>
         </div>
 
@@ -170,31 +170,68 @@
               </div>
             </div>
           </article>
-          <article class="tab-panel" data-tab-panel="embeddings" data-embeddings-panel hidden>
-            <h2>Embeddings</h2>
-            <p>
-              Paste a 1,536-dim vector (JSON array) or use the demo vector, then search the current job's
-              sqlite-vec section embeddings to jump to relevant tiles.
-            </p>
-            <div class="embeddings-form" data-embeddings-form>
-              <label class="form-label">
-                Vector JSON
-                <textarea data-embeddings-vector rows="6" placeholder="[1,0,0,...]"></textarea>
-              </label>
-              <div class="form-inline">
+          <article class="tab-panel" data-tab-panel="search" data-search-panel hidden>
+            <div class="search-heading">
+              <h2>Search captures</h2>
+              <p>Find words and related ideas in your saved pages, then inspect the captured source.</p>
+            </div>
+            <form class="search-form" data-search-form>
+              <div class="search-query-row">
                 <label class="form-label">
-                  Top K
-                  <input type="number" min="1" max="50" value="5" data-embeddings-topk />
+                  Search query
+                  <input type="search" data-search-query required maxlength="512" autocomplete="off"
+                    placeholder='Try invoice, or "annual subscription"' />
                 </label>
-                <div class="form-buttons">
-                  <button type="button" class="toolbar__button" data-embeddings-demo>Use Demo Vector</button>
-                  <button type="button" class="toolbar__button toolbar__button--primary" data-embeddings-run>Search</button>
+                <button type="submit" class="toolbar__button" data-search-run>Search</button>
+              </div>
+              <div class="search-filters">
+                <label class="form-label">
+                  Search in
+                  <select data-search-scope>
+                    <option value="all" selected>All my captures</option>
+                    <option value="current" disabled>Current capture</option>
+                  </select>
+                </label>
+                <label class="form-label">
+                  Match method
+                  <select data-search-mode aria-describedby="search-method-help">
+                    <option value="lexical" selected>Exact text</option>
+                    <option value="hybrid">Text + similarity</option>
+                    <option value="vector">Similarity only</option>
+                  </select>
+                </label>
+                <label class="form-label">
+                  Similarity model
+                  <select data-search-model aria-describedby="search-model-help" disabled>
+                    <option value="">Loading models…</option>
+                  </select>
+                </label>
+                <label class="form-label">
+                  Results
+                  <input type="number" min="1" max="100" step="1" value="25" data-search-limit required />
+                </label>
+              </div>
+              <p class="search-help" id="search-method-help" data-search-method-help></p>
+              <p class="search-help" id="search-model-help" data-search-model-help></p>
+            </form>
+            <div class="search-index-bar">
+              <p class="search-help" data-search-current>Attach to a completed capture to build its similarity index.</p>
+              <button type="button" class="search-button" data-search-index disabled>Index current capture</button>
+            </div>
+            <p class="search-status" data-search-status role="status" aria-live="polite">Search your completed captures. Exact text works without an index.</p>
+            <ul class="search-warnings" data-search-warnings hidden></ul>
+            <div class="search-workspace">
+              <div class="search-results" data-search-results aria-busy="false">
+                <p class="placeholder">Enter a query to find captured text.</p>
+              </div>
+              <section class="search-source" data-search-source aria-labelledby="search-source-heading" tabindex="-1" hidden>
+                <div class="search-source-heading">
+                  <h3 id="search-source-heading">Captured source</h3>
+                  <button type="button" class="search-button" data-search-source-close>Close source</button>
                 </div>
-              </div>
-              <p class="embeddings-status" data-embeddings-status>Awaiting input…</p>
-              <div class="embeddings-results" data-embeddings-results>
-                <p class="placeholder">No results yet.</p>
-              </div>
+                <p class="search-status" data-search-source-status role="status" aria-live="polite"></p>
+                <div data-search-source-content></div>
+              </section>
             </div>
           </article>
           <article class="tab-panel" data-tab-panel="events" hidden>

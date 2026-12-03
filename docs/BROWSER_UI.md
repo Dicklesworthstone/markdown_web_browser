@@ -65,6 +65,54 @@ Real-time feedback during page capture:
 2. **Loading Spinner**: Indicates active background processing
 3. **Progress Bar**: Displays tile processing progress (e.g., "45/100 tiles")
 
+### Stop an Active Capture
+
+Once a submitted capture has a job ID, **Stop capture** appears beside its
+progress. It sends a cancellation request to the server and keeps following the
+job until its final state is known. **Stopping…** means the request has been
+accepted or is in flight; capture and storage work may still be draining.
+
+If cancellation fails, the control becomes available again and explains the
+failure. If the capture finishes before cancellation takes effect, the browser
+loads the completed result. Otherwise, any provisional OCR text remains visible
+with an **Incomplete capture** notice. It is not added to the completed-page
+cache, and HTML/PDF exports remain disabled.
+
+Opening another page or switching accounts clears the old page's controls and
+ignores late responses. Navigation alone does not request server cancellation.
+
+### Search Saved Captures
+
+Open the dashboard at `/` and select **Search captures** to search completed
+captures belonging to the signed-in account. Search **All my captures**, or
+attach a job and select **Current capture** to narrow the scope. Results show
+exact excerpts from the saved Markdown, the original page URL, line numbers,
+and the capture ID. **Open capture** loads that existing capture in the dashboard.
+
+**Exact text** search works without an embedding index. **Text + similarity**
+combines lexical and vector matches; **Similarity only** uses the selected embedding model. The model
+picker lists the server's configured backends. The bundled `hash-bucket-v1`
+model is a deterministic local text projection, with limited semantic matching;
+its results should not be interpreted as a language model's understanding.
+
+For a completed current capture, **Index current capture** explicitly rebuilds
+its section embeddings from canonical Markdown with the selected model. This
+replaces the capture's existing index. Searching never silently reindexes a
+capture. Coverage notices identify missing, stale, incompatible, unreadable, or
+oversized source data so an empty or partial result set is not mistaken for a
+complete search of the collection.
+
+Choose **Verify source** on a result to inspect its captured source tile. The
+request includes the exact excerpt, character offset, and Markdown SHA-256 from
+the search result. If the saved Markdown has changed, verification asks you to
+search again. The dashboard checks the returned tile's SHA-256 before displaying
+it. A source band is highlighted only when the server provides DOM element
+evidence; tile-level evidence is labeled without claiming an exact text location.
+
+Changing the query, filters, current job, or account clears obsolete results and
+source previews. Search results are displayed as literal text, including any
+HTML examples contained in a captured page.
+
 ### ⚠️ Error Handling
 
 If a capture fails, you'll see:
@@ -131,17 +179,20 @@ The browser maintains:
 
 - `POST /jobs` - Submit new capture job
 - `GET /jobs/{job_id}` - Poll job status and progress
-- `GET /jobs/{job_id}/markdown.md` - Fetch markdown result
+- `POST /jobs/{job_id}/cancel` - Request cancellation and follow its final state
+- `GET /jobs/{job_id}/preview` - Read provisional OCR text while capture is active
+- `GET /jobs/{job_id}/result.md` - Fetch the finalized Markdown result
 
 ## Comparison: Browser UI vs Dashboard UI
 
 | Feature | Browser UI (`/browser`) | Dashboard UI (`/`) |
 |---------|------------------------|-------------------|
-| **Purpose** | Browse and read pages | Monitor and debug jobs |
+| **Purpose** | Browse and read pages | Search saved captures and inspect jobs |
 | **Navigation** | Back/forward, history | Job ID switching |
 | **Views** | Rendered/Raw markdown | 7 tabs (rendered, raw, links, artifacts, etc.) |
 | **Focus** | Reading experience | Job telemetry & debugging |
 | **Progress** | Simple status bar | Detailed state machine, warnings, validation |
+| **Saved-capture search** | Open dashboard to search | Lexical, hybrid, and vector search with verified source tiles |
 | **Target User** | End users, agents | Developers, operators |
 
 ## Use Cases
@@ -165,10 +216,13 @@ The browser maintains:
 - Progress bar shows tile processing in real-time
 - Large pages (>100 tiles) may take several minutes
 
-### Using Search
+### Searching the Web from the Address Bar
 - Enter natural language: `best markdown editors`
 - Browser converts to: `https://www.google.com/search?q=best+markdown+editors`
 - Captures and displays the search results page
+
+To search previously captured content, use **Search captures** on the dashboard
+instead of submitting a web search through the address bar.
 
 ### Managing Cache
 - First visit: Full capture (slow)

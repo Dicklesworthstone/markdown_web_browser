@@ -2,7 +2,6 @@ import { renderSafeHtml, safeLink, setupAuthentication } from './client.js';
 
 const MAX_EVENT_ROWS = 50;
 const EVENTS_RETRY_INTERVAL_MS = 2000;
-const EMBEDDING_DIM = 1536;
 const WARNING_LABELS = {
   'canvas-heavy': 'Canvas Heavy',
   'video-heavy': 'Video Heavy',
@@ -322,14 +321,32 @@ function setupTabs() {
       const isActive = btn.dataset.tabTarget === id;
       btn.classList.toggle('active', isActive);
       btn.setAttribute('aria-selected', String(isActive));
+      btn.tabIndex = isActive ? 0 : -1;
     });
     panels.forEach((panel, key) => {
       panel.hidden = key !== id;
     });
   };
 
-  tabButtons.forEach((button) => {
+  tabButtons.forEach((button, index) => {
+    const id = button.dataset.tabTarget;
+    button.id = `tab-${id}`;
+    button.setAttribute('aria-controls', `panel-${id}`);
+    const panel = panels.get(id);
+    if (panel) {
+      panel.id = `panel-${id}`;
+      panel.setAttribute('role', 'tabpanel');
+      panel.setAttribute('aria-labelledby', button.id);
+    }
     button.addEventListener('click', () => activate(button.dataset.tabTarget));
+    button.addEventListener('keydown', (event) => {
+      const next = { ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: tabButtons.length - 1 }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      const target = tabButtons[(next + tabButtons.length) % tabButtons.length];
+      activate(target.dataset.tabTarget);
+      target.focus();
+    });
   });
 
   activate(tabButtons[0].dataset.tabTarget);
@@ -343,7 +360,7 @@ function initSseHandlers() {
     return null;
   }
 
-  const embeddingsPanel = initEmbeddingsPanel(root);
+  const searchPanel = initSearchPanel((jobId) => connect(jobId));
   const eventsPanel = initEventsPanel(root);
 
   const fieldMap = new Map();
@@ -632,7 +649,7 @@ function initSseHandlers() {
     refreshPreview();
   };
 
-  const connect = (jobId) => {
+  const connect = (jobId, options = {}) => {
     const resolved = jobId || 'demo';
     state.jobId = resolved;
     previewSequence = -1;
@@ -645,7 +662,7 @@ function initSseHandlers() {
     }
     setStatus('Connecting…', 'pending');
     setConnectUrl(resolved);
-    embeddingsPanel?.setJobId(resolved);
+    searchPanel?.setJobId(resolved, options);
     eventsPanel?.connect(resolved);
     refreshManifest(resolved);
     refreshLinks(resolved);
@@ -677,6 +694,7 @@ function initSseHandlers() {
     state: (data) => {
       updateField('state', data);
       const normalized = (data || '').trim().toUpperCase();
+      searchPanel?.setJobState(normalized);
       if (['DONE', 'FAILED', 'CANCELLED'].includes(normalized)) {
         refreshManifest(state.jobId);
         refreshLinks(state.jobId);
@@ -1671,137 +1689,412 @@ function updateValidationSummary(element, payload) {
   element.textContent = `${payload.length} validation issues`;
 }
 
-function initEmbeddingsPanel(streamRoot) {
-  const panel = document.querySelector('[data-embeddings-panel]');
-  if (!panel) {
-    return null;
-  }
-  const vectorInput = panel.querySelector('[data-embeddings-vector]');
-  const topKInput = panel.querySelector('[data-embeddings-topk]');
-  const runButton = panel.querySelector('[data-embeddings-run]');
-  const demoButton = panel.querySelector('[data-embeddings-demo]');
-  const statusEl = panel.querySelector('[data-embeddings-status]');
-  const resultsEl = panel.querySelector('[data-embeddings-results]');
-  let currentJobId = streamRoot?.dataset.jobId || 'demo';
+function initSearchPanel(openJob) {
+  const panel = document.querySelector('[data-search-panel]');
+  if (!panel) return null;
+  const find = (name) => panel.querySelector(`[data-search-${name}]`);
+  const form = find('form');
+  const query = find('query');
+  const scope = find('scope');
+  const mode = find('mode');
+  const model = find('model');
+  const limit = find('limit');
+  const run = find('run');
+  const index = find('index');
+  const status = find('status');
+  const warnings = find('warnings');
+  const results = find('results');
+  const source = find('source');
+  const sourceStatus = find('source-status');
+  const sourceContent = find('source-content');
+  let currentJobId = '';
+  let currentState = '';
+  let searchController = null;
+  let sourceController = null;
+  let indexController = null;
+  let contextController = null;
+  let sourceObjectUrl = null;
+  let sourceTrigger = null;
+  let modelsLoaded = false;
 
-  const setStatus = (text) => {
-    if (statusEl) {
-      statusEl.textContent = text;
-    }
+  const node = (tag, text, className = '') => {
+    const element = document.createElement(tag);
+    element.textContent = text;
+    element.className = className;
+    return element;
   };
-
-  const renderResults = (matches, total) => {
-    if (!resultsEl) {
-      return;
-    }
-    resultsEl.innerHTML = '';
-    if (!matches?.length) {
-      const p = document.createElement('p');
-      p.className = 'placeholder';
-      p.textContent = total ? 'No matches for this vector.' : 'No embeddings available for this job yet.';
-      resultsEl.appendChild(p);
-      return;
-    }
-    const table = document.createElement('table');
-    const thead = document.createElement('thead');
-    const headerRow = document.createElement('tr');
-    ['section', 'tiles', 'similarity', 'distance'].forEach((title) => {
-      const th = document.createElement('th');
-      th.textContent = title.toUpperCase();
-      headerRow.appendChild(th);
+  const report = (text, failed = false) => {
+    status.textContent = text;
+    status.dataset.variant = failed ? 'error' : 'info';
+  };
+  const request = async (url, signal, body) => {
+    const response = await fetch(url, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: authHeaders(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+      body: body === undefined ? undefined : JSON.stringify(body),
+      credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal,
     });
-    thead.appendChild(headerRow);
-    table.appendChild(thead);
-    const tbody = document.createElement('tbody');
-    matches.forEach((match) => {
-      const row = document.createElement('tr');
-      const section = document.createElement('td');
-      section.textContent = match.section_id;
-      const tiles = document.createElement('td');
-      const start = match.tile_start ?? '—';
-      const end = match.tile_end ?? '—';
-      tiles.textContent = `${start} → ${end}`;
-      const similarity = document.createElement('td');
-      similarity.textContent = match.similarity.toFixed(4);
-      const distance = document.createElement('td');
-      distance.textContent = match.distance.toFixed(4);
-      row.append(section, tiles, similarity, distance);
-      tbody.appendChild(row);
-    });
-    table.appendChild(tbody);
-    resultsEl.appendChild(table);
-  };
-
-  const parseVector = () => {
-    if (!vectorInput) {
-      throw new Error('Vector input not available');
-    }
-    const raw = vectorInput.value.trim();
-    if (!raw) {
-      throw new Error('Provide a JSON array with 1,536 numbers.');
-    }
-    let parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      throw new Error('Vector must be valid JSON.');
-    }
-    if (!Array.isArray(parsed) || parsed.length !== EMBEDDING_DIM) {
-      throw new Error(`Vector must contain exactly ${EMBEDDING_DIM} numbers.`);
-    }
-    return parsed;
-  };
-
-  const runSearch = async () => {
-    try {
-      setStatus('Searching…');
-      const vector = parseVector();
-      const topK = Math.min(
-        50,
-        Math.max(1, parseInt(topKInput?.value || '5', 10) || 5),
-      );
-      const jobId = currentJobId || 'demo';
-      const response = await fetch(`/jobs/${encodeURIComponent(jobId)}/embeddings/search`, {
-        method: 'POST',
-        headers: authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ vector, top_k: topK }),
-      });
-      if (!response.ok) {
-        const text = await response.text();
-        throw new Error(text || `HTTP ${response.status}`);
+    const data = await response.json();
+    signal.throwIfAborted();
+    if (!response.ok) {
+      if (response.status === 401) throw new Error('Sign in to access your captures.');
+      if (data.detail?.code === 'embedding-unavailable') {
+        throw new Error('This similarity model is unavailable. Use Exact text or check the model configuration.');
       }
-      const data = await response.json();
-      renderResults(data.matches, data.total_sections);
-      setStatus(`Found ${data.matches.length} of ${data.total_sections} sections for job ${jobId}.`);
+      throw new Error(data.detail?.message || (typeof data.detail === 'string' ? data.detail : `Request failed (HTTP ${response.status}).`));
+    }
+    return data;
+  };
+  const clearSource = () => {
+    sourceController?.abort();
+    sourceController = null;
+    if (sourceObjectUrl) URL.revokeObjectURL(sourceObjectUrl);
+    sourceObjectUrl = null;
+    sourceContent.replaceChildren();
+    sourceStatus.textContent = '';
+    source.hidden = true;
+  };
+  const updateControls = () => {
+    run.disabled = searchController !== null;
+    index.disabled = !currentJobId || currentState !== 'DONE' || !modelsLoaded || indexController !== null;
+    index.textContent = indexController ? 'Indexing…' : 'Index current capture';
+    scope.querySelector('[value="current"]').disabled = !currentJobId;
+    find('current').textContent = currentJobId
+      ? `Current capture: ${currentJobId} · ${currentState || 'checking status…'}. Indexing replaces its similarity index using the selected model.`
+      : 'Attach to a completed capture to build its similarity index.';
+    find('method-help').textContent = {
+      lexical: 'Matches every word or quoted phrase. Exact text works without a similarity index.',
+      hybrid: 'Combines exact text with similar indexed sections. Missing or outdated indexes are reported.',
+      vector: 'Ranks indexed sections by similarity. The index must use the selected model.',
+    }[mode.value];
+    if (modelsLoaded) {
+      find('model-help').textContent = {
+        'hash-bucket-v1': 'Local concept matching is a deterministic projection with curated word groups, not a learned language model.',
+        'openai-compatible': 'Uses the configured embedding service. Queries and indexed text are sent to that service.',
+        'sentence-transformers': 'Uses the configured local semantic model; its optional dependencies and weights must be installed.',
+      }[model.value] || 'Used for similarity search and explicit indexing.';
+    }
+  };
+  const invalidate = () => {
+    searchController?.abort();
+    searchController = null;
+    indexController?.abort();
+    indexController = null;
+    clearSource();
+    results.replaceChildren();
+    results.setAttribute('aria-busy', 'false');
+    warnings.replaceChildren();
+    warnings.hidden = true;
+    updateControls();
+  };
+
+  const loadModels = async (controller) => {
+    try {
+      const data = await request('/embedders', controller.signal);
+      if (contextController !== controller) return;
+      const names = data.embedders;
+      if (!Array.isArray(names) || !names.length || names.some(name => typeof name !== 'string')) {
+        throw new Error('No similarity models were returned. Exact text is still available.');
+      }
+      const preferred = model.value || data.capture_default || data.default;
+      model.replaceChildren(...names.map(name => {
+        const option = node('option', name === 'hash-bucket-v1' ? 'Local concept matching' : name);
+        option.value = name;
+        return option;
+      }));
+      model.value = names.includes(preferred) ? preferred : names[0];
+      model.disabled = false;
+      modelsLoaded = true;
+      updateControls();
     } catch (error) {
-      console.error('Embeddings search failed', error);
-      setStatus(error.message || 'Search failed');
+      if (controller.signal.aborted) return;
+      find('model-help').textContent = error.message;
+    }
+  };
+  const setJobState = (value) => {
+    currentState = value;
+    updateControls();
+  };
+  const setJobId = (jobId, { accountChanged = false } = {}) => {
+    currentJobId = jobId && jobId !== 'demo' ? jobId : '';
+    currentState = '';
+    invalidate();
+    contextController?.abort();
+    const controller = new AbortController();
+    contextController = controller;
+    if (accountChanged) {
+      query.value = '';
+      scope.value = 'all';
+      model.replaceChildren(node('option', 'Loading models…'));
+      model.options[0].value = '';
+      model.disabled = true;
+      modelsLoaded = false;
+    }
+    if (!currentJobId) scope.value = 'all';
+    if (!modelsLoaded) loadModels(controller);
+    if (currentJobId) {
+      request(`/jobs/${encodeURIComponent(currentJobId)}`, controller.signal).then(snapshot => {
+        if (contextController === controller && !['DONE', 'FAILED', 'CANCELLED'].includes(currentState)) {
+          setJobState(snapshot.state || 'UNKNOWN');
+        }
+      }).catch(error => {
+        if (!controller.signal.aborted && !['DONE', 'FAILED', 'CANCELLED'].includes(currentState)) {
+          setJobState('unavailable');
+          find('current').textContent = `Current capture unavailable: ${error.message}`;
+        }
+      });
+    }
+    updateControls();
+    report(accountChanged ? 'Access changed. Search your captures again.' : 'Search your completed captures. Exact text works without an index.');
+  };
+
+  // Keep the source download bounded even when an intermediary omits Content-Length.
+  const readTile = async (response, signal) => {
+    if (!response.ok) throw new Error(`Source screenshot unavailable (HTTP ${response.status}).`);
+    const maxBytes = 32 * 1024 * 1024;
+    const reader = response.body.getReader();
+    const chunks = [];
+    let size = 0;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        signal.throwIfAborted();
+        if (done) break;
+        size += value.byteLength;
+        if (size > maxBytes) throw new Error('Source screenshot exceeds the 32 MiB preview limit.');
+        chunks.push(value);
+      }
+    } finally {
+      await reader.cancel();
+      reader.releaseLock();
+    }
+    return new Blob(chunks, { type: 'image/png' });
+  };
+  const inspectSource = async (match, trigger) => {
+    clearSource();
+    sourceTrigger = trigger;
+    const controller = new AbortController();
+    sourceController = controller;
+    source.hidden = false;
+    source.focus();
+    sourceStatus.textContent = 'Checking the captured text and its screenshot…';
+    const quote = node('blockquote', match.quote, 'search-quote');
+    sourceContent.append(quote);
+    try {
+      const citation = await request(`/jobs/${encodeURIComponent(match.job_id)}/cite`, controller.signal, {
+        span: match.quote, start_char: match.match_start, markdown_sha256: match.markdown_sha256,
+      });
+      if (citation.job_id !== match.job_id || citation.span !== match.quote
+        || citation.start_char !== match.match_start || citation.end_char !== match.match_end
+        || citation.markdown_sha256 !== match.markdown_sha256
+        || !Number.isSafeInteger(citation.tile_index) || citation.tile_index < 0
+        || !/^[a-f0-9]{64}$/.test(citation.tile_sha256)
+        || !['tile', 'dom_element'].includes(citation.support)) {
+        throw new Error('The source response does not match this search result. Search again.');
+      }
+      const path = `artifact/tiles/tile_${String(citation.tile_index).padStart(4, '0')}.png`;
+      if (citation.path !== path) throw new Error('The source screenshot path is invalid.');
+      const response = await fetch(`/jobs/${encodeURIComponent(match.job_id)}/artifact/${path}`, {
+        headers: authHeaders(), credentials: 'same-origin', cache: 'no-store',
+        redirect: 'error', signal: controller.signal,
+      });
+      const blob = await readTile(response, controller.signal);
+      const bytes = await blob.arrayBuffer();
+      const signature = new Uint8Array(bytes, 0, Math.min(8, bytes.byteLength));
+      if (signature.length !== 8 || ![137, 80, 78, 71, 13, 10, 26, 10].every((value, i) => value === signature[i])) {
+        throw new Error('The source screenshot is not a PNG.');
+      }
+      if (!window.crypto?.subtle) throw new Error('Screenshot verification needs HTTPS or localhost.');
+      const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)))
+        .map(value => value.toString(16).padStart(2, '0')).join('');
+      if (digest !== citation.tile_sha256) throw new Error('The screenshot changed after source verification. Search again.');
+      controller.signal.throwIfAborted();
+      sourceObjectUrl = URL.createObjectURL(blob);
+      const image = document.createElement('img');
+      image.dataset.searchSourceImage = '';
+      image.alt = `Verified source tile ${citation.tile_index} for the selected excerpt`;
+      image.src = sourceObjectUrl;
+      await image.decode();
+      controller.signal.throwIfAborted();
+      const figure = node('figure', '', 'search-source-figure');
+      const frame = node('div', '', 'search-source-frame');
+      frame.append(image);
+      if (citation.support === 'dom_element') {
+        if (!Number.isInteger(citation.y0_px) || !Number.isInteger(citation.y1_px)
+          || citation.y0_px < 0 || citation.y1_px <= citation.y0_px || citation.y1_px > image.naturalHeight) {
+          throw new Error('The source highlight has invalid screenshot coordinates.');
+        }
+        const band = node('div', '', 'search-source-band');
+        band.dataset.searchSourceBand = '';
+        band.style.top = `${100 * citation.y0_px / image.naturalHeight}%`;
+        band.style.height = `${100 * (citation.y1_px - citation.y0_px) / image.naturalHeight}%`;
+        band.setAttribute('aria-label', 'Matching DOM element band');
+        frame.append(band);
+      }
+      figure.append(frame, node('figcaption', `Tile ${citation.tile_index} · SHA-256 ${citation.tile_sha256}`));
+      sourceContent.append(figure);
+      sourceStatus.textContent = citation.support === 'dom_element'
+        ? 'Verified source tile. The highlighted band is corroborated by a matching DOM element.'
+        : 'Verified source tile. An exact text location is not available; the whole tile is shown.';
+    } catch (error) {
+      if (controller.signal.aborted || sourceController !== controller) return;
+      if (sourceObjectUrl) URL.revokeObjectURL(sourceObjectUrl);
+      sourceObjectUrl = null;
+      sourceContent.replaceChildren(quote);
+      sourceStatus.textContent = `Source could not be verified: ${error.message}`;
     }
   };
 
-  const buildDemoVector = () => {
-    const vec = Array(EMBEDDING_DIM).fill(0);
-    vec[0] = 1;
-    vec[1] = 0.5;
-    return vec;
+  const renderResults = (data, requestedMode) => {
+    const matches = Array.isArray(data.matches) ? data.matches : [];
+    for (const match of matches) {
+      const card = node('article', '', 'search-result');
+      card.dataset.searchResult = '';
+      const title = node('h3', match.url || match.job_id);
+      const meta = node('p', `Capture ${match.job_id} · line ${match.line_number}`, 'search-result-meta');
+      const quote = node('blockquote', match.quote, 'search-quote');
+      const actions = node('div', '', 'search-result-actions');
+      const open = node('button', 'Open capture', 'search-button');
+      open.type = 'button';
+      open.dataset.searchOpen = '';
+      open.addEventListener('click', () => {
+        openJob(match.job_id);
+        const renderedTab = document.querySelector('[data-tab-target="rendered"]');
+        renderedTab?.click();
+        renderedTab?.focus();
+      });
+      const cite = node('button', 'Verify source', 'search-button');
+      cite.type = 'button';
+      cite.dataset.searchCite = '';
+      cite.disabled = typeof match.quote !== 'string' || !match.quote
+        || !/^[a-f0-9]{64}$/.test(match.markdown_sha256)
+        || !Number.isSafeInteger(match.match_start) || match.match_start < 0
+        || !Number.isSafeInteger(match.match_end) || match.match_end <= match.match_start;
+      cite.addEventListener('click', () => inspectSource(match, cite));
+      actions.append(open, cite);
+      // Original sites are navigation only: no key parameters, headers or referrer.
+      try {
+        const original = new URL(match.url);
+        if (['https:', 'http:'].includes(original.protocol) && !original.username && !original.password) {
+          const link = node('a', 'Original page', 'search-original');
+          link.href = original.href;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          link.referrerPolicy = 'no-referrer';
+          actions.append(link);
+        }
+      } catch { /* A non-URL title remains plain captured text. */ }
+      card.append(title, meta, quote, actions);
+      results.append(card);
+    }
+    if (!matches.length) {
+      results.append(node('p', data.total_scanned
+        ? 'No matches in this scope. Try different words, Exact text, or index the current capture for similarity search.'
+        : 'No completed captures in this scope. Run a capture or search all your captures.', 'placeholder'));
+    }
+    const notes = [];
+    for (const [key, explanation] of Object.entries({
+      unindexed: 'have no source-bound similarity index',
+      stale: 'have an outdated similarity index',
+      incompatible: 'use a different model or model configuration',
+      unreadable: 'could not be read',
+      oversized: 'exceed the source size limit',
+    })) {
+      if (data[key] > 0) notes.push(`${data[key]} capture(s) ${explanation}.`);
+    }
+    if (data.partial && !notes.length) notes.push('Search coverage is incomplete. Some captures were omitted.');
+    if (notes.length && requestedMode === 'hybrid') notes.push('Exact text matches can still appear for captures without a usable similarity index.');
+    warnings.replaceChildren(...notes.map(text => node('li', text)));
+    warnings.hidden = !notes.length;
+    const unit = requestedMode === 'lexical' ? 'captures' : 'sections';
+    report(`${notes.length ? 'Partial results. ' : ''}Showing ${matches.length} of ${data.total_matched ?? matches.length} matching ${unit} across ${data.total_scanned ?? 0} captures.`);
   };
 
-  runButton?.addEventListener('click', runSearch);
-  demoButton?.addEventListener('click', () => {
-    if (!vectorInput) {
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (!query.value.trim()) {
+      report('Enter a search query.', true);
+      query.focus();
       return;
     }
-    vectorInput.value = JSON.stringify(buildDemoVector());
-    setStatus('Demo vector loaded. Adjust as needed, then click Search.');
+    if (scope.value === 'current' && !currentJobId) {
+      report('Attach to a capture or search all your captures.', true);
+      return;
+    }
+    if (mode.value !== 'lexical' && !modelsLoaded) {
+      report('Choose an available model, or use Exact text.', true);
+      return;
+    }
+    invalidate();
+    const controller = new AbortController();
+    searchController = controller;
+    const body = {
+      query: query.value.trim(), mode: mode.value, state: 'DONE',
+      limit: Math.min(100, Math.max(1, Number(limit.value) || 25)), context_chars: 160,
+    };
+    if (scope.value === 'current') body.job_id = currentJobId;
+    if (body.mode !== 'lexical') body.model = model.value;
+    results.setAttribute('aria-busy', 'true');
+    updateControls();
+    report('Searching captures…');
+    try {
+      const data = await request('/jobs/search', controller.signal, body);
+      if (searchController === controller) renderResults(data, body.mode);
+    } catch (error) {
+      if (!controller.signal.aborted) report(error.message || 'Search failed.', true);
+    } finally {
+      if (searchController === controller) {
+        searchController = null;
+        results.setAttribute('aria-busy', 'false');
+        updateControls();
+      }
+    }
   });
-
-  const setJobId = (jobId) => {
-    currentJobId = jobId || 'demo';
-    setStatus(`Ready to query embeddings for job ${currentJobId}.`);
+  index.addEventListener('click', async () => {
+    if (index.disabled) return;
+    invalidate();
+    const controller = new AbortController();
+    indexController = controller;
+    updateControls();
+    report('Indexing the current capture…');
+    try {
+      const data = await request(`/jobs/${encodeURIComponent(currentJobId)}/embeddings/store`, controller.signal, {
+        model: model.value, replace: true,
+      });
+      if (indexController === controller) {
+        report(`Indexed ${data.stored} sections for capture ${data.job_id}. Run a similarity search to use this index.`);
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) report(`Indexing failed: ${error.message}`, true);
+    } finally {
+      if (indexController === controller) {
+        indexController = null;
+        updateControls();
+      }
+    }
+  });
+  for (const input of [query, scope, mode, model, limit]) {
+    input.addEventListener('input', () => {
+      invalidate();
+      report('Search settings changed. Submit your query to refresh results.');
+    });
+  }
+  const closeSource = () => {
+    clearSource();
+    (sourceTrigger?.isConnected ? sourceTrigger : query).focus();
   };
-
-  setJobId(currentJobId);
-  return { setJobId };
+  find('source-close').addEventListener('click', closeSource);
+  source.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeSource();
+    }
+  });
+  window.addEventListener('pagehide', () => {
+    invalidate();
+    contextController?.abort();
+  });
+  return { setJobId, setJobState };
 }
 
 function initEventsPanel(root) {
@@ -2190,7 +2483,7 @@ function init() {
   setupAuthentication(() => {
     apiKeyOverride = '';
     document.querySelectorAll('[data-sse-field]').forEach(el => { el.textContent = ''; });
-    sse?.connect('demo');
+    sse?.connect('demo', { accountChanged: true });
   }).catch(error => console.error('Authentication settings unavailable', error));
 }
 
