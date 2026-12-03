@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import stat
 from enum import Enum
 from pathlib import Path
 import tempfile
@@ -20,7 +21,7 @@ from uuid import UUID, uuid4, uuid5
 import tarfile
 import threading
 import time
-from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Generator, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, AsyncIterator, BinaryIO, Callable, Generator, Iterable, Mapping, Sequence, cast
 
 import aiosqlite
 import sqlite_vec
@@ -71,6 +72,7 @@ WEBHOOK_BACKLOG_LIMIT = 1024
 WEBHOOK_REGISTRATIONS_PER_JOB = 32
 WEBHOOK_MAX_ATTEMPTS = 5
 WEBHOOK_DELIVERY_SLOTS = 4
+BUNDLE_SOURCE_FINGERPRINT_HEADER = "mdwb.source-fingerprint.v1"
 
 _TIMESTAMP_FORMAT = "%Y-%m-%d_%H%M%S"
 _SLUG_PATTERN = re.compile(r"[^a-z0-9]+")
@@ -2107,24 +2109,18 @@ class Store:
         paths = self._paths_for_job(job_id)
         root = paths.root.resolve()
         clean_rel = str(relative_path or "").lstrip("/")
-        if clean_rel == "bundle.tar.zst":
+        if clean_rel in {"bundle.tar.zst", "bundle-no-tiles.tar.zst"}:
             record = self.fetch_run(job_id)
             if record is None:
                 raise KeyError(job_id)
             if record.status not in {"DONE", "FAILED", "CANCELLED"}:
                 raise BundleNotReadyError("The capture is still writing artifacts")
             if paths.manifest_path.exists():
-                bundle = paths.bundle_path()
-                # Derived exports can be produced after the capture's first
-                # bundle was downloaded. Rebuild when new files arrive rather
-                # than serving an archive that silently omits those exports.
-                if not bundle.is_file() or any(
-                    (path.is_file() or path.is_dir())
-                    and path.stat().st_mtime_ns > bundle.stat().st_mtime_ns
-                    for path in paths.root.rglob("*")
-                    if path.name not in {"bundle.tar.zst", "bundle-no-tiles.tar.zst"}
-                ):
-                    return self.build_bundle(job_id=job_id)
+                include_tiles = clean_rel == "bundle.tar.zst"
+                bundle = paths.root / clean_rel
+                fingerprint = self._bundle_source_fingerprint(paths.root, include_tiles=include_tiles)
+                if self._bundle_recorded_fingerprint(bundle) != fingerprint:
+                    return self.build_bundle(job_id=job_id, include_tiles=include_tiles)
         for base in (paths.root, paths.artifacts_dir):
             target = (base / clean_rel).resolve()
             try:
@@ -2682,6 +2678,51 @@ class Store:
                 raise FileNotFoundError("Run artifact path escapes its root")
         return paths
 
+    @staticmethod
+    def _bundle_includes(relative_path: Path, *, include_tiles: bool) -> bool:
+        return (
+            relative_path.name not in {"bundle.tar.zst", "bundle-no-tiles.tar.zst"}
+            and (include_tiles or relative_path.parts[:2] != ("artifact", "tiles"))
+        )
+
+    @classmethod
+    def _bundle_source_fingerprint(cls, root: Path, *, include_tiles: bool) -> str:
+        """Identify archived sources without relying on wall-clock ordering."""
+        digest = hashlib.sha256(b"mdwb.bundle-source.v1\0" + bytes([include_tiles]))
+        pending = [root]
+        while pending:
+            path = pending.pop()
+            relative = path.relative_to(root)
+            if not cls._bundle_includes(relative, include_tiles=include_tiles):
+                continue
+            metadata = path.lstat()
+            entry = [relative.as_posix(), metadata.st_mode]
+            if stat.S_ISDIR(metadata.st_mode):
+                # Publishing either bundle changes the root's timestamps. Only
+                # directory membership and modes belong to source freshness.
+                pending.extend(sorted(path.iterdir(), reverse=True))
+            else:
+                entry.extend([
+                    metadata.st_dev, metadata.st_ino, metadata.st_size,
+                    metadata.st_mtime_ns, metadata.st_ctime_ns,
+                ])
+                if stat.S_ISLNK(metadata.st_mode):
+                    entry.append(os.readlink(path))
+            digest.update(json.dumps(entry, separators=(",", ":")).encode("utf-8") + b"\n")
+        return digest.hexdigest()
+
+    @staticmethod
+    def _bundle_recorded_fingerprint(bundle: Path) -> str | None:
+        try:
+            with bundle.open("rb") as handle:
+                with zstd.ZstdDecompressor().stream_reader(handle) as reader:
+                    with tarfile.open(mode="r|", fileobj=cast(BinaryIO, reader)) as archive:
+                        value = archive.pax_headers.get(BUNDLE_SOURCE_FINGERPRINT_HEADER)
+                        return value if isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) else None
+        except (OSError, EOFError, tarfile.TarError, zstd.ZstdError):
+            # Older bundles and unreadable receipts cannot establish freshness.
+            return None
+
     def build_bundle(
         self,
         *,
@@ -2694,27 +2735,24 @@ class Store:
         arcname = str(paths.root.relative_to(paths.root.parent))
 
         def _filter(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
-            rel = Path(member.name)
-            if rel.name in {"bundle.tar.zst", "bundle-no-tiles.tar.zst"}:
-                return None
-            if not include_tiles and "artifact" in rel.parts and "tiles" in rel.parts:
-                return None
-            return member
+            relative = Path(member.name).relative_to(arcname)
+            return member if self._bundle_includes(relative, include_tiles=include_tiles) else None
 
         compressor = zstd.ZstdCompressor(level=compression_level)
-        started_ns = time.time_ns()
+        fingerprint = self._bundle_source_fingerprint(paths.root, include_tiles=include_tiles)
         # Stage beside the run, outside the directory being archived. Readers
         # keep the last complete archive until compression and close succeed.
         with tempfile.TemporaryDirectory(dir=paths.root.parent) as staging:
             staged = Path(staging) / bundle_path.name
             with staged.open("wb") as bundle_handle:
                 with compressor.stream_writer(bundle_handle) as zstd_stream:
-                    with tarfile.open(mode="w|", fileobj=zstd_stream) as tar:
+                    with tarfile.open(
+                        mode="w|", fileobj=cast(BinaryIO, zstd_stream), format=tarfile.PAX_FORMAT,
+                        pax_headers={BUNDLE_SOURCE_FINGERPRINT_HEADER: fingerprint},
+                    ) as tar:
                         tar.add(paths.root, arcname=arcname, filter=_filter)
-            # Freshness describes the snapshot's start, not compression's end.
-            # An export published after its directory was scanned must still
-            # invalidate this archive, even if its staged files have old mtimes.
-            os.utime(staged, ns=(started_ns, started_ns))
+            # The receipt describes sources before traversal. A concurrent
+            # publication makes the next resolve conservatively rebuild once.
             staged.replace(bundle_path)
         return bundle_path
 

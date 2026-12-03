@@ -246,11 +246,15 @@ def test_bundle_refresh_detects_atomic_export_published_during_compression(tmp_p
 
     expected = "exports/source-hash/fmd-0.9.0-v1/html/out.html"
     assert not any(row["path"] == expected for row in store.load_bundle(archive)["files"])
+    # Freshness must not depend on archive/source wall-clock ordering.
+    future_stamp = archive.stat().st_mtime_ns + 10**12
+    os.utime(archive, ns=(future_stamp, future_stamp))
     refreshed = store.resolve_artifact("late-export", "bundle.tar.zst")
     assert any(row["path"] == expected for row in store.load_bundle(refreshed)["files"])
-    stable_mtime = refreshed.stat().st_mtime_ns
+    stable_stat = refreshed.stat()
     assert store.resolve_artifact("late-export", "bundle.tar.zst") == refreshed
-    assert refreshed.stat().st_mtime_ns == stable_mtime
+    assert refreshed.stat().st_ino == stable_stat.st_ino
+    assert refreshed.stat().st_mtime_ns == stable_stat.st_mtime_ns
     store.engine.dispose()
 
 
@@ -1254,6 +1258,109 @@ def test_build_bundle_excludes_tiles_when_requested(tmp_path: Path) -> None:
     assert full != bundle
     assert any(name.endswith("tile_0000.png") for name in _tar_members(full))
     assert not any(name.endswith(".tar.zst") for name in _tar_members(full))
+
+
+@pytest.mark.parametrize("variant", ["bundle.tar.zst", "bundle-no-tiles.tar.zst"])
+@pytest.mark.parametrize("change", ["rewrite", "replace", "remove"])
+def test_bundle_refresh_tracks_source_identity_with_preserved_mtimes(tmp_path, variant, change):
+    import os
+
+    store = _storage(tmp_path)
+    job_id, root = _allocate_run(store, job_id="changed-export")
+    _seed_run_files(root)
+    exported = root / "exports" / "out.html"
+    exported.parent.mkdir()
+    original = "<h1>Old export</h1>"
+    replacement = "<h1>New export</h1>"
+    assert len(original) == len(replacement)
+    exported.write_text(original)
+    source_stat = exported.stat()
+    store.update_status(job_id=job_id, status="DONE")
+    try:
+        archive = store.resolve_artifact(job_id, variant)
+        future_stamp = archive.stat().st_mtime_ns + 10**12
+        os.utime(archive, ns=(future_stamp, future_stamp))
+        original_archive_inode = archive.stat().st_ino
+        if change == "rewrite":
+            exported.write_text(replacement)
+        else:
+            # Retain the prior bytes outside the archived tree in both cases.
+            exported.rename(tmp_path / "retained-export.html")
+            if change == "replace":
+                prepared = tmp_path / "replacement.html"
+                prepared.write_text(replacement)
+                prepared.rename(exported)
+        if change != "remove":
+            os.utime(exported, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
+            assert exported.stat().st_mtime_ns == source_stat.st_mtime_ns
+
+        refreshed = store.resolve_artifact(job_id, variant)
+        assert refreshed == archive
+        assert refreshed.stat().st_ino != original_archive_inode
+        files = {entry["path"]: entry for entry in store.load_bundle(refreshed)["files"]}
+        if change == "remove":
+            assert "exports/out.html" not in files
+        else:
+            assert files["exports/out.html"]["sha256"] == hashlib.sha256(replacement.encode()).hexdigest()
+        stable_inode = refreshed.stat().st_ino
+        assert store.resolve_artifact(job_id, variant).stat().st_ino == stable_inode
+    finally:
+        store.engine.dispose()
+
+
+@pytest.mark.parametrize("receipt", ["missing", "invalid", "corrupt-archive"])
+def test_bundle_refresh_replaces_unverifiable_archives(tmp_path, receipt):
+    store = _storage(tmp_path)
+    job_id, root = _allocate_run(store, job_id="old-bundle")
+    _seed_run_files(root)
+    store.update_status(job_id=job_id, status="DONE")
+    archive = root / "bundle.tar.zst"
+    if receipt == "corrupt-archive":
+        archive.write_bytes(b"invalid zstd archive")
+    else:
+        payload = io.BytesIO()
+        headers = {"mdwb.source-fingerprint.v1": "invalid"} if receipt == "invalid" else {}
+        with tarfile.open(mode="w", fileobj=payload, format=tarfile.PAX_FORMAT, pax_headers=headers) as tar:
+            tar.add(root, arcname=root.name)
+        archive.write_bytes(zstd.ZstdCompressor().compress(payload.getvalue()))
+    old_inode = archive.stat().st_ino
+    try:
+        refreshed = store.resolve_artifact(job_id, "bundle.tar.zst")
+        assert refreshed.stat().st_ino != old_inode
+        assert store.load_bundle(refreshed)["markdown"] == "markdown"
+        stable_inode = refreshed.stat().st_ino
+        assert store.resolve_artifact(job_id, "bundle.tar.zst").stat().st_ino == stable_inode
+    finally:
+        store.engine.dispose()
+
+
+def test_bundle_variants_ignore_each_other_and_no_tiles_ignores_only_tile_subtree(tmp_path):
+    store = _storage(tmp_path)
+    job_id, root = _allocate_run(store, job_id="bundle-variants")
+    _seed_run_files(root)
+    exported = root / "exports" / "artifact" / "tiles" / "notes.txt"
+    exported.parent.mkdir(parents=True)
+    exported.write_text("This export is not a screenshot tile.")
+    store.update_status(job_id=job_id, status="DONE")
+    try:
+        full = store.resolve_artifact(job_id, "bundle.tar.zst")
+        full_inode = full.stat().st_ino
+        compact = store.resolve_artifact(job_id, "bundle-no-tiles.tar.zst")
+        compact_inode = compact.stat().st_ino
+        assert store.resolve_artifact(job_id, "bundle.tar.zst").stat().st_ino == full_inode
+        compact_files = {row["path"] for row in store.load_bundle(compact)["files"]}
+        assert "exports/artifact/tiles/notes.txt" in compact_files
+        assert "artifact/tiles/tile_0000.png" not in compact_files
+
+        tile = root / "artifact" / "tiles" / "tile_0000.png"
+        tile.write_bytes(b"changed screenshot bytes")
+        assert store.resolve_artifact(job_id, "bundle-no-tiles.tar.zst").stat().st_ino == compact_inode
+        assert store.resolve_artifact(job_id, "bundle.tar.zst").stat().st_ino != full_inode
+        files = {row["path"]: row for row in store.load_bundle(full)["files"]}
+        assert files["artifact/tiles/tile_0000.png"]["sha256"] == hashlib.sha256(tile.read_bytes()).hexdigest()
+        assert store.resolve_artifact(job_id, "bundle-no-tiles.tar.zst").stat().st_ino == compact_inode
+    finally:
+        store.engine.dispose()
 
 
 def test_bundle_endpoint_waits_until_capture_has_finished_writing(tmp_path, monkeypatch):
