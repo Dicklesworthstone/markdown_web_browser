@@ -40,6 +40,89 @@ class UndeliveredAbortQueue:
         pass
 
 
+@pytest.mark.parametrize("case", ["hit", "force", "other-owner", "invalidated", "interrupted"])
+async def test_redis_worker_rechecks_cache_after_queue_wait(tmp_path, monkeypatch, case):
+    from app import jobs
+    from app.auth import queued_owner
+    from app.queue import process_capture_job
+
+    base = jobs.global_settings
+    monkeypatch.setattr(jobs, "global_settings", replace(base, ocr=replace(base.ocr, local_url="")))
+    storage = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store, worker_store = Store(storage), Store(storage)
+    api = JobManager(store=store, dispatch_queue=cast(JobQueue, UndeliveredAbortQueue()))
+    calls = []
+
+    async def capture(**kwargs):
+        job_id = kwargs["job_id"]
+        calls.append(job_id)
+        result, artifacts = await _fake_runner(**kwargs)
+        result.manifest.request_options = kwargs["request"].model_dump(mode="json")
+        worker_store.write_manifest(job_id=job_id, manifest=result.manifest)
+        worker_store.write_markdown(job_id=job_id, content=f"# Capture {job_id}\n", index_sections=False)
+        return result, artifacts
+
+    monkeypatch.setattr(jobs, "execute_capture_job", capture)
+    owner = "owner:queued"
+    next_owner = "owner:other" if case == "other-owner" else owner
+    source = JobCreateRequest(url="https://example.com/backlog", reuse_cache=False)
+    following = JobCreateRequest(
+        url=source.url, tags=["following"], viewport_width=base.browser.viewport_width,
+        reuse_cache=case != "force",
+    )
+
+    async def deliver(job_id, request, owner):
+        return await process_capture_job(
+            {"job_id": job_id, "job_try": 1, "capture_store": worker_store, "capture_timeout": 30},
+            job_id, request.url, request_options=request.model_dump(mode="json"), owner=owner,
+        )
+
+    try:
+        # Both admissions see a cold cache. Let the first worker finish before
+        # a fresh worker claims the second reservation.
+        with queued_owner(owner):
+            first_id = (await api.create_job(source))["id"]
+        with queued_owner(next_owner):
+            next_id = (await api.create_job(following))["id"]
+        await deliver(first_id, source, owner)
+        if case == "interrupted":
+            # Process death after the clone transaction but before the DONE
+            # write leaves this reservation pointing at the source artifacts.
+            assert store.claim_dispatch(
+                job_id=next_id, owner=owner, request=following.model_dump(mode="json"),
+                recover_interrupted=False,
+            )
+            source_record = store.fetch_run(first_id)
+            assert source_record is not None
+            store.register_cached_run(job_id=next_id, source=source_record, owner=owner, pending=True)
+        if case in {"invalidated", "interrupted"}:
+            assert store.invalidate_cache_key(source.url) >= 1
+        await deliver(next_id, following, next_owner)
+        run = store.fetch_run(next_id)
+        assert run is not None and run.status == "DONE"
+        assert run.tags == ["following"] and run.owner_key == next_owner
+        if case == "hit":
+            assert calls == [first_id]
+            assert run.cache_hit and run.cache_source_job_id == first_id
+            assert store.read_markdown(next_id) == store.read_markdown(first_id)
+            events = store.read_job_events(next_id, owner=next_owner)
+            assert any(event.get("event") == "cache_hit" for event in events)
+            # The shared manifest spells the viewport as a default. Delivery
+            # retries validate the exact reserved request for the second job.
+            await deliver(next_id, following, next_owner)
+            assert calls == [first_id]
+            assert store.read_job_events(next_id, owner=next_owner) == events
+        else:
+            assert calls == [first_id, next_id]
+            assert not run.cache_hit and run.cache_source_job_id is None
+            assert next_id in store.read_markdown(next_id)
+            assert first_id in store.read_markdown(first_id)
+    finally:
+        await api.shutdown()
+        await worker_store.aclose()
+        await store.aclose()
+
+
 async def test_redis_recovery_scans_past_a_page_of_live_deliveries(tmp_path):
     from app.queue import capture_writer_lock
 

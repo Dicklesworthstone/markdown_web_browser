@@ -1033,6 +1033,10 @@ class Store:
                 for field in RunRecord.model_fields:
                     if field not in {"id", "owner_key", "started_at", "cache_source_job_id"}:
                         setattr(run, field, getattr(fresh, field))
+                if dispatch.backend == "redis":
+                    # A partial worker clone may have pointed at a source that
+                    # has since expired. The new claim selects its own source.
+                    run.cache_source_job_id = None
                 for table in ("section_embeddings", "section_embedding_meta", "section_embedding_sources", "links"):
                     conn.exec_driver_sql(f"DELETE FROM {table} WHERE run_id = ?", (job_id,))
             elif run.status != "QUEUED":

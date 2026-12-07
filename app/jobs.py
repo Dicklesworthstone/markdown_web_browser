@@ -774,7 +774,9 @@ class JobManager:
         reuse_cache = request.reuse_cache and active_settings.ocr.backend != "focr"
         is_remote = self.dispatch_queue is not None and job_id is None
         cache_record = None
-        if reuse_cache and (not preallocated or local_dispatch):
+        # A matching capture may have completed between queue admission and
+        # the worker's exclusive claim, including during a delivery outage.
+        if reuse_cache:
             cache_record = await _await_thread_write(
                 self._find_reusable_cache, cache_key=cache_key, owner=owner
             )
@@ -1387,7 +1389,8 @@ class JobManager:
             claimed = await asyncio.to_thread(self.store.fetch_run, job_id)
             cache_key = claimed.cache_key if claimed else cache_key
         if record is not None and not preallocated:
-            if not retry and not await asyncio.to_thread(self.store.has_dispatch, job_id):
+            has_dispatch = await asyncio.to_thread(self.store.has_dispatch, job_id)
+            if not retry and not has_dispatch:
                 raise ValueError("Run ID has already been used")
             await self.restore_job_history(job_id)
             previous = await asyncio.to_thread(self.get_snapshot, job_id)
@@ -1395,9 +1398,10 @@ class JobManager:
                 raise ValueError("Queued capture owner grant is missing")
             if self._is_terminal_value(previous.get("state")):
                 stored_options = (previous.get("manifest") or {}).get("request_options")
-                # A cache-hit manifest carries the source request's admission
-                # flags and tags; compare the options that define the capture.
-                if isinstance(stored_options, dict):
+                # claim_dispatch already validated the exact reserved request.
+                # A shared manifest can spell the same viewport differently
+                # (e.g. an explicit default). Only legacy deliveries need it.
+                if not has_dispatch and isinstance(stored_options, dict):
                     saved = JobCreateRequest.model_validate(stored_options)
                     flags = {"reuse_cache", "tags"}
                     if saved.model_dump(exclude=flags) != request.model_dump(exclude=flags):
