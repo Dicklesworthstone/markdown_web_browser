@@ -1047,6 +1047,23 @@ class Store:
             session.commit()
             return True
 
+    def upgrade_dispatch_cache_key(self, *, job_id: str, previous_key: str, current_key: str) -> None:
+        """Move an exclusively claimed reservation to its worker's artifact identity."""
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            run = session.get(RunRecord, job_id)
+            dispatch = session.get(CaptureDispatch, job_id)
+            if run is None or run.status != "CAPTURING" or dispatch is None or (
+                run.cache_key != previous_key or dispatch.cache_key != previous_key
+            ):
+                raise ValueError("Capture cache key conflicts with its durable claim")
+            dispatch.cache_key = current_key
+            run.cache_key = current_key
+            # A local follower admitted under the old pipeline cannot reuse
+            # that source's output. Current-key cache lookup runs after this.
+            run.cache_source_job_id = None
+            session.commit()
+
     def set_tags(self, *, job_id: str, tags: list[str]) -> None:
         """Replace the tag set on a run (idempotent)."""
         with self.session() as session:

@@ -762,13 +762,31 @@ class JobManager:
                 config=capture_config, settings=active_settings
             )
             cache_key = _build_cache_key(config=capture_config, settings=active_settings)
+            if expected_cache_key is not None and expected_cache_key != cache_key:
+                # Only a claimed reservation may cross the v7 -> v8 rollout.
+                # Recompute every other input, including profile and owner.
+                if not preallocated or CAPTURE_PIPELINE_VERSION != "table-aware-stitch-v8":
+                    raise ValueError("Capture cache key disagrees with the request configuration")
+                v7_seed = _build_cache_seed(
+                    config=capture_config, settings=active_settings,
+                    pipeline_version="observed-viewport-geometry-v7",
+                )
+                v7_key = _build_cache_key(
+                    config=replace(capture_config, cache_seed=v7_seed), settings=active_settings,
+                )
+                if expected_cache_key != v7_key:
+                    raise ValueError("Capture cache key disagrees with the request configuration")
             return active_settings, capture_config, cache_key
 
         # Profile hashing, policy files and cache manifests are blocking IO too.
         # Keep admission reserved until these workers finish even if callers cancel.
         active_settings, capture_config, cache_key = await _await_thread_write(prepare)
         if expected_cache_key is not None and expected_cache_key != cache_key:
-            raise ValueError("Capture cache key disagrees with the request configuration")
+            assert job_id is not None
+            await _await_thread_write(
+                self.store.upgrade_dispatch_cache_key, job_id=job_id,
+                previous_key=expected_cache_key, current_key=cache_key,
+            )
         capture_config.cache_key = cache_key
         # The CLI cannot attest to the loaded weights and tokenizer.
         reuse_cache = request.reuse_cache and active_settings.ocr.backend != "focr"
@@ -3712,14 +3730,17 @@ def _build_capture_config(request: JobCreateRequest, settings: Settings) -> Capt
 _OCR_PROMPT_VERSION = "v8_plain_text_accepted"
 
 
-def _build_cache_seed(*, config: CaptureConfig, settings: Settings) -> str:
+def _build_cache_seed(
+    *, config: CaptureConfig, settings: Settings, pipeline_version: str | None = None
+) -> str:
     """Build the capture and requested OCR configuration identity."""
 
     normalized_url = _normalize_url(config.url)
     owner = config.owner if config.owner is not None else current_owner()
+    pipeline_version = pipeline_version or CAPTURE_PIPELINE_VERSION
     payload: dict[str, Any] = {
         "url": normalized_url,
-        "capture_pipeline_version": CAPTURE_PIPELINE_VERSION,
+        "capture_pipeline_version": pipeline_version,
         "cft_version": settings.browser.cft_version,
         "browser_transport": resolve_browser_transport(settings.browser.browser_transport),
         "browser_channel_preferences": settings.browser.playwright_channel,
@@ -3736,7 +3757,9 @@ def _build_cache_seed(*, config: CaptureConfig, settings: Settings) -> str:
         "tile_overlap_px": settings.browser.tile_overlap_px,
         "scroll_settle_ms": getattr(settings.browser, "scroll_settle_ms", 350),
         "long_side_px": config.long_side_px or settings.browser.long_side_px,
-        "screenshot_style_hash": effective_screenshot_hash(config, settings.browser),
+        "screenshot_style_hash": effective_screenshot_hash(
+            config, settings.browser, pipeline_version=pipeline_version
+        ),
         "mask_selectors": list(settings.browser.screenshot_mask_selectors),
         "ocr_model": settings.ocr.model,
         "ocr_use_fp8": settings.ocr.use_fp8,

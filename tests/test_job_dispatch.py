@@ -123,6 +123,87 @@ async def test_redis_worker_rechecks_cache_after_queue_wait(tmp_path, monkeypatc
         await store.aclose()
 
 
+@pytest.mark.parametrize("case", ["capture", "current-hit", "settings-drift"])
+async def test_claimed_v7_reservation_executes_with_v8_identity(tmp_path, monkeypatch, case):
+    from app import jobs
+    from app.auth import queued_owner
+    from app.queue import process_capture_job
+
+    storage = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store, worker_store = Store(storage), Store(storage)
+    api = JobManager(store=store, dispatch_queue=cast(JobQueue, UndeliveredAbortQueue()))
+    base = jobs.global_settings
+    settings = replace(base, ocr=replace(base.ocr, local_url=""))
+    monkeypatch.setattr(jobs, "global_settings", settings)
+    calls = []
+    owner = "owner:rolling-upgrade"
+    request = JobCreateRequest(url="https://example.com/rolling-upgrade")
+    force = request.model_copy(update={"reuse_cache": False})
+
+    async def capture(**kwargs):
+        calls.append(kwargs["job_id"])
+        result, artifacts = await _fake_runner(**kwargs)
+        result.manifest.capture_pipeline_version = jobs.CAPTURE_PIPELINE_VERSION
+        worker_store.write_manifest(job_id=kwargs["job_id"], manifest=result.manifest)
+        return result, artifacts
+
+    monkeypatch.setattr(jobs, "execute_capture_job", capture)
+
+    async def deliver(job_id, options, cache_key=None):
+        return await process_capture_job(
+            {"job_id": job_id, "job_try": 1, "capture_store": worker_store, "capture_timeout": 30},
+            job_id, options.url, request_options=options.model_dump(mode="json"),
+            owner=owner, cache_key=cache_key,
+        )
+
+    try:
+        with queued_owner(owner), monkeypatch.context() as v7:
+            v7.setattr(jobs, "CAPTURE_PIPELINE_VERSION", "observed-viewport-geometry-v7")
+            old_id = (await api.create_job(force))["id"]
+            reserved_id = (await api.create_job(request))["id"]
+            await deliver(old_id, force)
+        old = store.fetch_run(old_id)
+        assert old is not None and old.status == "DONE"
+        reservation = store.fetch_dispatch(reserved_id, owner=owner)
+        assert reservation is not None and reservation[1] == old.cache_key
+
+        # Knowing the old fingerprint grants no exception to an unreserved delivery.
+        with pytest.raises(ValueError, match="cache key disagrees"):
+            await deliver("unreserved", request, cache_key=old.cache_key)
+        assert store.fetch_run("unreserved") is None
+
+        if case == "settings-drift":
+            monkeypatch.setattr(jobs, "global_settings", replace(
+                settings, browser=replace(settings.browser, screenshot_style_hash="new-stylesheet"),
+            ))
+            with pytest.raises(ValueError, match="cache key disagrees"):
+                await deliver(reserved_id, request)
+            failed = store.fetch_run(reserved_id)
+            assert failed is not None and failed.status == "FAILED"
+            assert store.fetch_dispatch(reserved_id, owner=owner) == reservation
+            assert calls == [old_id]
+            return
+
+        fresh_id = None
+        if case == "current-hit":
+            with queued_owner(owner):
+                fresh_id = (await api.create_job(force))["id"]
+            await deliver(fresh_id, force)
+        await deliver(reserved_id, request)
+        run = store.fetch_run(reserved_id)
+        assert run is not None and run.status == "DONE" and run.cache_key != old.cache_key
+        assert store.fetch_dispatch(reserved_id, owner=owner) == (reservation[0], run.cache_key)
+        assert store.read_manifest(reserved_id)["capture_pipeline_version"] == "table-aware-stitch-v8"
+        assert run.cache_source_job_id == fresh_id
+        assert calls == [old_id, fresh_id or reserved_id]
+        await deliver(reserved_id, request, cache_key=old.cache_key)
+        assert calls == [old_id, fresh_id or reserved_id]
+    finally:
+        await api.shutdown()
+        await worker_store.aclose()
+        await store.aclose()
+
+
 async def test_redis_recovery_scans_past_a_page_of_live_deliveries(tmp_path):
     from app.queue import capture_writer_lock
 

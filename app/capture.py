@@ -893,7 +893,9 @@ async def _perform_viewport_sweeps(
     )
 
 
-def effective_screenshot_hash(config: CaptureConfig, browser: BrowserSettings) -> str:
+def effective_screenshot_hash(
+    config: CaptureConfig, browser: BrowserSettings, *, pipeline_version: str = CAPTURE_PIPELINE_VERSION
+) -> str:
     """Bind effective viewport, mask selectors and actual injected style bytes."""
     blocklist = cached_blocklist(str(browser.blocklist_path))
     payload = {
@@ -906,7 +908,7 @@ def effective_screenshot_hash(config: CaptureConfig, browser: BrowserSettings) -
         "animations": "disabled",
         "caret": "hide",
         "full_page": False,
-        "capture_pipeline_version": CAPTURE_PIPELINE_VERSION,
+        "capture_pipeline_version": pipeline_version,
         "fontconfig_sha256": fontconfig_digest(getattr(browser, "fontconfig_file", None)),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
