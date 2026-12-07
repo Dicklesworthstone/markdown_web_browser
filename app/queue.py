@@ -12,12 +12,16 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, BinaryIO, Dict, Optional
+from uuid import uuid4
 
 from arq import Retry, create_pool
 from arq.connections import ArqRedis, RedisSettings
+from arq.constants import in_progress_key_prefix
 from arq.jobs import DeserializationError, Job, JobStatus, deserialize_result
+from arq.utils import timestamp_ms
 from arq.worker import JobExecutionFailed, Worker, func, get_kwargs
+from redis.exceptions import ResponseError, WatchError
 
 from app.settings import Settings, get_settings, load_config
 from app.worker_capacity import CapacityLease, SharedResourceCapacity
@@ -116,7 +120,7 @@ def get_redis_settings(config: QueueConfig | None = None) -> RedisSettings:
 
 
 @contextmanager
-def capture_writer_lock(db_path: Path, job_id: str, *, retry_delay: int) -> Generator[None]:
+def capture_writer_lock(db_path: Path, job_id: str, *, retry_delay: int) -> Generator[BinaryIO]:
     """Fence capture writers across worker processes sharing a run database.
 
     Keep the lock file's inode stable across attempts. Closing its descriptor,
@@ -143,7 +147,42 @@ def capture_writer_lock(db_path: Path, job_id: str, *, retry_delay: int) -> Gene
             if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}:
                 raise
             raise Retry(defer=max(1, retry_delay)) from exc
+        yield handle
+
+
+_ATTEMPT_PREFIX = b"mdwb-attempt:"
+
+
+@contextmanager
+def _stamp_capture_attempt(handle: BinaryIO, token: bytes | None) -> Generator[None]:
+    """Only a process that dies while owning the writer leaves an armed stamp."""
+    if token is None:
         yield
+        return
+    handle.seek(0)
+    handle.truncate()
+    handle.write(token)
+    handle.flush()
+    try:
+        yield
+    finally:
+        # Arq still has to finish the receipt after our writer exits. A normal
+        # exit must disarm recovery before releasing its OS fence.
+        handle.seek(0)
+        handle.truncate()
+
+
+def _abandoned_capture_attempt(store: Store, job_id: str, token: bytes) -> bool:
+    try:
+        with capture_writer_lock(store.db_path, job_id, retry_delay=1) as handle:
+            handle.seek(0)
+            if handle.read(len(token) + 1) != token:
+                return False
+            if store.dispatch_backend(job_id) != "redis":
+                return False
+            return store.reconcile_dispatch(job_id, delivery_error=None) is not None
+    except Retry:
+        return False
 
 
 def _reconcile_idle_dispatch(
@@ -200,7 +239,8 @@ async def process_capture_job(
     store = ctx["capture_store"]
     with (
         queued_owner(owner),
-        capture_writer_lock(store.db_path, job_id, retry_delay=ctx.get("capture_retry_delay", 60)),
+        capture_writer_lock(store.db_path, job_id, retry_delay=ctx.get("capture_retry_delay", 60)) as writer,
+        _stamp_capture_attempt(writer, ctx.get("_capture_attempts", {}).get(job_id)),
     ):
         manager = JobManager(
             store=store,
@@ -543,6 +583,56 @@ class SharedCaptureWorker(Worker):
         self._priority_rotation = priority_rotation
         self._close_task: asyncio.Task[None] | None = None
         self.ctx["_capture_capacity_worker"] = True
+        self.ctx["_capture_attempts"] = {}
+
+    async def _start_capture_attempt(self, job_id: str) -> None:
+        """Claim using Arq's queue/lease transaction with an attempt-specific value."""
+        await self.sem.acquire()
+        if self.job_counter >= self.max_jobs:
+            self.sem.release()
+            return
+        started = False
+        self.job_counter += 1
+        try:
+            key = in_progress_key_prefix + job_id
+            token = _ATTEMPT_PREFIX + uuid4().hex.encode("ascii")
+            async with self.pool.pipeline(transaction=True) as pipe:
+                await pipe.watch(key)
+                previous = await pipe.get(key)
+                if previous is not None:
+                    store = self.ctx.get("capture_store")
+                    if not (
+                        isinstance(previous, bytes) and previous.startswith(_ATTEMPT_PREFIX)
+                        and len(previous) == len(_ATTEMPT_PREFIX) + 32 and store is not None
+                        and await asyncio.to_thread(_abandoned_capture_attempt, store, job_id, previous)
+                    ):
+                        return
+                score = await pipe.zscore(self.queue_name, job_id)
+                if score is None or score > timestamp_ms():
+                    return
+                pipe.multi()
+                # The exact observed lease must still be current. Replace it in
+                # place, preserving the queued payload, job ID, and retry budget.
+                pipe.psetex(key, int(self.in_progress_timeout_s * 1000), token)
+                try:
+                    await pipe.execute()
+                except (ResponseError, WatchError):
+                    return
+            attempts = self.ctx["_capture_attempts"]
+            attempts[job_id] = token
+            task = self.loop.create_task(self.run_job(job_id, int(score)))
+            self.tasks[job_id] = task
+
+            def finished(_: asyncio.Task) -> None:
+                if attempts.get(job_id) == token:
+                    del attempts[job_id]
+                self._release_sem_dec_counter_on_complete()
+
+            task.add_done_callback(finished)
+            started = True
+        finally:
+            if not started:
+                self._release_sem_dec_counter_on_complete()
 
     async def finish_failed_job(self, job_id: str, result_data: bytes | None) -> None:
         # Arq can reject a delivery before invoking the capture coroutine.
@@ -645,7 +735,10 @@ class SharedCaptureWorker(Worker):
             job_id = job_id_b.decode()
             previous = self.tasks.get(job_id)
             try:
-                await super().start_jobs([job_id_b])
+                if self.ctx.get("handles_capture"):
+                    await self._start_capture_attempt(job_id)
+                else:
+                    await super().start_jobs([job_id_b])
             finally:
                 started = self.tasks.get(job_id)
                 if started is not None and started is not previous:

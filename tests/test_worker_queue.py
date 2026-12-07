@@ -307,7 +307,7 @@ async def test_named_queues_use_canonical_ids_and_worker_limits(redis_queue):
     assert not any(q["pending"] for q in (await queue.get_queue_stats())["queues"].values())
 
 
-async def _run_fixture_worker(port: int, root: Path):
+async def _run_fixture_worker(port: int, root: Path, max_jobs: int = 1):
     """Child process with only screenshot input and OCR output controlled."""
     from datetime import datetime, timezone
 
@@ -343,7 +343,7 @@ async def _run_fixture_worker(port: int, root: Path):
         return "# Worker fixture\n\nInvoice 7319.", 1, 1, []
 
     worker = create_arq_worker(
-        QueueConfig(redis_host="127.0.0.1", redis_port=port, max_jobs=1),
+        QueueConfig(redis_host="127.0.0.1", redis_port=port, max_jobs=max_jobs),
         burst=True,
         handle_signals=False,
         poll_delay=0.02,
@@ -694,6 +694,143 @@ async def test_api_redis_dispatch_recovers_admission_and_enforces_shared_capacit
         assert states[0] == "QUEUED" and states.count("DONE") == 1
     await second_store.aclose()
     await store.aclose()
+
+
+@pytest.mark.parametrize("case", ["legacy", "different-attempt", "normal-exit"])
+async def test_live_transport_receipts_are_not_reclaimed_with_a_free_writer(redis_queue, tmp_path, case):
+    from arq.constants import in_progress_key_prefix
+    from app.jobs import JobManager
+    from app.queue import _stamp_capture_attempt, capture_writer_lock
+    from app.schemas import JobCreateRequest
+    from app.store import StorageConfig, Store
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store, dispatch_queue=redis_queue)
+    request = JobCreateRequest(url="https://example.com/claim", reuse_cache=False)
+    job_id = (await manager.create_job(request))["id"]
+    pool = await redis_queue.get_pool()
+    old = b"mdwb-attempt:" + b"a" * 32
+    current = b"mdwb-attempt:" + b"b" * 32 if case == "different-attempt" else old
+    if case == "legacy":
+        current = b"1"
+    peer = create_arq_worker(redis_queue.config, redis_pool=pool, handle_signals=False)
+    peer.ctx["capture_store"] = store
+    try:
+        with capture_writer_lock(store.db_path, job_id, retry_delay=1) as writer:
+            if case == "normal-exit":
+                # The capture returned, but Arq still owns its final receipt.
+                with _stamp_capture_attempt(writer, old):
+                    pass
+            else:
+                writer.write(old)
+        key = in_progress_key_prefix + job_id
+        await pool.setex(key, 3600, current)
+        await peer._start_capture_attempt(job_id)
+        assert await pool.get(key) == current
+        assert not peer.tasks
+        assert store.fetch_run(job_id).status == "QUEUED"
+    finally:
+        await peer.close()
+        await manager.shutdown()
+        await store.aclose()
+
+
+@pytest.mark.parametrize("retries", [0, 1], ids=["retry-exhausted", "recover"])
+async def test_replacement_recovers_only_a_dead_capture_attempt(redis_queue, tmp_path, monkeypatch, retries):
+    from dataclasses import replace
+    from datetime import datetime, timezone
+
+    from arq.constants import in_progress_key_prefix, retry_key_prefix
+    from app import jobs, store as storage
+    from app.auth import queued_owner, current_owner
+    from app.schemas import JobCreateRequest
+    from tests.test_job_manager import _fake_runner
+
+    config = storage.StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store = storage.Store(config)
+    manager = jobs.JobManager(store=store, dispatch_queue=redis_queue)
+    owner = "owner:worker-test"
+    request = JobCreateRequest(url="https://example.com/interrupted", profile_id="reading",
+                               viewport_width=704, semantic_post_enabled=True, reuse_cache=False)
+    with queued_owner(owner):
+        job_id = (await manager.create_job(request))["id"]
+    await manager.shutdown()
+    pool = await redis_queue.get_pool()
+    key = in_progress_key_prefix + job_id
+    calls = []
+    fixture = storage.Store(storage.StorageConfig(tmp_path / "replacement-input", tmp_path / "replacement.db"))
+    try:
+        fixture.allocate_run(job_id="source", url=request.url, started_at=datetime.now(timezone.utc))
+        screenshot, _ = await _fake_runner(job_id="source", url=request.url, store=fixture)
+    finally:
+        await fixture.aclose()
+
+    async def capture(settings):
+        calls.append((settings.url, current_owner()))
+        screenshot.manifest.viewport_width = settings.viewport_width
+        screenshot.manifest.profile_id = settings.profile_id
+        return screenshot
+
+    async def ocr(**kwargs):
+        return "# Recovered\n\nInvoice 7319.", 1, 1, []
+
+    monkeypatch.setattr(jobs, "capture_tiles", capture)
+    monkeypatch.setattr(jobs, "_run_ocr_pipeline", ocr)
+    monkeypatch.setattr(storage, "build_store", lambda: storage.Store(config))
+    peer = create_arq_worker(replace(redis_queue.config, max_jobs=2, max_retries=retries),
+                             handle_signals=False, burst=True, poll_delay=0.02)
+    inspected = asyncio.Event()
+    start = peer._start_capture_attempt
+
+    async def observe(job):
+        await start(job)
+        inspected.set()
+
+    monkeypatch.setattr(peer, "_start_capture_attempt", observe)
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", "import asyncio,sys; from pathlib import Path; "
+        "from tests.test_worker_queue import _run_fixture_worker; "
+        "asyncio.run(_run_fixture_worker(int(sys.argv[1]), Path(sys.argv[2]), 2))",
+        str(redis_queue.config.redis_port), str(tmp_path), cwd=Path(__file__).resolve().parents[1],
+    )
+    service = None
+    try:
+        async with asyncio.timeout(30):
+            while not any(e.get("snapshot", {}).get("state") == "NAVIGATING"
+                          for e in store.read_job_events(job_id, owner=owner)):
+                assert child.returncode is None
+                await asyncio.sleep(0.05)
+        original = await pool.get(key)
+        assert await pool.ttl(key) > 60
+        service = asyncio.create_task(peer.async_run())
+        await asyncio.wait_for(inspected.wait(), 10)
+        assert await pool.get(key) == original
+        assert int(await pool.get(retry_key_prefix + job_id)) == 1
+        assert not calls
+
+        child.kill()
+        await child.wait()
+        # The API stays offline. No expiry, abort, or manual queue repair.
+        await asyncio.wait_for(asyncio.shield(service), 15)
+        assert calls == ([(request.url, owner)] if retries else [])
+        expected = "DONE" if retries else "FAILED"
+        with queued_owner(owner):
+            run = store.fetch_run(job_id)
+            assert run is not None and run.status == expected and run.owner_key == owner
+            if retries:
+                assert "Invoice 7319." in store.read_markdown(job_id)
+                assert (await redis_queue.get_job_result(job_id))["job_id"] == job_id
+        states = [e.get("snapshot", {}).get("state") for e in store.read_job_events(job_id, owner=owner)]
+        assert [s for s in states if s in {"DONE", "FAILED", "CANCELLED"}] == [expected]
+        assert await pool.zcard(peer.queue_name) == 0
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+        await peer.close()
+        if service is not None:
+            await asyncio.gather(service, return_exceptions=True)
+        await store.aclose()
 
 
 @pytest.mark.parametrize("cancel_before_crash", [False, True])
