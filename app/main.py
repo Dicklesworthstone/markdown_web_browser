@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator, Mapping, cast
+from typing import Annotated, Any, AsyncIterator, Mapping, cast
 
 from fastapi import FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import (
@@ -2457,7 +2457,9 @@ async def job_sections(job_id: str) -> JobSectionsResponse:
 
 
 @app.get("/jobs/{job_id}/extract", response_model=ExtractResponse)
-async def job_extract(job_id: str) -> ExtractResponse:
+async def job_extract(
+    job_id: str, table_preview_rows: Annotated[int | None, Query(ge=0, le=200)] = None,
+) -> ExtractResponse:
     """Extract links, tables, code and literal numeric or date spans from one capture."""
     active_store = _active_store()
     record = await _async_fetch_run(active_store, job_id)
@@ -2487,7 +2489,8 @@ async def job_extract(job_id: str) -> ExtractResponse:
         raise HTTPException(status_code=404, detail="Markdown not available yet") from exc
 
     return await asyncio.to_thread(
-        extract_markdown, markdown, job_id=job_id, url=record.url, links=links[:200]
+        extract_markdown, markdown, job_id=job_id, url=record.url, links=links[:200],
+        table_preview_rows=table_preview_rows,
     )
 
 

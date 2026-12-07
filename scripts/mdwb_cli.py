@@ -2614,6 +2614,10 @@ def agent_todos(
 def agent_extract(
     job_id: str = typer.Argument(..., help="Completed capture to inspect"),
     table: Optional[int] = typer.Option(None, "--table", min=0, help="Read this zero-based table index."),
+    table_preview_rows: Optional[int] = typer.Option(
+        None, "--table-preview-rows", min=0, max=200, help="Overview rows per table (default 3; 0 for headers).",
+    ),
+    full_tables: bool = typer.Option(False, "--full-tables", help="Include all rows of the overview tables."),
     offset: int = typer.Option(0, "--offset", min=0, help="First body row of the selected table."),
     limit: int = typer.Option(25, "--limit", min=1, max=200, help="Body rows per page."),
     markdown_sha256: Optional[str] = typer.Option(None, "--markdown-sha256", help="Require this table revision."),
@@ -2624,6 +2628,10 @@ def agent_extract(
     def operation(outcome: dict[str, Any]) -> None:
         from app.schemas import ExtractResponse, TablePage
 
+        if table_preview_rows is not None and full_tables:
+            raise _AgentFailure("invalid_request", "Choose --table-preview-rows or --full-tables.")
+        if table is not None and (table_preview_rows is not None or full_tables):
+            raise _AgentFailure("invalid_request", "Preview options apply to the table overview.")
         if table is None and (markdown_sha256 is not None or offset or limit != 25):
             raise _AgentFailure("invalid_request", "Select a table with --table before supplying page options.")
         if markdown_sha256 is not None and not re.fullmatch(r"[a-fA-F0-9]{64}", markdown_sha256):
@@ -2641,7 +2649,10 @@ def agent_extract(
                 outcome["warnings"].append("Capture is still active; extraction is not ready.")
                 return
             if table is None:
-                data = _agent_json(client.get(f"{path}/extract"), ExtractResponse)
+                overview_params = {} if full_tables else {
+                    "table_preview_rows": 3 if table_preview_rows is None else table_preview_rows,
+                }
+                data = _agent_json(client.get(f"{path}/extract", params=overview_params), ExtractResponse)
             else:
                 params: dict[str, str | int] = {"offset": offset, "limit": limit}
                 if markdown_sha256 is not None:
@@ -2662,19 +2673,27 @@ def agent_extract(
             outcome["next_actions"] = []
             digest = data.get("markdown_sha256")
             if table is None and digest:
-                for index in range(len(data["tables"])):
-                    outcome["next_actions"].append(_agent_command(
-                        "extract", "--table", str(index), "--markdown-sha256", digest, "--", job_id,
-                    ))
+                for index, preview in enumerate(data["tables"]):
+                    args = ["extract", "--table", str(index), "--markdown-sha256", digest]
+                    outcome["next_actions"].append(_agent_command(*args, "--", job_id))
+                    if preview["next_offset"]:
+                        outcome["next_actions"].append(_agent_command(
+                            *args, "--offset", str(preview["next_offset"]), "--", job_id,
+                        ))
+                if any(preview["rows_truncated"] for preview in data["tables"]):
+                    outcome["warnings"].append("Some tables have more rows. Use their next_offset to continue.")
                 if data["total_tables"] > len(data["tables"]):
                     outcome["warnings"].append("Table previews are limited; use --table for each additional index.")
+                    outcome["next_actions"].append(_agent_command(
+                        "extract", "--table", str(len(data["tables"])), "--markdown-sha256", digest, "--", job_id,
+                    ))
             elif table is not None:
                 if data.get("next_offset") is not None:
                     outcome["next_actions"].append(_agent_command(
                         "extract", "--table", str(table), "--offset", str(data["next_offset"]),
                         "--limit", str(limit), "--markdown-sha256", data["markdown_sha256"], "--", job_id,
                     ))
-                for row in data["rows"]:
+                for row in (data["headers"], *data["rows"]):
                     for cell in row:
                         for span in cell["spans"]:
                             outcome["next_actions"].append(_agent_command(

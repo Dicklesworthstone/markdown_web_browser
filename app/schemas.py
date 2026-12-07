@@ -11,6 +11,7 @@ from pydantic import (
     AfterValidator,
     BaseModel,
     ConfigDict,
+    computed_field,
     Field,
     HttpUrl,
     field_validator,
@@ -1455,6 +1456,17 @@ class ExtractedTable(BaseModel):
     headers: list[str] = Field(default_factory=list)
     rows: list[list[str]] = Field(default_factory=list)
     source_line: int | None = None
+    total_rows: int = Field(default_factory=lambda data: len(data["rows"]), ge=0)
+
+    @computed_field
+    @property
+    def rows_truncated(self) -> bool:
+        return self.total_rows > len(self.rows)
+
+    @computed_field
+    @property
+    def next_offset(self) -> int | None:
+        return len(self.rows) if self.rows_truncated else None
 
 
 class TableCell(BaseModel):
@@ -1505,6 +1517,7 @@ class ExtractResponse(BaseModel):
     links: list[ExtractedLink] = Field(default_factory=list)
     tables: list[ExtractedTable] = Field(default_factory=list)
     total_tables: int = 0
+    table_preview_rows: int | None = Field(default=None, ge=0, le=200)
     code_blocks: list[ExtractedCodeBlock] = Field(default_factory=list)
     markdown_sha256: str | None = Field(default=None, description="Revision of result.md")
     values: list[ExtractedValue] = Field(default_factory=list)

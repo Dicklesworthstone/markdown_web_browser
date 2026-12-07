@@ -450,11 +450,12 @@ def _extraction_parts(markdown: str) -> Iterator[ExtractedCodeBlock | _TableRow 
 
 
 def extract_markdown(
-    markdown: str, *, job_id: str, url: str, links: list[ExtractedLink]
+    markdown: str, *, job_id: str, url: str, links: list[ExtractedLink],
+    table_preview_rows: int | None = None,
 ) -> ExtractResponse:
     """Read document order once, keeping offsets in the original UTF-8-decoded artifact."""
     result = ExtractResponse(
-        job_id=job_id, url=url, links=links,
+        job_id=job_id, url=url, links=links, table_preview_rows=table_preview_rows,
         markdown_sha256=hashlib.sha256(markdown.encode()).hexdigest(),
     )
     for part in _extraction_parts(markdown):
@@ -468,7 +469,10 @@ def extract_markdown(
                 if result.total_tables <= 50:
                     result.tables.append(ExtractedTable(headers=part.texts(), source_line=part.line_no))
             elif result.total_tables <= 50:
-                result.tables[-1].rows.append(part.texts())
+                table = result.tables[-1]
+                table.total_rows += 1
+                if table_preview_rows is None or len(table.rows) < table_preview_rows:
+                    table.rows.append(part.texts())
             continue
         line_no, start, line = part
         if result.values_truncated:

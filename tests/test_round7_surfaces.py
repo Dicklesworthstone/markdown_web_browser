@@ -64,20 +64,14 @@ def test_sections_returns_sections_only(
 
 
 def test_extract_picks_up_tables_and_code(
-    monkeypatch: pytest.MonkeyPatch, client: TestClient
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, client: TestClient
 ) -> None:
-    from types import SimpleNamespace
-
-    def _run(self, job_id):
-        return SimpleNamespace(url="https://example.com")
-
-    def _links(self, jid):
-        return {
-            "anchors": [
-                {"href": "https://a.com", "text": "A", "source": "dom"},
-            ]
-        }
-
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    monkeypatch.setattr(main_mod, "store", store)
+    store.allocate_run(job_id="abc", url="https://example.com", started_at=datetime.now(timezone.utc))
+    store.write_links(job_id="abc", links={"anchors": [
+        {"href": "https://a.com", "text": "A", "source": "dom"},
+    ]})
     md = (
         "# Title\n\n"
         "| col1 | col2 |\n| --- | --- |\n| a | b |\n| c | d |\n\n"
@@ -85,11 +79,12 @@ def test_extract_picks_up_tables_and_code(
         "Some text.\n"
     )
 
-    monkeypatch.setattr(type(main_mod.store), "fetch_run", _run)
-    monkeypatch.setattr(type(main_mod.store), "read_links", _links)
-    monkeypatch.setattr(type(main_mod.store), "read_markdown", lambda self, jid: md)
-
-    response = client.get("/jobs/abc/extract")
+    store.write_markdown(job_id="abc", content=md, index_sections=False)
+    store.update_status(job_id="abc", status="DONE")
+    try:
+        response = client.get("/jobs/abc/extract")
+    finally:
+        store.engine.dispose()
     assert response.status_code == 200
     body = response.json()
     assert len(body["links"]) == 1
@@ -606,3 +601,55 @@ def test_agent_table_pages_cite_repeated_cells_through_real_api(secured_cli_api)
     assert stale["diagnostics"]["error"]["code"] == "stale_capture"
     assert key not in json.dumps(stale)
 
+
+def test_agent_overview_bounds_large_tables_and_continues_at_first_omitted_row(secured_cli_api):
+    base, key, _, store = secured_cli_api
+    job = "cli-fixture"
+    table_rows = 4000
+    labels = [
+        "Region " + "".join(chr(97 + (i // scale) % 26) for scale in (676, 26, 1))
+        for i in range(table_rows)
+    ]
+    markdown = "| Region | Status |\n|---|---|\n" + "".join(
+        f"| {label} | Reviewed |\n" for label in labels
+    ) + "\n| Single |\n|---|\n| End |\n"
+    store.write_markdown(job_id=job, content=markdown, index_sections=False)
+    runner = CliRunner()
+
+    def agent(*args):
+        result = runner.invoke(mdwb_cli.cli, ["agent", "extract", job, "--api-base", base, *args])
+        assert result.exit_code == 0, result.output
+        return json.loads(result.stdout)
+
+    overview = agent()
+    assert overview["data"]["table_preview_rows"] == 3
+    assert overview["data"]["total_tables"] == 2
+    large, small = overview["data"]["tables"]
+    assert large["rows"] == [[name, "Reviewed"] for name in labels[:3]]
+    assert (large["total_rows"], large["rows_truncated"], large["next_offset"]) == (4000, True, 3)
+    assert (small["total_rows"], small["rows_truncated"], small["next_offset"]) == (1, False, None)
+    actions = [shlex.split(command) for command in overview["next_actions"]]
+    resume, = [args for args in actions if "--offset" in args]
+    more = runner.invoke(mdwb_cli.cli, resume[1:])
+    assert more.exit_code == 0, more.output
+    page = json.loads(more.stdout)
+    assert page["data"]["markdown_sha256"] == overview["data"]["markdown_sha256"]
+    assert page["data"]["offset"] == 3 and page["data"]["rows"][0][0]["text"] == labels[3]
+    assert any(shlex.split(command)[-1] == "Region" for command in page["next_actions"])
+
+    headers = agent("--table-preview-rows", "0")["data"]["tables"]
+    assert [t["next_offset"] for t in headers] == [0, 0]
+    assert all(not t["rows"] and t["headers"] and t["rows_truncated"] for t in headers)
+    full = agent("--full-tables")["data"]
+    assert full["table_preview_rows"] is None
+    assert full["tables"][0]["rows"] == [[name, "Reviewed"] for name in labels]
+    assert full["tables"][0]["next_offset"] is None and not full["tables"][0]["rows_truncated"]
+    endpoint = f"/jobs/{job}/extract"
+    with httpx.Client(base_url=base, headers={"X-CLI-Test-Key": key}) as client:
+        default = client.get(endpoint)
+        trimmed = client.get(endpoint, params={"table_preview_rows": 1})
+        assert default.status_code == trimmed.status_code == 200
+        assert default.json() == full
+        assert len(trimmed.content) * 30 < len(default.content)
+        assert trimmed.json()["tables"][0]["rows"] == [[labels[0], "Reviewed"]]
+        assert client.get(endpoint, params={"table_preview_rows": -1}).status_code == 422

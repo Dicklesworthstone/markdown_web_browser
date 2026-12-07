@@ -293,3 +293,22 @@ def test_table_pages_beyond_preview_and_long_cell_quotations():
                               limit=1, markdown_sha256=None)
     assert [len(span.quote) for span in page.rows[0][0].spans] == [8192, 8]
 
+
+def test_overview_counts_skipped_rows_without_materializing_cells(monkeypatch):
+    from app.extraction import _TableRow
+
+    calls = []
+    original = _TableRow.texts
+
+    def record(row):
+        if row.line.startswith("| retained ") or row.line.startswith("| omitted "):
+            calls.append(row.line_no)
+        return original(row)
+
+    monkeypatch.setattr(_TableRow, "texts", record)
+    source = "| Row |\n|---|\n| retained |\n" + "| omitted |\n" * 5000
+    result = extract_markdown(source, job_id="j", url="u", links=[], table_preview_rows=1)
+    table, = result.tables
+    assert table.total_rows == 5001 and table.rows == [["retained"]]
+    assert table.next_offset == 1 and table.rows_truncated
+    assert calls == [3]
