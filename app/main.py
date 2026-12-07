@@ -969,14 +969,9 @@ async def _call_create_job(
         kwargs["tags"] = tags
     if owner is not None:
         kwargs["owner"] = owner
-    try:
-        return await JOB_MANAGER.create_job(job_request, **kwargs)
-    except TypeError:
-        kwargs.pop("owner", None)
-        try:
-            return await JOB_MANAGER.create_job(job_request, **kwargs)
-        except TypeError:
-            return await JOB_MANAGER.create_job(job_request)
+    # Admission can already be durable when a downstream operation raises.
+    # A failed invocation must never become another submission.
+    return await JOB_MANAGER.create_job(job_request, **kwargs)
 
 
 @app.post("/jobs", response_model=JobSnapshotResponse, status_code=status.HTTP_202_ACCEPTED)
@@ -1146,6 +1141,30 @@ async def cancel_crawl(crawl_id: str, http_request: Request) -> CrawlStatusRespo
     return await get_crawl_status(crawl_id, http_request)
 
 
+async def _request_for_recapture(
+    job_id: str, snapshot: JobSnapshot, *, owner: str | None, reuse_cache: bool,
+) -> JobCreateRequest:
+    """Reconstruct the admitted request even if the job never produced a manifest."""
+    url = snapshot.get("url")
+    if not url:
+        raise ValueError("Original job has no URL")
+    raw_manifest = snapshot.get("manifest")
+    manifest = dict(raw_manifest) if isinstance(raw_manifest, Mapping) else {}
+    manifest.update(url=url, profile_id=snapshot.get("profile_id"))
+    active_store = _active_store()
+    saved = await asyncio.to_thread(active_store.fetch_dispatch, job_id, owner=owner)
+    if saved is not None:
+        # A cache clone shares its source's manifest but owns its admission.
+        manifest["request_options"] = saved[0]
+    request = request_from_manifest(manifest)
+    request.reuse_cache = reuse_cache
+    # A different API process may have edited the tags after this snapshot.
+    record = await _async_fetch_run(active_store, job_id)
+    tags = record.tags if record is not None else snapshot.get("tags")
+    request.tags = list(tags or [])
+    return request
+
+
 @app.post(
     "/jobs/{job_id}/rerun", response_model=JobRerunResponse, status_code=status.HTTP_202_ACCEPTED
 )
@@ -1164,24 +1183,18 @@ async def rerun_job(
     snapshot = await _async_get_snapshot(job_id)
     if snapshot is None:
         raise HTTPException(status_code=404, detail="Job not found")
-    url = str(snapshot.get("url") or "")
-    if not url:
-        raise HTTPException(status_code=400, detail="Original job has no URL; cannot rerun")
-    profile_id = snapshot.get("profile_id")
-    tags = list(snapshot.get("tags") or [])
-    raw_manifest = snapshot.get("manifest")
-    manifest: dict[str, object] = dict(raw_manifest) if isinstance(raw_manifest, Mapping) else {}
     try:
-        new_request = request_from_manifest({**manifest, "url": url, "profile_id": profile_id})
-        new_request.reuse_cache = reuse_cache
-        new_snapshot = await _call_create_job(new_request, tags=tags, owner=owner)
+        new_request = await _request_for_recapture(
+            job_id, snapshot, owner=owner, reuse_cache=reuse_cache,
+        )
+        new_snapshot = await _call_create_job(new_request, tags=new_request.tags, owner=owner)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     new_id = str(new_snapshot.get("job_id") or new_snapshot.get("id") or "")
     return JobRerunResponse(
         original_job_id=job_id,
         new_job_id=new_id,
-        url=url,
+        url=new_request.url,
         reuse_cache=reuse_cache,
     )
 
@@ -2842,28 +2855,21 @@ async def job_replay(
     snap = await _async_get_snapshot(job_id)
     if snap is None:
         raise HTTPException(status_code=404, detail="Job not found")
-    url = str(snap.get("url") or "")
-    if not url:
-        raise HTTPException(status_code=400, detail="Original job has no URL; cannot replay")
-    profile_id = request.profile_id or snap.get("profile_id")
-    tags = list(snap.get("tags") or [])
-    raw_manifest_val = snap.get("manifest")
-    raw_manifest: dict[str, object] = (
-        dict(raw_manifest_val) if isinstance(raw_manifest_val, Mapping) else {}
-    )
     try:
-        new_request = request_from_manifest({**raw_manifest, "url": url})
-        new_request.profile_id = profile_id
-        new_request.reuse_cache = request.reuse_cache
+        new_request = await _request_for_recapture(
+            job_id, snap, owner=owner, reuse_cache=request.reuse_cache,
+        )
+        if request.profile_id is not None:
+            new_request.profile_id = request.profile_id
         if request.ocr_policy is not None:
             new_request.ocr_policy = request.ocr_policy
-        new_snapshot = await _call_create_job(new_request, tags=tags, owner=owner)
+        new_snapshot = await _call_create_job(new_request, tags=new_request.tags, owner=owner)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return JobReplayResponse(
         original_job_id=job_id,
         new_job_id=str(new_snapshot.get("job_id") or new_snapshot.get("id") or ""),
-        url=url,
+        url=new_request.url,
     )
 
 

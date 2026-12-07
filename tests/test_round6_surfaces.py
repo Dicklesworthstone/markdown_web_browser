@@ -293,6 +293,60 @@ def test_replay_creates_new_job_with_same_url(
     assert body["url"] == "https://example.com"
 
 
+@pytest.mark.parametrize("operation", ["rerun", "replay"])
+def test_recapture_uses_durable_request_before_first_manifest(
+    client: TestClient, delete_store: Store, monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
+    admitted = main_mod.JobCreateRequest(
+        url="https://example.com/report", profile_id="research", viewport_width=800,
+        viewport_height=1400, device_scale_factor=3, long_side_px=900, color_scheme="dark",
+        semantic_post_enabled=True, semantic_post_max_chars=4000, tags=["old"],
+    )
+    delete_store.reserve_dispatch(
+        job_id="reserved", owner=None, request=admitted.model_dump(mode="json"),
+        cache_key="recorded-key", snapshot={}, limit=3,
+    )
+    snapshot = main_mod.JOB_MANAGER.get_snapshot("reserved")
+    assert snapshot is not None and snapshot["tags"] == ["old"]
+    delete_store.set_tags(job_id="reserved", tags=["current"])
+    submitted = []
+
+    async def collect(request, *, tags):
+        submitted.append((request.model_dump(mode="json"), tags))
+        return {"id": "second"}
+
+    monkeypatch.setattr(main_mod.JOB_MANAGER, "create_job", collect)
+    expected = admitted.model_dump(mode="json")
+    if operation == "replay":
+        response = client.post("/jobs/reserved/replay", json={
+            "reuse_cache": False, "profile_id": "alternate",
+        })
+        expected["profile_id"] = "alternate"
+    else:
+        response = client.post("/jobs/reserved/rerun")
+    assert response.status_code == 202
+    assert response.json()["new_job_id"] == "second"
+    expected.update(reuse_cache=False, tags=["current"])
+    assert submitted == [(expected, ["current"])]
+
+
+def test_batch_admission_error_never_submits_a_url_twice(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admitted = []
+
+    async def fail_after_admission(request, **kwargs):
+        admitted.append(request.url)
+        raise TypeError("post-admission failure")
+
+    monkeypatch.setattr(main_mod.JOB_MANAGER, "create_job", fail_after_admission)
+    urls = ["https://example.com/one", "https://example.com/two"]
+    response = client.post("/jobs/batch", json={"urls": urls, "tags": ["batch"]})
+    assert response.status_code == 202
+    assert response.json()["failed"] == len(urls)
+    assert admitted == urls
+
+
 def test_replay_404_for_unknown_job(monkeypatch: pytest.MonkeyPatch, client: TestClient) -> None:
     fake_jm = main_mod.JobManager.__new__(main_mod.JobManager)
     monkeypatch.setattr(fake_jm, "get_snapshot", lambda job_id: None)
