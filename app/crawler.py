@@ -56,6 +56,21 @@ class CrawlStatus(str, Enum):
     CANCELLED = "cancelled"
 
 
+def _crawl_child_outcome(snapshot: Any) -> tuple[str, str | None]:
+    """A completed capture can contain an HTTP error page retained for diagnostics."""
+    get = snapshot.get if isinstance(snapshot, dict) else lambda key: getattr(snapshot, key, None)
+    raw = get("state")
+    state = str(getattr(raw, "value", raw) or "").upper()
+    error = get("error")
+    if state == "DONE":
+        manifest = get("manifest")
+        navigation = manifest.get("navigation") if isinstance(manifest, dict) else None
+        status = navigation.get("status") if isinstance(navigation, dict) else None
+        if isinstance(status, int) and 400 <= status <= 599:
+            return "FAILED", f"Main document navigation returned HTTP {status}"
+    return state, str(error) if error else None
+
+
 @dataclass
 class CrawlConfig:
     """Configuration for a crawl job."""
@@ -390,7 +405,7 @@ class CrawlOrchestrator:
         snapshot = await self._durable_child(crawl_id, page, record)
         if snapshot is None:
             return
-        child_state = str(getattr(snapshot.get("state"), "value", snapshot.get("state"))).upper()
+        child_state, error = _crawl_child_outcome(snapshot)
         links: list[str] = []
         frontier: list[str] = []
         if child_state == "DONE" and page.depth < config.max_depth:
@@ -404,7 +419,7 @@ class CrawlOrchestrator:
             status = "cancelled"
         await _await_thread_write(
             self._durable.complete_page, crawl_id=crawl_id, page=page, owner=record.owner,
-            status=status, error=snapshot.get("error"), discovered_links=len(links), frontier=frontier,
+            status=status, error=error, discovered_links=len(links), frontier=frontier,
         )
 
     async def _run_durable(self, crawl_id: str, owner: str | None) -> None:
@@ -1099,18 +1114,7 @@ async def submit_and_wait_for_job(
             snapshot = await asyncio.to_thread(job_manager.get_snapshot, child_id)
             if snapshot is None:
                 raise RuntimeError("Child capture disappeared during cancellation")
-            raw_state = (
-                snapshot.get("state")
-                if isinstance(snapshot, dict)
-                else getattr(snapshot, "state", None)
-            )
-            observed_child_state = str(getattr(raw_state, "value", raw_state) or "").upper()
-            raw_error = (
-                snapshot.get("error")
-                if isinstance(snapshot, dict)
-                else getattr(snapshot, "error", None)
-            )
-            observed_child_error = str(raw_error) if raw_error else None
+            observed_child_state, observed_child_error = _crawl_child_outcome(snapshot)
         except Exception as exc:
             raise CrawlCleanupError(child_id) from exc
 
@@ -1170,14 +1174,11 @@ async def submit_and_wait_for_job(
                 err = RuntimeError(f"Capture job {job_id} disappeared before completion")
                 setattr(err, "job_id", job_id)
                 raise err
-            raw_state = snap.get("state") if isinstance(snap, dict) else getattr(snap, "state", None)
-            state = str(getattr(raw_state, "value", raw_state) or "").upper()
+            state, error = _crawl_child_outcome(snap)
             if state == "DONE":
                 return job_id
             if state in {"FAILED", "CANCELLED"}:
-                detail = (
-                    snap.get("error") if isinstance(snap, dict) else getattr(snap, "error", None)
-                ) or state.lower()
+                detail = error or state.lower()
                 err = RuntimeError(f"Capture job {job_id} {state.lower()}: {detail}")
                 setattr(err, "job_id", job_id)
                 raise err

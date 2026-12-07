@@ -52,6 +52,49 @@ def crawl_config(**overrides):
     )
 
 
+@pytest.mark.parametrize("status", [404, 503])
+async def test_http_error_page_keeps_artifacts_and_cannot_expand_the_frontier(tmp_path, status):
+    from app.crawler import submit_and_wait_for_job
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    calls = []
+
+    async def runner(**kwargs):
+        url, job_id = kwargs["url"], kwargs["job_id"]
+        calls.append(url)
+        result, artifacts = await _fake_runner(**kwargs)
+        code = status if url.endswith("/missing") else 200
+        result.manifest.navigation = {"status": code, "document_url": url, "response_url": url}
+        store.write_manifest(job_id=job_id, manifest=result.manifest)
+        targets = {
+            "https://example.com/": ["/missing", "/article"],
+            "https://example.com/missing": ["/trap"],
+        }.get(url, [])
+        store.write_links(job_id=job_id, links=[{"href": target} for target in targets])
+        return result, artifacts
+
+    manager = JobManager(store=store, runner=runner)
+    crawler = CrawlOrchestrator(job_manager=manager)
+    try:
+        crawl_id = await crawler.start_crawl(crawl_config(max_depth=2, max_pages=5), reuse_cache=False)
+        result = await wait_status(crawler, crawl_id, timeout=20)
+        assert (result["completed"], result["failed"]) == (2, 1)
+        assert sorted(calls) == ["https://example.com/", "https://example.com/article", "https://example.com/missing"]
+        failed = next(row for row in result["results"] if row["status"] == "failed")
+        assert failed["error"] == f"Main document navigation returned HTTP {status}"
+        assert failed["discovered_links"] == 0
+        assert store.fetch_run(failed["job_id"]).status == "DONE"
+        assert store.read_manifest(failed["job_id"])["navigation"]["status"] == status
+        assert store.read_links(failed["job_id"])[0]["href"] == "/trap"
+        with pytest.raises(RuntimeError, match=f"HTTP {status}") as exc:
+            await submit_and_wait_for_job(manager, url=failed["url"], reuse_cache=False)
+        assert getattr(exc.value, "job_id", None)
+    finally:
+        await crawler.shutdown()
+        await manager.shutdown()
+        await store.aclose()
+
+
 async def test_restart_preserves_frontier_completed_pages_owner_and_active_child_id(
     tmp_path, monkeypatch
 ):

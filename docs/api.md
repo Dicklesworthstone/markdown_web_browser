@@ -731,6 +731,11 @@ Start a crawl from a seed URL. Each page uses the normal capture pipeline and
 the requesting API key's owner. Discovered links expand breadth-first, subject
 to the page limit, depth limit, domain allowlist, and robots policy.
 
+If the main document returns HTTP 4xx or 5xx, the crawl records that URL as
+`failed` with its HTTP status and skips its outbound links. The result's
+`job_id` still opens the captured error page, including its Markdown and manifest.
+Other pages already in the crawl continue.
+
 `max_concurrency` controls active page captures within this crawl (default 1,
 range 1–16). Shared capture and OCR capacity limits still apply. Pages at one
 depth finish before deeper pages are admitted. `crawl_delay_ms` sets minimum
