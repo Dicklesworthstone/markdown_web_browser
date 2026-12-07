@@ -1754,3 +1754,57 @@ def test_http_reindex_preserves_prior_index_when_a_later_batch_is_invalid(
     assert store.search_section_embeddings(job_id="first", vector=_vector(1, 0), top_k=5) == before
     assert embedder.dim == 1536 and embedder._observed_dim is None
     assert len(requests) == 2 and len(clients) == 1 and clients[0].is_closed
+
+
+@pytest.mark.parametrize("rebuild", [False, True], ids=["capture-index", "http-rebuild"])
+def test_large_canonical_reindex_keeps_all_prior_bindings_on_late_provider_failure(
+    store: Store, monkeypatch: pytest.MonkeyPatch, rebuild: bool,
+) -> None:
+    import app.embedders as embedders
+    import app.main as main
+    from app.store import EMBEDDING_PASSAGE_MAX_BYTES
+
+    markdown = "# Large article\n\n" + "A complete source paragraph with useful information.\n\n" * 3500
+    assert len(markdown.encode()) > embedders.EMBEDDING_BATCH_MAX_BYTES
+    store.write_markdown(job_id="first", content=markdown)
+    before = store.search_section_embeddings(job_id="first", vector=_vector(1, 0), top_k=100)
+    assert before[0] > 1
+
+    def bindings():
+        with store.session() as session:
+            return [tuple(row) for row in session.connection().exec_driver_sql(
+                "SELECT * FROM section_embedding_sources WHERE run_id = ? ORDER BY section_id",
+                ("first",),
+            ).all()]
+
+    original_bindings = bindings()
+    calls = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        inputs = json.loads(request.content)["input"]
+        assert all(len(text.encode()) <= EMBEDDING_PASSAGE_MAX_BYTES for text in inputs)
+        payload = _embedding_payload(inputs)
+        if calls == 2:
+            payload["model"] = "wrong-semantic-space"
+        return httpx.Response(200, json=payload)
+
+    clients, requests = _embedding_http(monkeypatch, respond)
+    embedder = embedders.OpenAICompatibleEmbedder(
+        base_url="https://embeddings.example", model="semantic-v1",
+    )
+    monkeypatch.setitem(embedders._EMBEDDERS, "openai-compatible", embedder)
+    if rebuild:
+        monkeypatch.setattr(main, "store", store)
+        response = TestClient(main.app).post(
+            "/jobs/first/embeddings/store", json={"model": "openai-compatible", "replace": True},
+        )
+        assert response.status_code == 503, response.text
+    else:
+        with pytest.raises(ValueError, match="model"):
+            store.index_markdown(job_id="first", markdown=markdown, model="openai-compatible")
+
+    assert len(requests) == 2 and len(clients) == 1 and clients[0].is_closed
+    assert bindings() == original_bindings
+    assert store.search_section_embeddings(job_id="first", vector=_vector(1, 0), top_k=100) == before

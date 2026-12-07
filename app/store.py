@@ -3664,11 +3664,98 @@ def _parse_tile_index(filename: str) -> int:
 _PROVENANCE_TILE_RE = re.compile(r"<!--\s*source:\s*tile_(\d+)", re.IGNORECASE)
 _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _SECTION_SLUG_RE = re.compile(r"[^a-z0-9]+")
+# Bound the input represented by a single searchable vector, independently of
+# provider request batching. This is a UTF-8 byte budget, not a token guarantee
+# for every embedding model; providers can still reject their own token limits.
+EMBEDDING_PASSAGE_MAX_BYTES = 8 * 1024
 
 
 def _slugify_section(text: str) -> str:
     slug = _SECTION_SLUG_RE.sub("-", text.lower()).strip("-")
     return slug or "section"
+
+
+def _embedding_passages(
+    markdown: str,
+    *,
+    start: int,
+    end: int,
+    evidence: _SourceEvidence,
+    max_tile_default: int,
+) -> Iterable[tuple[str, int, int, int, int]]:
+    """Partition visible source without truncating text or inventing evidence.
+
+    Each piece maps a visible-text interval back to its original Markdown
+    interval. Keeping an interval map instead of per-character coordinates
+    bounds memory even for long code lines and documents with many hidden URLs.
+    Fences, indentation, Unicode and line endings remain literal source text;
+    apparent provenance comments inside code have already been protected by
+    the shared evidence parser.
+    """
+    pieces: list[tuple[int, int, int, int | None]] = []
+    fragments: list[str] = []
+    visible_end = 0
+    first_region = bisect.bisect_right(evidence.visible, start, key=lambda span: span[1])
+    for index in range(first_region, len(evidence.visible)):
+        left, right = evidence.visible[index]
+        if left >= end:
+            break
+        left, right = max(start, left), min(end, right)
+        if left >= right:
+            continue
+        source_index = bisect.bisect_right(evidence.regions, left, key=lambda region: region[0]) - 1
+        marker = evidence.regions[source_index][2] if source_index >= 0 else ""
+        match = _PROVENANCE_TILE_RE.match(marker)
+        tile = int(match[1]) if match else None
+        fragment = markdown[left:right]
+        fragments.append(fragment)
+        pieces.append((visible_end, visible_end + len(fragment), left, tile))
+        visible_end += len(fragment)
+
+    text = "".join(fragments)
+    offset = 0
+    while offset < len(text):
+        # A byte can encode at most one character. Decode only this bounded
+        # prefix; an incomplete trailing code point is retried next iteration,
+        # so even a single enormous line is fully retained without splitting
+        # any Unicode character or allocating an unbounded encoded remainder.
+        prefix = text[offset:offset + EMBEDDING_PASSAGE_MAX_BYTES]
+        prefix = prefix.encode("utf-8")[:EMBEDDING_PASSAGE_MAX_BYTES].decode("utf-8", errors="ignore")
+        stop = offset + len(prefix)
+        if stop < len(text):
+            # Prefer complete paragraphs, then lines, then words in the latter
+            # half of the available window. Fall back to a character boundary
+            # for unbroken text/code; never append synthetic closing fences.
+            midpoint = len(prefix) // 2
+            paragraphs = list(re.finditer(r"\r?\n[ \t]*\r?\n", prefix[midpoint:]))
+            if paragraphs:
+                stop = offset + midpoint + paragraphs[-1].end()
+            elif (newline := prefix.rfind("\n", midpoint)) >= 0:
+                stop = offset + newline + 1
+            else:
+                spaces = list(re.finditer(r"\s+", prefix[midpoint:]))
+                if spaces:
+                    stop = offset + midpoint + spaces[-1].end()
+
+        passage = text[offset:stop]
+        if not passage.strip():
+            # Long interparagraph/trailing blank regions carry no searchable
+            # evidence. Skip only wholly whitespace windows, retaining exact
+            # source coordinates for the next substantive passage.
+            offset = stop
+            continue
+
+        first = bisect.bisect_right(pieces, offset, key=lambda piece: piece[1])
+        last = bisect.bisect_left(pieces, stop, key=lambda piece: piece[1])
+        source_start = pieces[first][2] + offset - pieces[first][0]
+        source_end = pieces[last][2] + stop - pieces[last][0]
+        tiles = {
+            tile for left, right, _, tile in pieces[first:last + 1]
+            if tile is not None and text[max(left, offset):min(right, stop)].strip()
+        }
+        tile_start, tile_end = (min(tiles), max(tiles)) if tiles else (0, max_tile_default)
+        yield passage, source_start, source_end, tile_start, tile_end
+        offset = stop
 
 
 def _extract_sections_for_embedding(
@@ -3678,11 +3765,13 @@ def _extract_sections_for_embedding(
     tiles_total: int | None = None,
     evidence: _SourceEvidence | None = None,
 ) -> list[dict[str, Any]]:
-    """Embed visible sections, retaining original spans and real tile provenance.
+    """Embed bounded visible passages with original spans and tile provenance.
 
     Hidden link metadata and generated appendices must not influence vector
     ranking. Code examples remain literal, including apparent headings/source
-    comments. Retrieval can reuse its parse so each document is parsed once.
+    comments. Small sections keep their existing identities and normalized
+    text; oversized sections are partitioned using their exact visible source.
+    Retrieval can reuse its parse so each document is parsed once.
     """
     if not markdown or not markdown.strip():
         return []
@@ -3806,6 +3895,27 @@ def _extract_sections_for_embedding(
                 suffix += 1
             section_id = f"{base_anchor}-{suffix}"
         next_suffix[base_anchor] = suffix + 1
+
+        if len(combined.encode("utf-8")) > EMBEDDING_PASSAGE_MAX_BYTES:
+            for number, (text, start, end, tile_start, tile_end) in enumerate(
+                _embedding_passages(
+                    markdown, start=sec["start_char"], end=sec["end_char"],
+                    evidence=evidence, max_tile_default=max_tile_default,
+                ),
+                start=1,
+            ):
+                out.append({
+                    # Natural heading slugs contain no colons, so these IDs
+                    # cannot collide with headings or their duplicate suffixes.
+                    "section_id": f"{section_id}::p{number}",
+                    "heading": heading,
+                    "text": text,
+                    "start_char": start,
+                    "end_char": end,
+                    "tile_start": tile_start,
+                    "tile_end": tile_end,
+                })
+            continue
 
         tiles = sec.get("tiles") or []
         if tiles:

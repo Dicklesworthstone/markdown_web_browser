@@ -111,6 +111,8 @@ Reindex an existing capture with `POST /jobs/{id}/embeddings/store` and `{"model
 
 Canonical indexing excludes hidden link destinations, titles, reference definitions, comments, and the generated Links Appendix. Literal code remains searchable, including example headings and source comments, without changing the enclosing section's tile provenance. Existing vectors whose inputs included excluded metadata are reported as stale until reindexed. Replacing an empty or metadata-only document clears its prior vectors and source bindings; `replace:false` preserves them. A document with no visible sections and no remaining stale vectors returns a complete empty search result.
 
+Sections larger than 8 KiB of visible UTF-8 text are indexed as bounded passages, including documents with no headings and very long code lines. Splits prefer paragraphs, lines, and words, preserve Unicode and original source offsets, and do not truncate the remaining article. Small sections retain their existing IDs; passage IDs use `<section_id>::p1`, `::p2`, and so on, with tile ranges from each passage's actual source. The byte budget controls input size and does not guarantee compatibility with every provider's token limit. Capture indexing and canonical `embeddings/store` rebuilds use the same passages, and provider failures leave the previous complete index intact. Old whole-section vectors for oversized sections are reported as stale until rebuilt with `replace:true`.
+
 ```bash
 mdwb search 'tariff fee payment plan' --mode hybrid --tag research
 mdwb agent search 'tariff fee payment plan' --mode vector --model hash-bucket-v1

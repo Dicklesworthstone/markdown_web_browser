@@ -22,7 +22,13 @@ from app.embedders import get_embedder
 from app.embeddings import EMBEDDING_DIM, EmbeddingSource, SectionEmbedding, embedding_space_id
 import app.retrieval as retrieval
 from app.retrieval import RetrievalRequest, retrieve
-from app.store import RunRecord, StorageConfig, Store, _extract_sections_for_embedding
+from app.store import (
+    EMBEDDING_PASSAGE_MAX_BYTES,
+    RunRecord,
+    StorageConfig,
+    Store,
+    _extract_sections_for_embedding,
+)
 
 
 @pytest.fixture
@@ -524,6 +530,211 @@ def test_indexing_uses_visible_article_and_literal_code_with_real_tile_provenanc
             "WHERE run_id = ? ORDER BY section_id", ("article",),
         ).all()
     assert [tuple(row) for row in rows] == [("examples", 3, 3), ("guide", 2, 2)]
+
+
+@pytest.mark.parametrize("heading", ["# Long article\n\n", ""], ids=["single-heading", "no-headings"])
+@pytest.mark.parametrize("rebuild", [False, True], ids=["capture", "http-rebuild"])
+def test_large_article_tail_remains_searchable_and_citable(
+    store: Store, monkeypatch: pytest.MonkeyPatch, heading: str, rebuild: bool,
+) -> None:
+    import io
+
+    from PIL import Image
+
+    from app.embedders import EMBEDDING_BATCH_MAX_BYTES
+    from app.tiler import TileSlice
+
+    png = io.BytesIO()
+    Image.new("RGB", (160, 200), "white").save(png, "PNG")
+    image_bytes = png.getvalue()
+    image_digest = hashlib.sha256(image_bytes).hexdigest()
+    tile = TileSlice(
+        index=1, png_bytes=image_bytes, sha256=image_digest,
+        width=160, height=200, scale=1, scale_y=1, device_scale_factor=1,
+        viewport_y_offset=200, source_y_offset=200, overlap_px=0,
+        top_overlap_sha256=None, bottom_overlap_sha256=None,
+    )
+    tail = "Orbital telescope calibration uses the final quasar measurement."
+    markdown = (
+        "<!-- source: tile_0000, sha256=" + "a" * 64 + " -->\n"
+        + heading + "Browser screenshot rendering and page capture operations.\n\n" * 3000
+        + f"<!-- source: tile_0001, sha256={image_digest} -->\n{tail}\n"
+    )
+    assert len(markdown.encode()) > EMBEDDING_BATCH_MAX_BYTES
+    _capture(store, "long-article", markdown)
+    store.write_tiles(job_id="long-article", tiles=[tile])
+    store.write_manifest(job_id="long-article", manifest={"url": "https://example.com/long-article"})
+    client = _search_client(store, monkeypatch)
+    if rebuild:
+        response = client.post("/jobs/long-article/embeddings/store", json={"replace": True})
+        assert response.status_code == 200, response.text
+        count = response.json()["stored"]
+    else:
+        store.write_markdown(job_id="long-article", content=markdown)
+        with store.session() as session:
+            count = session.connection().exec_driver_sql(
+                "SELECT COUNT(*) FROM section_embedding_sources WHERE run_id = ?", ("long-article",),
+            ).scalar_one()
+    assert count > 1
+
+    for mode in ("vector", "hybrid"):
+        response = client.post("/jobs/search", json={
+            "query": "quasar calibration", "mode": mode, "job_id": "long-article", "limit": 1,
+        })
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert not result["partial"] and result["unindexed"] == result["stale"] == 0
+        hit = result["matches"][0]
+        assert "::p" in hit["section_id"] and hit["vector_rank"] == 1
+        assert hit["quote"] == tail == markdown[hit["match_start"]:hit["match_end"]]
+        assert hit["match_start"] > EMBEDDING_BATCH_MAX_BYTES
+        assert hit["tile_start"] <= 1 <= hit["tile_end"]
+        citation = client.post("/jobs/long-article/cite", json={
+            "span": hit["quote"], "start_char": hit["match_start"],
+            "markdown_sha256": hit["markdown_sha256"],
+        })
+        assert citation.status_code == 200, citation.text
+        assert citation.json()["tile_index"] == 1
+        assert citation.json()["tile_sha256"] == image_digest
+        assert citation.json()["start_char"] == markdown.index(tail)
+
+
+@pytest.mark.parametrize("code", ["", "```markdown\r\n", "    "], ids=["prose", "fenced-code", "indented-code"])
+def test_passages_preserve_unicode_and_unbroken_source_lines(code: str) -> None:
+    # Neither character count nor a line-based splitter is a byte bound. The
+    # final multibyte characters must survive every boundary unchanged.
+    body = "漢字🙂e\u0301" * 12000 + "TAIL_SENTINEL"
+    if code.startswith("```"):
+        body = code + "# Literal heading\r\n<!-- source: tile_9999 -->\r\n" + body + "\r\n```\r\n"
+    else:
+        body = code + body + "\r\n"
+    markdown = "# Topic\r\n" + body
+    sections = _extract_sections_for_embedding(markdown, job_id="unicode")
+    assert len(sections) > 2
+    assert "".join(section["text"] for section in sections) == markdown
+    assert [section["section_id"] for section in sections] == [
+        f"topic::p{index}" for index in range(1, len(sections) + 1)
+    ]
+    assert sections == _extract_sections_for_embedding(markdown, job_id="another-run")
+    previous = 0
+    for section in sections:
+        assert 0 < len(section["text"].encode("utf-8")) <= EMBEDDING_PASSAGE_MAX_BYTES
+        assert section["start_char"] == previous
+        assert section["text"] == markdown[section["start_char"]:section["end_char"]]
+        previous = section["end_char"]
+    assert previous == len(markdown)
+
+
+def test_passages_handle_exact_utf8_budget_without_splitting_a_character() -> None:
+    body = "🙂" * 2046 + "é"
+    markdown = "# Topic\n" + body
+    sections = _extract_sections_for_embedding(markdown, job_id="boundary")
+    assert len(sections) == 1 and sections[0]["section_id"] == "topic"
+    assert len(sections[0]["text"].encode()) == EMBEDDING_PASSAGE_MAX_BYTES
+
+    markdown += "漢"
+    sections = _extract_sections_for_embedding(markdown, job_id="boundary")
+    assert len(sections) == 2
+    assert len(sections[0]["text"].encode()) == EMBEDDING_PASSAGE_MAX_BYTES
+    assert sections[1]["text"] == "é漢"
+    assert "".join(section["text"] for section in sections) == markdown
+    assert sections[0]["end_char"] == sections[1]["start_char"] == len(markdown) - 2
+
+
+def test_passages_skip_only_whitespace_windows_and_keep_evidence_after_large_gaps(store: Store) -> None:
+    gap = "\r\n" * (EMBEDDING_PASSAGE_MAX_BYTES * 2)
+    visible = (
+        "# Topic\n" + "A detailed article paragraph with useful source evidence.\n\n" * 500
+        + gap + "TAIL_EVIDENCE after the blank region.\n" + gap
+    )
+    markdown = visible + "<!-- HIDDEN_" + "x" * (EMBEDDING_PASSAGE_MAX_BYTES * 3) + " -->\n"
+    _capture(store, "blank-regions", markdown)
+    sections = _extract_sections_for_embedding(markdown, job_id="blank-regions")
+    assert all(section["text"].strip() for section in sections)
+    assert all(len(section["text"].encode()) <= EMBEDDING_PASSAGE_MAX_BYTES for section in sections)
+    assert "".join("".join(section["text"] for section in sections).split()) == "".join(visible.split())
+    assert all(section["end_char"] <= len(visible) for section in sections)
+    assert any("TAIL_EVIDENCE" in section["text"] for section in sections)
+    for section in sections:
+        assert section["text"] == markdown[section["start_char"]:section["end_char"]]
+    assert store.index_markdown(job_id="blank-regions", markdown=markdown) == len(sections)
+
+
+def test_passages_exclude_hidden_metadata_and_keep_local_tile_provenance() -> None:
+    first = "# Topic\r\n" + "Read [manual] for instructions.\r\n\r\n" * 500
+    code = (
+        "```markdown\r\n# Literal heading\r\n<!-- source: tile_9999 -->\r\n"
+        + "Unicode example 漢字🙂 with literal formatting.\r\n" * 500
+        + "```\r\n"
+    )
+    last = "Final article paragraph with distinct visible evidence.\r\n\r\n" * 500
+    marker = "<!-- source: tile_0008, sha256=" + "b" * 64 + " -->"
+    markdown = (
+        "<!-- source: tile_0007, sha256=" + "a" * 64 + " -->\r\n"
+        + first.replace("[manual]", '[manual](https://example.com/HIDDEN_URL "HIDDEN_TITLE")')
+        + code + marker + "\r\n" + last
+        + "<!-- HIDDEN_COMMENT -->\r\n"
+        + "\r\n## Links Appendix\r\n<!-- links-appendix: generated -->\r\nHIDDEN_APPENDIX\r\n"
+    )
+    sections = _extract_sections_for_embedding(markdown, job_id="visible", tiles_total=9)
+    expected = first + code + "\r\n" + last + "\r\n\r\n"
+    assert "".join(section["text"] for section in sections) == expected
+    assert not any("HIDDEN_" in section["text"] for section in sections)
+    assert any("tile_9999" in section["text"] for section in sections)
+    boundary = markdown.index(marker)
+    for section in sections:
+        assert len(section["text"].encode()) <= EMBEDDING_PASSAGE_MAX_BYTES
+        source = markdown[section["start_char"]:section["end_char"]]
+        source = source.replace('(https://example.com/HIDDEN_URL "HIDDEN_TITLE")', "")
+        source = source.replace(marker, "").replace("<!-- HIDDEN_COMMENT -->", "")
+        assert section["text"] == source
+        if section["end_char"] <= boundary:
+            assert (section["tile_start"], section["tile_end"]) == (7, 7)
+        elif section["start_char"] >= boundary + len(marker):
+            assert (section["tile_start"], section["tile_end"]) == (8, 8)
+        else:
+            assert (section["tile_start"], section["tile_end"]) == (7, 8)
+
+
+def test_passage_ids_cannot_collide_with_numbered_duplicate_or_literal_passage_headings() -> None:
+    markdown = (
+        "# Topic\n" + "Substantive article paragraph.\n\n" * 800
+        + "# Topic\nA duplicate heading.\n"
+        + "# Topic-2\nA numbered heading.\n"
+        + "# Topic::p1\nA literal passage-like heading.\n"
+    )
+    sections = _extract_sections_for_embedding(markdown, job_id="ids")
+    ids = [section["section_id"] for section in sections]
+    assert len(ids) == len(set(ids))
+    assert ids[-3:] == ["topic-3", "topic-2", "topic-p1"]
+    assert all(section_id.startswith("topic::p") for section_id in ids[:-3])
+
+
+def test_old_oversized_section_binding_is_stale_until_public_passage_rebuild(
+    store: Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    markdown = "# Topic\n" + "Read this complete source paragraph.\n\n" * 1000
+    _capture(store, "legacy-large", markdown)
+    old_text = "Topic\n" + markdown.removeprefix("# Topic\n").strip()
+    store.upsert_embeddings(run_id="legacy-large", sections=[SectionEmbedding(
+        section_id="topic", tile_start=0, tile_end=0, vector=_vector(1),
+        model="hash-bucket-v1", dim=EMBEDDING_DIM,
+        source=EmbeddingSource(
+            hashlib.sha256(markdown.encode()).hexdigest(), 0, len(markdown),
+            hashlib.sha256(old_text.encode()).hexdigest(), _space(),
+        ),
+    )])
+    client = _search_client(store, monkeypatch)
+    query = {"query": "complete source", "mode": "vector", "job_id": "legacy-large"}
+    before = client.post("/jobs/search", json=query).json()
+    assert before["partial"] and before["stale"] == before["unindexed"] == 1
+    assert before["matches"] == []
+    rebuilt = client.post("/jobs/legacy-large/embeddings/store", json={"replace": True})
+    assert rebuilt.status_code == 200, rebuilt.text
+    assert rebuilt.json()["stored"] > 1
+    after = client.post("/jobs/search", json=query).json()
+    assert not after["partial"] and after["matches"]
+    assert all(hit["section_id"].startswith("topic::p") for hit in after["matches"])
 
 
 @pytest.mark.asyncio
