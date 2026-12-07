@@ -328,6 +328,12 @@ async def _run_fixture_worker(port: int, root: Path):
         if config.url.endswith("/failure"):
             raise RuntimeError("controlled capture failure")
         config.report_stage("NAVIGATING")
+        if config.url.endswith("/interrupted"):
+            # A native browser operation can keep its writer fence while a
+            # cancellation is draining. The test kills this worker process.
+            import threading
+
+            await jobs._await_thread_write(threading.Event().wait, timeout=60)
         result.manifest.profile_id = config.profile_id
         result.manifest.viewport_width = config.viewport_width
         return result
@@ -688,6 +694,96 @@ async def test_api_redis_dispatch_recovers_admission_and_enforces_shared_capacit
         assert states[0] == "QUEUED" and states.count("DONE") == 1
     await second_store.aclose()
     await store.aclose()
+
+
+@pytest.mark.parametrize("cancel_before_crash", [False, True])
+async def test_cancel_killed_redis_worker_releases_durable_capacity(
+    redis_queue, tmp_path, monkeypatch, cancel_before_crash,
+):
+    from dataclasses import replace
+
+    import httpx
+    from arq.constants import in_progress_key_prefix
+    from app import main as api
+    from app.auth import create_api_key
+    from app.jobs import JobManager
+    from app.store import StorageConfig, Store
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store, dispatch_queue=redis_queue, max_active_jobs=1, max_waiting_jobs=0)
+    monkeypatch.setattr(api, "JOB_MANAGER", manager)
+    monkeypatch.setattr(api, "store", store)
+    monkeypatch.setattr(api, "settings", replace(api.settings, REQUIRE_API_KEY=True))
+    with store.session() as session:
+        key, _ = create_api_key(session, name="worker", owner="worker-test")
+    payload = {
+        "url": "https://example.com/interrupted", "profile_id": "reading",
+        "viewport_width": 704, "semantic_post_enabled": True, "reuse_cache": False,
+    }
+    child = None
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api.app), base_url="http://test",
+            headers={api.settings.API_KEY_HEADER: key},
+        ) as client:
+            submitted = await client.post("/jobs", json=payload)
+            assert submitted.status_code == 202, submitted.text
+            job_id = submitted.json()["id"]
+            child = await asyncio.create_subprocess_exec(
+                sys.executable, "-c",
+                "import asyncio,sys; from pathlib import Path; "
+                "from tests.test_worker_queue import _run_fixture_worker; "
+                "asyncio.run(_run_fixture_worker(int(sys.argv[1]), Path(sys.argv[2])))",
+                str(redis_queue.config.redis_port), str(tmp_path),
+                cwd=Path(__file__).resolve().parents[1],
+            )
+            async with asyncio.timeout(30):
+                while True:
+                    assert child.returncode is None
+                    events = store.read_job_events(job_id, owner="owner:worker-test")
+                    if any(e.get("snapshot", {}).get("state") == "NAVIGATING" for e in events):
+                        break
+                    await asyncio.sleep(0.05)
+            cancel_url = f"/jobs/{job_id}/cancel"
+            reason = {"reason": "stop abandoned capture"}
+            if cancel_before_crash:
+                cancelled = await client.post(cancel_url, params=reason)
+                assert cancelled.status_code == 200
+                await manager.recover_dispatches()
+                assert store.fetch_run(job_id).status == "CAPTURING"
+                assert (await client.post("/jobs", json=payload)).status_code == 503
+            child.kill()
+            await child.wait()
+            pool = await redis_queue.get_pool()
+            assert await pool.ttl(in_progress_key_prefix + job_id) > 60
+            if cancel_before_crash:
+                # Recovery may resume after Redis's worker lease has elapsed.
+                # The queued transport identity still has no executing writer.
+                await pool.pexpire(in_progress_key_prefix + job_id, 1)
+                async with asyncio.timeout(5):
+                    while await redis_queue.get_job_status(job_id) == JobStatus.in_progress:
+                        await asyncio.sleep(0.01)
+                assert await redis_queue.get_job_status(job_id) == JobStatus.queued
+                await manager.recover_dispatches()
+            else:
+                cancelled = await client.post(cancel_url, params=reason)
+                assert cancelled.status_code == 200
+            final = await client.get(f"/jobs/{job_id}")
+            assert final.status_code == 200
+            assert final.json()["state"] == "CANCELLED"
+            assert final.json()["error"] == reason["reason"]
+            await manager.recover_dispatches()
+            states = [e.get("snapshot", {}).get("state") for e in store.read_job_events(
+                job_id, owner="owner:worker-test"
+            )]
+            assert states.count("CANCELLED") == 1
+            assert (await client.post("/jobs", json=payload)).status_code == 202
+    finally:
+        if child is not None and child.returncode is None:
+            child.kill()
+            await child.wait()
+        await manager.shutdown()
+        await store.aclose()
 
 
 async def test_redis_worker_setup_failure_and_fenced_interruption(

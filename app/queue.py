@@ -418,6 +418,12 @@ class JobQueue:
         return None
 
     async def needs_redelivery(self, store: Store, job_id: str) -> bool:
+        # Cancellation is durable even when Redis is offline or its stale
+        # in-progress lease has expired. A live writer keeps its OS fence
+        # until its native work drains; a dead writer releases it immediately.
+        if await asyncio.to_thread(store.dispatch_cancel_reason, job_id=job_id) is not None:
+            await asyncio.to_thread(_reconcile_idle_dispatch, store, job_id, delivery_error=None)
+            return False
         status = await self.get_job_status(job_id)
         if status not in {None, JobStatus.not_found, JobStatus.complete}:
             return False

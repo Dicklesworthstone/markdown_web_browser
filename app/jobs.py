@@ -1828,11 +1828,11 @@ class JobManager:
             if local_task is not None and not local_task.done():
                 if not local_task.cancelling():
                     local_task.cancel()
-            elif backend == "local" or self.dispatch_queue is None:
+            else:
                 from app.queue import _reconcile_idle_dispatch
 
-                # A local writer may have died after cancellation was accepted.
-                # Only its real OS fence proves it no longer owns artifact writes.
+                # A crashed worker can leave a long-lived Redis lease. The
+                # writer fence proves its artifact writes have actually stopped.
                 await _await_thread_write(
                     _reconcile_idle_dispatch, store=self.store, job_id=job_id,
                     delivery_error=None,
