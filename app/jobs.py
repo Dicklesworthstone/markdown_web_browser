@@ -3296,7 +3296,6 @@ def _persist_capture_artifacts(
             count=1, threshold=1,
         ))
     append_warning_log(job_id=job_id, url=url, manifest=manifest)
-    storage.write_manifest(job_id=job_id, manifest=manifest)
     if blended_links:
         serialized_links = serialize_links(blended_links)
         write_links = getattr(storage, "write_links", None)
@@ -3308,6 +3307,9 @@ def _persist_capture_artifacts(
                 insert_links(job_id=job_id, links=serialized_links)
             except Exception as exc:  # pragma: no cover - defensive logging
                 LOGGER.warning("Failed to insert LinkRecord rows for %s: %s", job_id, exc)
+    if isinstance(storage, Store):
+        manifest.artifact_sha256 = storage.capture_file_hashes(job_id)
+    storage.write_manifest(job_id=job_id, manifest=manifest)
     return tile_artifacts
 
 

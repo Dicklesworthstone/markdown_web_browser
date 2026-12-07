@@ -212,6 +212,7 @@ class CaptureManifest:
     embedding_status: str | None = None
     network_policy: dict[str, object] = field(default_factory=dict)
     navigation: dict[str, object] = field(default_factory=dict)
+    artifact_sha256: dict[str, str] = field(default_factory=dict)
 
     def metadata_checklist(self) -> dict[str, Any]:
         """Return the mandatory 6-item capture metadata checklist."""

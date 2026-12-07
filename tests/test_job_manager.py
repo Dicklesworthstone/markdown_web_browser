@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import sys
 import types
 from collections.abc import AsyncGenerator
@@ -133,7 +134,7 @@ async def _fake_runner(*, job_id: str, url: str, store: Store, config=None, requ
         TileSlice(
             index=0,
             png_bytes=b"tile",
-            sha256="sha0",
+            sha256=hashlib.sha256(b"tile").hexdigest(),
             width=100,
             height=100,
             scale=1.0,
@@ -144,6 +145,7 @@ async def _fake_runner(*, job_id: str, url: str, store: Store, config=None, requ
             bottom_overlap_sha256=None,
         )
     ]
+    store.write_markdown(job_id=job_id, content="Fixture article", index_sections=False)
     artifacts = store.write_tiles(job_id=job_id, tiles=tiles)
     store.write_manifest(job_id=job_id, manifest=manifest)
     return CaptureResult(tiles=tiles, manifest=manifest), artifacts
@@ -970,6 +972,56 @@ async def test_job_manager_reuses_cache(tmp_path: Path, monkeypatch: pytest.Monk
     assert second["progress"]["done"] == second["progress"]["total"]
     assert second["artifacts"], "Cache hit should include artifact metadata"
     assert second["id"] not in manager._tasks
+
+
+@pytest.mark.parametrize("artifact", ["out.md", "links.json", "artifact/artifacts.json", "artifact/tiles/tile_0000.png"])
+@pytest.mark.parametrize("missing", [False, True])
+async def test_damaged_evidence_falls_back_to_intact_capture_then_recaptures(tmp_path, monkeypatch, artifact, missing):
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    monkeypatch.setattr(jobs_module, "append_warning_log", lambda **kwargs: None)
+    settings = jobs_module.global_settings
+    monkeypatch.setattr(jobs_module, "global_settings", replace(settings, ocr=replace(settings.ocr, local_url="")))
+    captured = []
+
+    async def runner(**kwargs):
+        result, _ = await _fake_runner(**kwargs)
+        job_id = kwargs["job_id"]
+        captured.append(job_id)
+        artifacts = jobs_module._persist_capture_artifacts(
+            storage=store, job_id=job_id, url=kwargs["url"], capture_result=result,
+            markdown="[guide](https://example.com/guide)", ocr_links=[],
+        )
+        return result, artifacts
+
+    manager = JobManager(store=store, runner=runner)
+    request = JobCreateRequest(url="https://example.com/source")
+    try:
+        for _ in range(2):
+            snap = await manager.create_job(request.model_copy(update={"reuse_cache": False}))
+            await manager._tasks[snap["id"]]
+            assert manager.get_snapshot(snap["id"])["state"] == "DONE"
+
+        for position in [1, 0]:
+            record = store.fetch_run(captured[position])
+            manifest = store.read_manifest(record.id)
+            assert {"out.md", "links.json", "artifact/artifacts.json"} <= manifest["artifact_sha256"].keys()
+            file = Path(record.cache_path) / artifact
+            if missing:
+                file.rename(file.with_suffix(".missing"))
+            else:
+                file.write_bytes(b"corrupted")
+            next_job = await manager.create_job(request)
+            if position == 1:
+                assert next_job["cache_source_job_id"] == captured[0]
+                assert next_job["cache_hit"] is True
+            else:
+                await manager._tasks[next_job["id"]]
+                assert manager.get_snapshot(next_job["id"])["state"] == "DONE"
+                assert captured == [*captured[:2], next_job["id"]]
+                assert store.read_markdown(next_job["id"]).startswith("[guide]")
+    finally:
+        await manager.shutdown()
+        await store.aclose()
 
 
 @pytest.mark.asyncio
@@ -3345,7 +3397,7 @@ async def test_ocr_postprocessing_keeps_health_and_stream_live_and_drains_capaci
             assert "## Invoice" in markdown
             assert "Invoice 7319: 42." in markdown
             assert "[Guide](https://example.com/guide)" in markdown
-            assert "<!-- source: tile_0000," in markdown and "sha256=sha0" in markdown
+            assert "<!-- source: tile_0000," in markdown and f"sha256={hashlib.sha256(b'tile').hexdigest()}" in markdown
             manifest = store.read_manifest(job_id)
             assert manifest["tiles_total"] == 1 and manifest["sections_embedded"] >= 1
             assert manifest["stitch_ms"] >= 0

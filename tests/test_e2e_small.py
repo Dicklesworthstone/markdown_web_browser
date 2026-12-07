@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -14,6 +16,8 @@ from app.capture import CaptureResult
 from app.jobs import JobManager
 from app.schemas import JobCreateRequest
 from app.store import StorageConfig, Store
+from app.tiler import TileSlice
+from PIL import Image
 
 
 def test_cached_capture_is_served_through_real_api_and_store(
@@ -34,9 +38,18 @@ def test_cached_capture_is_served_through_real_api_and_store(
     paths = store.allocate_run(
         job_id="source-run", url=request.url, started_at=now, cache_key=cache_key
     )
+    image = io.BytesIO()
+    Image.new("RGB", (4, 4), "white").save(image, format="PNG")
+    png = image.getvalue()
+    digest = hashlib.sha256(png).hexdigest()
+    store.write_tiles(job_id="source-run", tiles=[TileSlice(
+        index=0, png_bytes=png, sha256=digest, width=4, height=4, scale=1.0,
+        source_y_offset=0, viewport_y_offset=0, overlap_px=0,
+        top_overlap_sha256=None, bottom_overlap_sha256=None,
+    )])
     markdown = (
         "# Invoice\n\n| Item | Amount |\n| --- | --- |\n| Widget | 42 |\n\n"
-        "<!-- source: tile_0000, y=0, sha256=fixture -->\n"
+        f"<!-- source: tile_0000, y=0, sha256={digest} -->\n"
         "[Guide](https://example.com/guide)\n"
     )
     links = {"anchors": [{"href": "https://example.com/guide", "text": "Guide", "source": "dom"}]}

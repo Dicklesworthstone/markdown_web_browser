@@ -1239,6 +1239,54 @@ class Store:
             )
             return list(session.exec(page)), total
 
+    @staticmethod
+    def _capture_file_hashes(paths: RunPaths) -> dict[str, str]:
+        """Bind the article and its lookup evidence to a completed capture."""
+        files = [paths.markdown_path]
+        for path in (paths.artifacts_manifest_path, paths.links_path, paths.dom_snapshot_path, paths.dom_overlay_path):
+            if path.is_file():
+                files.append(path)
+        hashes = {}
+        for path in files:
+            with path.open("rb") as source:
+                hashes[path.relative_to(paths.root).as_posix()] = hashlib.file_digest(source, "sha256").hexdigest()
+        return hashes
+
+    def capture_file_hashes(self, job_id: str) -> dict[str, str]:
+        return self._capture_file_hashes(self._paths_for_job(job_id))
+
+    def _cache_artifacts_intact(self, record: RunRecord) -> bool:
+        paths = self._paths_for_record(record)
+        manifest = json.loads(paths.manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict) or manifest.get("error") or manifest.get("validation_failures"):
+            return False
+        sweep = manifest.get("sweep_stats") or {}
+        if not isinstance(sweep, dict) or sweep.get("truncated_by_max_steps") or manifest.get("embedding_status") == "failed":
+            return False
+        if not paths.markdown_path.is_file():
+            return False
+        if manifest.get("artifact_sha256") and self._capture_file_hashes(paths) != manifest["artifact_sha256"]:
+            return False
+        expected = manifest.get("tiles_total", record.tiles_total)
+        if not paths.artifacts_manifest_path.is_file():
+            return expected in (0, None)
+        tiles = json.loads(paths.artifacts_manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(tiles, list) or (expected is not None and len(tiles) != expected):
+            return False
+        root = paths.root.resolve()
+        for index, item in enumerate(tiles):
+            if not isinstance(item, dict) or item.get("index") != index:
+                return False
+            tile = paths.tiles_dir / f"tile_{index:04d}.png"
+            if item.get("path") != tile.relative_to(paths.root).as_posix():
+                return False
+            if not tile.resolve().is_relative_to(root) or not tile.is_file():
+                return False
+            with tile.open("rb") as source:
+                if hashlib.file_digest(source, "sha256").hexdigest() != item.get("sha256"):
+                    return False
+        return True
+
     def find_cache_hit(
         self,
         cache_key: str | None,
@@ -1273,33 +1321,22 @@ class Store:
                 scoped_owner = owner
             # NULL identifies anonymous runs; it must also constrain cache reuse.
             statement = statement.where(col(RunRecord.owner_key) == scoped_owner)
-            for record in session.exec(statement):
-                if bool(getattr(record, "cache_invalidated", False)):
-                    continue
-                if record.validation_failure_count not in (None, 0):
-                    continue
-                try:
-                    manifest_path = Path(record.manifest_path)
-                except TypeError:
-                    continue
-                if not manifest_path.exists():
-                    continue
-                try:
-                    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
-                except Exception:
-                    continue
-                if not isinstance(manifest_data, Mapping):
-                    continue
-                if manifest_data.get("validation_failures"):
-                    continue
-                if manifest_data.get("error"):
-                    continue
-                sweep_stats = manifest_data.get("sweep_stats")
-                if isinstance(sweep_stats, Mapping) and bool(
-                    sweep_stats.get("truncated_by_max_steps")
-                ):
-                    continue
-                return record
+            candidates = list(session.exec(statement))
+        # Release the database connection before reading or hashing capture files.
+        checked: set[tuple[str, str]] = set()
+        for record in candidates:
+            if record.cache_invalidated or record.validation_failure_count not in (None, 0):
+                continue
+            source = record.cache_path, record.manifest_path
+            if source in checked:
+                continue
+            checked.add(source)
+            try:
+                if self._cache_artifacts_intact(record):
+                    return record
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                # An unreadable candidate cannot prevent reuse of an older intact capture.
+                continue
         return None
 
     def register_cached_run(
@@ -2807,6 +2844,7 @@ class Store:
             paths.markdown_path,
             paths.links_path,
             paths.dom_snapshot_path,
+            paths.dom_overlay_path,
             paths.artifacts_manifest_path,
             paths.tiles_dir,
         ):
