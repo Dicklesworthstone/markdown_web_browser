@@ -669,6 +669,59 @@ async def test_stop_capture_failure_retries_and_completion_wins_the_race(browser
     assert errors == []
 
 
+async def test_dashboard_discards_previous_account_responses(browser_page, ui_server):
+    page, errors = browser_page
+    base, state = ui_server
+    state["auth_required"] = True
+    # A public response has already arrived, but its decoded body reaches the
+    # UI after the account changes. This also exercises clients that ignore abort.
+    await page.add_init_script("""() => {
+        const request = window.fetch.bind(window);
+        const pending = new Map();
+        window.finishAccountReads = () => {
+            for (const resolve of pending.values()) resolve();
+        };
+        window.waitingAccountReads = pending;
+        window.fetch = async (url, options) => {
+            const response = await request(url, options);
+            const path = new URL(url, location.href).pathname;
+            if (!['/jobs/1/manifest.json', '/jobs/1/links.json', '/jobs/1/artifacts', '/jobs'].includes(path))
+                return response;
+            const data = await response.json();
+            if (path === '/jobs' && data.id !== '2') return {ok: true, json: async () => data};
+            return {
+                ok: true, status: 200,
+                json: async () => {
+                    await new Promise(resolve => pending.set(path, resolve));
+                    if (path.endsWith('manifest.json')) return {url: 'old-account-manifest'};
+                    if (path.endsWith('links.json')) return [{href:'https://old-account-link.test/'}];
+                    if (path.endsWith('artifacts')) return [{id:'old-account-artifact'}];
+                    return data;
+                }
+            };
+        };
+    }""")
+    await page.goto(base)
+    await page.locator("#job-url").fill("https://example.com/alice-first")
+    await page.locator("#run-job").click()
+    await page.wait_for_function("window.waitingAccountReads.size === 3")
+    await page.locator("#job-url").fill("https://example.com/alice-second")
+    await page.locator("#run-job").click()
+    await page.wait_for_function("window.waitingAccountReads.size === 4")
+    await page.get_by_role("textbox", name="API key").fill("bob-key")
+    await page.get_by_role("button", name="Sign in", exact=True).click()
+    await expect(page.locator("#job-id")).to_have_value("demo")
+    await page.evaluate("window.finishAccountReads()")
+    await page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    await expect(page.locator("#job-url")).to_have_value("")
+    await expect(page.locator("#job-id")).to_have_value("demo")
+    await expect(page.locator("#run-job")).to_be_enabled()
+    await expect(page.locator("[data-run-status]")).to_have_text("")
+    for field in ("links", "manifest", "artifacts"):
+        await expect(page.locator(f'[data-sse-field="{field}"]')).not_to_contain_text("old-account")
+    assert errors == []
+
+
 async def test_dashboard_sse_uses_the_same_safe_renderer(browser_page, ui_server):
     page, errors = browser_page
     base, _ = ui_server

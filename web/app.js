@@ -443,48 +443,39 @@ function initSseHandlers() {
     }
   };
 
-  const fetchTemplateJson = async (template, jobId) => {
-    const target = buildTemplateUrl(template, jobId);
-    const response = await fetch(target, { headers: authHeaders() });
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`);
+  let viewController = null;
+
+  const refreshJson = async (field, template, jobId) => {
+    if (state.jobId !== jobId) return;
+    const { signal } = viewController;
+    try {
+      const response = await fetch(buildTemplateUrl(template, jobId), {
+        headers: authHeaders(), signal,
+      });
+      if (response.status === 404) return;
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.json();
+      if (!signal.aborted && (field !== 'artifacts' || Array.isArray(data))) {
+        updateField(field, JSON.stringify(data));
+      }
+    } catch (error) {
+      if (!signal.aborted) console.error(`Failed to refresh ${field}`, error);
     }
-    return response.json();
   };
 
-  const refreshLinks = async (jobId) => {
-    const template = root.dataset.linksTemplate || '/jobs/{job_id}/links.json';
-    try {
-      const data = await fetchTemplateJson(template, jobId);
-      updateField('links', JSON.stringify(data));
-    } catch (error) {
-      if (!(error?.message || '').includes('404')) {
-        console.error('Failed to refresh links', error);
-      }
-    }
-  };
-
-  const refreshManifest = async (jobId) => {
-    const template = root.dataset.manifestTemplate || '/jobs/{job_id}/manifest.json';
-    try {
-      const data = await fetchTemplateJson(template, jobId);
-      updateField('manifest', JSON.stringify(data));
-    } catch (error) {
-      if (!(error?.message || '').includes('404')) {
-        console.error('Failed to refresh manifest', error);
-      }
-    }
-  };
+  const refreshLinks = jobId => refreshJson('links', root.dataset.linksTemplate || '/jobs/{job_id}/links.json', jobId);
+  const refreshManifest = jobId => refreshJson('manifest', root.dataset.manifestTemplate || '/jobs/{job_id}/manifest.json', jobId);
 
   const refreshMarkdown = async (jobId) => {
     if (!jobId || jobId === 'demo') {
       return;
     }
-    const activeSource = source;
+    if (jobId !== state.jobId) return;
+    const { signal } = viewController;
     const mdUrl = buildTemplateUrl('/jobs/{job_id}/result.md', jobId);
     const rawUrl = buildTemplateUrl('/jobs/{job_id}/result.md/raw', jobId);
     try {
-      const response = await fetch(mdUrl, { headers: authHeaders() });
+      const response = await fetch(mdUrl, { headers: authHeaders(), signal });
       if (!response.ok) {
         if (response.status !== 404) {
           throw new Error(`HTTP ${response.status}`);
@@ -492,44 +483,27 @@ function initSseHandlers() {
         return;
       }
       const markdown = await response.text();
-      if (state.jobId !== jobId || source !== activeSource) return;
+      if (signal.aborted) return;
       let rawMarkdown = markdown;
       try {
-        const rawResp = await fetch(rawUrl, { headers: authHeaders() });
+        const rawResp = await fetch(rawUrl, { headers: authHeaders(), signal });
         if (rawResp.ok) {
           rawMarkdown = await rawResp.text();
         }
       } catch {
         // Fall back to result.md content
       }
-      if (state.jobId !== jobId || source !== activeSource) return;
+      if (signal.aborted) return;
       previewComplete = true;
       updateField('rendered', markdown);
       updateField('raw', rawMarkdown);
     } catch (error) {
-      if (!(error?.message || '').includes('404')) {
-        console.error('Failed to refresh markdown', error);
-      }
+      if (!signal.aborted) console.error('Failed to refresh markdown', error);
     }
   };
 
-  const refreshArtifacts = async (jobId) => {
-    if (!jobId || jobId === 'demo') {
-      return;
-    }
-    const artifactsUrl = buildTemplateUrl('/jobs/{job_id}/artifacts', jobId);
-    try {
-      const response = await fetch(artifactsUrl, { headers: authHeaders() });
-      if (!response.ok) {
-        return;
-      }
-      const data = await response.json();
-      if (Array.isArray(data)) {
-        updateField('artifacts', JSON.stringify(data));
-      }
-    } catch (error) {
-      console.error('Failed to refresh artifacts', error);
-    }
+  const refreshArtifacts = jobId => {
+    if (jobId && jobId !== 'demo') return refreshJson('artifacts', '/jobs/{job_id}/artifacts', jobId);
   };
 
   const state = {
@@ -607,7 +581,9 @@ function initSseHandlers() {
         lastSequence = Number(event.lastEventId);
       }
     });
-    source.onopen = () => setStatus(`Connected (${state.jobId})`, 'success');
+    source.onopen = () => {
+      if (source === activeSource) setStatus(`Connected (${state.jobId})`, 'success');
+    };
     source.onerror = async () => {
       if (source !== activeSource) return;
       setStatus('Disconnected — retrying…', 'warning');
@@ -654,7 +630,18 @@ function initSseHandlers() {
     state.jobId = resolved;
     previewSequence = -1;
     previewComplete = false;
-    updateField('raw', '');
+    if (viewController) {
+      viewController.abort();
+      // Clear both the primary panes and details derived from the previous manifest.
+      for (const element of [
+        ...fieldMap.values(), warningListEl, blocklistHitsEl, sweepStatsEl, validationListEl,
+        sweepSummaryEl, validationSummaryEl, ocrQuotaEl, ocrBatchesEl, ocrAutotuneEl,
+        seamSummaryEl, seamTableEl, domAssistSummaryEl, domAssistTableEl,
+      ]) {
+        if (element) element.textContent = '';
+      }
+    }
+    viewController = new AbortController();
     root.dataset.jobId = resolved;
     const jobField = document.getElementById('job-id');
     if (jobField) {
@@ -776,7 +763,7 @@ function initSseHandlers() {
 
   connect(state.jobId);
 
-  return { connect, refreshLinks, refreshMarkdown, refreshArtifacts };
+  return { connect, refreshLinks, get signal() { return viewController.signal; } };
 }
 
 function renderManifest(
@@ -2377,6 +2364,7 @@ function initStreamControls(sse) {
     statusEl.dataset.variant = variant;
   };
 
+  let submission = null;
   const submitJob = async () => {
     const urlValue = urlInput?.value.trim();
     if (!urlValue) {
@@ -2398,6 +2386,8 @@ function initStreamControls(sse) {
       payload.ocr_policy = ocrSelect.value;
     }
 
+    const signal = sse.signal;
+    submission = signal;
     runButton.disabled = true;
     setRunStatus('Submitting capture job…');
     try {
@@ -2405,12 +2395,14 @@ function initStreamControls(sse) {
         method: 'POST',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload),
+        signal,
       });
       if (!response.ok) {
         const text = await response.text();
         throw new Error(text || `HTTP ${response.status}`);
       }
       const job = await response.json();
+      if (signal.aborted) return;
       if (job?.id) {
         jobInput.value = job.id;
         if (root) {
@@ -2422,10 +2414,14 @@ function initStreamControls(sse) {
         setRunStatus('Submission succeeded but response missing job id.', 'error');
       }
     } catch (error) {
+      if (signal.aborted) return;
       console.error('Job submission failed', error);
       setRunStatus(error.message || 'Failed to submit job', 'error');
     } finally {
-      runButton.disabled = false;
+      if (submission === signal) {
+        submission = null;
+        runButton.disabled = false;
+      }
     }
   };
 
@@ -2445,41 +2441,24 @@ function initStreamControls(sse) {
     submitJob();
   });
 
-  const refreshButton = document.querySelector('[data-links-refresh]');
-  if (refreshButton) {
-    const manualRefresh = async () => {
-      const template = root.dataset.linksTemplate || '/jobs/{job_id}/links.json';
-      const jobId = root.dataset.jobId || jobInput.value.trim() || 'demo';
-      const url = buildTemplateUrl(template, jobId);
-      try {
-        const response = await fetch(url, { headers: authHeaders() });
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
-        }
-        const data = await response.json();
-        const target = root.querySelector('[data-sse-field=\"links\"]');
-        renderLinks(target, JSON.stringify(data));
-      } catch (error) {
-        console.error('Failed to refresh links', error);
-      }
-    };
+  document.querySelector('[data-links-refresh]')?.addEventListener('click', () => {
+    sse.refreshLinks(root.dataset.jobId || 'demo');
+  });
 
-    refreshButton.addEventListener('click', () => {
-      const jobId = root.dataset.jobId || jobInput.value.trim() || 'demo';
-      if (sse?.refreshLinks) {
-        sse.refreshLinks(jobId);
-        return;
-      }
-      manualRefresh();
-    });
-  }
-
+  return {
+    reset() {
+      submission = null;
+      runButton.disabled = false;
+      if (urlInput) urlInput.value = '';
+      setRunStatus('');
+    },
+  };
 }
 
 function init() {
   setupTabs();
   const sse = initSseHandlers();
-  initStreamControls(sse);
+  const controls = initStreamControls(sse);
   const profiles = setupProfiles({
     select: document.getElementById('profile'),
     host: document.querySelector('[data-profile-manager]'),
@@ -2488,7 +2467,9 @@ function init() {
   setupAuthentication(() => {
     apiKeyOverride = '';
     profiles.reset();
-    document.querySelectorAll('[data-sse-field]').forEach(el => { el.textContent = ''; });
+    controls?.reset();
+    crawledLinks.clear();
+    persistCrawledLinks();
     sse?.connect('demo', { accountChanged: true });
   }).catch(error => console.error('Authentication settings unavailable', error));
 }
