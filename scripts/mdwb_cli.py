@@ -2094,6 +2094,9 @@ def search(
         None, "--model", help="Embedding backend; defaults to the server's capture backend"
     ),
     job_id: Optional[str] = typer.Option(None, "--job-id", help="Search one owned capture"),
+    crawl_id: Optional[str] = typer.Option(
+        None, "--crawl-id", help="Search completed captures belonging to one owned crawl"
+    ),
     distinct_revisions: bool = typer.Option(
         True, "--distinct-revisions/--all-captures",
         help="Group repeated captures of the same URL and exact Markdown revision.",
@@ -2114,7 +2117,7 @@ def search(
     api_root = _resolve_settings(api_base).base_url
     try:
         body = JobSearchRequest.model_validate({
-            "query": query, "mode": mode, "model": model, "job_id": job_id,
+            "query": query, "mode": mode, "model": model, "job_id": job_id, "crawl_id": crawl_id,
             "limit": limit, "state": state, "url_contains": url_contains, "tag": tag,
             "distinct_revisions": distinct_revisions,
         }).model_dump(mode="json", exclude_none=True)
@@ -2302,6 +2305,23 @@ def _agent_command(*arguments: str) -> str:
     return shlex.join(["mdwb", "agent", *arguments])
 
 
+def _agent_search_command(request: Mapping[str, Any], *, mode: str | None = None) -> str:
+    """Retain the exact retrieval scope in retries and explicit lexical fallbacks."""
+    selected_mode = mode or request["mode"]
+    arguments = ["search", "--mode", selected_mode]
+    for name in ("model", "crawl_id", "job_id", "tag", "state", "url_contains", "limit", "context_chars"):
+        value = request.get(name)
+        if name == "state" and value is None and selected_mode == "lexical" and request["mode"] != "lexical":
+            # Semantic search defaults to DONE. Lexical's broader default must
+            # not introduce unfinished captures into the fallback corpus.
+            value = "DONE"
+        if value is not None:
+            arguments.extend(["--" + name.replace("_", "-"), str(value)])
+    arguments.append("--distinct-revisions" if request["distinct_revisions"] else "--all-captures")
+    arguments.extend(["--", request["query"]])
+    return _agent_command(*arguments)
+
+
 def _agent_observed_diagnostics(snapshot: dict[str, Any]) -> dict[str, Any]:
     manifest = snapshot.get("manifest")
     if not isinstance(manifest, dict):
@@ -2450,6 +2470,9 @@ def agent_search(
         None, "--model", help="Embedding backend; defaults to the server's capture backend"
     ),
     job_id: Optional[str] = typer.Option(None, "--job-id", help="Search one owned capture"),
+    crawl_id: Optional[str] = typer.Option(
+        None, "--crawl-id", help="Search completed captures belonging to one owned crawl"
+    ),
     distinct_revisions: bool = typer.Option(
         True, "--distinct-revisions/--all-captures",
         help="Group repeated captures of the same URL and exact Markdown revision.",
@@ -2468,7 +2491,7 @@ def agent_search(
 
         try:
             request = JobSearchRequest.model_validate({
-                "query": query, "mode": mode, "model": model, "job_id": job_id,
+                "query": query, "mode": mode, "model": model, "job_id": job_id, "crawl_id": crawl_id,
                 "limit": limit, "context_chars": context_chars, "tag": tag,
                 "state": state, "url_contains": url_contains,
                 "distinct_revisions": distinct_revisions,
@@ -2480,11 +2503,18 @@ def agent_search(
             from app.retrieval import RetrievalResponse
 
             response_model = RetrievalResponse
-        with _client_ctx(_resolve_settings(api_base)) as client:
-            data = _agent_json(
-                client.post("/jobs/search", json=request.model_dump(mode="json", exclude_none=True)),
-                response_model,
-            )
+        body = request.model_dump(mode="json", exclude_none=True)
+        retry = _agent_search_command(body)
+        try:
+            with _client_ctx(_resolve_settings(api_base)) as client:
+                data = _agent_json(client.post("/jobs/search", json=body), response_model)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in {408, 429} or exc.response.status_code >= 500:
+                outcome["next_actions"] = [retry]
+            raise
+        except httpx.RequestError:
+            outcome["next_actions"] = [retry]
+            raise
         outcome["data"] = data
         if data.get("partial") or data.get("unreadable", 0):
             outcome["status"] = "partial"
@@ -2503,6 +2533,10 @@ def agent_search(
                         "--start-char", str(position), "--", match["job_id"], span,
                     )
                 )
+        if outcome["status"] == "partial":
+            outcome["next_actions"].append(retry)
+            if request.mode != "lexical":
+                outcome["next_actions"].append(_agent_search_command(body, mode="lexical"))
     _run_agent("search", operation, json_output=json_output, api_base=api_base)
 
 

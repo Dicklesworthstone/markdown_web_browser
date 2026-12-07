@@ -93,17 +93,28 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     from PIL import Image
     from typer.testing import CliRunner
 
-    from app.auth import create_api_key
+    from app.auth import authenticate, create_api_key
+    from app.crawl_store import CrawlStore
     from app.stitch import stitch_markdown
     from app.tiler import TileSlice
     from scripts import mdwb_cli
 
     quote = "Revenue grew 12%."
-    job_id = "citation"
     url = "https://example.org/earnings"
     with isolated_store.session() as session:
         alice, _ = create_api_key(session, "author", owner="alice", rate_limit=1000)
         bob, _ = create_api_key(session, "reader", owner="bob", rate_limit=1000)
+    owner = authenticate(alice, isolated_store, secured_settings).owner_key
+    journal = CrawlStore(isolated_store)
+    crawl_id = "earnings-crawl"
+    journal.create(
+        crawl_id=crawl_id, owner=owner,
+        config={"seed_url": url, "max_pages": 1, "max_depth": 0, "max_concurrency": 1},
+        options={}, limit=32,
+    )
+    page = journal.activate_page(crawl_id, url, owner=owner)
+    assert page is not None and page.job_id is not None
+    job_id = page.job_id
     with grant_capture(isolated_store, secured_settings, alice, job_id):
         isolated_store.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
     png = io.BytesIO()
@@ -176,6 +187,15 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
         assert visible.json()["tile_sha256"] == tile.sha256
     isolated_store.write_markdown(job_id=job_id, content=markdown)
 
+    # An identical later capture outside the crawl must never replace the
+    # reserved child's identity when search groups exact saved revisions.
+    with grant_capture(isolated_store, secured_settings, alice, "outside-crawl"):
+        isolated_store.allocate_run(
+            job_id="outside-crawl", url=url, started_at=datetime.now(timezone.utc),
+        )
+        isolated_store.write_markdown(job_id="outside-crawl", content=markdown)
+        isolated_store.update_status(job_id="outside-crawl", status="DONE")
+
     # Exercise capture submission and continuation through the real HTTP
     # handlers. Only browser execution is replaced by this persisted fixture.
     from app import main
@@ -207,14 +227,18 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     assert watched["data"]["markdown"] == markdown
     assert watched["data"]["markdown_sha256"] == citation["markdown_sha256"]
 
-    searched = agent(["search", '"Revenue grew"', "--job-id", job_id])
+    # The capture is DONE while its parent page is still active: results become
+    # searchable immediately, before the crawler checkpoints page success.
+    searched = agent(["search", '"Revenue grew"', "--crawl-id", crawl_id])
     assert searched["data"]["returned"] == searched["data"]["total_matched"] == 1
     match = searched["data"]["matches"][0]
+    assert match["job_id"] == job_id
     assert markdown[match["match_start"]:match["match_end"]] == match["quote"]
     command = shlex.split(searched["next_actions"][0])
     assert command[:3] == ["mdwb", "agent", "cite"]
     assert command[command.index("--start-char") + 1] == str(match["match_start"])
     cited = agent(command[2:])
+    assert cited["data"]["job_id"] == job_id
     assert cited["data"]["span"] == match["quote"]
     assert cited["data"]["markdown_sha256"] == watched["data"]["markdown_sha256"]
     assert cited["data"]["tile_sha256"] == tile.sha256
@@ -223,11 +247,12 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     for mode in ("vector", "hybrid"):
         retrieved = agent([
             "search", '"Revenue grew"', "--mode", mode, "--job-id", job_id,
-            "--context-chars", "0",
+            "--crawl-id", crawl_id, "--context-chars", "0",
         ])
         assert retrieved["data"]["mode"] == mode
         assert retrieved["data"]["backend"] == "sqlite-vec"
         hit = retrieved["data"]["matches"][0]
+        assert hit["job_id"] == job_id and retrieved["data"]["returned"] == 1
         assert hit["vector_rank"] == 1 and hit["section_id"]
         assert markdown[hit["match_start"]:hit["match_end"]] == hit["quote"]
         continuation = shlex.split(retrieved["next_actions"][0])
@@ -2270,24 +2295,39 @@ def test_cli_retrieval_modes_and_partial_indexes_use_actual_api(
     from contextlib import nullcontext
     from datetime import datetime, timezone
     import json
+    import shlex
 
     from typer.testing import CliRunner
 
-    from app.auth import create_api_key
+    from app.auth import authenticate, create_api_key
+    from app.crawl_store import CrawlStore
     from scripts import mdwb_cli
 
     with isolated_store.session() as session:
         key, _ = create_api_key(session, "researcher", owner="research", rate_limit=1000)
     client.headers["X-API-Key"] = key
-    job_id = "billing-capture"
+    owner = authenticate(key, isolated_store, secured_settings).owner_key
+    journal = CrawlStore(isolated_store)
+    crawl_id = "billing-crawl"
+    url = "https://example.com/billing"
+    journal.create(
+        crawl_id=crawl_id, owner=owner,
+        config={"seed_url": url, "max_pages": 1, "max_depth": 0, "max_concurrency": 1},
+        options={}, limit=32,
+    )
+    page = journal.activate_page(crawl_id, url, owner=owner)
+    assert page is not None and page.job_id is not None
+    job_id = page.job_id
     markdown = "# Pricing\nMonthly subscription cost, invoice billing and enterprise quota tiers.\n"
     with grant_capture(isolated_store, secured_settings, key, job_id):
         isolated_store.allocate_run(
-            job_id=job_id, url="https://example.com/billing", started_at=datetime.now(timezone.utc),
+            job_id=job_id, url=url, started_at=datetime.now(timezone.utc),
             tags=["research"],
         )
         isolated_store.write_markdown(job_id=job_id, content=markdown)
         isolated_store.update_status(job_id=job_id, status="DONE")
+    journal.complete_page(crawl_id, page, owner=owner, status="success")
+    assert journal.finish_if_idle(crawl_id, owner=owner)
 
     monkeypatch.setattr(mdwb_cli, "_client", lambda *args, **kwargs: nullcontext(client))
     monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *args, **kwargs: nullcontext(client))
@@ -2296,7 +2336,7 @@ def test_cli_retrieval_modes_and_partial_indexes_use_actual_api(
     for mode in ("vector", "hybrid"):
         output = runner.invoke(mdwb_cli.cli, [
             "search", query, "--mode", mode, "--model", "hash-bucket-v1",
-            "--job-id", job_id, "--tag", "research", "--json",
+            "--crawl-id", crawl_id, "--job-id", job_id, "--tag", "research", "--json",
         ])
         assert output.exit_code == 0, output.output
         data = json.loads(output.stdout)
@@ -2305,7 +2345,7 @@ def test_cli_retrieval_modes_and_partial_indexes_use_actual_api(
         assert hit["job_id"] == job_id and hit["vector_rank"] == 1
         assert markdown[hit["match_start"]:hit["match_end"]] == hit["quote"]
     pretty = runner.invoke(mdwb_cli.cli, [
-        "search", query, "--mode", "vector", "--url-contains", "/billing",
+        "search", query, "--mode", "vector", "--crawl-id", crawl_id, "--url-contains", "/billing",
     ])
     assert pretty.exit_code == 0 and "subscription" in pretty.output
     unknown = runner.invoke(mdwb_cli.cli, ["search", query, "--mode", "unknown"])
@@ -2320,7 +2360,7 @@ def test_cli_retrieval_modes_and_partial_indexes_use_actual_api(
         session.commit()
     partial = runner.invoke(mdwb_cli.cli, [
         "agent", "search", "subscription", "--mode", "hybrid", "--job-id", job_id,
-        "--url-contains", "/billing", "--json",
+        "--crawl-id", crawl_id, "--tag", "research", "--url-contains", "/billing", "--json",
     ])
     assert partial.exit_code == 2, partial.output
     result = json.loads(partial.stdout)
@@ -2328,6 +2368,19 @@ def test_cli_retrieval_modes_and_partial_indexes_use_actual_api(
     assert result["data"]["partial"] is True and result["data"]["unindexed"] == 1
     assert result["data"]["matches"][0]["vector_rank"] is None
     assert result["warnings"] and result["next_actions"]
+    retry, fallback = result["next_actions"][-2:]
+    for action, expected_exit in ((retry, 2), (fallback, 0)):
+        arguments = shlex.split(action)
+        assert arguments[:3] == ["mdwb", "agent", "search"]
+        assert arguments[arguments.index("--crawl-id") + 1] == crawl_id
+        assert arguments[arguments.index("--job-id") + 1] == job_id
+        assert arguments[arguments.index("--tag") + 1] == "research"
+        resumed = runner.invoke(mdwb_cli.cli, arguments[1:])
+        assert resumed.exit_code == expected_exit, resumed.output
+        resumed_data = json.loads(resumed.stdout)["data"]
+        assert resumed_data["returned"] == 1 and resumed_data["matches"][0]["job_id"] == job_id
+        match = resumed_data["matches"][0]
+        assert markdown[match["match_start"]:match["match_end"]] == match["quote"]
     invalid = runner.invoke(mdwb_cli.cli, [
         "agent", "search", query, "--mode", "unknown", "--json",
     ])

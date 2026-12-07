@@ -72,6 +72,16 @@ Retry-After: 30
 
 Omit `job_id` to search the caller's corpus. Terms are AND-combined, quoted phrases match literally, and matching is case insensitive. Provenance comments, the generated Links Appendix, and Markdown link destinations are excluded. `context_chars` controls the context around the selected match; the excerpt stays within the same source segment and line.
 
+Set `crawl_id` to search a crawl as a collection. Only captures reserved by that
+owned crawl and currently marked `DONE` are eligible. Completed captures are
+searchable while the parent is still running, paused, or cancelled, including
+after an API restart and before the parent records a child's completion.
+`job_id`, state, tag, and URL filters all intersect with this collection. Ranks,
+revision grouping, result limits, and counts are computed within that scope.
+An empty crawl returns an empty result. Unknown and other owners' crawl IDs both
+return HTTP 404; semantic requests reject those scopes before generating a query
+embedding. `crawl_id` and `job_id` also work with `POST /jobs/search/text`.
+
 Each result includes `job_id`, `url`, `state`, `score`, `line_number`, `matched_line`, `quote`, `markdown_sha256`, `match_start`, and `match_end`. `quote` is an exact substring of the stored Markdown. Its character offsets are half-open: `markdown[match_start:match_end] == quote`. The SHA-256 identifies the full UTF-8 Markdown revision. Pass `quote` as `span`, `match_start` as `start_char`, and `markdown_sha256` to `POST /jobs/{id}/cite` to select that exact occurrence and require the same revision. `mdwb agent search` includes all three in its citation continuation command.
 
 In lexical mode, `total_scanned` counts all owned/filter-matching runs examined, `total_matched` counts matching documents before the result limit, `returned` counts emitted hits, and `unreadable` counts runs whose Markdown is missing or cannot be read. Equal scores are ordered by job ID.
@@ -83,6 +93,7 @@ Set `mode` to `vector` to rank by embedding similarity, or `hybrid` to combine l
   "query": "tariff fee payment plan",
   "mode": "hybrid",
   "model": "hash-bucket-v1",
+  "crawl_id": "crawl_example",
   "tag": "research",
   "limit": 10
 }
@@ -103,9 +114,17 @@ Canonical indexing excludes hidden link destinations, titles, reference definiti
 ```bash
 mdwb search 'tariff fee payment plan' --mode hybrid --tag research
 mdwb agent search 'tariff fee payment plan' --mode vector --model hash-bucket-v1
+mdwb search 'tariff fee payment plan' --crawl-id crawl_example --mode hybrid
+mdwb agent search 'tariff fee payment plan' --crawl-id crawl_example --mode hybrid
 ```
 
-The agent command retains revision-bound citation continuations. It exits with status 2 and a `partial` envelope when requested search coverage is incomplete; its diagnostics identify the omitted indexes or sources.
+The agent command retains revision-bound citation continuations for each returned
+child capture. It exits with status 2 and a `partial` envelope when requested
+search coverage is incomplete; its diagnostics identify the omitted indexes or
+sources. Suggested retry and lexical-search commands preserve the crawl and
+other filters. A semantic-to-lexical continuation explicitly retains the default
+`DONE` state filter. These are suggested commands; the requested search mode is
+never changed automatically.
 
 ### Citations from exact captured occurrences
 

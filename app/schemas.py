@@ -1010,6 +1010,10 @@ class JobSearchRequest(BaseModel):
         description="Embedding backend; defaults to the configured capture backend for semantic search",
     )
     job_id: str | None = Field(default=None, description="Search one owned capture only")
+    crawl_id: str | None = Field(
+        default=None, min_length=1, max_length=128,
+        description="Search completed captures belonging to this owned crawl; intersects other filters",
+    )
     distinct_revisions: bool = Field(
         default=False,
         description="Group hits from the same URL and exact Markdown revision before ranking. "
@@ -1339,6 +1343,8 @@ class JobSearchTextRequest(BaseModel):
     """Alias of JobSearchRequest — kept for /jobs/search/text clarity."""
 
     query: str = Field(..., min_length=1, max_length=512)
+    job_id: str | None = None
+    crawl_id: str | None = Field(default=None, min_length=1, max_length=128)
     distinct_revisions: bool = False
     state: str | None = Field(default=None)
     limit: int = Field(default=25, ge=1, le=200)

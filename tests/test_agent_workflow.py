@@ -235,12 +235,14 @@ def test_agent_search_preserves_complete_response_and_builds_safe_revision_bound
         assert request.method == "POST" and request.url.path == "/jobs/search"
         query = JobSearchRequest.model_validate_json(request.content)
         assert query.query == "revenue" and query.job_id == "job" and query.context_chars == 40
+        assert query.crawl_id == "research-crawl"
         assert query.distinct_revisions is (not all_captures)
         return httpx.Response(200, json=response)
 
     result, payload = invoke_agent(
         monkeypatch, handler, [
-            "search", "revenue", "--job-id", "job", "--context-chars", "40",
+            "search", "revenue", "--job-id", "job", "--crawl-id", "research-crawl",
+            "--context-chars", "40",
             *(["--all-captures"] if all_captures else []),
         ]
     )
@@ -250,6 +252,177 @@ def test_agent_search_preserves_complete_response_and_builds_safe_revision_bound
         "mdwb", "agent", "cite", "--markdown-sha256", digest,
         "--start-char", "100", "--", "job", span,
     ]
+
+
+@pytest.mark.parametrize("mode", ["lexical", "vector", "hybrid"])
+@pytest.mark.parametrize("agent", [False, True])
+def test_search_cli_forwards_crawl_and_intersecting_filters(monkeypatch, mode, agent):
+    submitted = []
+    response = {
+        "query": "revenue", "matches": [], "returned": 0, "total_scanned": 0,
+        "total_matched": 0,
+    }
+    if mode != "lexical":
+        response.update(mode=mode, candidate_limit=1500)
+
+    def handler(request):
+        assert request.method == "POST" and request.url.path == "/jobs/search"
+        submitted.append(JobSearchRequest.model_validate_json(request.content))
+        return httpx.Response(200, json=response)
+
+    with httpx.Client(base_url="https://api.example", transport=httpx.MockTransport(handler)) as client:
+        monkeypatch.setattr(mdwb_cli, "_client", lambda *a, **kw: nullcontext(client))
+        monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *a, **kw: nullcontext(client))
+        result = CliRunner().invoke(mdwb_cli.cli, [
+            *(["agent"] if agent else []), "search", "revenue", "--mode", mode,
+            "--crawl-id", "research-crawl", "--job-id", "capture", "--tag", "research",
+            "--state", "DONE", "--url-contains", "/earnings?quarter=2", "--limit", "7",
+            "--model", "hash-bucket-v1", "--all-captures", "--json",
+        ])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    if agent:
+        AgentEnvelope.model_validate(payload)
+        assert len(result.stdout.splitlines()) == 1
+        assert payload["data"] == response
+    else:
+        assert payload == response
+    assert submitted == [JobSearchRequest(
+        query="revenue", mode=mode, crawl_id="research-crawl", job_id="capture",
+        tag="research", state="DONE", url_contains="/earnings?quarter=2", limit=7,
+        model="hash-bucket-v1", distinct_revisions=False,
+    )]
+
+
+@pytest.mark.parametrize("crawl_id", ["", "x" * 129])
+@pytest.mark.parametrize("agent", [False, True])
+def test_search_cli_rejects_invalid_crawl_id_before_http(monkeypatch, crawl_id, agent):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(500)
+
+    with httpx.Client(base_url="https://api.example", transport=httpx.MockTransport(handler)) as client:
+        monkeypatch.setattr(mdwb_cli, "_client", lambda *a, **kw: nullcontext(client))
+        monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *a, **kw: nullcontext(client))
+        result = CliRunner().invoke(mdwb_cli.cli, [
+            *(["agent"] if agent else []), "search", "revenue", "--crawl-id", crawl_id,
+        ])
+    assert calls == []
+    assert result.exit_code == (1 if agent else 2), result.output
+    if agent:
+        envelope = AgentEnvelope.model_validate_json(result.stdout)
+        assert len(result.stdout.splitlines()) == 1
+        assert json.loads(result.stdout)["diagnostics"]["error"]["code"] == "invalid_request"
+        assert envelope.next_actions == []
+    else:
+        assert "Invalid search" in result.output
+
+
+@pytest.mark.parametrize("mode", ["lexical", "vector", "hybrid"])
+def test_agent_crawl_search_404_never_suggests_a_broader_query(monkeypatch, mode):
+    calls = []
+
+    def handler(request):
+        calls.append(JobSearchRequest.model_validate_json(request.content))
+        return httpx.Response(404, json={"detail": "Crawl not found"})
+
+    result, payload = invoke_agent(monkeypatch, handler, [
+        "search", "revenue", "--mode", mode, "--crawl-id", "unknown-or-foreign",
+        "--job-id", "capture", "--tag", "research",
+    ])
+    assert result.exit_code == 1 and payload["ok"] is False
+    assert payload["status"] == "error" and payload["data"] == {}
+    assert payload["diagnostics"]["error"] == {
+        "code": "not_found", "message": "Crawl not found", "http_status": 404,
+    }
+    assert payload["next_actions"] == []
+    assert len(calls) == 1 and calls[0].crawl_id == "unknown-or-foreign"
+
+
+@pytest.mark.parametrize("failure", ["connection", "timeout", 408, 429, 503])
+def test_agent_search_transient_failure_offers_exact_scoped_retry(monkeypatch, failure):
+    query = '--revenue "12%" $5; $(echo unsafe) — déjà vu'
+    submitted = []
+    endpoint = "https://api.example/custom/v1"
+    used_endpoints = []
+
+    def handler(request):
+        assert request.url.path == "/custom/v1/jobs/search"
+        body = json.loads(request.content)
+        submitted.append(body)
+        if len(submitted) == 1:
+            if failure == "connection":
+                raise httpx.ConnectError("unavailable", request=request)
+            if failure == "timeout":
+                raise httpx.ReadTimeout("unavailable", request=request)
+            return httpx.Response(failure, json={"detail": "temporarily unavailable"})
+        return httpx.Response(200, json={
+            "query": query, "mode": "hybrid", "matches": [], "candidate_limit": 1500,
+        })
+
+    def client_context(settings, **kwargs):
+        used_endpoints.append(settings.base_url)
+        return httpx.Client(base_url=settings.base_url, transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(mdwb_cli, "_client_ctx", client_context)
+    runner = CliRunner()
+    result = runner.invoke(mdwb_cli.cli, [
+        "agent", "search", "--mode", "hybrid", "--model", "hash-bucket-v1",
+        "--crawl-id", "research-crawl", "--job-id", "capture", "--tag", "financial research",
+        "--state", "DONE", "--url-contains", "/earnings?quarter=2", "--limit", "9",
+        "--context-chars", "0", "--all-captures", "--api-base", endpoint, "--", query,
+    ])
+    payload = AgentEnvelope.model_validate_json(result.stdout)
+    assert result.exit_code == 1 and payload.status == "error", result.output
+    assert len(result.stdout.splitlines()) == 1 and len(submitted) == 1
+    retry, = payload.next_actions
+    command = shlex.split(retry)
+    assert command[:5] == ["mdwb", "agent", "search", "--api-base", endpoint]
+    assert command[-2:] == ["--", query]
+    resumed = runner.invoke(mdwb_cli.cli, command[1:])
+    assert resumed.exit_code == 0, resumed.output
+    assert len(submitted) == 2 and submitted[0] == submitted[1]
+    assert used_endpoints == [endpoint, endpoint]
+
+
+@pytest.mark.parametrize("mode", ["vector", "hybrid"])
+@pytest.mark.parametrize("state", [None, "DONE"])
+@pytest.mark.parametrize("all_captures", [False, True])
+def test_partial_search_continuations_keep_crawl_scope_and_effective_state(
+    monkeypatch, mode, state, all_captures,
+):
+    submitted = []
+    query = '--revenue "12%"'
+
+    def handler(request):
+        body = json.loads(request.content)
+        submitted.append(body)
+        if body["mode"] == "lexical":
+            return httpx.Response(200, json={
+                "query": query, "matches": [], "returned": 0, "total_scanned": 0,
+            })
+        return httpx.Response(200, json={
+            "query": query, "mode": mode, "matches": [], "candidate_limit": 1500,
+            "partial": True, "unindexed": 1, "warnings": ["One capture is not indexed."],
+        })
+
+    result, payload = invoke_agent(monkeypatch, handler, [
+        "search", "--mode", mode, "--model", "hash-bucket-v1", "--crawl-id", "research-crawl",
+        "--job-id", "capture", "--tag", "financial research", "--url-contains", "/earnings?x=1",
+        "--limit", "7", "--context-chars", "0",
+        *(["--state", state] if state else []), *(["--all-captures"] if all_captures else []),
+        "--", query,
+    ])
+    assert result.exit_code == 2 and payload["status"] == "partial"
+    assert len(submitted) == 1  # Fallback and retry are suggestions, never automatic requests.
+    retry, fallback = payload["next_actions"]
+    retried, _ = invoke_agent(monkeypatch, handler, shlex.split(retry)[2:])
+    assert retried.exit_code == 2 and submitted[1] == submitted[0]
+    continued, lexical = invoke_agent(monkeypatch, handler, shlex.split(fallback)[2:])
+    assert continued.exit_code == 0 and lexical["status"] == "complete"
+    assert submitted[2] == {**submitted[0], "mode": "lexical", "state": "DONE"}
 
 
 def article_response(verb, *, partial=False):

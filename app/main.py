@@ -32,6 +32,7 @@ from app.auth import AUTH_CONTEXT, authenticate, current_owner, owns_resource
 from app.rate_limit import consume_shared
 from app.queue import JobQueue
 from app.crawler import CrawlConfig, get_crawler
+from app.crawl_store import CrawlNotFoundError
 from app.dom_links import blend_dom_with_ocr, demo_dom_links, demo_ocr_links, serialize_links
 from app.extraction import TextExtraction, extract_markdown, extract_source_todos, extract_table_page, summarize_source
 from app.profiles import (
@@ -813,7 +814,7 @@ async def schema_discovery() -> dict[str, Any]:
             "capture": {
                 "POST /jobs": "Submit a single URL. Returns 202 + JobSnapshot.",
                 "POST /jobs/batch": "Submit up to 200 URLs in one request. Returns 202 + BatchJobResponse with per-URL cache_hit and job_id.",
-                "POST /jobs/crawl": "Kick off a depth-1 crawl that reuses the capture pipeline.",
+                "POST /jobs/crawl": "Start a durable breadth-first crawl with max_depth 0-2 and max_concurrency 1-16.",
                 "POST /replay": "Replay a stored manifest by enqueueing a new capture.",
             },
             "live": {
@@ -836,6 +837,8 @@ async def schema_discovery() -> dict[str, Any]:
                 "GET /jobs/{id}/artifact/{path}": "Read any artifact (tiles, links.json, dom_snapshot.html, manifest.json).",
             },
             "embed": {
+                "POST /jobs/search": "Lexical, vector, or hybrid retrieval with exact source quotes; optional crawl_id scopes completed captures from one owned crawl.",
+                "POST /jobs/search/text": "Lexical retrieval with optional crawl_id and job_id filters.",
                 "POST /jobs/{id}/embeddings/search": "Search sqlite-vec section embeddings. Body: {vector: [..], top_k: 5}.",
             },
             "control": {
@@ -854,7 +857,9 @@ async def schema_discovery() -> dict[str, Any]:
         },
         "cli": {
             "mdwb fetch <url> [--watch] [--reuse-cache] [--semantic-post]": "Submit + optionally stream a capture.",
-            "mdwb crawl <seed_url> [--watch] [--max-pages] [--domain-allowlist]": "Depth-1 crawl.",
+            "mdwb crawl <seed_url> [--watch] [--max-pages] [--max-concurrency] [--domain-allowlist]": "Durable bounded parallel crawl.",
+            "mdwb search <query> [--crawl-id] [--mode lexical|vector|hybrid]": "Search completed captures in an owned crawl or the matching owned corpus.",
+            "mdwb agent search <query> [--crawl-id] [--mode lexical|vector|hybrid]": "Grounded search with revision-bound citation commands and scoped continuations.",
             "mdwb show <job_id> [--ocr-metrics]": "Dump latest snapshot (table or JSON).",
             "mdwb stream <job_id>": "Tail SSE feed.",
             "mdwb events <job_id>": "Tail NDJSON event log.",
@@ -1295,6 +1300,17 @@ async def search_jobs(
     http_request: Request,
 ) -> JobSearchResponse | RetrievalResponse:
     """Search the complete owned corpus with exact, revision-bound excerpts."""
+    active_store = _active_store()
+    owner = get_request_owner(http_request)
+    if request.crawl_id is not None:
+        try:
+            # Refuse inaccessible collections before asking an embedding backend
+            # to process the query. The scan rechecks scope in its own snapshot.
+            await asyncio.to_thread(
+                active_store.validate_crawl_scope, request.crawl_id, owner=owner,
+            )
+        except CrawlNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Crawl not found") from exc
     if request.mode != "lexical":
         from app.embedders import list_embedders
 
@@ -1315,27 +1331,33 @@ async def search_jobs(
         options["state"] = request.state or "DONE"
         try:
             return await retrieve(
-                _active_store(),
+                active_store,
                 RetrievalRequest.model_validate(options),
-                owner=get_request_owner(http_request),
+                owner=owner,
                 query_vector=vector,
                 embedding_space=space,
             )
+        except CrawlNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Crawl not found") from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=400, detail={"code": "invalid-retrieval", "message": str(exc)}
             ) from exc
-    result = await _active_store().asearch_markdown(
-        query=request.query,
-        job_id=request.job_id,
-        state=request.state,
-        owner=get_request_owner(http_request),
-        url_contains=request.url_contains,
-        tag=request.tag,
-        limit=request.limit,
-        context_chars=request.context_chars,
-        distinct_revisions=request.distinct_revisions,
-    )
+    try:
+        result = await active_store.asearch_markdown(
+            query=request.query,
+            job_id=request.job_id,
+            crawl_id=request.crawl_id,
+            state=request.state,
+            owner=owner,
+            url_contains=request.url_contains,
+            tag=request.tag,
+            limit=request.limit,
+            context_chars=request.context_chars,
+            distinct_revisions=request.distinct_revisions,
+        )
+    except CrawlNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Crawl not found") from exc
     return JobSearchResponse.model_validate(result)
 
 

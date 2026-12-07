@@ -9,15 +9,22 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from sqlalchemy import text
+
 from app.auth import ResourceOwner
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Connection, RowMapping
+    from sqlalchemy.sql.elements import TextClause
     from app.store import Store
 
 
 class CrawlCapacityError(RuntimeError):
     """The shared crawl admission limit has been reached."""
+
+
+class CrawlNotFoundError(LookupError):
+    """The requested crawl is absent or unavailable to this owner."""
 
 
 @dataclass(frozen=True)
@@ -123,6 +130,38 @@ class CrawlStore:
             (crawl_id, owner),
         ).mappings().first()
         return _crawl(row) if row is not None else None
+
+    @staticmethod
+    def validate_search_scope(
+        connection: Connection, crawl_id: str, *, owner: str | None,
+    ) -> None:
+        """Authorize a crawl within the caller's read snapshot, without schema writes."""
+        tables = connection.exec_driver_sql(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' "
+            "AND name IN ('crawl_runs','crawl_pages')"
+        ).scalar_one()
+        if tables != 2:
+            raise CrawlNotFoundError("Crawl not found")
+        owned = connection.exec_driver_sql(
+            "SELECT 1 FROM crawl_runs WHERE crawl_id=? AND owner_key IS ?",
+            (crawl_id, owner),
+        ).first()
+        if owned is None:
+            raise CrawlNotFoundError("Crawl not found")
+
+    @classmethod
+    def search_predicate(
+        cls, connection: Connection, crawl_id: str, *, owner: str | None,
+    ) -> TextClause:
+        """Select completed captures from reserved children, regardless of parent progress."""
+        cls.validate_search_scope(connection, crawl_id, owner=owner)
+        return text(
+            "runs.status='DONE' AND runs.id IN ("
+            "SELECT page.job_id FROM crawl_pages AS page "
+            "JOIN crawl_runs AS parent ON parent.crawl_id=page.crawl_id "
+            "WHERE page.crawl_id=:search_crawl_id "
+            "AND parent.owner_key IS :search_crawl_owner)"
+        ).bindparams(search_crawl_id=crawl_id, search_crawl_owner=owner)
 
     def create(
         self,

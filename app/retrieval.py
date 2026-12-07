@@ -36,6 +36,7 @@ class RetrievalRequest(BaseModel):
     mode: Literal["lexical", "vector", "hybrid"] = "hybrid"
     model: str = Field(default=DEFAULT_EMBEDDING_MODEL, min_length=1, max_length=128)
     job_id: str | None = None
+    crawl_id: str | None = Field(default=None, min_length=1, max_length=128)
     state: str | None = None
     tag: str | None = None
     url_contains: str | None = None
@@ -231,15 +232,12 @@ def _retrieve(
     )
     lexical = _SearchWindow[_Candidate](window)
     vectors = _SearchWindow[_Candidate](window)
-    statement = store._run_listing_statement(
-        state=request.state, profile_id=None, owner=owner, enforce_owner=True,
-        url_contains=request.url_contains, cache_hit=None, tag=request.tag,
-    )
-    if request.job_id is not None:
-        statement = statement.where(col(RunRecord.id) == request.job_id)
-    statement = statement.order_by(col(RunRecord.id)).execution_options(yield_per=128)
     with store.session() as session:
         session.connection().exec_driver_sql("BEGIN")
+        statement = store._search_run_statement(
+            session, owner=owner, job_id=request.job_id, crawl_id=request.crawl_id,
+            state=request.state, url_contains=request.url_contains, tag=request.tag,
+        ).order_by(col(RunRecord.id)).execution_options(yield_per=128)
         for run in session.exec(statement):
             if cancelled.is_set():
                 break

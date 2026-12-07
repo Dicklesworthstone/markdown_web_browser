@@ -17,6 +17,7 @@ import pytest
 from sqlalchemy import event
 
 from app.auth import queued_owner
+from app.crawl_store import CrawlNotFoundError, CrawlStore, PersistedPage
 from app.embedders import get_embedder
 from app.embeddings import EMBEDDING_DIM, EmbeddingSource, SectionEmbedding, embedding_space_id
 import app.retrieval as retrieval
@@ -962,3 +963,277 @@ def test_reindex_restores_numbered_and_duplicate_headings_as_separate_sources(st
             assert hit["lexical_rank"] == 1 and "invoice" in hit["quote"]
         else:
             assert hit["lexical_rank"] is None
+
+
+def _crawl_collection(
+    store: Store, *, crawl_id: str = "crawl-docs", owner: str | None = None,
+) -> tuple[CrawlStore, dict[str, PersistedPage]]:
+    """Real reservations, captured artifacts, and a finished child awaiting its parent."""
+    journal = CrawlStore(store)
+    seed_url = "https://example.com/docs/"
+    journal.create(
+        crawl_id=crawl_id, owner=owner, options={}, limit=32,
+        config={
+            "seed_url": seed_url, "max_pages": 8, "max_depth": 1,
+            "max_concurrency": 2, "crawl_delay_ms": 0,
+        },
+    )
+    seed = journal.activate_page(crawl_id, seed_url, owner=owner)
+    assert seed is not None and seed.job_id is not None
+    _capture(
+        store, seed.job_id, "# Guide\nneedle with broad introductory background material\n",
+        owner=owner, tags=["docs"], url=seed_url,
+    )
+    _bind(store, seed.job_id, _vector(0.4, math.sqrt(0.84)))
+    names = ("article", "other-tag", "failed", "cancelled", "paused", "queued")
+    journal.complete_page(
+        crawl_id, seed, owner=owner, status="success",
+        frontier=[seed_url + name for name in names],
+    )
+    pages = {"seed": seed}
+    for name, state, page_state, tags, article, vector in (
+        ("article", "DONE", "success", ["docs"], "# Answer\nneedle needle needle\n", _vector(1)),
+        ("other-tag", "DONE", "success", ["other"], "# Other\nneedle other collection\n", _vector(1)),
+        ("failed", "FAILED", "failed", ["docs"], "# Failed\nneedle\n", _vector(1)),
+        ("cancelled", "CANCELLED", "cancelled", ["docs"], "# Cancelled\nneedle\n", _vector(1)),
+        ("paused", "DONE", None, ["docs"], "# Paused\nneedle completed before parent checkpoint\n", _vector(0.8, 0.6)),
+    ):
+        page = journal.activate_page(crawl_id, seed_url + name, owner=owner)
+        assert page is not None and page.job_id is not None
+        pages[name] = page
+        _capture(store, page.job_id, article, owner=owner, tags=tags, state=state, url=page.url)
+        _bind(store, page.job_id, vector)
+        if page_state is not None:
+            journal.complete_page(crawl_id, page, owner=owner, status=page_state)
+    return journal, pages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["lexical", "vector", "hybrid"])
+async def test_crawl_scope_intersects_filters_before_reading_grouping_and_ranking(
+    store: Store, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    _, pages = _crawl_collection(store, owner="alice")
+    article_id = pages["article"].job_id
+    assert article_id is not None
+    # A same-owner, same-domain, same-revision capture would win the ID tie
+    # outside this scope. Grouping must never substitute it for a crawl member.
+    _capture(
+        store, "000-outside", store.read_markdown(article_id), owner="alice",
+        tags=["docs"], url=pages["article"].url,
+    )
+    _bind(store, "000-outside", _vector(1))
+    seen: list[str] = []
+    original = retrieval._read_markdown
+
+    def observe(active_store: Store, job_id: str, **kwargs) -> str:
+        seen.append(job_id)
+        return original(active_store, job_id, **kwargs)
+
+    monkeypatch.setattr(retrieval, "_read_markdown", observe)
+    with queued_owner("alice"):
+        result = await _search(
+            store, "needle", mode=mode, owner="bob", vector=_vector(1),
+            crawl_id="crawl-docs", tag="docs", limit=1, distinct_revisions=True,
+        )
+        assert result.total_scanned == 3
+        assert set(seen) == {pages[name].job_id for name in ("seed", "article", "paused")}
+        assert [hit.job_id for hit in result.matches] == [article_id]
+        hit = result.matches[0]
+        markdown = store.read_markdown(article_id)
+        assert hit.quote == markdown[hit.match_start:hit.match_end]
+        assert hit.markdown_sha256 == hashlib.sha256(markdown.encode()).hexdigest()
+
+        seen.clear()
+        outside = await _search(
+            store, "needle", mode=mode, owner="bob", vector=_vector(1),
+            crawl_id="crawl-docs", job_id="000-outside",
+        )
+        assert outside.total_scanned == outside.returned == 0 and seen == []
+        failed = await _search(
+            store, "needle", mode=mode, vector=_vector(1), crawl_id="crawl-docs", state="FAILED",
+        )
+        assert failed.total_scanned == failed.returned == 0 and seen == []
+        filtered = await _search(
+            store, "needle", mode=mode, vector=_vector(1), crawl_id="crawl-docs",
+            tag="docs", state="DONE", url_contains="/article", job_id=article_id,
+        )
+        assert [item.job_id for item in filtered.matches] == [article_id]
+        assert filtered.total_scanned == 1 and seen == [article_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parent_state", ["running", "cancelled", "failed", "completed"])
+async def test_crawl_scope_keeps_completed_captures_after_parent_pause_and_reopen(
+    store: Store, parent_state: str,
+) -> None:
+    journal, pages = _crawl_collection(store)
+    paused = pages["paused"]
+    assert paused.job_id is not None
+    if parent_state == "cancelled":
+        assert journal.request_cancel("crawl-docs", owner=None)
+        journal.complete_page("crawl-docs", paused, owner=None, status="cancelled")
+        assert journal.finish_if_idle("crawl-docs", owner=None)
+    elif parent_state == "failed":
+        journal.fail("crawl-docs", owner=None, error="parent interrupted")
+    elif parent_state == "completed":
+        journal.complete_page("crawl-docs", paused, owner=None, status="success")
+        journal.skip_page("crawl-docs", "https://example.com/docs/queued", owner=None)
+        assert journal.finish_if_idle("crawl-docs", owner=None)
+    record = journal.get("crawl-docs", owner=None)
+    assert record is not None and record.status == parent_state
+    reopened = Store(store.config)
+    statements: list[str] = []
+
+    def record_statement(connection, cursor, statement, parameters, context, executemany):
+        statements.append(statement.lstrip().upper())
+
+    event.listen(reopened.engine, "before_cursor_execute", record_statement)
+    try:
+        reopened.validate_crawl_scope("crawl-docs", owner=None)
+        expected = {pages[name].job_id for name in ("seed", "article", "paused")}
+        lexical = reopened.search_markdown(
+            query="needle", owner=None, crawl_id="crawl-docs", tag="docs",
+        )
+        assert {hit["job_id"] for hit in lexical["matches"]} == expected
+        assert lexical["total_scanned"] == 3
+        for mode in ("lexical", "vector", "hybrid"):
+            result = await _search(
+                reopened, "needle", mode=mode, vector=_vector(1),
+                crawl_id="crawl-docs", tag="docs",
+            )
+            assert {hit.job_id for hit in result.matches} == expected
+            assert result.total_scanned == 3
+        assert not any(sql.startswith(("CREATE", "ALTER", "DROP", "INSERT", "UPDATE", "DELETE")) for sql in statements)
+    finally:
+        event.remove(reopened.engine, "before_cursor_execute", record_statement)
+        await reopened.aclose()
+
+
+@pytest.mark.asyncio
+async def test_absent_crawl_scope_never_creates_schema_or_falls_back_to_global_search(store: Store) -> None:
+    _capture(store, "outside", "# Outside\nneedle\n", index=True)
+    statements: list[str] = []
+
+    def record_statement(connection, cursor, statement, parameters, context, executemany):
+        statements.append(statement.lstrip().upper())
+
+    event.listen(store.engine, "before_cursor_execute", record_statement)
+    try:
+        with pytest.raises(CrawlNotFoundError, match="^Crawl not found$"):
+            store.validate_crawl_scope("missing", owner=None)
+        with pytest.raises(CrawlNotFoundError, match="^Crawl not found$"):
+            await store.asearch_markdown(query="needle", owner=None, crawl_id="missing")
+        for mode in ("lexical", "vector", "hybrid"):
+            with pytest.raises(CrawlNotFoundError, match="^Crawl not found$"):
+                await _search(store, "needle", mode=mode, vector=_vector(1), crawl_id="missing")
+        with store.engine.connect() as connection:
+            assert connection.exec_driver_sql(
+                "SELECT count(*) FROM sqlite_master WHERE name IN ('crawl_runs','crawl_pages')"
+            ).scalar_one() == 0
+        assert not any(sql.startswith(("CREATE", "ALTER", "DROP", "INSERT", "UPDATE", "DELETE")) for sql in statements)
+    finally:
+        event.remove(store.engine, "before_cursor_execute", record_statement)
+
+
+@pytest.mark.asyncio
+async def test_crawl_scope_uses_the_scan_connection_with_a_single_connection_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.store as storage
+
+    create_engine = storage.create_engine
+
+    def one_connection(*args, **kwargs):
+        return create_engine(*args, pool_size=1, max_overflow=0, pool_timeout=0.1, **kwargs)
+
+    monkeypatch.setattr(storage, "create_engine", one_connection)
+    instance = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    try:
+        _crawl_collection(instance)
+        instance.validate_crawl_scope("crawl-docs", owner=None)
+        lexical = await instance.asearch_markdown(
+            query="needle", owner=None, crawl_id="crawl-docs", tag="docs",
+        )
+        assert lexical["total_scanned"] == lexical["returned"] == 3
+        for mode in ("lexical", "vector", "hybrid"):
+            result = await _search(
+                instance, "needle", mode=mode, vector=_vector(1), crawl_id="crawl-docs", tag="docs",
+            )
+            assert result.total_scanned == result.returned == 3
+    finally:
+        await instance.aclose()
+
+
+def test_public_crawl_search_only_returns_member_captures_and_keeps_empty_scope_empty(
+    store: Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, pages = _crawl_collection(store)
+    _capture(store, "outside", "# Outside\nneedle needle needle needle\n", index=True)
+    journal = CrawlStore(store)
+    journal.create(
+        crawl_id="empty", owner=None, options={}, limit=32,
+        config={"seed_url": "https://example.com/empty", "max_pages": 1, "max_depth": 0},
+    )
+    client = _search_client(store, monkeypatch)
+    expected = {pages[name].job_id for name in ("seed", "article", "paused")}
+    for mode in ("lexical", "vector", "hybrid"):
+        response = client.post("/jobs/search", json={
+            "query": "needle", "mode": mode, "crawl_id": "crawl-docs", "tag": "docs",
+        })
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["total_scanned"] == 3 and {hit["job_id"] for hit in data["matches"]} == expected
+        for hit in data["matches"]:
+            source = store.read_markdown(hit["job_id"])
+            assert source[hit["match_start"]:hit["match_end"]] == hit["quote"]
+            assert hashlib.sha256(source.encode()).hexdigest() == hit["markdown_sha256"]
+        empty = client.post("/jobs/search", json={"query": "needle", "mode": mode, "crawl_id": "empty"})
+        assert empty.status_code == 200, empty.text
+        assert empty.json()["total_scanned"] == 0 and empty.json()["matches"] == []
+    alias = client.post("/jobs/search/text", json={
+        "query": "needle", "crawl_id": "crawl-docs", "job_id": pages["paused"].job_id,
+    })
+    assert alias.status_code == 200, alias.text
+    assert alias.json()["total_scanned"] == 1
+    assert [hit["job_id"] for hit in alias.json()["matches"]] == [pages["paused"].job_id]
+    outside_alias = client.post("/jobs/search/text", json={
+        "query": "needle", "crawl_id": "crawl-docs", "job_id": "outside",
+    })
+    assert outside_alias.status_code == 200, outside_alias.text
+    assert outside_alias.json()["total_scanned"] == 0 and outside_alias.json()["matches"] == []
+
+
+def test_public_crawl_search_hides_missing_and_foreign_scopes_before_embedding(
+    store: Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.main as main
+    from app.auth import create_api_key
+
+    _crawl_collection(store, owner="owner:alice")
+    with store.session() as session:
+        alice, _ = create_api_key(session, "Alice", owner="alice", rate_limit=1000)
+        bob, _ = create_api_key(session, "Bob", owner="bob", rate_limit=1000)
+    client = _search_client(store, monkeypatch, require_key=True)
+    embedding_calls: list[str] = []
+
+    async def forbidden_embedding(model, texts):
+        embedding_calls.append(model)
+        raise AssertionError("Unauthorized or nonexistent crawl must be rejected before embedding")
+
+    monkeypatch.setattr(main, "_embed_texts", forbidden_embedding)
+    errors = []
+    for mode in ("lexical", "vector", "hybrid"):
+        for key, crawl_id in ((bob, "crawl-docs"), (alice, "missing"), (bob, "' OR 1=1 --")):
+            response = client.post("/jobs/search", json={
+                "query": "needle", "mode": mode, "crawl_id": crawl_id,
+            }, headers={main.settings.API_KEY_HEADER: key})
+            assert response.status_code == 404, response.text
+            errors.append(response.json())
+    assert errors and all(error == errors[0] for error in errors)
+    assert embedding_calls == []
+    for crawl_id in ("", "x" * 129):
+        response = client.post("/jobs/search", json={
+            "query": "needle", "crawl_id": crawl_id,
+        }, headers={main.settings.API_KEY_HEADER: alice})
+        assert response.status_code == 422, response.text

@@ -1166,6 +1166,47 @@ class Store:
             statement = statement.where(col(RunRecord.cache_hit) == cache_hit)
         return statement
 
+    def validate_crawl_scope(self, crawl_id: str, *, owner: str | None) -> None:
+        """Read-only preflight for callers that must authorize before remote embedding."""
+        from app.crawl_store import CrawlStore
+
+        scoped_owner = current_owner()
+        if scoped_owner is None:
+            scoped_owner = owner
+        with self.session() as session:
+            connection = session.connection()
+            connection.exec_driver_sql("BEGIN")
+            CrawlStore.validate_search_scope(connection, crawl_id, owner=scoped_owner)
+
+    def _search_run_statement(
+        self,
+        session: Session,
+        *,
+        owner: str | None,
+        job_id: str | None,
+        crawl_id: str | None,
+        state: str | None,
+        url_contains: str | None,
+        tag: str | None,
+    ) -> SelectOfScalar[RunRecord]:
+        """Use one scope and one read snapshot for lexical and grounded retrieval."""
+        statement = self._run_listing_statement(
+            state=state, profile_id=None, owner=owner, enforce_owner=True,
+            url_contains=url_contains, cache_hit=None, tag=tag,
+        )
+        if job_id is not None:
+            statement = statement.where(col(RunRecord.id) == job_id)
+        if crawl_id is not None:
+            from app.crawl_store import CrawlStore
+
+            scoped_owner = current_owner()
+            if scoped_owner is None:
+                scoped_owner = owner
+            statement = statement.where(CrawlStore.search_predicate(
+                session.connection(), crawl_id, owner=scoped_owner,
+            ))
+        return statement
+
     def list_runs(
         self,
         *,
@@ -2072,6 +2113,7 @@ class Store:
         query: str,
         owner: str | None,
         job_id: str | None = None,
+        crawl_id: str | None = None,
         state: str | None = None,
         url_contains: str | None = None,
         tag: str | None = None,
@@ -2100,28 +2142,18 @@ class Store:
         }
         if limit < 1 or context_chars < 0:
             raise ValueError("Search limit must be positive and context nonnegative")
-        if not patterns:
+        if not patterns and crawl_id is None:
             return response
 
-        scoped_owner = current_owner()
-        if scoped_owner is None:
-            scoped_owner = owner
-        statement = select(RunRecord).where(col(RunRecord.owner_key) == scoped_owner)
-        if job_id is not None:
-            statement = statement.where(col(RunRecord.id) == job_id)
-        if state:
-            statement = statement.where(col(RunRecord.status) == state)
-        if url_contains:
-            statement = statement.where(col(RunRecord.url).contains(url_contains))
-        if tag:
-            statement = statement.where(
-                text(
-                    "EXISTS (SELECT 1 FROM json_each(runs.tags) WHERE json_each.value = :tag)"
-                ).bindparams(tag=tag)
-            )
-        statement = statement.order_by(col(RunRecord.id)).execution_options(yield_per=128)
         best = _SearchWindow[dict[str, Any]](limit)
         with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN")
+            statement = self._search_run_statement(
+                session, owner=owner, job_id=job_id, crawl_id=crawl_id,
+                state=state, url_contains=url_contains, tag=tag,
+            ).order_by(col(RunRecord.id)).execution_options(yield_per=128)
+            if not patterns:
+                return response
             rows = session.exec(statement)
             try:
                 for record in rows:
