@@ -12,6 +12,7 @@ from urllib.parse import quote, urlencode
 
 from mistune import BlockParser, BlockState, InlineParser, InlineState
 from mistune.helpers import parse_link_href
+from mistune.util import unikey
 from PIL import Image
 from pydantic import BaseModel
 
@@ -196,9 +197,16 @@ class _EvidenceBlockParser(BlockParser):
         # may consume that line as paragraph text without defining any link.
         previous = state.last_token()
         paragraph = previous is not None and previous["type"] == "paragraph"
+        key = unikey(m.group("reflink_1"))
+        first_definition = state.env["collect_links"] and key not in state.env["ref_links"]
         end = super().parse_ref_link(m, state)
         if end is not None and not paragraph:
             self._record_span(state, "hidden_links", m.start(), end)
+            if first_definition and key in state.env["ref_links"]:
+                if dest := _destination_span(state.src, m.end(), block=True):
+                    left, right, angled = dest
+                    if span := state.original_span(left, right):
+                        state.env["ref_destinations"][key] = (*span, angled)
         return end
 
 
@@ -211,6 +219,16 @@ class MarkdownLinkTarget:
     start: int
     end: int
     angled: bool
+    reference_use: int | None = None
+
+
+def _destination_span(source: str, start: int, *, block: bool = False) -> tuple[int, int, bool] | None:
+    raw, stop = parse_link_href(source, start, block=block)
+    if not raw or stop is None:
+        return None
+    angled = source[start:stop].lstrip().startswith("<")
+    right = stop - int(angled)
+    return right - len(raw), right, angled
 
 
 def _link_label(tokens: list[dict[str, Any]]) -> str:
@@ -242,21 +260,25 @@ class _EvidenceInlineParser(InlineParser):
             # destination/title or reference suffix, including balanced escapes.
             span = self._source_span(state, m.end(), end)
             state.env["hidden_links"].append(span or (0, state.env["source_length"]))
+        if state.env["collect_links"] and state.tokens:
             token = state.tokens[-1]
-            if (
-                state.env["collect_links"] and token["type"] == "link" and "ref" not in token
-                and state.src.startswith("(", m.end())
-            ):
-                # Mistune has validated balanced parentheses, titles, escapes,
-                # and angle-wrapped destinations. Retain only the URL span.
-                raw, stop = parse_link_href(state.src, m.end() + 1)
-                if raw and stop is not None:
-                    angled = state.src[m.end() + 1:stop].lstrip().startswith("<")
-                    right = stop - int(angled)
-                    if span := self._source_span(state, right - len(raw), right):
+            if token["type"] == "link":
+                if ref := token.get("ref"):
+                    # Shortcut references consume no suffix after the closing
+                    # bracket. Their editable URL lives in the first definition.
+                    dest = state.env["ref_destinations"].get(ref)
+                    use = self._source_span(state, m.start(), m.end())
+                    if dest and use:
                         token["_mdwb_target"] = MarkdownLinkTarget(
-                            _link_label(token["children"]), token["attrs"]["url"], *span, angled,
+                            _link_label(token["children"]), token["attrs"]["url"], *dest, reference_use=use[0],
                         )
+                elif end > m.end() and state.src.startswith("(", m.end()):
+                    if dest := _destination_span(state.src, m.end() + 1):
+                        left, right, angled = dest
+                        if span := self._source_span(state, left, right):
+                            token["_mdwb_target"] = MarkdownLinkTarget(
+                                _link_label(token["children"]), token["attrs"]["url"], *span, angled,
+                            )
         return end
 
 
@@ -306,6 +328,7 @@ def _parse_link_evidence(
     state.env["code_blocks"] = []
     state.env["source_length"] = len(markdown)
     state.env["collect_links"] = inline_links is not None
+    state.env["ref_destinations"] = {}
     _EvidenceBlockParser().parse(state)
     hidden: list[tuple[int, int]] = state.env["hidden_links"]
     code: list[tuple[int, int]] = state.env["code_blocks"]
@@ -349,7 +372,7 @@ def inline_markdown_links(markdown: str) -> list[MarkdownLinkTarget]:
     hidden, code = _parse_link_evidence(markdown, inline_links=links)
     regions = _citation_regions(markdown, code_ranges=code, hidden_ranges=hidden)
     end = regions[-1][1]
-    return [link for link in links if link.end <= end]
+    return [link for link in links if link.end <= end and (link.reference_use is None or link.reference_use < end)]
 
 
 @dataclass(frozen=True)

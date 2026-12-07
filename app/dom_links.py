@@ -390,15 +390,17 @@ def resolve_and_extract_markdown_links(
     markdown: str, *, base_url: str | None = None, dom_links: Sequence[LinkRecord] | None = None,
 ) -> tuple[str, list[LinkRecord]]:
     """Resolve actual inline anchors without reserializing the rest of the document."""
-    if "](" not in markdown:
+    if "](" not in markdown and "]:" not in markdown:
         return markdown, []
     observed = _ObservedTargets(dom_links or ())
     records: list[LinkRecord] = []
-    pieces: list[str] = []
-    cursor = 0
+    edits: dict[tuple[int, int], str] = {}
     for link in inline_markdown_links(markdown):
         try:
-            target = observed.resolve(link.label, link.href, base_url)
+            # One reference definition can serve several different anchor labels
+            # (and images). Resolve its concrete URL identically for every use.
+            label = link.label if link.reference_use is None else ""
+            target = observed.resolve(label, link.href, base_url)
             if not target:
                 continue
             parsed = urlparse(target)
@@ -409,12 +411,17 @@ def resolve_and_extract_markdown_links(
             # A malformed destination cannot invalidate the other anchors.
             continue
         if target != link.href:
-            pieces.extend((markdown[cursor:link.start], _markdown_destination(target, angled=link.angled)))
-            cursor = link.end
+            edits[link.start, link.end] = _markdown_destination(target, angled=link.angled)
         records.append(LinkRecord(
             text=link.label, href=target, source="OCR", delta="OCR only", kind="markdown", domain=domain,
         ))
-    if pieces:
+    if edits:
+        # Reference uses and their definitions can occur in either order.
+        pieces: list[str] = []
+        cursor = 0
+        for (start, end), replacement in sorted(edits.items()):
+            pieces.extend((markdown[cursor:start], replacement))
+            cursor = end
         pieces.append(markdown[cursor:])
         markdown = "".join(pieces)
     return markdown, records
@@ -498,6 +505,9 @@ def blend_dom_with_ocr(
         key = record.href
         if key in results:
             combined = results[key]
+            if combined.source == "OCR":
+                # Repeated OCR sightings share a target but provide no DOM evidence.
+                continue
             combined.source = "DOM+OCR"
             if not combined.text:
                 combined.text = record.text

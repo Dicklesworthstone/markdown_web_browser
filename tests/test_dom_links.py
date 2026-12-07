@@ -363,3 +363,52 @@ def test_crawl_only_follows_links_rendered_inside_one_markdown_block() -> None:
     assert [(record.text, record.href) for record in records] == [
         (label, f"https://example.org/{href}") for label, href in targets
     ]
+
+
+def test_used_reference_definitions_rewrite_once_and_keep_source_order_and_titles() -> None:
+    from app.dom_links import resolve_and_extract_markdown_links
+
+    source = "\r\n".join([
+        "[before]: ../first", "",
+        "[**First**][BEFORE], [Named][], [Named], and [second use][named].",
+        "An [ordinary](inline) link and [Nested][inside] follow.",
+        "", '> [inside]: files/v2_(final).pdf "keep me"',
+        "", '[named]: <annual report.pdf> "original title"',
+        "", "[named]: ignored-duplicate", "[unused]: unused", "[image]: only-image.png",
+        "", "![image][] and `[literal][unused]` and [undefined].",
+        "", "## Links Appendix", "<!-- links-appendix: total=1 -->",
+        "- [generated][unused]", "",
+    ])
+    base = "https://site.example/docs/"
+    expected = source
+    for raw, resolved in [
+        (": ../first", ": https://site.example/first"),
+        ("<annual report.pdf>", "<https://site.example/docs/annual%20report.pdf>"),
+        ("(inline)", "(https://site.example/docs/inline)"),
+        (": files/v2_(final).pdf", r": https://site.example/docs/files/v2_\(final\).pdf"),
+    ]:
+        expected = expected.replace(raw, resolved)
+    markdown, records = resolve_and_extract_markdown_links(source, base_url=base)
+    assert markdown == expected
+    assert [(link.text, link.href) for link in records] == [
+        ("First", "https://site.example/first"),
+        ("Named", "https://site.example/docs/annual%20report.pdf"),
+        ("Named", "https://site.example/docs/annual%20report.pdf"),
+        ("second use", "https://site.example/docs/annual%20report.pdf"),
+        ("ordinary", "https://site.example/docs/inline"),
+        ("Nested", "https://site.example/docs/files/v2_(final).pdf"),
+    ]
+
+
+def test_reference_only_article_respects_shared_definition_and_observed_base() -> None:
+    from app.dom_links import resolve_and_extract_markdown_links
+
+    dom = extract_links_from_dom_boxes([{
+        "tag": "a", "text": "News", "href": "article", "resolved_href": "https://site.example/new/article",
+    }])
+    source = "[News][ref] and [Morning news][ref].\n\n[ref]: article"
+    markdown, records = resolve_and_extract_markdown_links(source, base_url="https://site.example/old/", dom_links=dom)
+    assert markdown == source.replace(": article", ": https://site.example/new/article")
+    assert [(link.text, link.href) for link in records] == [
+        ("News", "https://site.example/new/article"), ("Morning news", "https://site.example/new/article"),
+    ]
