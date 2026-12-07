@@ -570,14 +570,20 @@ async def test_persisted_sweep_links_survive_virtualized_dom_and_expand_crawl(
         store.engine.dispose()
 
 
-async def test_reference_only_capture_persists_and_crawls_its_used_definition(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(("markdown", "non_web_targets"), [
+    pytest.param("[Install][guide] or [read the guide][guide].\n\n[guide]: installation\n[unused]: secret",
+                 (), id="reference-definition"),
+    pytest.param("Open <https://site.example/manual/installation> or email <help@site.example>. "
+                 "Skip `<https://code.example/>`.", ("mailto:help@site.example",), id="explicit-autolinks"),
+])
+async def test_markdown_capture_persists_anchors_and_crawls_only_web_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, markdown: str, non_web_targets: tuple[str, ...],
 ) -> None:
     from app.crawler import CrawlOrchestrator
 
     url = "https://site.example/manual/index.html"
     target = "https://site.example/manual/installation"
-    job_id = "reference-only-article"
+    job_id = "markdown-only-article"
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     store.allocate_run(job_id=job_id, url=url, started_at=datetime.now())
     monkeypatch.setattr(jobs_module, "append_warning_log", lambda **kwargs: None)
@@ -585,7 +591,6 @@ async def test_reference_only_capture_persists_and_crawls_its_used_definition(
         result, _ = await _fake_runner(job_id=job_id, url=url, store=store)
         result.dom_snapshot = b"<main>Read the manual</main>"
         result.dom_overlay = []
-        markdown = "[Install][guide] or [read the guide][guide].\n\n[guide]: installation\n[unused]: secret"
         jobs_module._persist_capture_artifacts(
             storage=store, job_id=job_id, url=url, capture_result=result, markdown=markdown, ocr_links=[],
         )
@@ -593,7 +598,9 @@ async def test_reference_only_capture_persists_and_crawls_its_used_definition(
         assert saved.startswith(markdown.replace(": installation", f": {target}") + "\n\n## Links Appendix")
         links = store.read_links(job_id)
         assert isinstance(links, list)
-        assert [(link["source"], link["href"]) for link in links] == [("OCR", target)]
+        assert [(link["source"], link["href"]) for link in links] == [
+            ("OCR", href) for href in (target, *non_web_targets)
+        ]
         assert await CrawlOrchestrator(store=store)._extract_links(job_id=job_id, base_url=url) == [target]
     finally:
         await store.aclose()

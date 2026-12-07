@@ -390,7 +390,8 @@ def resolve_and_extract_markdown_links(
     markdown: str, *, base_url: str | None = None, dom_links: Sequence[LinkRecord] | None = None,
 ) -> tuple[str, list[LinkRecord]]:
     """Resolve actual inline anchors without reserializing the rest of the document."""
-    if "](" not in markdown and "]:" not in markdown:
+    # Stitched source comments are common even in articles without hyperlinks.
+    if "](" not in markdown and "]:" not in markdown and not re.search(r"<(?!!--)[^<>\s]", markdown):
         return markdown, []
     observed = _ObservedTargets(dom_links or ())
     records: list[LinkRecord] = []

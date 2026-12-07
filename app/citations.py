@@ -246,6 +246,17 @@ class _EvidenceInlineParser(InlineParser):
         block, offset = state.env["inline_source"]
         return block.original_span(offset + start, offset + end)
 
+    def parse_method(self, m: re.Match[str], state: InlineState) -> int | None:
+        end = super().parse_method(m, state)
+        if state.env["collect_links"] and m.lastgroup in {"auto_link", "auto_email"}:
+            token = state.tokens[-1]
+            # An autolink inside another anchor is rendered as literal text.
+            if "_autolink" in token and (span := self._source_span(state, m.start() + 1, m.end() - 1)):
+                token["_mdwb_target"] = MarkdownLinkTarget(
+                    _link_label(token["children"]), token["attrs"]["url"], *span, angled=True,
+                )
+        return end
+
     def parse_codespan(self, m: re.Match[str], state: InlineState) -> int:
         end = super().parse_codespan(m, state)
         if state.tokens[-1]["type"] == "codespan":

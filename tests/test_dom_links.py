@@ -412,3 +412,24 @@ def test_reference_only_article_respects_shared_definition_and_observed_base() -
     assert [(link.text, link.href) for link in records] == [
         ("News", "https://site.example/new/article"), ("Morning news", "https://site.example/new/article"),
     ]
+
+
+def test_explicit_autolinks_only_contribute_rendered_article_anchors() -> None:
+    from app.dom_links import resolve_and_extract_markdown_links
+
+    source = (
+        "Visit <https://example.org/search?q=A&B> and contact <ops+faq@example.org>.\n\n"
+        "A code example `<https://code.example/>` and an unsupported <ftp://files.example/>.\n\n"
+        "![alt <https://alt.example/>](image.png) and "
+        "[quoted <https://nested.example/>](https://actual.example/).\n\n"
+        "<div>\n<https://html.example/>\n</div>\n\n"
+        "<!-- <https://comment.example/> -->\n\n"
+        "## Links Appendix\n<!-- links-appendix: total=1 -->\n<https://appendix.example/>"
+    )
+    markdown, records = resolve_and_extract_markdown_links(source)
+    assert markdown == source
+    assert [(link.text, link.href) for link in records] == [
+        ("https://example.org/search?q=A&B", "https://example.org/search?q=A&B"),
+        ("ops+faq@example.org", "mailto:ops+faq@example.org"),
+        ("quoted <https://nested.example/>", "https://actual.example/"),
+    ]
