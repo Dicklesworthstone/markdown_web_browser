@@ -57,6 +57,60 @@ async def test_redis_worker_refuses_a_capture_reserved_for_local_execution(tmp_p
         await store.aclose()
 
 
+async def test_direct_worker_keeps_its_writer_while_remote_cancellation_drains(tmp_path, monkeypatch):
+    from arq import Retry
+    from app import jobs
+    from app.queue import process_capture_job
+    from app.store import StorageConfig, Store
+
+    config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store, peer = Store(config), Store(config)
+    reader = jobs.JobManager(store=peer)
+    entered, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    job_id = "direct-worker-cancel"
+    url = "https://example.com/direct"
+
+    async def runner(**kwargs):
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            draining.set()
+            await release.wait()
+
+    monkeypatch.setattr(jobs, "execute_capture_job", runner)
+
+    def deliver():
+        return process_capture_job(
+            {"job_id": job_id, "job_try": 1, "capture_store": store, "capture_timeout": 30},
+            job_id, url, request_options={"url": url, "reuse_cache": False},
+        )
+
+    attempt = asyncio.create_task(deliver())
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        assert await reader.cancel_job(job_id, reason="stop direct capture")
+        await asyncio.wait_for(draining.wait(), 5)
+        with pytest.raises(Retry):
+            await deliver()
+        run = peer.fetch_run(job_id)
+        assert run is not None and run.finished_at is None
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(attempt, 5)
+        run = peer.fetch_run(job_id)
+        assert run is not None and run.status == "CANCELLED"
+        events = peer.read_job_events(job_id, owner=None)
+        assert events[-1]["snapshot"]["error"] == "stop direct capture"
+    finally:
+        release.set()
+        attempt.cancel()
+        await asyncio.gather(attempt, return_exceptions=True)
+        await reader.shutdown()
+        await peer.aclose()
+        await store.aclose()
+
+
 @pytest.fixture
 async def redis_queue(tmp_path):
     executable = shutil.which("redis-server")

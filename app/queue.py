@@ -203,6 +203,7 @@ async def process_capture_job(
         manager = JobManager(
             store=store,
             job_timeout_seconds=ctx["capture_timeout"],
+            worker_writer_job_id=job_id,
             webhook_sender=build_signed_webhook_sender(get_settings().webhook_secret),
         )
         try:

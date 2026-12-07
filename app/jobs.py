@@ -374,6 +374,7 @@ class JobManager:
         max_active_jobs: int | None = None,
         max_waiting_jobs: int | None = None,
         dispatch_queue: JobQueue | None = None,
+        worker_writer_job_id: str | None = None,
     ) -> None:
         env = load_config(global_settings.env_path)
         if max_active_jobs is None:
@@ -385,6 +386,9 @@ class JobManager:
         self._capture_slots = asyncio.Semaphore(max_active_jobs)
         self._admission_limit = max_active_jobs + max_waiting_jobs
         self.dispatch_queue = dispatch_queue
+        # A single-delivery worker holds this job's OS writer lock until the
+        # manager shuts down and all admitted work drains.
+        self._worker_writer_job_id = worker_writer_job_id
         self._submitting = 0
         self._admission_tasks: set[asyncio.Task[JobSnapshot]] = set()
         self._dispatch_tasks: dict[str, asyncio.Task[JobSnapshot]] = {}
@@ -990,12 +994,13 @@ class JobManager:
         delivery is never used to recover them.
         """
         lease = None
+        worker_holds_writer = job_id == self._worker_writer_job_id
         observer: asyncio.Task[None] | None = None
         operation_started = False
         task = asyncio.current_task()
         assert task is not None
         try:
-            while lease is None:
+            while lease is None and not worker_holds_writer:
                 lease = await _try_capture_lease(self.store.db_path, job_id)
                 if lease is None:
                     await asyncio.sleep(0.05)
@@ -1036,7 +1041,7 @@ class JobManager:
                         reason = await asyncio.to_thread(self.store.dispatch_cancel_reason, job_id)
                         if reason is None:
                             return
-                        if lease is None:
+                        if lease is None and not worker_holds_writer:
                             lease = await _try_capture_lease(self.store.db_path, job_id)
                             if lease is None:
                                 # A peer claimed this reservation before our
@@ -1049,7 +1054,7 @@ class JobManager:
                         self.store.request_local_cancel, job_id=job_id, owner=current_owner(),
                         reason="cancelled during job admission",
                     )
-                    if lease is None:
+                    if lease is None and not worker_holds_writer:
                         lease = await _try_capture_lease(self.store.db_path, job_id)
                         if lease is None:
                             return
