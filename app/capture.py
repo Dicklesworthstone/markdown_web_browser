@@ -17,7 +17,9 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Sequence
 
-from playwright.async_api import Browser, BrowserContext, Page, Request, async_playwright
+from playwright.async_api import (
+    Browser, BrowserContext, CDPSession, Error as PlaywrightError, Page, Request, async_playwright,
+)
 
 from app.auth import current_owner
 from app.blocklist import BlocklistConfig, apply_blocklist, cached_blocklist
@@ -45,13 +47,14 @@ from app.tiler import (
 from app.worker_capacity import SharedResourceCapacity, async_capacity_slot
 
 LOGGER = logging.getLogger(__name__)
-CAPTURE_PIPELINE_VERSION = "rendered-autolinks-v12"
+CAPTURE_PIPELINE_VERSION = "committed-document-v13"
 
 # Do not spend one full network timeout per picture or per scroll step.
 _IMAGE_WAIT_PER_VIEWPORT_MS = 2000
 _IMAGE_WAIT_PER_CAPTURE_MS = 5000
 _DATA_WAIT_PER_VIEWPORT_S = 2.0
 _DATA_WAIT_PER_CAPTURE_S = 5.0
+_MAX_DOCUMENT_RESTARTS = 2
 
 _VERSION_NUM_RE = re.compile(r"(\d+\.\d+\.\d+(?:\.\d+)?)")
 
@@ -557,6 +560,99 @@ async def _capture_tiles(config: CaptureConfig, settings: Settings) -> CaptureRe
     )
 
 
+class _DocumentTracker:
+    """Pair the committed top-level document with its own browser network response."""
+
+    def __init__(self, session: CDPSession, frame_id: str) -> None:
+        self.session = session
+        self.frame_id = frame_id
+        self.commits = 0
+        self.redirects: dict[str, int] = {}
+        self.responses: dict[str, dict[str, object]] = {}
+        self.denied: set[str] = set()
+        session.on("Page.frameNavigated", self._committed)
+        session.on("Network.requestWillBeSent", self._request)
+        session.on("Network.responseReceived", self._response)
+
+    @classmethod
+    async def attach(cls, context: BrowserContext, page: Page) -> _DocumentTracker:
+        session = await context.new_cdp_session(page)
+        tree = await session.send("Page.getFrameTree")
+        tracker = cls(session, tree["frameTree"]["frame"]["id"])
+        await session.send("Page.enable")
+        await session.send("Network.enable")
+        return tracker
+
+    def _committed(self, event: dict[str, Any]) -> None:
+        # Chromium sends navigatedWithinDocument for hash/history changes.
+        # iframe navigations and those same-document events leave the attempt intact.
+        if event["frame"]["id"] == self.frame_id:
+            self.commits += 1
+
+    def _request(self, event: dict[str, Any]) -> None:
+        if event.get("frameId") == self.frame_id and event.get("type") == "Document" and "redirectResponse" in event:
+            loader = event["loaderId"]
+            self.redirects[loader] = self.redirects.get(loader, 0) + 1
+
+    def _response(self, event: dict[str, Any]) -> None:
+        if event.get("frameId") != self.frame_id or event.get("type") != "Document":
+            return
+        loader = event["loaderId"]
+        response = event["response"]
+        self.responses[loader] = {
+            "response_url": response["url"], "status": int(response["status"]),
+            "redirect_count": self.redirects.get(loader, 0),
+        }
+        if any(key.lower() == "x-mdwb-egress-denied" for key in response["headers"]):
+            self.denied.add(loader)
+
+    async def identity(self) -> tuple[int, str]:
+        # A protocol round trip is a barrier for prior navigation events. The
+        # generation also detects a navigate-away/back to a cached loader.
+        tree = await self.session.send("Page.getFrameTree")
+        frame = tree["frameTree"]["frame"]
+        loader = frame["loaderId"]
+        if loader in self.denied:
+            raise EgressDenied("Capture navigation refused by the network policy")
+        if frame.get("unreachableUrl"):
+            raise RuntimeError("The committed main document is a browser navigation error page")
+        if frame["url"].startswith(("http://", "https://")) and loader not in self.responses:
+            raise RuntimeError("Could not verify the HTTP response for the committed main document")
+        return self.commits, loader
+
+
+@dataclass
+class _ViewportActivity:
+    pending_data: set[Request] = field(default_factory=set)
+    data_finished: asyncio.Event = field(default_factory=asyncio.Event)
+    requests_started: int = 0
+    remaining_image_wait_ms: int = field(default_factory=lambda: _IMAGE_WAIT_PER_CAPTURE_MS)
+    remaining_data_wait: float = field(default_factory=lambda: _DATA_WAIT_PER_CAPTURE_S)
+
+    def started(self, request: Request) -> None:
+        if request.resource_type in {"fetch", "xhr"}:
+            self.requests_started += 1
+            self.pending_data.add(request)
+            self.data_finished.clear()
+
+    def ended(self, request: Request) -> None:
+        self.pending_data.discard(request)
+        if not self.pending_data:
+            self.data_finished.set()
+
+
+type _SweepResult = tuple[
+    List[TileSlice],
+    SweepStats,
+    str,
+    dict[str, int],
+    list[CaptureWarningEntry],
+    bytes | None,
+    list[str],
+    list[dict[str, object]],
+]
+
+
 async def _perform_viewport_sweeps(
     context: BrowserContext,
     config: CaptureConfig,
@@ -571,51 +667,70 @@ async def _perform_viewport_sweeps(
     blocklist_config: BlocklistConfig,
     warning_settings: WarningSettings,
     _artifacts_out: dict[str, Any] | None = None,
-) -> tuple[
-    List[TileSlice],
-    SweepStats,
-    str,
-    dict[str, int],
-    list[CaptureWarningEntry],
-    bytes | None,
-    list[str],
-    list[dict[str, object]],
-]:
+) -> _SweepResult:
     page = await context.new_page()
-    pending_data: set[Request] = set()
-    data_finished = asyncio.Event()
-    requests_started = 0
+    try:
+        activity = _ViewportActivity()
+        page.on("request", activity.started)
+        page.on("requestfinished", activity.ended)
+        page.on("requestfailed", activity.ended)
+        tracker = await _DocumentTracker.attach(context, page)
+        await _mask_automation(page)
+        config.report_stage("NAVIGATING")
+        await page.goto(config.url, wait_until="commit", timeout=30000)
+        # A client redirect/reload can invalidate pixels, overlays, blocklist
+        # CSS and readiness observations together. Retry on the live page;
+        # replaying the URL could repeat a POST or lose browser state.
+        for restart in range(_MAX_DOCUMENT_RESTARTS + 1):
+            identity = await tracker.identity()
+            generation, loader = identity
+            navigation = dict(tracker.responses.get(loader, {}))
+            if restart:
+                navigation["document_restarts"] = restart
+            artifacts: dict[str, Any] = {}
+            try:
+                await page.wait_for_load_state("domcontentloaded", timeout=30000)
+                result = await _sweep_document(
+                    page, config, viewport_overlap_px=viewport_overlap_px, tile_overlap_px=tile_overlap_px,
+                    target_long_side_px=target_long_side_px, settle_ms=settle_ms, max_steps=max_steps,
+                    mask_selectors=mask_selectors, shrink_retry_limit=shrink_retry_limit,
+                    blocklist_config=blocklist_config, warning_settings=warning_settings,
+                    _artifacts_out=artifacts, activity=activity, tracker=tracker,
+                    generation=generation, navigation=navigation,
+                )
+            except (PlaywrightError, RuntimeError):
+                if await tracker.identity() == identity:
+                    raise
+            else:
+                if await tracker.identity() == identity:
+                    if _artifacts_out is not None:
+                        _artifacts_out.update(artifacts)
+                    return result
+        raise RuntimeError("The main document kept changing during capture; refusing mixed-document evidence")
+    finally:
+        await page.close()
 
-    def request_started(request: Request) -> None:
-        nonlocal requests_started
-        if request.resource_type in {"fetch", "xhr"}:
-            requests_started += 1
-            pending_data.add(request)
-            data_finished.clear()
 
-    def request_ended(request: Request) -> None:
-        pending_data.discard(request)
-        if not pending_data:
-            data_finished.set()
-
-    page.on("request", request_started)
-    page.on("requestfinished", request_ended)
-    page.on("requestfailed", request_ended)
-    await _mask_automation(page)
+async def _sweep_document(
+    page: Page,
+    config: CaptureConfig,
+    *,
+    viewport_overlap_px: int,
+    tile_overlap_px: int,
+    target_long_side_px: int,
+    settle_ms: int,
+    max_steps: int,
+    mask_selectors: Sequence[str],
+    shrink_retry_limit: int,
+    blocklist_config: BlocklistConfig,
+    warning_settings: WarningSettings,
+    _artifacts_out: dict[str, Any],
+    activity: _ViewportActivity,
+    tracker: _DocumentTracker,
+    generation: int,
+    navigation: dict[str, object],
+) -> _SweepResult:
     mask_locators = [page.locator(selector) for selector in mask_selectors]
-
-    config.report_stage("NAVIGATING")
-    response = await page.goto(config.url, wait_until="domcontentloaded", timeout=30000)
-    if response is not None and "x-mdwb-egress-denied" in response.headers:
-        raise EgressDenied("Capture navigation refused by the network policy")
-    navigation: dict[str, object] = {}
-    if response is not None:
-        hops = 0
-        previous = response.request.redirected_from
-        while previous is not None:
-            hops += 1
-            previous = previous.redirected_from
-        navigation = {"response_url": response.url, "status": response.status, "redirect_count": hops}
     blocklist_hits = await apply_blocklist(page, url=page.url, config=blocklist_config)
     await _install_viewport_observers(page)
     warning_entries: list[CaptureWarningEntry] = await collect_capture_warnings(
@@ -651,8 +766,6 @@ async def _perform_viewport_sweeps(
     dom_overlay_entries: list[dict[str, object]] = []
     seen_overlay_keys: set[tuple[str, str, int, str]] = set()
     validation_failures: list[str] = []
-    remaining_image_wait_ms = _IMAGE_WAIT_PER_CAPTURE_MS
-    remaining_data_wait = _DATA_WAIT_PER_CAPTURE_S
     unsettled_sweeps = 0
     viewport_step = max(1, config.viewport_height - viewport_overlap_px)
 
@@ -703,26 +816,28 @@ async def _perform_viewport_sweeps(
             busy_timeout_count += 1
 
     while sweep_count < max_steps:
+        if tracker.commits != generation:
+            raise RuntimeError("Main document changed during capture")
         # DOM quietness can precede hydration or a new batch of feed rows.
         # Observe actual browser requests before sampling geometry and pixels.
-        if pending_data and remaining_data_wait > 0:
+        if activity.pending_data and activity.remaining_data_wait > 0:
             started = time.monotonic()
             try:
-                async with asyncio.timeout(min(remaining_data_wait, _DATA_WAIT_PER_VIEWPORT_S)):
-                    while pending_data:
-                        await data_finished.wait()
+                async with asyncio.timeout(min(activity.remaining_data_wait, _DATA_WAIT_PER_VIEWPORT_S)):
+                    while activity.pending_data:
+                        await activity.data_finished.wait()
                         await _stabilize_viewport(page, settle_ms=0)
             except TimeoutError:
                 pass
-            remaining_data_wait -= time.monotonic() - started
-        data_unsettled = bool(pending_data)
-        starts_before_sampling = requests_started
+            activity.remaining_data_wait -= time.monotonic() - started
+        data_unsettled = bool(activity.pending_data)
+        starts_before_sampling = activity.requests_started
         # An image can change layout when its intrinsic size becomes known.
         # Measure coordinates only after waiting for the visible image requests.
         pending_images, broken_images, waited_ms = await _settle_visible_images(
-            page, min(_IMAGE_WAIT_PER_VIEWPORT_MS, remaining_image_wait_ms)
+            page, min(_IMAGE_WAIT_PER_VIEWPORT_MS, activity.remaining_image_wait_ms)
         )
-        remaining_image_wait_ms = max(0, remaining_image_wait_ms - waited_ms)
+        activity.remaining_image_wait_ms = max(0, activity.remaining_image_wait_ms - waited_ms)
         # A requested scroll offset is not evidence of where the browser landed:
         # scroll snapping, anchoring and layout shrink can all move the viewport.
         x_offset, y_offset, observed_height = await _viewport_geometry(page)
@@ -784,7 +899,7 @@ async def _perform_viewport_sweeps(
             )
         # A request may start and finish between measuring the DOM and reading
         # the pixels. Even an empty pending set then cannot establish readiness.
-        if data_unsettled or requests_started != starts_before_sampling:
+        if data_unsettled or activity.requests_started != starts_before_sampling:
             unsettled_sweeps += 1
         for box_entry in step_boxes:
             css_box = box_entry.get("css_box")
@@ -912,8 +1027,9 @@ async def _perform_viewport_sweeps(
             count=float(unsettled_sweeps),
             threshold=0.0,
         ))
-    if response is not None and response.status >= 400:
-        failure = f"Main document navigation returned HTTP {response.status}"
+    status = navigation.get("status")
+    if isinstance(status, int) and status >= 400:
+        failure = f"Main document navigation returned HTTP {status}"
         validation_failures.append(failure)
         warning_entries.append(CaptureWarningEntry(
             code="navigation-http-error", message=failure, count=1.0, threshold=0.0,
@@ -946,7 +1062,6 @@ async def _perform_viewport_sweeps(
     user_agent = await page.evaluate("navigator.userAgent")
     dom_html = await page.content()
     document_url = page.url
-    await page.close()
 
     stats = SweepStats(
         sweep_count=sweep_count,
@@ -970,11 +1085,10 @@ async def _perform_viewport_sweeps(
     warning_entries.extend(sweep_warnings)
     dom_bytes: bytes | None = dom_html.encode("utf-8") if dom_html else None
     seam_markers = _collect_seam_markers(tiles)
-    if _artifacts_out is not None:
-        _artifacts_out["abandoned_tiles"] = abandoned_tiles
-        _artifacts_out["dom_overlay"] = dom_overlay_entries
-        _artifacts_out["document_url"] = document_url
-        _artifacts_out["navigation"] = {**navigation, "document_url": document_url}
+    _artifacts_out["abandoned_tiles"] = abandoned_tiles
+    _artifacts_out["dom_overlay"] = dom_overlay_entries
+    _artifacts_out["document_url"] = document_url
+    _artifacts_out["navigation"] = {**navigation, "document_url": document_url}
     return (
         tiles,
         stats,

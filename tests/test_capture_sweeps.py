@@ -41,6 +41,9 @@ class _FakePage:
     async def goto(self, url: str, wait_until: str = "load", **kwargs: Any) -> None:  # noqa: ARG002
         self.url = url
 
+    async def wait_for_load_state(self, state: str, **kwargs) -> None:
+        pass
+
     def locator(self, selector: str) -> _FakeLocator:
         return _FakeLocator(selector)
 
@@ -97,6 +100,17 @@ class _FakePage:
 class _FakeContext:
     def __init__(self, page: _FakePage) -> None:
         self._page = page
+
+    async def new_cdp_session(self, page):
+        class Session:
+            def on(self, event, callback):
+                pass
+
+            async def send(self, method):
+                return {"frameTree": {"frame": {
+                    "id": "root", "loaderId": "fixture-document", "url": "about:blank",
+                }}}
+        return Session()
 
     async def new_page(self) -> _FakePage:
         return self._page
@@ -760,3 +774,112 @@ async def test_adversarial_busy_timeout_and_max_steps_truncation(
         server.shutdown()
         server.server_close()
 
+
+
+@pytest.mark.parametrize("scenario", ["redirect", "reload", "snapshot", "history", "loop", "denied"])
+async def test_capture_follows_only_committed_main_documents(scenario, monkeypatch, operator_network_settings):
+    from dataclasses import replace
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    import pyvips
+
+    source_requests = 0
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            nonlocal source_requests
+            if self.path == "/hop":
+                self.send_response(302)
+                self.send_header("Location", "/destination")
+                self.end_headers()
+                return
+            if self.path == "/subframe":
+                status, html = 404, "<p>Child frame only</p>"
+            else:
+                if self.path == "/start":
+                    source_requests += 1
+                final = self.path == "/destination" or scenario == "reload" and source_requests > 1
+                color, name = ("#ff0000", "Final article") if final else ("#0000ff", "First page")
+                status = 503 if final and scenario in {"redirect", "snapshot"} else 200
+                html = (f'<style>body{{margin:0;height:600px;background:{color}}}</style>'
+                        f'<a href="./article">{name}</a>')
+                if not final:
+                    action = {
+                        "redirect": "location.replace('/hop')", "reload": "location.reload()",
+                        "loop": "location.reload()", "snapshot": "",
+                        "denied": f"location.replace('http://127.0.0.2:{self.server.server_port}/blocked')",
+                        "history": "history.replaceState(null, '', '/virtual#section')",
+                    }[scenario]
+                    html += f'<script>addEventListener("scroll", () => {{{action}}}, {{once:true}})</script>'
+                    if scenario == "history":
+                        html += '<iframe style="display:none" src="/subframe"></iframe>'
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(html.encode())
+
+        def log_message(self, *args):
+            pass
+
+    settings = replace(operator_network_settings, browser=replace(
+        operator_network_settings.browser, playwright_channel="cft", scroll_settle_ms=25,
+        viewport_overlap_px=30, tile_overlap_px=30,
+    ))
+    monkeypatch.setattr(capture_module, "get_settings", lambda: settings)
+    if scenario == "snapshot":
+        # Commit a real navigation exactly between the last PNG and final DOM
+        # serialization. The two pages have identical viewport geometry.
+        from playwright.async_api import Page
+
+        real_content = Page.content
+
+        async def content_after_navigation(page, **kwargs):
+            if page.url.endswith("/start"):
+                await page.evaluate("location.replace('/hop')")
+                await page.wait_for_url("**/destination", wait_until="domcontentloaded")
+            return await real_content(page, **kwargs)
+
+        monkeypatch.setattr(Page, "content", content_after_navigation)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        origin = f"http://127.0.0.1:{server.server_port}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            capture = capture_module.capture_tiles(CaptureConfig(
+                url=origin + "/start", viewport_width=200, viewport_height=160,
+                device_scale_factor=1, long_side_px=200,
+            ))
+            if scenario == "denied":
+                with pytest.raises(capture_module.EgressDenied, match="network policy"):
+                    await capture
+                return
+            if scenario == "loop":
+                with pytest.raises(RuntimeError, match="document.*chang"):
+                    await capture
+                assert 2 <= source_requests <= 6
+                return
+            result = await capture
+        finally:
+            server.shutdown()
+            thread.join()
+
+    navigation = result.manifest.navigation
+    redirected = scenario in {"redirect", "snapshot"}
+    changed = redirected or scenario == "reload"
+    assert len(result.tiles) >= 3 and result.tiles[0].source_y_offset == 0
+    expected_label = "Final article" if changed else "First page"
+    assert result.dom_snapshot and expected_label.encode() in result.dom_snapshot
+    assert {box["text"] for box in result.dom_overlay if box["tag"] == "a"} == {expected_label}
+    for tile in result.tiles:
+        png = pyvips.Image.new_from_buffer(tile.png_bytes, "")
+        assert png.getpoint(190, png.height // 2)[:3] == ([255, 0, 0] if changed else [0, 0, 255])
+    assert navigation.get("document_restarts", 0) == int(changed)
+    assert navigation["status"] == (503 if redirected else 200)
+    assert navigation["redirect_count"] == int(redirected)
+    assert navigation["response_url"] == origin + ("/destination" if redirected else "/start")
+    assert result.document_url == navigation["document_url"] == (
+        origin + "/virtual#section" if scenario == "history" else navigation["response_url"]
+    )
+    assert bool(result.manifest.validation_failures) == (redirected)
