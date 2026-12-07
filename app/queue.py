@@ -16,8 +16,8 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from arq import Retry, create_pool
 from arq.connections import ArqRedis, RedisSettings
-from arq.jobs import Job, JobStatus
-from arq.worker import Worker, func, get_kwargs
+from arq.jobs import DeserializationError, Job, JobStatus, deserialize_result
+from arq.worker import JobExecutionFailed, Worker, func, get_kwargs
 
 from app.settings import Settings, get_settings, load_config
 from app.worker_capacity import CapacityLease, SharedResourceCapacity
@@ -146,14 +146,16 @@ def capture_writer_lock(db_path: Path, job_id: str, *, retry_delay: int) -> Gene
         yield
 
 
-def _reconcile_idle_dispatch(store: Store, job_id: str, *, delivery_error: str | None) -> bool:
+def _reconcile_idle_dispatch(
+    store: Store, job_id: str, *, delivery_error: str | None
+) -> tuple[str | None, dict[str, Any], str] | None:
     # Redis can restart while a worker still owns the browser and artifact tree.
     # Its missing queue identity alone cannot establish that its writer has exited.
     try:
         with capture_writer_lock(store.db_path, job_id, retry_delay=1):
             return store.reconcile_dispatch(job_id, delivery_error=delivery_error)
     except Retry:
-        return False
+        return None
 
 
 async def _finalize_job_manager(manager: JobManager) -> None:
@@ -424,9 +426,10 @@ class JobQueue:
             if status == JobStatus.complete
             else None
         )
-        return await asyncio.to_thread(
+        saved = await asyncio.to_thread(
             _reconcile_idle_dispatch, store, job_id, delivery_error=error
         )
+        return saved is not None
 
     async def get_job_result(self, job_id: str, timeout: int = 60) -> Any:
         """Wait for job completion and get result.
@@ -536,10 +539,38 @@ class SharedCaptureWorker(Worker):
         self.ctx["_capture_capacity_worker"] = True
 
     async def finish_failed_job(self, job_id: str, result_data: bytes | None) -> None:
-        # Arq rejects expired payloads and exhausted retries before invoking our
-        # capture coroutine. Record that outcome even when Redis retains no results.
+        # Arq can reject a delivery before invoking the capture coroutine.
         store = self.ctx.get("capture_store")
-        if store is not None and await asyncio.to_thread(store.has_dispatch, job_id):
+        if store is not None and await asyncio.to_thread(store.dispatch_backend, job_id) == "redis":
+            try:
+                receipt = (
+                    deserialize_result(result_data, deserializer=self.job_deserializer)
+                    if result_data is not None else None
+                )
+            except DeserializationError:
+                receipt = None
+            if (
+                receipt is not None and not receipt.success and receipt.job_id == job_id
+                and receipt.function == "<unknown>" and isinstance(receipt.result, JobExecutionFailed)
+                and receipt.result.args == ("job expired",)
+            ):
+                # The queue member outlives Arq's payload TTL. Release the
+                # expired attempt without caching a failure against this ID.
+                # A crash after release leaves a missing delivery that the
+                # API dispatcher recovers from the same SQLite reservation.
+                await super().finish_failed_job(job_id, None)
+                saved = await asyncio.to_thread(
+                    _reconcile_idle_dispatch, store, job_id, delivery_error=None
+                )
+                if saved is not None:
+                    owner, options, key = saved
+                    await self.pool.enqueue_job(
+                        "capture", job_id=job_id, url=options["url"], request_options=options,
+                        cache_key=key, owner=owner, _job_id=job_id, _queue_name=self.queue_name,
+                    )
+                    self.jobs_failed -= 1
+                    self.jobs_retried += 1
+                return
             await asyncio.to_thread(
                 _reconcile_idle_dispatch,
                 store,

@@ -156,6 +156,78 @@ async def redis_queue(tmp_path):
         process.wait(timeout=5)
 
 
+@pytest.mark.parametrize("keep_result", [0, 60])
+async def test_worker_rebuilds_expired_delivery_from_reserved_request(redis_queue, tmp_path, monkeypatch, keep_result):
+    from dataclasses import replace
+
+    from arq.constants import job_key_prefix, retry_key_prefix
+    from app import jobs, store as storage
+    from app.auth import current_owner, queued_owner
+    from app.schemas import JobCreateRequest
+    from tests.test_job_manager import _fake_runner
+
+    config = storage.StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store = storage.Store(config)
+    api = jobs.JobManager(store=store, dispatch_queue=redis_queue)
+    owner = "owner:delivery-expiry"
+    options = JobCreateRequest(
+        url="https://example.com/expired", viewport_width=704, tags=["preserved"], reuse_cache=False,
+    )
+    with queued_owner(owner):
+        good = (await api.create_job(options))["id"]
+        cancelled = (await api.create_job(options))["id"]
+        exhausted = (await api.create_job(options))["id"]
+    # The API may be offline for the entire recovery. Preserve pending
+    # requests, including a cancellation never received by Redis.
+    await api.shutdown()
+    assert store.request_dispatch_cancel(job_id=cancelled, owner=owner, reason="stop while offline")
+    pool = await redis_queue.get_pool()
+    for job_id in (good, cancelled):
+        await pool.pexpire(job_key_prefix + job_id, 1)
+    async with asyncio.timeout(5):
+        while await pool.exists(job_key_prefix + good, job_key_prefix + cancelled):
+            await asyncio.sleep(0.01)
+    assert await redis_queue.get_job_status(good) == JobStatus.queued
+    await pool.setex(retry_key_prefix + exhausted, 60, 100)
+    calls = []
+
+    async def capture(**kwargs):
+        calls.append((kwargs["job_id"], current_owner(), kwargs["request"].model_dump(mode="json")))
+        return await _fake_runner(**kwargs)
+
+    monkeypatch.setattr(jobs, "execute_capture_job", capture)
+    monkeypatch.setattr(storage, "build_store", lambda: storage.Store(config))
+    worker = create_arq_worker(
+        replace(redis_queue.config, keep_result=keep_result), handle_signals=False, poll_delay=0.02,
+        capacity_db_path=store.db_path,
+    )
+    service = asyncio.create_task(worker.async_run())
+    try:
+        async with asyncio.timeout(10):
+            while worker.jobs_complete < 1 or await pool.zcard(worker.queue_name):
+                if service.done():
+                    await service
+                await asyncio.sleep(0.03)
+        assert calls == [(good, owner, options.model_dump(mode="json"))]
+        for job_id, state in ((good, "DONE"), (cancelled, "CANCELLED"), (exhausted, "FAILED")):
+            run = store.fetch_run(job_id)
+            assert run is not None and run.status == state
+        assert [event.get("snapshot", {}).get("state") for event in store.read_job_events(
+            good, owner=owner
+        )].count("DONE") == 1
+        failure = store.read_job_events(exhausted, owner=owner)[-1]["snapshot"]
+        assert failure["state"] == "FAILED" and "rejected" in failure["error"]
+        if keep_result:
+            receipt = await redis_queue.get_job_result(good)
+            assert receipt["status"] == "success" and receipt["job_id"] == good
+        else:
+            assert await redis_queue.get_job_status(good) is None
+    finally:
+        await worker.close()
+        await asyncio.gather(service, return_exceptions=True)
+        await store.aclose()
+
+
 async def test_worker_health_requires_a_consumer_for_each_selected_queue(redis_queue, tmp_path):
     from scripts.run_worker import _check_queues
 

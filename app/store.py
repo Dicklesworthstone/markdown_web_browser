@@ -781,22 +781,24 @@ class Store:
                 return None
             return dict(dispatch.request), dispatch.cache_key
 
-    def reconcile_dispatch(self, job_id: str, *, delivery_error: str | None) -> bool:
-        """With the capture writer fenced, decide whether a missing delivery can resume."""
+    def reconcile_dispatch(
+        self, job_id: str, *, delivery_error: str | None
+    ) -> tuple[str | None, dict[str, Any], str] | None:
+        """With the writer fenced, return the saved request or settle a terminal outcome."""
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             run = session.get(RunRecord, job_id)
             dispatch = session.get(CaptureDispatch, job_id)
             if not dispatch or not run or run.status not in {"QUEUED", "CAPTURING"}:
-                return False
+                return None
             if dispatch.cancel_reason is not None:
                 self._finish_dispatch(session, run, "CANCELLED", dispatch.cancel_reason)
             elif delivery_error is not None:
                 self._finish_dispatch(session, run, "FAILED", delivery_error)
             else:
-                return True
+                return run.owner_key, dict(dispatch.request), dispatch.cache_key
             session.commit()
-            return False
+            return None
 
     def request_dispatch_cancel(self, *, job_id: str, owner: str | None, reason: str) -> bool:
         """Accept durable cancellation atomically with terminal status changes.
