@@ -4031,12 +4031,14 @@ def _slugify(text: str) -> str:
     return slug or "section"
 
 
-def _parse_markdown_sections(markdown: str) -> list[dict[str, Any]]:
+def _parse_markdown_sections(
+    markdown: str, *, include_preamble: bool = False,
+) -> list[dict[str, Any]]:
     """Split a stitched Markdown into heading + body sections.
 
     Keep Markdown links and literal code in bodies, but use the same parsed
     visibility/provenance as retrieval to distinguish real headings and source
-    comments from examples. Preamble content still has no navigation section.
+    comments from examples. Comparisons may include text before the first heading.
     """
     if not markdown:
         return []
@@ -4103,7 +4105,9 @@ def _parse_markdown_sections(markdown: str) -> list[dict[str, Any]]:
             }
         else:
             if current is None:
-                continue
+                if not include_preamble or not line.strip():
+                    continue
+                current = {"level": 0, "heading": "", "anchor": None, "body": "", "tile_indices": []}
             current["tile_indices"].extend(tile for tile in tiles if tile not in current["tile_indices"])
             if current["body"]:
                 current["body"] += "\n" + line

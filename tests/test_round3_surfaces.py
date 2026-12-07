@@ -187,6 +187,72 @@ def test_diff_works_against_two_snapshots(
     assert states["new-section"] == "added"
 
 
+@pytest.mark.parametrize(
+    ("before", "after", "expected"),
+    [
+        ("old price", "new price", [("", "changed", "old price", "new price")]),
+        ("", "", []),
+        (
+            "old intro\n# Fee\n10\n# Fee\n20\n# A+B\nleft\n# A/B\nright\n# Gone\nold",
+            "new intro\n# Fee\n12\n# Fee\n20\n# A/B\nright\n# New\nnew\n# A+B\nupdated",
+            [
+                ("", "changed", "old intro", "new intro"),
+                ("Fee", "changed", "10", "12"),
+                ("Fee", "unchanged", "20", "20"),
+                ("A/B", "unchanged", "right", "right"),
+                ("New", "added", "", "new"),
+                ("A+B", "changed", "left", "updated"),
+                ("Gone", "removed", "old", ""),
+            ],
+        ),
+        ("# Fee\n10", "## Fee\n10", [("Fee", "changed", "10", "10")]),
+    ],
+)
+def test_diff_preserves_all_sections_in_document_order(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, before, after, expected,
+) -> None:
+    import app.main
+
+    monkeypatch.setattr(app.main.JOB_MANAGER, "get_snapshot", lambda jid: {"state": "DONE"})
+    monkeypatch.setattr(
+        type(app.main.store), "read_markdown", lambda self, jid: {"a": before, "b": after}[jid],
+    )
+    response = client.post("/jobs/a/diff", json={"other_job_id": "b", "include_links": False})
+    assert response.status_code == 200
+    sections = response.json()["sections"]
+    assert [(s["heading"], s["state"], s["a_excerpt"], s["b_excerpt"]) for s in sections] == expected
+    if sections and sections[0]["heading"] == "":
+        assert sections[0]["anchor"] is None
+
+
+@pytest.mark.parametrize(
+    ("state", "missing", "expected_status"),
+    [("OCR_WAITING", None, 409), ("DONE", "markdown", 404), ("DONE", "links", 404)],
+)
+def test_diff_requires_both_requested_capture_artifacts(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, state, missing, expected_status,
+) -> None:
+    import app.main
+
+    def read_markdown(self, jid):
+        if jid == "b" and missing == "markdown":
+            raise FileNotFoundError()
+        return "# Price\n10"
+
+    def read_links(self, jid):
+        if jid == "b" and missing == "links":
+            raise FileNotFoundError()
+        return [{"href": "https://example.com/"}]
+
+    monkeypatch.setattr(
+        app.main.JOB_MANAGER, "get_snapshot", lambda jid: {"state": state if jid == "b" else "DONE"},
+    )
+    monkeypatch.setattr(type(app.main.store), "read_markdown", read_markdown)
+    monkeypatch.setattr(type(app.main.store), "read_links", read_links)
+    response = client.post("/jobs/a/diff", json={"other_job_id": "b"})
+    assert response.status_code == expected_status
+
+
 # ---------------------------------------------------------------------------
 # /jobs/search
 # ---------------------------------------------------------------------------

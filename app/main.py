@@ -1186,99 +1186,83 @@ async def rerun_job(
     )
 
 
+def _diff_sections(markdown_a: str, markdown_b: str, excerpt_limit: int) -> list[JobDiffSection]:
+    def index_sections(markdown: str) -> dict[tuple[str, int], dict[str, Any]]:
+        indexed = {}
+        occurrences: dict[str, int] = {}
+        for section in _parse_markdown_sections(markdown, include_preamble=True):
+            title = section["heading"].casefold()
+            occurrence = occurrences.get(title, 0)
+            indexed[title, occurrence] = section
+            occurrences[title] = occurrence + 1
+        return indexed
+
+    before = index_sections(markdown_a)
+    after = index_sections(markdown_b)
+    sections = []
+    # Target document order, followed by removed sections in their original order.
+    for key in dict.fromkeys((*after, *before)):
+        a = before.get(key)
+        b = after.get(key)
+        if b is None:
+            section = before[key]
+            state = "removed"
+        elif a is None:
+            section = b
+            state = "added"
+        else:
+            section = b
+            changed = any(a[field] != b[field] for field in ("heading", "body", "level"))
+            state = "changed" if changed else "unchanged"
+        body_a = a["body"] if a is not None else ""
+        body_b = b["body"] if b is not None else ""
+        sections.append(JobDiffSection(
+            heading=section["heading"],
+            anchor=section["anchor"],
+            state=state,
+            a_chars=len(body_a),
+            b_chars=len(body_b),
+            a_excerpt=body_a[:excerpt_limit],
+            b_excerpt=body_b[:excerpt_limit],
+        ))
+    return sections
+
+
 @app.post("/jobs/{job_id}/diff", response_model=JobDiffResponse)
 async def diff_jobs(job_id: str, request: JobDiffRequest, http_request: Request) -> JobDiffResponse:
-    """Compare two captures section-by-section.
-
-    Both jobs are parsed into the same heading hierarchy, then a heading-level
-    diff is produced. Use this for "did this page change since yesterday?"
-    agent workflows.
-    """
+    """Compare complete capture artifacts, pairing repeated headings by occurrence."""
     await asyncio.to_thread(check_job_owner_access, http_request, request.other_job_id)
-    snap_a = await _async_get_snapshot(job_id)
-    if snap_a is None:
-        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
-    snap_b = await _async_get_snapshot(request.other_job_id)
-    if snap_b is None:
-        raise HTTPException(status_code=404, detail=f"Job {request.other_job_id} not found")
     active_store = _active_store()
-    md_a = ""
-    md_b = ""
-    try:
-        md_a = await _async_read_markdown(active_store, job_id)
-    except Exception:
-        md_a = ""
-    try:
-        md_b = await _async_read_markdown(active_store, request.other_job_id)
-    except Exception:
-        md_b = ""
-    sections_a = {s["anchor"]: s for s in _parse_markdown_sections(md_a)}
-    sections_b = {s["anchor"]: s for s in _parse_markdown_sections(md_b)}
-    diffs: list[JobDiffSection] = []
-    for anchor_key in set(sections_a) | set(sections_b):
-        a = sections_a.get(anchor_key)
-        b = sections_b.get(anchor_key)
-        if a is None:
-            assert b is not None  # anchor_key belongs to the union of the two maps
-            diffs.append(
-                JobDiffSection(
-                    heading=b["heading"],
-                    anchor=anchor_key,
-                    state="added",
-                    a_chars=0,
-                    b_chars=len(b["body"]),
-                    a_excerpt="",
-                    b_excerpt=b["body"][: request.max_chars_per_section],
-                )
-            )
-        elif b is None:
-            diffs.append(
-                JobDiffSection(
-                    heading=a["heading"],
-                    anchor=anchor_key,
-                    state="removed",
-                    a_chars=len(a["body"]),
-                    b_chars=0,
-                    a_excerpt=a["body"][: request.max_chars_per_section],
-                    b_excerpt="",
-                )
-            )
-        else:
-            state = "changed" if a["body"] != b["body"] else "unchanged"
-            diffs.append(
-                JobDiffSection(
-                    heading=a["heading"],
-                    anchor=anchor_key,
-                    state=state,
-                    a_chars=len(a["body"]),
-                    b_chars=len(b["body"]),
-                    a_excerpt=a["body"][: request.max_chars_per_section],
-                    b_excerpt=b["body"][: request.max_chars_per_section],
-                )
-            )
-    links_a: set[str] = set()
-    links_b: set[str] = set()
-    if request.include_links:
-        active_store = _active_store()
+
+    async def read_capture(identifier: str) -> tuple[str, str, set[str]]:
+        snapshot = await _async_get_snapshot(identifier)
+        if snapshot is None:
+            raise HTTPException(status_code=404, detail=f"Job {identifier} not found")
+        if snapshot.get("state") != JobState.DONE:
+            # A separate worker may have committed after this API cached its snapshot.
+            run = await _async_fetch_run(active_store, identifier)
+            if run is None or run.status != JobState.DONE:
+                raise HTTPException(status_code=409, detail=f"Job {identifier} has no completed capture")
         try:
-            payload = await _async_read_links(active_store, job_id)
-            anchors = _normalize_links_anchors(payload)
-            links_a = {str(a.get("href")) for a in anchors if a.get("href")}
-        except Exception:
-            pass
-        try:
-            payload = await _async_read_links(active_store, request.other_job_id)
-            anchors = _normalize_links_anchors(payload)
-            links_b = {str(a.get("href")) for a in anchors if a.get("href")}
-        except Exception:
-            pass
+            markdown = await _async_read_markdown(active_store, identifier)
+            links = set()
+            if request.include_links:
+                payload = await _async_read_links(active_store, identifier)
+                links = {str(a["href"]) for a in _normalize_links_anchors(payload) if a.get("href")}
+        except (FileNotFoundError, KeyError) as exc:
+            raise HTTPException(status_code=404, detail=f"Capture artifacts missing for {identifier}") from exc
+        return str(snapshot.get("url") or ""), markdown, links
+
+    url_a, md_a, links_a = await read_capture(job_id)
+    url_b, md_b, links_b = await read_capture(request.other_job_id)
+    diffs = await asyncio.to_thread(_diff_sections, md_a, md_b, request.max_chars_per_section)
     return JobDiffResponse(
         a_job_id=job_id,
         b_job_id=request.other_job_id,
-        a_word_count=len(md_a.split()) if md_a else 0,
-        b_word_count=len(md_b.split()) if md_b else 0,
-        a_url=str(snap_a.get("url") or ""),
-        b_url=str(snap_b.get("url") or ""),
+        a_word_count=len(md_a.split()),
+        b_word_count=len(md_b.split()),
+        a_url=url_a,
+        b_url=url_b,
         sections=diffs,
         links_a_only=sorted(links_a - links_b),
         links_b_only=sorted(links_b - links_a),
