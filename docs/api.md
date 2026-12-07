@@ -777,6 +777,56 @@ toward a shared admission limit; a full queue returns HTTP 503 with `Retry-After
 
 ---
 
+### List Crawls
+
+```http
+GET /crawl?status=running&limit=50&offset=0
+```
+
+Find persisted crawls owned by the requesting API key, including crawls admitted
+by another API process or recovered after restart. Anonymous requests see only
+anonymous crawls. The catalog uses the same shared runs database as crawl status
+and cancellation.
+
+`status` is optional and accepts `pending`, `running`, `completed`, `failed`, or
+`cancelled`. `limit` defaults to 50 and accepts 1–100; `offset` defaults to 0 and
+must be nonnegative. Invalid filters return 422. Results are ordered by
+`started_at` descending, then `crawl_id` ascending for stable ties.
+
+The response contains `items`, `total`, `filtered`, and `filters`. `total` counts
+this owner's crawls matching the status filter before pagination; `filtered` is
+the number of items on this page. `filters` echoes the applied values as strings.
+An empty or out-of-range page returns an empty `items` array, without changing
+the matching `total`.
+
+Each item contains the scalar fields shown in the crawl status response below,
+including `active`, `pending`, `completed`, `failed`, `max_concurrency`, and
+`cancel_requested`. Page outcomes and queued URLs are available through
+`GET /crawl/{crawl_id}`. Listing computes counters in the database and reads one
+consistent snapshot for the page and its total, keeping the response bounded
+even when a crawl has a large discovered frontier.
+
+Counters describe the persisted traversal journal: `visited` counts admitted
+pages, including active and cancelled children; `completed` counts successful
+pages, and `failed` counts failed pages. `pending` counts discovered pages that
+have not been admitted, which can remain after a page budget is reached or a
+crawl is cancelled. A terminal parent can therefore retain pending URLs.
+
+The CLI provides the corresponding inspection and cancellation commands:
+
+```bash
+mdwb crawls list --status running --limit 20 --json
+mdwb crawls show crawl_xyz789 --json
+mdwb crawls cancel crawl_xyz789 --json
+```
+
+`show` and `cancel` return a single status snapshot. After requesting cancellation,
+inspect `status` and `cancel_requested`; a running parent can still be draining
+active children. Once captures are available, use the same crawl ID with
+`mdwb search "query" --crawl-id crawl_xyz789 --mode hybrid --json`.
+
+---
+
 ### Get Crawl Status
 
 ```http

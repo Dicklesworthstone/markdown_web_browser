@@ -268,7 +268,13 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     assert "markdown" not in summarized["data"]
     assert agent(["todos", job_id])["data"]["todos"] == []
     extracted = agent(["extract", job_id])
-    assert extracted["data"] == client.get(f"/jobs/{job_id}/extract").json()
+    assert extracted["data"]["table_preview_rows"] == 3
+    assert extracted["data"] == client.get(
+        f"/jobs/{job_id}/extract", params={"table_preview_rows": 3},
+    ).json()
+    full_extract = agent(["extract", job_id, "--full-tables"])
+    assert full_extract["data"]["table_preview_rows"] is None
+    assert full_extract["data"] == client.get(f"/jobs/{job_id}/extract").json()
     value, = extracted["data"]["values"]
     assert value["kind"] == "number" and value["text"] == "12%"
     assert markdown[value["start_char"]:value["end_char"]] == value["text"]

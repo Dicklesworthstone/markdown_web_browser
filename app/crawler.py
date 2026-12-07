@@ -948,6 +948,27 @@ class CrawlOrchestrator:
 
         return await _await_thread_write(self.get_crawl_status, crawl_id=crawl_id)
 
+    async def alist_crawls(
+        self, *, status: CrawlStatus | str | None = None, limit: int = 50, offset: int = 0,
+    ) -> dict[str, Any]:
+        """List durable crawls for the caller, including cold and completed parents."""
+        from app.jobs import _await_thread_write
+
+        normalized_status = CrawlStatus(status).value if status is not None else None
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("Crawl catalog limit must be an integer between 1 and 100")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("Crawl catalog offset must be a nonnegative integer")
+        if self._durable is None:
+            filters = {"limit": str(limit), "offset": str(offset)}
+            if normalized_status is not None:
+                filters["status"] = normalized_status
+            return {"items": [], "total": 0, "filtered": 0, "filters": filters}
+        return await _await_thread_write(
+            self._durable.list_summaries, owner=current_owner(),
+            status=normalized_status, limit=limit, offset=offset,
+        )
+
     async def cancel_crawl(self, crawl_id: str) -> bool:
         """Stop traversal and drain child cancellation before reporting completion."""
         state = self._active_crawls.get(crawl_id)

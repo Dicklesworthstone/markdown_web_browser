@@ -2515,3 +2515,244 @@ def test_crawl_parallel_admission_pacing_survives_reopen(tmp_path, monkeypatch):
         assert elapsed == timedelta(milliseconds=500)
     finally:
         store.engine.dispose()
+
+
+def _create_catalog_parent(journal, crawl_id, *, owner=None):
+    return journal.create(
+        crawl_id=crawl_id, owner=owner, options={}, limit=32,
+        config={
+            "seed_url": f"https://example.com/{crawl_id}/", "max_pages": 10_000,
+            "max_depth": 2, "max_concurrency": 2, "crawl_delay_ms": 0,
+        },
+    )
+
+
+async def test_crawl_catalog_keeps_owner_status_and_stable_pagination(tmp_path, monkeypatch):
+    from app import crawl_store
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    journal = crawl_store.CrawlStore(store)
+    now = datetime(2026, 12, 6, tzinfo=timezone.utc)
+    monkeypatch.setattr(crawl_store, "_now", lambda: now.isoformat())
+    try:
+        _create_catalog_parent(journal, "older", owner="alice")
+        assert journal.request_cancel("older", owner="alice")
+        now += timedelta(days=1)
+        _create_catalog_parent(journal, "new-b", owner="alice")
+        journal.fail("new-b", owner="alice", error="capture admission failed")
+        _create_catalog_parent(journal, "new-a", owner="alice")
+        _create_catalog_parent(journal, "bob", owner="bob")
+        _create_catalog_parent(journal, "anonymous")
+
+        page = journal.list_summaries(owner="alice", limit=1, offset=1)
+        assert page["total"] == 3 and page["filtered"] == 1
+        assert page["filters"] == {"limit": "1", "offset": "1"}
+        assert [item["crawl_id"] for item in page["items"]] == ["new-b"]
+        failed = page["items"][0]
+        assert failed["status"] == "failed" and failed["error"] == "capture admission failed"
+        assert failed["finished_at"] == now.isoformat()
+        full = journal.list_summaries(owner="alice")
+        assert [item["crawl_id"] for item in full["items"]] == ["new-a", "new-b", "older"]
+        assert full["items"][-1]["cancel_requested"] is True
+        assert full["items"][-1]["status"] == "cancelled"
+        running = journal.list_summaries(owner="alice", status="running", limit=1)
+        assert running["total"] == running["filtered"] == 1
+        assert [item["crawl_id"] for item in running["items"]] == ["new-a"]
+        assert running["filters"] == {"status": "running", "limit": "1", "offset": "0"}
+        anonymous = journal.list_summaries(owner=None)
+        assert anonymous["total"] == 1
+        assert [item["crawl_id"] for item in anonymous["items"]] == ["anonymous"]
+        bob = journal.list_summaries(owner="bob")
+        assert bob["total"] == 1 and bob["items"][0]["crawl_id"] == "bob"
+        assert journal.list_summaries(owner="nobody")["total"] == 0
+        assert journal.list_summaries(owner="alice", status="pending")["items"] == []
+        for offset in (3, 2**80):
+            empty = journal.list_summaries(owner="alice", offset=offset)
+            assert empty == {
+                "items": [], "total": 3, "filtered": 0,
+                "filters": {"limit": "50", "offset": str(offset)},
+            }
+    finally:
+        await store.aclose()
+
+
+async def test_crawl_catalog_aggregates_only_selected_frontiers_and_preserves_cancel_counts(
+    tmp_path, monkeypatch,
+):
+    from sqlalchemy import event
+    from app import crawl_store
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    journal = crawl_store.CrawlStore(store)
+    _create_catalog_parent(journal, "older", owner="alice")
+    parent = _create_catalog_parent(journal, "selected", owner="alice")
+    seed = journal.activate_page("selected", parent.config["seed_url"], owner="alice")
+    assert seed is not None
+    urls = [f"https://example.com/selected/{name}" for name in ("active", "failed", "skipped")]
+    journal.complete_page("selected", seed, owner="alice", status="success", frontier=urls)
+    active = journal.activate_page("selected", urls[0], owner="alice")
+    failed = journal.activate_page("selected", urls[1], owner="alice")
+    assert active is not None and failed is not None
+    journal.complete_page("selected", failed, owner="alice", status="failed")
+    journal.skip_page("selected", urls[2], owner="alice")
+    with store.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO crawl_pages(crawl_id,url,depth,status) VALUES (?,?,1,'pending')",
+            [(crawl_id, f"https://example.com/{crawl_id}/queued/{index}")
+             for crawl_id in ("selected", "older") for index in range(5_000)],
+        )
+    statements = []
+
+    def record_statement(connection, cursor, statement, parameters, context, executemany):
+        statements.append((statement, parameters))
+
+    def forbidden_detail(*args, **kwargs):
+        raise AssertionError("Catalog must aggregate in SQL without hydrating frontier pages")
+
+    monkeypatch.setattr(journal, "snapshot", forbidden_detail)
+    monkeypatch.setattr(crawl_store, "_page", forbidden_detail)
+    event.listen(store.engine, "before_cursor_execute", record_statement)
+    try:
+        listing = journal.list_summaries(owner="alice", limit=1)
+        assert listing["total"] == 2 and listing["filtered"] == 1
+        summary = listing["items"][0]
+        assert summary == {
+            "crawl_id": "selected", "seed_url": parent.config["seed_url"],
+            "status": "running", "started_at": parent.started_at, "finished_at": None,
+            "error": None, "cancel_requested": False, "max_pages": 10_000,
+            "max_depth": 2, "max_concurrency": 2,
+            "visited": 3, "completed": 1, "failed": 1, "active": 1, "pending": 5_000,
+        }
+        assert len(json.dumps(listing)) < 800
+        page_reads = [(sql, params) for sql, params in statements if "FROM crawl_pages" in sql]
+        assert len(page_reads) == 1 and page_reads[0][1] == ("selected",)
+        assert "GROUP BY crawl_id" in page_reads[0][0]
+        assert journal.request_cancel("selected", owner="alice")
+        cancelling = journal.list_summaries(owner="alice", limit=1)["items"][0]
+        assert cancelling["cancel_requested"] is True and cancelling["status"] == "running"
+        assert cancelling["active"] == 1 and cancelling["pending"] == 5_000
+        journal.complete_page("selected", active, owner="alice", status="cancelled")
+        assert journal.finish_if_idle("selected", owner="alice")
+        cancelled = journal.list_summaries(owner="alice", status="cancelled")["items"][0]
+        assert cancelled["visited"] == 3 and cancelled["completed"] == cancelled["failed"] == 1
+        assert cancelled["active"] == 0 and cancelled["pending"] == 5_000
+        assert cancelled["cancel_requested"] is True and cancelled["finished_at"] is not None
+    finally:
+        event.remove(store.engine, "before_cursor_execute", record_statement)
+        await store.aclose()
+
+
+async def test_crawl_catalog_reads_cold_and_empty_databases_without_schema_writes(tmp_path, monkeypatch):
+    from sqlalchemy import event
+    from app.crawl_store import CrawlStore
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    journal = CrawlStore(store)
+    statements = []
+
+    def record_statement(connection, cursor, statement, parameters, context, executemany):
+        statements.append(statement.lstrip().upper())
+
+    event.listen(store.engine, "before_cursor_execute", record_statement)
+    try:
+        assert journal.list_summaries(owner=None) == {
+            "items": [], "total": 0, "filtered": 0,
+            "filters": {"limit": "50", "offset": "0"},
+        }
+        with store.engine.connect() as connection:
+            assert connection.exec_driver_sql(
+                "SELECT count(*) FROM sqlite_master WHERE name IN ('crawl_runs','crawl_pages')"
+            ).scalar_one() == 0
+        assert not any(sql.startswith(("CREATE", "ALTER", "DROP", "INSERT", "UPDATE", "DELETE"))
+                       for sql in statements)
+    finally:
+        event.remove(store.engine, "before_cursor_execute", record_statement)
+    _create_catalog_parent(journal, "persisted", owner="alice")
+    reopened = Store(store.config)
+    cold = CrawlStore(reopened)
+    statements.clear()
+
+    def forbidden_migration():
+        raise AssertionError("A catalog read must not enter schema initialization")
+
+    monkeypatch.setattr(cold, "_ready", forbidden_migration)
+    event.listen(reopened.engine, "before_cursor_execute", record_statement)
+    try:
+        listing = cold.list_summaries(owner="alice")
+        assert listing["total"] == 1 and listing["items"][0]["crawl_id"] == "persisted"
+        assert cold._schema_ready is False
+        assert cold.list_summaries(owner=None)["total"] == 0
+        assert not any(sql.startswith(("CREATE", "ALTER", "DROP", "INSERT", "UPDATE", "DELETE"))
+                       for sql in statements)
+    finally:
+        event.remove(reopened.engine, "before_cursor_execute", record_statement)
+        await reopened.aclose()
+        await store.aclose()
+
+
+async def test_crawl_catalog_counts_and_page_aggregates_share_a_read_snapshot(tmp_path):
+    from sqlalchemy import event
+    from app.crawl_store import CrawlStore
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    journal = CrawlStore(store)
+    _create_catalog_parent(journal, "older", owner="alice")
+    parent = _create_catalog_parent(journal, "selected", owner="alice")
+    peer = Store(store.config)
+    writer = CrawlStore(peer)
+    writer._ready()
+    updated = False
+
+    def change_after_count(connection, cursor, statement, parameters, context, executemany):
+        nonlocal updated
+        if updated or not statement.startswith("SELECT count(*) FROM crawl_runs WHERE"):
+            return
+        updated = True
+        _create_catalog_parent(writer, "newest", owner="alice")
+        writer.skip_page("selected", parent.config["seed_url"], owner="alice")
+        writer.fail("selected", owner="alice", error="peer failure")
+
+    event.listen(store.engine, "after_cursor_execute", change_after_count)
+    try:
+        listing = journal.list_summaries(owner="alice", limit=1)
+        assert updated and listing["total"] == 2
+        assert [item["crawl_id"] for item in listing["items"]] == ["selected"]
+        assert listing["items"][0]["status"] == "running"
+        assert listing["items"][0]["pending"] == 1
+        current = journal.list_summaries(owner="alice")
+        assert current["total"] == 3 and current["items"][0]["crawl_id"] == "newest"
+        failed = journal.list_summaries(owner="alice", status="failed")
+        assert failed["total"] == 1 and failed["items"][0]["pending"] == 0
+        assert failed["items"][0]["error"] == "peer failure"
+    finally:
+        event.remove(store.engine, "after_cursor_execute", change_after_count)
+        await peer.aclose()
+        await store.aclose()
+
+
+async def test_crawl_catalog_rejects_invalid_filters_at_storage_and_public_wrapper(tmp_path):
+    from typing import Any
+
+    from app.crawl_store import CrawlStore
+    from app.crawler import CrawlOrchestrator, CrawlStatus
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    journal = CrawlStore(store)
+    crawler = CrawlOrchestrator()
+    invalid_options: tuple[dict[str, Any], ...] = (
+        {"limit": 0}, {"limit": 101}, {"limit": True}, {"limit": 1.5}, {"limit": "5"},
+        {"offset": -1}, {"offset": True}, {"offset": 1.5}, {"offset": "1"},
+        {"status": "RUNNING"}, {"status": "unknown"},
+    )
+    try:
+        for options in invalid_options:
+            with pytest.raises(ValueError):
+                journal.list_summaries(owner=None, **options)
+            with pytest.raises(ValueError):
+                await crawler.alist_crawls(**options)
+        assert await crawler.alist_crawls(status=CrawlStatus.COMPLETED) == {
+            "items": [], "total": 0, "filtered": 0,
+            "filters": {"status": "completed", "limit": "50", "offset": "0"},
+        }
+    finally:
+        await store.aclose()

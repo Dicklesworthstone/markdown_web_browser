@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import shlex
 from types import SimpleNamespace
 
 import httpx
@@ -254,6 +255,226 @@ def test_crawl_cli_no_watch_returns_only_admission_json(monkeypatch):
     assert json.loads(result.stdout) == initial
     assert calls == [("POST", "/jobs/crawl")]
     assert client.is_closed
+
+
+def _crawl_snapshot(status="running", *, cancel_requested=False):
+    terminal = status in {"completed", "failed", "cancelled"}
+    return {
+        "crawl_id": "saved-crawl", "seed_url": "https://example.org/start", "status": status,
+        "started_at": "2026-01-01T00:00:00Z",
+        "finished_at": "2026-01-01T00:01:00Z" if terminal else None,
+        "error": "Page capture failed" if status == "failed" else None,
+        "cancel_requested": cancel_requested, "max_pages": 5, "max_depth": 2,
+        "max_concurrency": 2, "visited": 2, "completed": 1, "failed": int(status == "failed"),
+        "active": 0 if terminal else 1, "pending": 0 if terminal else 1,
+        "queued_urls": [] if terminal else ["https://example.org/next"],
+        "results": [{
+            "url": "https://example.org/start", "status": "success", "job_id": "saved-capture",
+            "depth": 0, "discovered_links": 1, "error": None,
+        }],
+    }
+
+
+@pytest.fixture
+def crawl_cli_http(monkeypatch):
+    """Keep the actual authenticated CLI client; substitute only its HTTP transport."""
+    settings = mdwb_cli.APISettings(
+        base_url="https://api.example", api_key="test-crawl-secret", warning_log_path=Path("warnings"),
+    )
+    monkeypatch.setattr(mdwb_cli, "_load_env_settings", lambda: settings)
+    original_client = httpx.Client
+    opened = []
+    calls = []
+
+    def install(handler):
+        def serve(request):
+            calls.append(request)
+            assert request.headers["Authorization"] == "Bearer test-crawl-secret"
+            assert request.headers["X-API-Key"] == "test-crawl-secret"
+            return handler(request)
+
+        def make_client(*args, **kwargs):
+            client = original_client(*args, transport=httpx.MockTransport(serve), **kwargs)
+            opened.append(client)
+            return client
+
+        monkeypatch.setattr(mdwb_cli.httpx, "Client", make_client)
+        return calls, opened
+
+    return install
+
+
+@pytest.mark.parametrize("status", [None, "pending", "running", "completed", "failed", "cancelled"])
+@pytest.mark.parametrize("json_output", [False, True])
+def test_crawls_list_cli_preserves_catalog_and_filters(crawl_cli_http, status, json_output):
+    summary = {key: value for key, value in _crawl_snapshot(status or "running").items()
+               if key not in {"queued_urls", "results"}}
+    filters = {"status": status} if status else {}
+    catalog = {"items": [summary], "total": 2 if status else 6, "filtered": 1, "filters": filters}
+
+    def serve(request):
+        assert request.method == "GET" and request.url.path == "/custom/v1/crawl"
+        assert dict(request.url.params) == (
+            {"status": status, "limit": "1", "offset": "1"} if status
+            else {"limit": "50", "offset": "0"}
+        )
+        assert request.content == b""
+        return httpx.Response(200, json=catalog)
+
+    calls, opened = crawl_cli_http(serve)
+    arguments = ["crawls", "list", "--api-base", "https://api.example/custom/v1", "--no-http2"]
+    if status:
+        arguments += ["--status", status, "--limit", "1", "--offset", "1"]
+    if json_output:
+        arguments.append("--json")
+    result = CliRunner().invoke(mdwb_cli.cli, arguments)
+    assert result.exit_code == 0, result.output
+    assert len(calls) == len(opened) == 1 and opened[0].is_closed
+    assert result.stderr == ""
+    if json_output:
+        assert json.loads(result.stdout) == catalog and len(result.stdout.splitlines()) == 1
+    else:
+        assert f"Showing 1 of {catalog['total']} matching crawls; offset=" in result.stdout
+        assert "crawl_id=saved-crawl" in result.stdout and f"status={summary['status']}" in result.stdout
+        assert "https://example.org/start" in result.stdout
+
+
+def test_crawls_list_cli_empty_catalog(crawl_cli_http):
+    calls, _ = crawl_cli_http(lambda request: httpx.Response(
+        200, json={"items": [], "total": 0, "filtered": 0, "filters": {}},
+    ))
+    result = CliRunner().invoke(mdwb_cli.cli, ["crawls", "list"])
+    assert result.exit_code == 0 and "Showing 0 of 0 matching crawls; offset=0" in result.stdout
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(("verb", "status"), [
+    ("show", "running"), ("show", "failed"), ("cancel", "running"),
+    ("cancel", "cancelled"), ("cancel", "completed"), ("cancel", "failed"),
+])
+@pytest.mark.parametrize("json_output", [False, True])
+def test_crawls_show_and_cancel_report_observed_state(crawl_cli_http, verb, status, json_output):
+    snapshot = _crawl_snapshot(status, cancel_requested=verb == "cancel" and status in {"running", "cancelled"})
+
+    def serve(request):
+        assert request.method == ("POST" if verb == "cancel" else "GET")
+        assert request.url.path == "/custom/v1/crawl/saved-crawl" + ("/cancel" if verb == "cancel" else "")
+        assert not request.url.params and request.content == b""
+        return httpx.Response(200, json=snapshot)
+
+    calls, opened = crawl_cli_http(serve)
+    result = CliRunner().invoke(mdwb_cli.cli, [
+        "crawls", verb, "saved-crawl", "--api-base", "https://api.example/custom/v1", "--no-http2",
+        *(["--json"] if json_output else []),
+    ])
+    assert result.exit_code == 0, result.output
+    assert len(calls) == len(opened) == 1 and opened[0].is_closed
+    assert result.stderr == ""
+    if json_output:
+        assert json.loads(result.stdout) == snapshot and len(result.stdout.splitlines()) == 1
+    else:
+        assert f"status={status}" in result.stdout
+        if verb == "show":
+            assert "job_id=saved-capture" in result.stdout
+            if status == "running":
+                assert "[pending] https://example.org/next" in result.stdout
+        elif status == "running":
+            assert "Cancellation requested" in result.stdout and "Cancellation completed" not in result.stdout
+            continuation = result.stdout.split("Inspect progress with ", 1)[1].strip()
+            assert shlex.split(continuation) == [
+                "mdwb", "crawls", "show", "saved-crawl", "--api-base", "https://api.example/custom/v1",
+                "--no-http2",
+            ]
+        elif status == "cancelled":
+            assert "Cancellation completed" in result.stdout
+        else:
+            assert "already terminal" in result.stdout and "Cancellation completed" not in result.stdout
+
+
+@pytest.mark.parametrize("verb", ["list", "show", "cancel"])
+@pytest.mark.parametrize("http_status", [401, 404, 503])
+def test_crawls_cli_http_errors_are_one_json_object(crawl_cli_http, verb, http_status):
+    calls, opened = crawl_cli_http(lambda request: httpx.Response(
+        http_status, json={"detail": "Internal error with test-crawl-secret"},
+    ))
+    result = CliRunner().invoke(mdwb_cli.cli, [
+        "crawls", verb, *([] if verb == "list" else ["saved-crawl"]), "--json",
+    ])
+    assert result.exit_code == 1
+    assert json.loads(result.stdout)["error"]["code"] == f"http_{http_status}"
+    assert len(result.stdout.splitlines()) == 1 and result.stderr == ""
+    assert "test-crawl-secret" not in result.output
+    assert len(calls) == len(opened) == 1 and opened[0].is_closed
+
+
+@pytest.mark.parametrize(("verb", "failure"), [
+    ("list", "transport"), ("list", "json"), ("list", "schema"),
+    ("show", "identity"), ("cancel", "status"), ("cancel", "unacknowledged"),
+    ("cancel", "false_string"),
+])
+@pytest.mark.parametrize("json_output", [False, True])
+def test_crawls_cli_refuses_unobserved_success(crawl_cli_http, verb, failure, json_output):
+    def serve(request):
+        if failure == "transport":
+            raise httpx.ReadTimeout("test-crawl-secret", request=request)
+        if failure == "json":
+            return httpx.Response(200, text="not json")
+        snapshot = _crawl_snapshot()
+        if failure == "schema":
+            snapshot = {"items": [snapshot]}
+        elif failure == "identity":
+            snapshot["crawl_id"] = "someone-else"
+        elif failure == "status":
+            snapshot["status"] = "unknown"
+        elif failure == "false_string":
+            snapshot["cancel_requested"] = "false"
+        return httpx.Response(200, json=snapshot)
+
+    calls, opened = crawl_cli_http(serve)
+    result = CliRunner().invoke(mdwb_cli.cli, [
+        "crawls", verb, *([] if verb == "list" else ["saved-crawl"]),
+        *(["--json"] if json_output else []),
+    ])
+    assert result.exit_code == 1, result.output
+    code = {
+        "transport": "unavailable", "unacknowledged": "cancel_not_acknowledged",
+        "false_string": "cancel_not_acknowledged",
+    }.get(failure, "invalid_response")
+    if json_output:
+        assert json.loads(result.stdout)["error"]["code"] == code
+        assert len(result.stdout.splitlines()) == 1 and result.stderr == ""
+    else:
+        assert result.stdout == "" and result.stderr.strip()
+    assert "test-crawl-secret" not in result.output
+    assert len(calls) == len(opened) == 1 and opened[0].is_closed
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_crawls_cli_malformed_api_base_is_a_clean_configuration_error(crawl_cli_http, json_output):
+    calls, opened = crawl_cli_http(lambda request: pytest.fail("Invalid API URL reached HTTP"))
+    result = CliRunner().invoke(mdwb_cli.cli, [
+        "crawls", "list", "--api-base", "https://api.example:invalid-port",
+        *(["--json"] if json_output else []),
+    ])
+    assert result.exit_code == 1, result.output
+    assert calls == [] and opened == []
+    if json_output:
+        assert json.loads(result.stdout)["error"]["code"] == "configuration_error"
+        assert len(result.stdout.splitlines()) == 1 and result.stderr == ""
+    else:
+        assert result.stdout == "" and "API configuration" in result.stderr
+
+
+@pytest.mark.parametrize(("option", "value"), [
+    ("--limit", "0"), ("--limit", "101"), ("--offset", "-1"), ("--status", "unknown"),
+])
+def test_crawls_list_cli_rejects_invalid_filters_before_http(monkeypatch, option, value):
+    def no_client(*args, **kwargs):
+        raise AssertionError("Invalid catalog filters reached HTTP")
+
+    monkeypatch.setattr(mdwb_cli, "_client", no_client)
+    result = CliRunner().invoke(mdwb_cli.cli, ["crawls", "list", option, value])
+    assert result.exit_code == 2, result.output
 
 
 # ---------------------------------------------------------------------------

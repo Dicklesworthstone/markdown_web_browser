@@ -66,6 +66,8 @@ demo_cli = typer.Typer(help="Demo commands hitting the built-in /jobs/demo endpo
 cli.add_typer(demo_cli, name="demo")
 jobs_cli = typer.Typer(help="Job utilities (events/watch/replay).")
 cli.add_typer(jobs_cli, name="jobs")
+crawls_cli = typer.Typer(help="List, inspect, and cancel durable crawls.")
+cli.add_typer(crawls_cli, name="crawls")
 resume_cli = typer.Typer(help="Inspect resume state (done_flags/work_index).")
 cli.add_typer(resume_cli, name="resume")
 jobs_replay_cli = typer.Typer(help="Replay helpers (manifest, future inputs).")
@@ -1889,6 +1891,166 @@ def crawl(
             time.sleep(poll_interval)
 
 
+def _crawl_command_error(code: str, message: str, json_output: bool) -> NoReturn:
+    if json_output:
+        typer.echo(json.dumps({"error": {"code": code, "message": message}}))
+    else:
+        typer.echo(message, err=True)
+    raise typer.Exit(1)
+
+
+def _crawl_api_request(
+    method: str, path: str, *, api_base: str | None, json_output: bool, http2: bool,
+    params: dict[str, str | int] | None = None, crawl_id: str | None = None,
+) -> dict[str, Any]:
+    from app.crawler import CrawlStatus
+    from app.schemas import CrawlListResponse, CrawlStatusResponse
+
+    try:
+        with _client_ctx(_resolve_settings(api_base), http2=http2) as client:
+            response = client.request(method, path, params=params)
+            response.raise_for_status()
+            result = response.json()
+        if crawl_id is None:
+            catalog = CrawlListResponse.model_validate(result)
+            for item in catalog.items:
+                CrawlStatus(item.status)
+            return catalog.model_dump(mode="json")
+        else:
+            snapshot = CrawlStatusResponse.model_validate(result)
+            CrawlStatus(snapshot.status)
+            if snapshot.crawl_id != crawl_id:
+                raise ValueError("Crawl identity does not match the request")
+            return snapshot.model_dump(mode="json")
+    except httpx.HTTPStatusError as exc:
+        messages = {
+            401: "A valid API key is required to manage crawls.",
+            403: "This request is not allowed for the current account.",
+            404: "Crawl not found for this account.",
+            422: "Invalid crawl identifier or catalog filters.",
+            503: "Crawl storage is temporarily unavailable.",
+        }
+        _crawl_command_error(
+            f"http_{exc.response.status_code}",
+            messages.get(exc.response.status_code, f"Crawl request failed (HTTP {exc.response.status_code})."),
+            json_output,
+        )
+    except httpx.RequestError:
+        _crawl_command_error("unavailable", "Could not reach the crawl API.", json_output)
+    except (ValueError, TypeError, KeyError):
+        _crawl_command_error("invalid_response", "The API returned an invalid crawl result.", json_output)
+    except (httpx.InvalidURL, OSError):
+        _crawl_command_error("configuration_error", "Could not load a valid API configuration.", json_output)
+
+
+def _print_crawl_summary(snapshot: Mapping[str, Any]) -> None:
+    typer.echo(f"crawl_id={snapshot['crawl_id']} status={snapshot['status']} seed={snapshot['seed_url']}")
+    typer.echo(
+        f"  {snapshot['visited']} visited / {snapshot.get('active', 0)} active / "
+        f"{snapshot['completed']} done / {snapshot['failed']} failed / {snapshot['pending']} pending"
+    )
+    if snapshot.get("cancel_requested") and snapshot["status"] not in {"completed", "failed", "cancelled"}:
+        typer.echo("  Cancellation requested; waiting for the crawler to stop.")
+    if snapshot.get("error"):
+        typer.echo(f"  error: {snapshot['error']}")
+
+
+@crawls_cli.command("list")
+def crawls_list(
+    status: Optional[str] = typer.Option(
+        None, "--status", help="pending, running, completed, failed, or cancelled",
+    ),
+    limit: int = typer.Option(50, "--limit", min=1, max=100),
+    offset: int = typer.Option(0, "--offset", min=0),
+    api_base: Optional[str] = typer.Option(None, "--api-base"),
+    json_output: bool = typer.Option(False, "--json"),
+    http2: bool = typer.Option(True, "--http2/--no-http2"),
+) -> None:
+    """Recover crawl identifiers and progress, including after a server restart."""
+    from app.crawler import CrawlStatus
+
+    if status is not None:
+        try:
+            CrawlStatus(status)
+        except ValueError as exc:
+            raise typer.BadParameter("Status must be pending, running, completed, failed, or cancelled.") from exc
+    params: dict[str, str | int] = {"limit": limit, "offset": offset}
+    if status is not None:
+        params["status"] = status
+    result = _crawl_api_request(
+        "GET", "/crawl", api_base=api_base, json_output=json_output, http2=http2, params=params,
+    )
+    if json_output:
+        typer.echo(json.dumps(result, ensure_ascii=False))
+        return
+    typer.echo(
+        f"Showing {result['filtered']} of {result['total']} matching crawls; offset={offset}."
+    )
+    for item in result["items"]:
+        _print_crawl_summary(item)
+
+
+@crawls_cli.command("show")
+def crawls_show(
+    crawl_id: str = typer.Argument(..., help="Identifier from crawl submission or crawls list"),
+    api_base: Optional[str] = typer.Option(None, "--api-base"),
+    json_output: bool = typer.Option(False, "--json"),
+    http2: bool = typer.Option(True, "--http2/--no-http2"),
+) -> None:
+    """Inspect persisted crawl progress and exact child capture identifiers."""
+    result = _crawl_api_request(
+        "GET", f"/crawl/{quote(crawl_id, safe='')}", crawl_id=crawl_id,
+        api_base=api_base, json_output=json_output, http2=http2,
+    )
+    if json_output:
+        typer.echo(json.dumps(result, ensure_ascii=False))
+        return
+    _print_crawl_summary(result)
+    typer.echo(f"  started={result['started_at']} finished={result['finished_at'] or '—'}")
+    for page in result["results"]:
+        typer.echo(f"  - [{page['status']:>7}] {page['url']} job_id={page['job_id']}")
+    for url in result["queued_urls"]:
+        typer.echo(f"  - [pending] {url}")
+
+
+@crawls_cli.command("cancel")
+def crawls_cancel(
+    crawl_id: str = typer.Argument(..., help="Identifier of the crawl to stop"),
+    api_base: Optional[str] = typer.Option(None, "--api-base"),
+    json_output: bool = typer.Option(False, "--json"),
+    http2: bool = typer.Option(True, "--http2/--no-http2"),
+) -> None:
+    """Request cancellation and report its observed state without waiting."""
+    result = _crawl_api_request(
+        "POST", f"/crawl/{quote(crawl_id, safe='')}/cancel", crawl_id=crawl_id,
+        api_base=api_base, json_output=json_output, http2=http2,
+    )
+    terminal = result["status"] in {"completed", "failed", "cancelled"}
+    if not terminal and not result.get("cancel_requested"):
+        _crawl_command_error("cancel_not_acknowledged", "The API did not acknowledge cancellation.", json_output)
+    if json_output:
+        typer.echo(json.dumps(result, ensure_ascii=False))
+        return
+    _print_crawl_summary(result)
+    if result["status"] == "cancelled":
+        typer.echo("Cancellation completed; the crawl is cancelled.")
+    elif terminal:
+        typer.echo(f"The crawl is already terminal (status={result['status']}).")
+    else:
+        arguments = ["mdwb", "crawls", "show", crawl_id]
+        if api_base:
+            from urllib.parse import urlsplit, urlunsplit
+
+            endpoint = urlsplit(api_base)
+            safe_api_base = urlunsplit(
+                (endpoint.scheme, endpoint.netloc.rsplit("@", 1)[-1], endpoint.path, "", "")
+            )
+            arguments.extend(["--api-base", safe_api_base])
+        if not http2:
+            arguments.append("--no-http2")
+        typer.echo(f"Inspect progress with {shlex.join(arguments)}")
+
+
 def _watch_jobs_blocking(
     job_ids: list[str], api_root: str, poll_interval: float = 1.0,
     *, quiet: bool = False, http2: bool = True,
@@ -3458,7 +3620,7 @@ def discover(
     catalog = {
         "api": {
             "POST /jobs": "Create a capture (returns job_id; supports profile_id, ocr_policy, reuse_cache)",
-            "POST /jobs/crawl": "Kick off a depth-1 crawl that reuses the capture pipeline",
+            "POST /jobs/crawl": "Start a bounded breadth-first crawl using the capture pipeline",
             "POST /replay": "Replay a stored manifest",
             "GET /jobs/{id}": "Fetch latest job snapshot",
             "GET /jobs/{id}/stream": "SSE: live state + manifest progress",
@@ -3473,6 +3635,8 @@ def discover(
             "GET /jobs/{id}/webhooks": "List active webhook subscriptions",
             "DELETE /jobs/{id}/webhooks": "Remove a webhook (by id or url)",
             "GET /crawl/{id}": "Live crawl status",
+            "GET /crawl": "List this account's persisted crawls with status and pagination filters",
+            "POST /crawl/{id}/cancel": "Request durable cancellation and inspect the observed state",
             "GET /health": "Health check",
             "GET /metrics": "Prometheus scrape endpoint",
         },
@@ -3482,7 +3646,10 @@ def discover(
             "mdwb stream <job_id>": "Tail SSE feed",
             "mdwb events <job_id>": "Tail NDJSON event log",
             "mdwb watch <job_id>": "Live progress overlay",
-            "mdwb crawl <seed_url> [--watch]": "Depth-1 crawl",
+            "mdwb crawl <seed_url> [--watch]": "Submit and optionally watch a bounded crawl",
+            "mdwb crawls list [--status STATE] [--limit N] [--offset N]": "List persisted crawls",
+            "mdwb crawls show <crawl_id>": "Inspect crawl progress and captured child jobs",
+            "mdwb crawls cancel <crawl_id>": "Request cancellation and report the current state",
             "mdwb discover": "Print this catalog",
             "mdwb diag <job_id>": "CfT/Playwright/timings triage",
             "mdwb dom links --job-id <id>": "Render stored links.json",

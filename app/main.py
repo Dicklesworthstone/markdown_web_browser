@@ -31,7 +31,7 @@ from app.citations import CitationError, SpanCitation, cite_span
 from app.auth import AUTH_CONTEXT, authenticate, current_owner, owns_resource
 from app.rate_limit import consume_shared
 from app.queue import JobQueue
-from app.crawler import CrawlConfig, get_crawler
+from app.crawler import CrawlConfig, CrawlStatus, get_crawler
 from app.crawl_store import CrawlNotFoundError
 from app.dom_links import blend_dom_with_ocr, demo_dom_links, demo_ocr_links, serialize_links
 from app.extraction import TextExtraction, extract_markdown, extract_source_todos, extract_table_page, summarize_source
@@ -70,6 +70,7 @@ from app.schemas import (
     BatchJobRequest,
     BatchJobResponse,
     CitationRequest,
+    CrawlListResponse,
     CrawlRequest,
     CrawlResponse,
     CrawlStatusResponse,
@@ -822,6 +823,7 @@ async def schema_discovery() -> dict[str, Any]:
                 "GET /jobs/{id}": "Fetch latest job snapshot. Returns JobSnapshotResponse.",
                 "GET /jobs/{id}/stream": "SSE: live state + manifest progress events.",
                 "GET /jobs/{id}/events": "NDJSON: structured event log; reconnect via ?after=sequence. A missing history range returns 409; ?since=ISO filters timestamps.",
+                "GET /crawl": "List this owner's persisted crawl summaries with status, limit, and offset filters, including recovered crawls.",
                 "GET /crawl/{id}": "Live crawl status with per-URL outcomes.",
             },
             "artifacts": {
@@ -842,6 +844,7 @@ async def schema_discovery() -> dict[str, Any]:
                 "POST /jobs/{id}/embeddings/search": "Search sqlite-vec section embeddings. Body: {vector: [..], top_k: 5}.",
             },
             "control": {
+                "POST /crawl/{id}/cancel": "Persist cancellation intent and stop admitting pages; poll until active child captures have drained.",
                 "POST /jobs/{id}/webhooks": "Register a webhook callback. Body: {url, events: ['DONE','FAILED']}.",
                 "GET /jobs/{id}/webhooks": "List active webhook subscriptions.",
                 "GET /jobs/{id}/webhooks/deliveries": "Inspect durable callback receipts, attempts and failures; paginate with limit and offset.",
@@ -858,6 +861,9 @@ async def schema_discovery() -> dict[str, Any]:
         "cli": {
             "mdwb fetch <url> [--watch] [--reuse-cache] [--semantic-post]": "Submit + optionally stream a capture.",
             "mdwb crawl <seed_url> [--watch] [--max-pages] [--max-concurrency] [--domain-allowlist]": "Durable bounded parallel crawl.",
+            "mdwb crawls list [--status] [--limit] [--offset] [--json]": "Find owned crawls across service restarts without remembering their IDs.",
+            "mdwb crawls show <crawl_id> [--json]": "Inspect persisted traversal progress and every page outcome.",
+            "mdwb crawls cancel <crawl_id> [--json]": "Request cancellation; inspect the returned state to see whether active children have drained.",
             "mdwb search <query> [--crawl-id] [--mode lexical|vector|hybrid]": "Search completed captures in an owned crawl or the matching owned corpus.",
             "mdwb agent search <query> [--crawl-id] [--mode lexical|vector|hybrid]": "Grounded search with revision-bound citation commands and scoped continuations.",
             "mdwb show <job_id> [--ocr-metrics]": "Dump latest snapshot (table or JSON).",
@@ -1116,6 +1122,18 @@ async def start_crawl(request: CrawlRequest, http_request: Request) -> CrawlResp
         child_job_ids=[r.get("job_id") for r in snapshot.get("results", []) if r.get("job_id")],
         queued_urls=list(snapshot.get("queued_urls") or [config.seed_url]),
     )
+
+
+@app.get("/crawl", response_model=CrawlListResponse)
+async def list_crawls(
+    http_request: Request,
+    status_filter: CrawlStatus | None = Query(default=None, alias="status"),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> CrawlListResponse:
+    """Find owned durable crawls with bounded summaries, including after restart."""
+    catalog = await _crawler.alist_crawls(status=status_filter, limit=limit, offset=offset)
+    return CrawlListResponse.model_validate(catalog)
 
 
 @app.get("/crawl/{crawl_id}", response_model=CrawlStatusResponse)

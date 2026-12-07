@@ -117,6 +117,10 @@ class CrawlStore:
                     "CREATE INDEX IF NOT EXISTS crawl_runs_active ON crawl_runs(status,started_at)"
                 )
                 connection.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS crawl_runs_owner_started "
+                    "ON crawl_runs(owner_key,started_at DESC,crawl_id)"
+                )
+                connection.exec_driver_sql(
                     "CREATE INDEX IF NOT EXISTS crawl_pages_frontier "
                     "ON crawl_pages(crawl_id,status,depth,url)"
                 )
@@ -201,6 +205,90 @@ class CrawlStore:
         self._ready()
         with self.store.engine.connect() as connection:
             return self._owned(connection, crawl_id, owner)
+
+    def list_summaries(
+        self,
+        *,
+        owner: str | None,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Read a bounded owner catalog without loading each crawl's frontier."""
+        if status is not None and status not in {
+            "pending", "running", "completed", "failed", "cancelled",
+        }:
+            raise ValueError("Invalid crawl status")
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("Crawl catalog limit must be an integer between 1 and 100")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("Crawl catalog offset must be a nonnegative integer")
+        filters = {"limit": str(limit), "offset": str(offset)}
+        predicate = "owner_key IS ?"
+        parameters: tuple[Any, ...] = (owner,)
+        if status is not None:
+            filters["status"] = status
+            predicate += " AND status=?"
+            parameters += (status,)
+        result: dict[str, Any] = {
+            "items": [], "total": 0, "filtered": 0, "filters": filters,
+        }
+        with self.store.engine.connect() as connection:
+            connection.exec_driver_sql("BEGIN")
+            # A cold read must not initialize tables, migrate indexes, or take
+            # the writer lock when this database has never admitted a crawl.
+            tables = connection.exec_driver_sql(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' "
+                "AND name IN ('crawl_runs','crawl_pages')"
+            ).scalar_one()
+            if tables != 2:
+                return result
+            result["total"] = connection.exec_driver_sql(
+                f"SELECT count(*) FROM crawl_runs WHERE {predicate}", parameters,
+            ).scalar_one()
+            if offset >= result["total"]:
+                return result
+            rows = list(connection.exec_driver_sql(
+                "SELECT crawl_id,config,status,started_at,finished_at,error,cancel_requested "
+                f"FROM crawl_runs WHERE {predicate} "
+                "ORDER BY started_at DESC,crawl_id ASC LIMIT ? OFFSET ?",
+                (*parameters, limit, offset),
+            ).mappings())
+            if not rows:
+                return result
+            page_ids = tuple(row["crawl_id"] for row in rows)
+            placeholders = ",".join("?" for _ in page_ids)
+            counts = {
+                row["crawl_id"]: row for row in connection.exec_driver_sql(
+                    "SELECT crawl_id, "
+                    "sum(status NOT IN ('pending','skipped')) AS visited, "
+                    "sum(status='success') AS completed, sum(status='failed') AS failed, "
+                    "sum(status='active') AS active, sum(status='pending') AS pending "
+                    f"FROM crawl_pages WHERE crawl_id IN ({placeholders}) GROUP BY crawl_id",
+                    page_ids,
+                ).mappings()
+            }
+        items = []
+        for row in rows:
+            config = json.loads(row["config"])
+            page_counts = counts.get(row["crawl_id"], {})
+            items.append({
+                "crawl_id": row["crawl_id"],
+                "seed_url": config["seed_url"],
+                "status": row["status"],
+                "started_at": row["started_at"],
+                "finished_at": row["finished_at"],
+                "error": row["error"],
+                "cancel_requested": bool(row["cancel_requested"]),
+                "max_pages": config["max_pages"],
+                "max_depth": config["max_depth"],
+                "max_concurrency": config.get("max_concurrency", 1),
+                **{key: int(page_counts.get(key, 0)) for key in (
+                    "visited", "completed", "failed", "active", "pending",
+                )},
+            })
+        result.update(items=items, filtered=len(items))
+        return result
 
     def recoverable(self, *, limit: int) -> list[PersistedCrawl]:
         """Service-only scan; each resumed traversal adopts its persisted owner."""

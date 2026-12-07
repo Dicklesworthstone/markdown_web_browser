@@ -903,8 +903,8 @@ class CrawlUrlResult(BaseModel):
     error: str | None = None
 
 
-class CrawlStatusResponse(BaseModel):
-    """Persisted crawl status and per-URL outcomes, available across restarts."""
+class CrawlSummary(BaseModel):
+    """Persisted crawl counters without materializing its page frontier."""
 
     crawl_id: str
     seed_url: str
@@ -921,6 +921,20 @@ class CrawlStatusResponse(BaseModel):
     failed: int
     active: int = 0
     pending: int
+
+
+class CrawlListResponse(BaseModel):
+    """Owner-scoped, paginated summaries for GET /crawl."""
+
+    items: list[CrawlSummary]
+    total: int
+    filtered: int
+    filters: dict[str, str]
+
+
+class CrawlStatusResponse(CrawlSummary):
+    """Persisted crawl status and per-URL outcomes, available across restarts."""
+
     queued_urls: list[str]
     results: list[CrawlUrlResult]
 

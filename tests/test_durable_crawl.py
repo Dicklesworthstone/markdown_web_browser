@@ -11,7 +11,7 @@ from typing import cast
 import pytest
 import httpx
 
-from app.auth import queued_owner
+from app.auth import create_api_key, queued_owner
 from app.crawler import CrawlConfig, CrawlOrchestrator
 from app.crawl_store import CrawlStore
 from app.jobs import JobManager
@@ -499,10 +499,21 @@ async def test_crawl_api_reads_completed_status_from_a_cold_replica(tmp_path, mo
             assert started.status_code == 202, started.text
             crawl_id = started.json()["crawl_id"]
             complete = await wait_status(crawler, crawl_id)
+            catalog = await client.get("/crawl")
+            assert catalog.status_code == 200, catalog.text
+            listed = catalog.json()
+            assert listed["total"] == listed["filtered"] == 1
+            assert listed["items"][0]["crawl_id"] == crawl_id
+            assert listed["items"][0]["completed"] == 1
+            assert "results" not in listed["items"][0]
+            assert "queued_urls" not in listed["items"][0]
             await crawler.shutdown()
             monkeypatch.setattr(api, "_crawler", cold)
             monkeypatch.setattr(api, "JOB_MANAGER", peer)
             monkeypatch.setattr(api, "store", peer_store)
+            cold_catalog = await client.get("/crawl")
+            assert cold_catalog.status_code == 200, cold_catalog.text
+            assert cold_catalog.json() == listed
             restored = await client.get(f"/crawl/{crawl_id}")
             assert restored.status_code == 200, restored.text
             payload = restored.json()
@@ -521,6 +532,213 @@ async def test_crawl_api_reads_completed_status_from_a_cold_replica(tmp_path, mo
         await peer.shutdown()
         await store.aclose()
         await peer_store.aclose()
+
+
+def _seed_crawl_catalog(store):
+    journal = CrawlStore(store)
+    entries = [
+        ("alice-pending", "owner:alice", "2026-01-06T00:00:00+00:00"),
+        ("alice-running", "owner:alice", "2026-01-05T00:00:00+00:00"),
+        ("alice-running-z", "owner:alice", "2026-01-05T00:00:00+00:00"),
+        ("alice-completed", "owner:alice", "2026-01-04T00:00:00+00:00"),
+        ("alice-failed", "owner:alice", "2026-01-03T00:00:00+00:00"),
+        ("alice-cancelled", "owner:alice", "2026-01-02T00:00:00+00:00"),
+        ("bob-running", "owner:bob", "2026-01-07T00:00:00+00:00"),
+        ("anonymous-running", None, "2026-01-08T00:00:00+00:00"),
+    ]
+    for crawl_id, owner, _ in entries:
+        config = asdict(crawl_config(max_pages=8, max_concurrency=2))
+        if crawl_id == "alice-completed":
+            # Catalogs must also summarize durable records created before the
+            # explicit concurrency setting was introduced.
+            config.pop("max_concurrency")
+        journal.create(
+            crawl_id=crawl_id, owner=owner, config=config,
+            options={"reuse_cache": False}, limit=32,
+        )
+    for crawl_id, paths in (
+        ("alice-running", ["a-failed", "b-active", "c-pending", "d-skipped"]),
+        ("alice-cancelled", ["a-cancelled", "b-pending"]),
+        ("alice-completed", []),
+    ):
+        seed = journal.activate_page(crawl_id, "https://example.com/", owner="owner:alice")
+        assert seed is not None
+        journal.complete_page(
+            crawl_id, seed, owner="owner:alice", status="success",
+            discovered_links=len(paths), frontier=[f"https://example.com/{path}" for path in paths],
+        )
+    failed = journal.activate_page("alice-running", "https://example.com/a-failed", owner="owner:alice")
+    assert failed is not None
+    journal.complete_page(
+        "alice-running", failed, owner="owner:alice", status="failed", error="capture failed",
+    )
+    assert journal.activate_page("alice-running", "https://example.com/b-active", owner="owner:alice")
+    journal.skip_page("alice-running", "https://example.com/d-skipped", owner="owner:alice")
+    cancelled = journal.activate_page(
+        "alice-cancelled", "https://example.com/a-cancelled", owner="owner:alice",
+    )
+    assert cancelled is not None
+    journal.complete_page("alice-cancelled", cancelled, owner="owner:alice", status="cancelled")
+    assert journal.request_cancel("alice-cancelled", owner="owner:alice")
+    assert journal.finish_if_idle("alice-completed", owner="owner:alice")
+    journal.fail("alice-failed", owner="owner:alice", error="durable traversal failure")
+    with store.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "UPDATE crawl_runs SET started_at=? WHERE crawl_id=?",
+            [(started_at, crawl_id) for crawl_id, _, started_at in entries],
+        )
+        connection.exec_driver_sql("UPDATE crawl_runs SET status='pending' WHERE crawl_id='alice-pending'")
+    return [crawl_id for crawl_id, owner, _ in entries if owner == "owner:alice"]
+
+
+async def test_crawl_catalog_api_scopes_filters_pages_and_counts_on_a_cold_replica(tmp_path, monkeypatch):
+    import app.main as api
+
+    config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    writer, reader = Store(config), Store(config)
+    expected = _seed_crawl_catalog(writer)
+    with writer.session() as session:
+        alice, _ = create_api_key(session, "Alice", owner="alice", rate_limit=1000)
+        bob, _ = create_api_key(session, "Bob", owner="bob", rate_limit=1000)
+        empty, _ = create_api_key(session, "Empty", owner="empty", rate_limit=1000)
+    manager = JobManager(store=reader, runner=_fake_runner)
+    cold = CrawlOrchestrator(job_manager=manager)
+    monkeypatch.setattr(api, "JOB_MANAGER", manager)
+    monkeypatch.setattr(api, "store", reader)
+    monkeypatch.setattr(api, "_crawler", cold)
+    monkeypatch.setattr(api, "settings", replace(api.settings, REQUIRE_API_KEY=True))
+    headers = {api.settings.API_KEY_HEADER: alice}
+    try:
+        assert not cold._tasks and not cold._active_crawls
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as client:
+            assert (await client.get("/crawl")).status_code == 401
+            response = await client.get("/crawl", headers=headers)
+            assert response.status_code == 200, response.text
+            payload = response.json()
+            assert payload["total"] == payload["filtered"] == 6
+            assert payload["filters"] == {"limit": "50", "offset": "0"}
+            assert [item["crawl_id"] for item in payload["items"]] == expected
+            summaries = {item["crawl_id"]: item for item in payload["items"]}
+            for crawl_id, counts in {
+                "alice-pending": (0, 0, 0, 0, 1),
+                "alice-running": (3, 1, 1, 1, 1),
+                "alice-running-z": (0, 0, 0, 0, 1),
+                "alice-completed": (1, 1, 0, 0, 0),
+                "alice-failed": (0, 0, 0, 0, 1),
+                "alice-cancelled": (2, 1, 0, 0, 1),
+            }.items():
+                item = summaries[crawl_id]
+                assert tuple(item[key] for key in ("visited", "completed", "failed", "active", "pending")) == counts
+                assert item["seed_url"] == "https://example.com/"
+                assert item["max_pages"] == 8 and item["max_depth"] == 1
+                assert "results" not in item and "queued_urls" not in item
+                assert "owner_key" not in item and "config" not in item and "options" not in item
+                detail = await client.get(f"/crawl/{crawl_id}", headers=headers)
+                assert detail.status_code == 200, detail.text
+                assert {key: detail.json()[key] for key in item} == item
+            assert summaries["alice-running"]["max_concurrency"] == 2
+            assert summaries["alice-completed"]["max_concurrency"] == 1
+            assert summaries["alice-failed"]["error"] == "durable traversal failure"
+            assert summaries["alice-failed"]["finished_at"] is not None
+            assert summaries["alice-cancelled"]["cancel_requested"] is True
+            assert summaries["alice-pending"]["finished_at"] is None
+
+            page = await client.get("/crawl", params={"limit": 2, "offset": 1}, headers=headers)
+            assert page.status_code == 200, page.text
+            assert page.json()["total"] == 6 and page.json()["filtered"] == 2
+            assert page.json()["filters"] == {"limit": "2", "offset": "1"}
+            assert [item["crawl_id"] for item in page.json()["items"]] == expected[1:3]
+            for state, count in {"pending": 1, "running": 2, "completed": 1, "failed": 1, "cancelled": 1}.items():
+                filtered = await client.get("/crawl", params={"status": state, "limit": 1}, headers=headers)
+                assert filtered.status_code == 200, filtered.text
+                assert filtered.json()["total"] == count and filtered.json()["filtered"] == 1
+                assert filtered.json()["filters"] == {"status": state, "limit": "1", "offset": "0"}
+                assert all(item["status"] == state for item in filtered.json()["items"])
+            filtered_page = await client.get(
+                "/crawl", params={"status": "running", "limit": 1, "offset": 1}, headers=headers,
+            )
+            assert filtered_page.status_code == 200, filtered_page.text
+            assert filtered_page.json()["total"] == 2 and filtered_page.json()["filtered"] == 1
+            assert [item["crawl_id"] for item in filtered_page.json()["items"]] == ["alice-running-z"]
+            for offset in (6, 1 << 100):
+                beyond = await client.get("/crawl", params={"limit": 100, "offset": offset}, headers=headers)
+                assert beyond.status_code == 200, beyond.text
+                assert beyond.json()["total"] == 6 and beyond.json()["filtered"] == 0
+                assert beyond.json()["items"] == []
+                assert beyond.json()["filters"] == {"limit": "100", "offset": str(offset)}
+
+            for key, visible in ((bob, ["bob-running"]), (empty, [])):
+                scoped = await client.get("/crawl", headers={api.settings.API_KEY_HEADER: key})
+                assert scoped.status_code == 200, scoped.text
+                assert scoped.json()["total"] == scoped.json()["filtered"] == len(visible)
+                assert [item["crawl_id"] for item in scoped.json()["items"]] == visible
+            errors = []
+            for crawl_id in ("bob-running", "anonymous-running", "missing"):
+                for method, path in (("GET", f"/crawl/{crawl_id}"), ("POST", f"/crawl/{crawl_id}/cancel")):
+                    denied = await client.request(method, path, headers=headers)
+                    assert denied.status_code == 404, denied.text
+                    errors.append(denied.json())
+            assert all(error == errors[0] for error in errors)
+            unchanged = await client.post("/crawl/alice-completed/cancel", headers=headers)
+            assert unchanged.status_code == 200, unchanged.text
+            assert unchanged.json()["status"] == "completed" and not unchanged.json()["cancel_requested"]
+            cancelled = await client.post("/crawl/alice-pending/cancel", headers=headers)
+            assert cancelled.status_code == 200, cancelled.text
+            assert cancelled.json()["status"] == "cancelled" and cancelled.json()["cancel_requested"]
+            refreshed = await client.get("/crawl", params={"status": "cancelled"}, headers=headers)
+            assert refreshed.status_code == 200, refreshed.text
+            assert refreshed.json()["total"] == 2
+            assert {item["crawl_id"] for item in refreshed.json()["items"]} == {"alice-pending", "alice-cancelled"}
+
+            monkeypatch.setattr(api, "settings", replace(api.settings, REQUIRE_API_KEY=False))
+            anonymous = await client.get("/crawl")
+            assert anonymous.status_code == 200, anonymous.text
+            assert anonymous.json()["total"] == anonymous.json()["filtered"] == 1
+            assert [item["crawl_id"] for item in anonymous.json()["items"]] == ["anonymous-running"]
+            assert (await client.get("/crawl/alice-running")).status_code == 404
+            assert (await client.post("/crawl/alice-running/cancel")).status_code == 404
+            assert not cold._tasks and not cold._active_crawls
+    finally:
+        await cold.shutdown()
+        await manager.shutdown()
+        await writer.aclose()
+        await reader.aclose()
+
+
+async def test_crawl_catalog_api_validates_queries_without_initializing_a_crawl_database(tmp_path, monkeypatch):
+    import app.main as api
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store, runner=_fake_runner)
+    crawler = CrawlOrchestrator(job_manager=manager)
+    monkeypatch.setattr(api, "JOB_MANAGER", manager)
+    monkeypatch.setattr(api, "store", store)
+    monkeypatch.setattr(api, "_crawler", crawler)
+    monkeypatch.setattr(api, "settings", replace(api.settings, REQUIRE_API_KEY=False))
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as client:
+            for params in (
+                {"status": "DONE"}, {"status": ""}, {"status": "' OR 1=1 --"},
+                {"limit": 0}, {"limit": 101}, {"limit": "nope"},
+                {"offset": -1}, {"offset": "nope"},
+            ):
+                invalid = await client.get("/crawl", params=params)
+                assert invalid.status_code == 422, invalid.text
+            empty = await client.get("/crawl", params={"status": "running", "limit": 100, "offset": 25})
+            assert empty.status_code == 200, empty.text
+            assert empty.json() == {
+                "items": [], "total": 0, "filtered": 0,
+                "filters": {"status": "running", "limit": "100", "offset": "25"},
+            }
+        with store.engine.connect() as connection:
+            assert connection.exec_driver_sql(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('crawl_runs','crawl_pages')"
+            ).all() == []
+        assert not crawler._tasks and not crawler._active_crawls
+    finally:
+        await crawler.shutdown()
+        await manager.shutdown()
+        await store.aclose()
 
 
 async def test_child_timeout_cancels_writer_and_counts_the_page_as_failed(tmp_path):
