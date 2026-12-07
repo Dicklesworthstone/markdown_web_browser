@@ -712,6 +712,12 @@ Start a crawl from a seed URL. Each page uses the normal capture pipeline and
 the requesting API key's owner. Discovered links expand breadth-first, subject
 to the page limit, depth limit, domain allowlist, and robots policy.
 
+`max_concurrency` controls active page captures within this crawl (default 1,
+range 1–16). Shared capture and OCR capacity limits still apply. Pages at one
+depth finish before deeper pages are admitted. `crawl_delay_ms` sets minimum
+spacing between admissions, including after a restart; overlapping captures
+do not bypass that pacing or the exact `max_pages` budget.
+
 The parent, frontier, owner, child IDs, and capture options are committed to the
 runs database. Admission reserves each child's ID before capture starts, and
 commits a page outcome together with its discovered URLs. The capture profile,
@@ -724,6 +730,7 @@ toward a shared admission limit; a full queue returns HTTP 503 with `Retry-After
   "url": "https://example.com/index.html",
   "max_pages": 10,
   "max_depth": 1,
+  "max_concurrency": 3,
   "domain_allowlist": ["example.com"],
   "respect_robots_txt": true,
   "crawl_delay_ms": 500,
@@ -738,6 +745,7 @@ toward a shared admission limit; a full queue returns HTTP 503 with `Retry-After
   "seed_url": "https://example.com/index.html",
   "status": "running",
   "started_at": "2026-01-01T12:00:00+00:00",
+  "max_concurrency": 3,
   "child_job_ids": [],
   "queued_urls": ["https://example.com/index.html"]
 }
@@ -754,7 +762,7 @@ GET /crawl/{crawl_id}
 Get persisted traversal status and per-page outcomes from any API process using
 the same runs database. Startup and periodic reconciliation resume unfinished
 crawls. A completed child is reused even when its parent stopped before recording
-the result; an interrupted local child resumes with the same ID. Redis workers
+the result; every interrupted local child resumes with its original ID. Redis workers
 retain their separate execution lifetime while the API recovers its traversal.
 Processes must share the runs database, artifact storage, and capture lock paths;
 Redis alone does not replicate those files.
@@ -778,9 +786,11 @@ fails the capture rather than producing a different result under the same ID.
   "cancel_requested": false,
   "max_pages": 10,
   "max_depth": 1,
+  "max_concurrency": 3,
   "visited": 1,
   "completed": 1,
   "failed": 0,
+  "active": 0,
   "pending": 0,
   "queued_urls": [],
   "results": [
@@ -804,14 +814,14 @@ fails the capture rather than producing a different result under the same ID.
 POST /crawl/{crawl_id}/cancel
 ```
 
-Stop admitting pages and request cancellation of the active child capture. The
+Stop admitting pages and request cancellation of every active child capture. The
 endpoint requires the same owner as the crawl and returns the same response
 shape as `GET /crawl/{crawl_id}`. Unknown and other owners' crawl IDs return 404.
 An already completed crawl remains completed.
 
-Cancellation intent is committed before the response. A crawl with an active
-child may still report `status: "running"` with `cancel_requested: true` while
-its writer drains. Poll the parent until it reports `cancelled`; the active
+Cancellation intent is committed before the response. A crawl with active
+children may still report `status: "running"` with `cancel_requested: true` while
+its writer drains. Poll the parent until it reports `cancelled`; each active
 child's reserved ID is included in `results` and can also be polled through
 `GET /jobs/{job_id}`. Cancellation works from a different API process and survives
 restart. A completed child keeps its successful result if it wins the cancellation

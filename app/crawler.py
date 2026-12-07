@@ -67,6 +67,13 @@ class CrawlConfig:
     respect_robots_txt: bool = True
     crawl_delay_ms: int = 1000  # Delay between requests
     user_agent: str = "MarkdownWebBrowser/0.1.0"
+    max_concurrency: int = 1
+
+    def __post_init__(self) -> None:
+        if type(self.max_concurrency) is not int or not 1 <= self.max_concurrency <= 16:
+            raise ValueError("Crawl max_concurrency must be an integer between 1 and 16")
+        if self.max_pages < 1 or self.max_depth < 0 or self.crawl_delay_ms < 0:
+            raise ValueError("Invalid crawl limits")
 
 
 @dataclass
@@ -293,6 +300,38 @@ class CrawlOrchestrator:
     async def _durable_child(
         self, crawl_id: str, page: PersistedPage, record: PersistedCrawl
     ) -> dict[str, Any] | None:
+        from app.jobs import _await_admitted_task, _await_thread_write
+
+        try:
+            return await self._observe_durable_child(crawl_id, page, record)
+        except asyncio.CancelledError:
+            async def preserve_cancellation() -> None:
+                assert self._durable is not None
+                latest = await _await_thread_write(
+                    self._durable.get, crawl_id=crawl_id, owner=record.owner
+                )
+                if latest is not None and latest.cancel_requested:
+                    # Shielded admission has drained before reaching this
+                    # handler. Persist cancellation of that new child before
+                    # its coordinator releases the crawl writer fence.
+                    await self._cancel_durable_page(page, owner=record.owner)
+
+            await _await_admitted_task(asyncio.create_task(preserve_cancellation()))
+            raise
+
+    async def _cancel_durable_page(self, page: PersistedPage, *, owner: str | None) -> None:
+        from app.jobs import _await_thread_write
+
+        assert self._job_manager is not None and page.job_id is not None
+        child = await _await_thread_write(
+            self._job_manager.store.fetch_queued_run, job_id=page.job_id, owner=owner
+        )
+        if child is not None:
+            await self._job_manager.cancel_job(page.job_id, reason="crawl cancelled")
+
+    async def _observe_durable_child(
+        self, crawl_id: str, page: PersistedPage, record: PersistedCrawl
+    ) -> dict[str, Any] | None:
         from app.jobs import JobCapacityError, _await_admitted_task, _await_thread_write
         from app.schemas import JobCreateRequest
 
@@ -341,25 +380,73 @@ class CrawlOrchestrator:
             await asyncio.sleep(0.25)
         return None
 
+    async def _complete_durable_page(
+        self, crawl_id: str, page: PersistedPage, record: PersistedCrawl,
+    ) -> None:
+        from app.jobs import _await_thread_write
+
+        assert self._durable is not None
+        config = CrawlConfig(**record.config)
+        snapshot = await self._durable_child(crawl_id, page, record)
+        if snapshot is None:
+            return
+        child_state = str(getattr(snapshot.get("state"), "value", snapshot.get("state"))).upper()
+        links: list[str] = []
+        frontier: list[str] = []
+        if child_state == "DONE" and page.depth < config.max_depth:
+            links = await self._extract_links(job_id=page.job_id or "", base_url=page.url)
+            frontier = [url for url in links if self._should_crawl(url, config, page.depth + 1)]
+        latest = await _await_thread_write(
+            self._durable.get, crawl_id=crawl_id, owner=record.owner
+        )
+        status = "success" if child_state == "DONE" else "failed"
+        if child_state == "CANCELLED" and latest is not None and latest.cancel_requested:
+            status = "cancelled"
+        await _await_thread_write(
+            self._durable.complete_page, crawl_id=crawl_id, page=page, owner=record.owner,
+            status=status, error=snapshot.get("error"), discovered_links=len(links), frontier=frontier,
+        )
+
     async def _run_durable(self, crawl_id: str, owner: str | None) -> None:
-        from app.jobs import _await_thread_write, _try_capture_lease
+        from app.jobs import _await_admitted_task, _await_thread_write, _try_capture_lease
 
         assert self._durable is not None
         lease = await _try_capture_lease(self._durable.store.db_path, f"crawl:{crawl_id}")
         if lease is None:
             return
+        children: dict[str, asyncio.Task[None]] = {}
         try:
             while not self._shutting_down:
+                for job_id, task in tuple(children.items()):
+                    if task.done():
+                        task.result()
+                        children.pop(job_id)
                 record = await _await_thread_write(self._durable.get, crawl_id=crawl_id, owner=owner)
                 if record is None or record.status not in {"pending", "running"}:
                     return
                 config = CrawlConfig(**record.config)
+                # Recover every committed child identity before admitting any
+                # new page. A finished capture may still need its frontier
+                # transaction; it must never be recaptured under another ID.
+                active = await _await_thread_write(
+                    self._durable.active_pages, crawl_id=crawl_id, owner=owner
+                )
+                for page in active:
+                    assert page.job_id is not None
+                    if page.job_id not in children:
+                        children[page.job_id] = asyncio.create_task(
+                            self._complete_durable_page(crawl_id, page, record)
+                        )
                 if await _await_thread_write(self._durable.finish_if_idle, crawl_id=crawl_id, owner=owner):
                     return
-                page = await _await_thread_write(self._durable.next_page, crawl_id=crawl_id, owner=owner)
-                if page is None:
-                    continue
-                if page.status == "pending":
+                slots = config.max_concurrency - len(children)
+                pending = (
+                    await _await_thread_write(
+                        self._durable.pending_pages, crawl_id=crawl_id, owner=owner, limit=slots
+                    )
+                    if slots > 0 and not record.cancel_requested else []
+                )
+                for page in pending:
                     allowed = self._should_crawl(page.url, config, page.depth)
                     if allowed and config.respect_robots_txt:
                         checker = self._robots_checker
@@ -376,28 +463,20 @@ class CrawlOrchestrator:
                         self._durable.activate_page, crawl_id=crawl_id, url=page.url, owner=owner
                     )
                     if page is None:
-                        continue
-                snapshot = await self._durable_child(crawl_id, page, record)
-                if snapshot is None:
-                    return
-                child_state = str(getattr(snapshot.get("state"), "value", snapshot.get("state"))).upper()
-                links: list[str] = []
-                frontier: list[str] = []
-                if child_state == "DONE" and page.depth < config.max_depth:
-                    links = await self._extract_links(job_id=page.job_id or "", base_url=page.url)
-                    frontier = [url for url in links if self._should_crawl(url, config, page.depth + 1)]
-                latest = await _await_thread_write(self._durable.get, crawl_id=crawl_id, owner=owner)
-                status = "success" if child_state == "DONE" else "failed"
-                if child_state == "CANCELLED" and latest is not None and latest.cancel_requested:
-                    status = "cancelled"
-                await _await_thread_write(
-                    self._durable.complete_page, crawl_id=crawl_id, page=page, owner=owner,
-                    status=status, error=snapshot.get("error"), discovered_links=len(links), frontier=frontier,
-                )
-                if await _await_thread_write(self._durable.finish_if_idle, crawl_id=crawl_id, owner=owner):
-                    return
-                if config.crawl_delay_ms > 0:
-                    await asyncio.sleep(config.crawl_delay_ms / 1000.0)
+                        # Atomic admission also checks the durable delay and
+                        # depth barrier. Keep URL ordering when it refuses.
+                        break
+                    assert page.job_id is not None
+                    children[page.job_id] = asyncio.create_task(
+                        self._complete_durable_page(crawl_id, page, record)
+                    )
+                if children:
+                    await asyncio.wait(
+                        children.values(), timeout=0.1, return_when=asyncio.FIRST_COMPLETED
+                    )
+                else:
+                    # A paced or depth-blocked frontier must not busy-spin.
+                    await asyncio.sleep(0.05)
         except asyncio.CancelledError:
             # A lifespan interruption pauses the durable parent. Its child has a
             # separate writer lifetime and is resumed/reused with the same ID.
@@ -406,7 +485,18 @@ class CrawlOrchestrator:
             # Keep the active page and its child reachable for the reconciler.
             LOGGER.exception("Durable crawl %s paused; recovery will retry", crawl_id)
         finally:
-            await _await_thread_write(lambda: lease.__exit__(None, None, None))
+            async def drain() -> None:
+                for task in children.values():
+                    task.cancel()
+                if children:
+                    await asyncio.gather(*children.values(), return_exceptions=True)
+
+            try:
+                # Child admission/persistence can already be in a thread.
+                # Retain the parent fence until all coordinators have drained.
+                await _await_admitted_task(asyncio.create_task(drain()))
+            finally:
+                await _await_thread_write(lambda: lease.__exit__(None, None, None))
 
     def _should_crawl(self, url: str, config: CrawlConfig, current_depth: int) -> bool:
         """Determine if a URL should be crawled.
@@ -562,6 +652,8 @@ class CrawlOrchestrator:
 
         if self._shutting_down:
             raise RuntimeError("Crawler is shutting down")
+        if (self._durable is None or capture_fn is not None) and config.max_concurrency != 1:
+            raise ValueError("Parallel crawls require a JobManager-backed durable frontier")
         if self._durable is not None and capture_fn is None:
             from app.jobs import JobCapacityError, _await_admitted_task
             from app.schemas import JobCreateRequest
@@ -571,8 +663,6 @@ class CrawlOrchestrator:
                 url=config.seed_url, profile_id=profile_id, ocr_policy=ocr_policy,
                 reuse_cache=reuse_cache,
             )
-            if config.max_pages < 1 or config.max_depth < 0 or config.crawl_delay_ms < 0:
-                raise ValueError("Invalid crawl limits")
             crawl_id = f"crawl_{uuid.uuid4().hex}"
             self._start_recovery()
             creation = asyncio.create_task(asyncio.to_thread(
@@ -817,6 +907,8 @@ class CrawlOrchestrator:
             "error": state.error,
             "max_pages": state.config.max_pages,
             "max_depth": state.config.max_depth,
+            "max_concurrency": state.config.max_concurrency,
+            "active": sum(r.status == "pending" for r in state.results),
             "visited": len(state.visited),
             "discovered": len(state.visited) + len(state.pending),
             "completed": len([r for r in state.results if r.status == "success"]),
@@ -847,7 +939,7 @@ class CrawlOrchestrator:
         if state is None:
             if self._durable is None:
                 return False
-            from app.jobs import _await_thread_write
+            from app.jobs import _await_admitted_task, _await_thread_write
 
             accepted = await _await_thread_write(
                 self._durable.request_cancel, crawl_id=crawl_id, owner=current_owner()
@@ -858,19 +950,24 @@ class CrawlOrchestrator:
                 )
                 if record is not None and record.status in {"pending", "running"}:
                     self._schedule_durable(record)
-                    page = await _await_thread_write(
-                        self._durable.next_page, crawl_id=crawl_id, owner=current_owner()
-                    )
-                    if page is not None and page.status == "active" and page.job_id:
-                        assert self._job_manager is not None
-                        # Persist child intent before a cancelled SDK caller can
-                        # pause this parent while retaining its live manager.
-                        child = await _await_thread_write(
-                            self._job_manager.store.fetch_queued_run,
-                            job_id=page.job_id, owner=current_owner(),
+                    owner = current_owner()
+
+                    async def cancel_active() -> None:
+                        assert self._durable is not None
+                        pages = await _await_thread_write(
+                            self._durable.active_pages, crawl_id=crawl_id, owner=owner
                         )
-                        if child is not None:
-                            await self._job_manager.cancel_job(page.job_id, reason="crawl cancelled")
+                        # Attempt every child even if one cleanup fails. The
+                        # persisted parent intent lets recovery retry failures.
+                        outcomes = await asyncio.gather(
+                            *(self._cancel_durable_page(page, owner=owner) for page in pages),
+                            return_exceptions=True,
+                        )
+                        for outcome in outcomes:
+                            if isinstance(outcome, BaseException):
+                                raise outcome
+
+                    await _await_admitted_task(asyncio.create_task(cancel_active()))
             return accepted
         task = self._tasks.get(crawl_id)
         if state.status not in {CrawlStatus.RUNNING, CrawlStatus.PENDING} and (
@@ -1113,6 +1210,7 @@ async def run_crawl(
     max_pages: int = 100,
     *,
     job_manager: JobManager | None = None,
+    max_concurrency: int = 1,
 ) -> Dict:
     """Run a simple crawl and wait for completion.
 
@@ -1121,6 +1219,7 @@ async def run_crawl(
         max_depth: Maximum crawl depth (default: 1)
         domain_allowlist: Allowed domains (default: seed domain only)
         max_pages: Maximum pages to crawl
+        max_concurrency: Active children; shared capture limits still apply
 
     Returns:
         Crawl results dictionary
@@ -1139,6 +1238,7 @@ async def run_crawl(
         max_depth=max_depth,
         domain_allowlist=domain_allowlist,
         max_pages=max_pages,
+        max_concurrency=max_concurrency,
     )
 
     from app.jobs import JobManager

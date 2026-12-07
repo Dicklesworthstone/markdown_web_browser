@@ -89,6 +89,10 @@ class CrawlStore:
             if self._schema_ready:
                 return
             with self.store.engine.begin() as connection:
+                # Serialize schema upgrades across independent API processes.
+                # The former single-active-page index must disappear in the
+                # same transaction as the remaining schema is made available.
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
                 connection.exec_driver_sql(
                     "CREATE TABLE IF NOT EXISTS crawl_runs ("
                     "crawl_id TEXT PRIMARY KEY, owner_key TEXT, config TEXT NOT NULL, "
@@ -109,10 +113,7 @@ class CrawlStore:
                     "CREATE INDEX IF NOT EXISTS crawl_pages_frontier "
                     "ON crawl_pages(crawl_id,status,depth,url)"
                 )
-                connection.exec_driver_sql(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS crawl_one_active_page "
-                    "ON crawl_pages(crawl_id) WHERE status='active'"
-                )
+                connection.exec_driver_sql("DROP INDEX IF EXISTS crawl_one_active_page")
             self._schema_ready = True
 
     @staticmethod
@@ -185,6 +186,41 @@ class CrawlStore:
             ).mappings().first()
             return _page(row) if row is not None else None
 
+    def active_pages(self, crawl_id: str, *, owner: str | None) -> list[PersistedPage]:
+        """Recover every admitted child without allocating another identity."""
+        self._ready()
+        with self.store.engine.connect() as connection:
+            connection.exec_driver_sql("BEGIN")
+            if self._owned(connection, crawl_id, owner) is None:
+                return []
+            rows = list(connection.exec_driver_sql(
+                "SELECT * FROM crawl_pages WHERE crawl_id=? AND status='active' "
+                "ORDER BY depth,url LIMIT 17", (crawl_id,),
+            ).mappings())
+            if len(rows) > 16:
+                raise ValueError("Persisted crawl exceeds its maximum active-page limit")
+            return [_page(row) for row in rows]
+
+    def pending_pages(
+        self, crawl_id: str, *, owner: str | None, limit: int = 1
+    ) -> list[PersistedPage]:
+        """Read a bounded frontier at the earliest unfinished breadth-first level."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 16:
+            raise ValueError("Crawl frontier limit must be between 1 and 16")
+        self._ready()
+        with self.store.engine.connect() as connection:
+            connection.exec_driver_sql("BEGIN")
+            crawl = self._owned(connection, crawl_id, owner)
+            if crawl is None or crawl.cancel_requested or crawl.status not in {"pending", "running"}:
+                return []
+            rows = connection.exec_driver_sql(
+                "SELECT * FROM crawl_pages WHERE crawl_id=? AND status='pending' "
+                "AND depth=(SELECT min(depth) FROM crawl_pages "
+                "WHERE crawl_id=? AND status IN ('active','pending')) "
+                "ORDER BY url LIMIT ?", (crawl_id, crawl_id, limit),
+            ).mappings()
+            return [_page(row) for row in rows]
+
     def activate_page(
         self, crawl_id: str, url: str, *, owner: str | None
     ) -> PersistedPage | None:
@@ -205,14 +241,44 @@ class CrawlStore:
                 return _page(row)
             if row["status"] != "pending":
                 return None
+            max_concurrency = crawl.config.get("max_concurrency", 1)
+            if (
+                isinstance(max_concurrency, bool)
+                or not isinstance(max_concurrency, int)
+                or not 1 <= max_concurrency <= 16
+            ):
+                raise ValueError("Crawl concurrency must be between 1 and 16")
+            active = connection.exec_driver_sql(
+                "SELECT count(*) FROM crawl_pages WHERE crawl_id=? AND status='active'",
+                (crawl_id,),
+            ).scalar_one()
+            if active >= max_concurrency:
+                return None
+            earliest_depth = connection.exec_driver_sql(
+                "SELECT min(depth) FROM crawl_pages "
+                "WHERE crawl_id=? AND status IN ('active','pending')", (crawl_id,),
+            ).scalar_one()
+            if row["depth"] != earliest_depth:
+                return None
             visited = connection.exec_driver_sql(
                 "SELECT count(*) FROM crawl_pages WHERE crawl_id=? "
                 "AND status NOT IN ('pending','skipped')", (crawl_id,),
             ).scalar_one()
             if visited >= int(crawl.config["max_pages"]):
                 return None
-            child_id = uuid4().hex
             started_at = _now()
+            delay_ms = int(crawl.config.get("crawl_delay_ms", 0))
+            if delay_ms > 0:
+                last_started_at = connection.exec_driver_sql(
+                    "SELECT max(started_at) FROM crawl_pages WHERE crawl_id=?", (crawl_id,),
+                ).scalar_one()
+                if last_started_at is not None:
+                    elapsed_ms = (
+                        datetime.fromisoformat(started_at) - datetime.fromisoformat(last_started_at)
+                    ).total_seconds() * 1000
+                    if elapsed_ms < delay_ms:
+                        return None
+            child_id = uuid4().hex
             connection.exec_driver_sql(
                 "UPDATE crawl_pages SET status='active',job_id=?,started_at=? "
                 "WHERE crawl_id=? AND url=?",
@@ -372,10 +438,12 @@ class CrawlStore:
             "cancel_requested": crawl.cancel_requested,
             "max_pages": crawl.config["max_pages"],
             "max_depth": crawl.config["max_depth"],
+            "max_concurrency": crawl.config.get("max_concurrency", 1),
             "visited": len(attempted),
             "discovered": len(attempted) + len(pending),
             "completed": sum(page.status == "success" for page in attempted),
             "failed": sum(page.status == "failed" for page in attempted),
+            "active": sum(page.status == "active" for page in attempted),
             "pending": len(pending),
             "queued_urls": pending,
             "results": [

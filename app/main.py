@@ -1087,6 +1087,7 @@ async def start_crawl(request: CrawlRequest, http_request: Request) -> CrawlResp
         seed_url=str(request.url),
         max_pages=request.max_pages,
         max_depth=request.max_depth,
+        max_concurrency=request.max_concurrency,
         domain_allowlist=list(request.domain_allowlist),
         respect_robots_txt=request.respect_robots_txt,
         crawl_delay_ms=request.crawl_delay_ms,
@@ -1104,6 +1105,7 @@ async def start_crawl(request: CrawlRequest, http_request: Request) -> CrawlResp
         seed_url=config.seed_url,
         status=snapshot.get("status", "running"),
         started_at=snapshot.get("started_at", ""),
+        max_concurrency=config.max_concurrency,
         child_job_ids=[r.get("job_id") for r in snapshot.get("results", []) if r.get("job_id")],
         queued_urls=list(snapshot.get("queued_urls") or [config.seed_url]),
     )
@@ -1124,9 +1126,11 @@ async def get_crawl_status(crawl_id: str, http_request: Request) -> CrawlStatusR
         cancel_requested=snapshot.get("cancel_requested", False),
         max_pages=snapshot["max_pages"],
         max_depth=snapshot["max_depth"],
+        max_concurrency=snapshot.get("max_concurrency", 1),
         visited=snapshot["visited"],
         completed=snapshot["completed"],
         failed=snapshot["failed"],
+        active=snapshot.get("active", 0),
         pending=snapshot["pending"],
         queued_urls=snapshot.get("queued_urls", []),
         results=[CrawlUrlResult(**r) for r in snapshot.get("results", [])],
@@ -1135,7 +1139,7 @@ async def get_crawl_status(crawl_id: str, http_request: Request) -> CrawlStatusR
 
 @app.post("/crawl/{crawl_id}/cancel", response_model=CrawlStatusResponse)
 async def cancel_crawl(crawl_id: str, http_request: Request) -> CrawlStatusResponse:
-    """Stop traversal and its active child; completed crawls remain unchanged."""
+    """Stop traversal and all active children; completed crawls remain unchanged."""
     await get_crawl_status(crawl_id, http_request)
     await _crawler.cancel_crawl(crawl_id)
     return await get_crawl_status(crawl_id, http_request)

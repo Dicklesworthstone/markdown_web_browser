@@ -846,7 +846,7 @@ class StructuredResult(BaseModel):
 
 
 class CrawlRequest(BaseModel):
-    """Request to crawl a seed URL with depth-1 expansion via the existing capture pipeline.
+    """Request a bounded breadth-first crawl via the existing capture pipeline.
 
     Agents use this to bulk-discover and capture multiple pages sharing a domain in one
     request, reusing the same OCR/concurrency settings across the entire crawl.
@@ -858,13 +858,17 @@ class CrawlRequest(BaseModel):
     max_depth: int = Field(
         default=1, ge=0, le=2, description="0=seed only, 1=seed+discovered, 2=two hops"
     )
+    max_concurrency: int = Field(
+        default=1, strict=True, ge=1, le=16,
+        description="Maximum active page captures; shared browser/OCR limits still apply",
+    )
     domain_allowlist: list[str] = Field(
         default_factory=list,
         description="Restrict expansion to these domains (and subdomains). Empty = follow any link.",
     )
     respect_robots_txt: bool = Field(default=True, description="Honor robots.txt Disallow rules")
     crawl_delay_ms: int = Field(
-        default=500, ge=0, le=60_000, description="Delay between requests (ms)"
+        default=500, ge=0, le=60_000, description="Minimum spacing between page admissions (ms)"
     )
     reuse_cache: bool = Field(default=True, description="Reuse content-addressed captures")
     profile_id: ProfileId | None = Field(
@@ -882,6 +886,7 @@ class CrawlResponse(BaseModel):
     seed_url: str
     status: str
     started_at: str
+    max_concurrency: int = 1
     child_job_ids: list[str] = Field(default_factory=list)
     queued_urls: list[str] = Field(default_factory=list)
 
@@ -909,9 +914,11 @@ class CrawlStatusResponse(BaseModel):
     cancel_requested: bool = False
     max_pages: int
     max_depth: int
+    max_concurrency: int = 1
     visited: int
     completed: int
     failed: int
+    active: int = 0
     pending: int
     queued_urls: list[str]
     results: list[CrawlUrlResult]

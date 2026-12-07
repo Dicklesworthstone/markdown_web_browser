@@ -86,6 +86,7 @@ async def test_restart_preserves_frontier_completed_pages_owner_and_active_child
             crawl_id = await before.start_crawl(crawl_config(), reuse_cache=False)
             await asyncio.wait_for(entered.wait(), 5)
             checkpoint = await before.aget_crawl_status(crawl_id)
+            assert checkpoint is not None
             active_id = next(row["job_id"] for row in checkpoint["results"] if row["url"].endswith("/a"))
         with queued_owner("bob"):
             assert await after.aget_crawl_status(crawl_id) is None
@@ -146,7 +147,8 @@ async def test_resume_reuses_child_finished_before_parent_page_commit(tmp_path):
             await wait_child(manager, page.job_id)
             # Simulate death after the child committed DONE and before the parent
             # atomically saved its result and newly discovered frontier.
-            assert journal.snapshot("crawl-before-result", owner="alice")["completed"] == 0
+            saved = journal.snapshot("crawl-before-result", owner="alice")
+            assert saved is not None and saved["completed"] == 0
         await crawler.recover_pending()
         with queued_owner("alice"):
             result = await wait_status(crawler, "crawl-before-result")
@@ -187,13 +189,15 @@ async def test_cross_replica_cancel_drains_active_child_and_keeps_owner_isolatio
         with queued_owner("alice"):
             assert await other.cancel_crawl(crawl_id)
             visible = await other.aget_crawl_status(crawl_id)
+            assert visible is not None
             assert visible["cancel_requested"]
             result = await wait_status(other, crawl_id, status="cancelled")
         assert cleaned.is_set()
         assert result["completed"] == 0 and result["visited"] == 1
         child = result["results"][0]
         assert child["status"] == "cancelled"
-        assert store.fetch_run(child["job_id"]).status == "CANCELLED"
+        saved = store.fetch_run(child["job_id"])
+        assert saved is not None and saved.status == "CANCELLED"
         assert not manager._tasks
     finally:
         await crawler.shutdown()
@@ -300,7 +304,8 @@ async def test_stable_dispatch_reuse_precedes_capacity_and_rejects_conflicts(tmp
             )
             again = await manager.ensure_crawl_child("stable-child", request, owner="alice")
             assert again["id"] == initial["id"]
-            assert store.fetch_dispatch("stable-child", owner="alice")[1] == saved[1]
+            again_saved = store.fetch_dispatch("stable-child", owner="alice")
+            assert again_saved is not None and again_saved[1] == saved[1]
             with pytest.raises(ValueError, match="conflicts"):
                 store.reserve_dispatch(
                     job_id="stable-child", owner="bob", request=saved[0],
@@ -393,6 +398,7 @@ async def test_shutdown_drains_cancelled_parent_admission_and_recovery_finds_it(
     crawler = CrawlOrchestrator(job_manager=manager)
     after = CrawlOrchestrator(job_manager=manager)
     entered, release = Event(), Event()
+    assert crawler._durable is not None
     create = crawler._durable.create
 
     def delayed_create(**kwargs):
@@ -496,7 +502,8 @@ async def test_child_timeout_cancels_writer_and_counts_the_page_as_failed(tmp_pa
         assert cleaned.is_set()
         child = result["results"][0]
         assert child["status"] == "failed" and "timeout" in child["error"]
-        assert store.fetch_run(child["job_id"]).status == "CANCELLED"
+        saved = store.fetch_run(child["job_id"])
+        assert saved is not None and saved.status == "CANCELLED"
     finally:
         await crawler.shutdown()
         await manager.shutdown()
@@ -537,10 +544,255 @@ async def test_cancelled_sdk_caller_stops_child_before_pausing_supplied_manager(
         assert store.dispatch_cancel_reason(captured[0]) == "crawl cancelled"
         await asyncio.wait_for(cleaned.wait(), 2)
         await manager.wait_for_job_cleanup(captured[0])
-        assert store.fetch_run(captured[0]).status == "CANCELLED"
+        saved = store.fetch_run(captured[0])
+        assert saved is not None and saved.status == "CANCELLED"
         assert CrawlStore(store).recoverable(limit=32) == []
     finally:
         caller.cancel()
         await asyncio.gather(caller, return_exceptions=True)
+        await manager.shutdown()
+        await store.aclose()
+
+
+async def test_parallel_crawl_bounds_siblings_waits_for_depth_and_respects_page_budget(
+    tmp_path, monkeypatch
+):
+    """Sibling work overlaps; a fast sibling cannot outrun the BFS frontier."""
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    releases = {name: asyncio.Event() for name in ("a", "b", "c")}
+    entered = {name: asyncio.Event() for name in releases}
+    calls = []
+    running = peak = 0
+
+    def links(storage, job_id):
+        path = storage.fetch_run(job_id).url.removeprefix("https://example.com/")
+        children = {"": ["a", "b", "c"], "a": ["deep-a"], "b": ["deep-b"]}.get(path, [])
+        return [{"href": f"/{child}"} for child in children]
+
+    async def runner(**kwargs):
+        nonlocal running, peak
+        path = kwargs["url"].removeprefix("https://example.com/")
+        calls.append(path)
+        running += 1
+        peak = max(peak, running)
+        try:
+            if path in entered:
+                entered[path].set()
+                await releases[path].wait()
+            return await _fake_runner(**kwargs)
+        finally:
+            running -= 1
+
+    monkeypatch.setattr(Store, "read_links", links)
+    manager = JobManager(store=store, runner=runner)
+    crawler = CrawlOrchestrator(job_manager=manager)
+    try:
+        crawl_id = await crawler.start_crawl(
+            crawl_config(max_depth=2, max_pages=5, max_concurrency=2), reuse_cache=False,
+        )
+        async with asyncio.timeout(5):
+            await entered["a"].wait()
+            await entered["b"].wait()
+        assert calls[0] == "" and set(calls[1:]) == {"a", "b"}
+        snapshot = await crawler.aget_crawl_status(crawl_id)
+        assert snapshot is not None
+        assert snapshot["active"] == 2 and snapshot["max_concurrency"] == 2
+        releases["b"].set()
+        await asyncio.wait_for(entered["c"].wait(), 5)
+        assert peak == 2
+        releases["c"].set()
+        async with asyncio.timeout(5):
+            while True:
+                snapshot = await crawler.aget_crawl_status(crawl_id)
+                assert snapshot is not None
+                if snapshot["completed"] == 3:
+                    break
+                await asyncio.sleep(0.02)
+        assert "deep-b" not in calls and "deep-a" not in calls
+        releases["a"].set()
+        result = await wait_status(crawler, crawl_id)
+        assert result["completed"] == result["visited"] == 5
+        assert result["active"] == result["failed"] == 0
+        assert result["pending"] == 1
+        assert calls[0] == "" and set(calls[1:3]) == {"a", "b"}
+        assert calls[3:] == ["c", "deep-a"]
+        assert peak == 2
+    finally:
+        for release in releases.values():
+            release.set()
+        await crawler.shutdown()
+        await manager.shutdown()
+        await store.aclose()
+
+
+async def test_parallel_crawl_cross_replica_cancel_drains_every_active_child(
+    tmp_path, monkeypatch
+):
+    storage = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store, peer_store = Store(storage), Store(storage)
+    entered = {name: asyncio.Event() for name in ("a", "b")}
+    cleaned = {name: asyncio.Event() for name in entered}
+    calls = []
+
+    def links(storage, job_id):
+        return [{"href": f"/{name}"} for name in ("a", "b", "c")] if storage.fetch_run(job_id).url.endswith("/") else []
+
+    async def runner(**kwargs):
+        name = kwargs["url"].removeprefix("https://example.com/")
+        calls.append(name)
+        if name in entered:
+            entered[name].set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaned[name].set()
+        return await _fake_runner(**kwargs)
+
+    monkeypatch.setattr(Store, "read_links", links)
+    manager = JobManager(store=store, runner=runner)
+    peer = JobManager(store=peer_store, runner=_fake_runner)
+    crawler, other = CrawlOrchestrator(job_manager=manager), CrawlOrchestrator(job_manager=peer)
+    try:
+        with queued_owner("alice"):
+            crawl_id = await crawler.start_crawl(
+                crawl_config(max_pages=4, max_concurrency=2), reuse_cache=False,
+            )
+            async with asyncio.timeout(5):
+                await entered["a"].wait()
+                await entered["b"].wait()
+        with queued_owner("bob"):
+            assert not await other.cancel_crawl(crawl_id)
+        with queued_owner("alice"):
+            assert await other.cancel_crawl(crawl_id)
+            result = await wait_status(other, crawl_id, status="cancelled")
+        assert all(event.is_set() for event in cleaned.values())
+        assert calls[0] == "" and set(calls[1:]) == {"a", "b"}
+        assert result["completed"] == 1 and result["active"] == 0
+        assert result["pending"] == 1 and result["visited"] == 3
+        assert [row["status"] for row in result["results"]] == ["success", "cancelled", "cancelled"]
+        for row in result["results"][1:]:
+            saved = store.fetch_run(row["job_id"])
+            assert saved is not None and saved.status == "CANCELLED"
+        assert not manager._tasks
+    finally:
+        await crawler.shutdown()
+        await other.shutdown()
+        await manager.shutdown()
+        await peer.shutdown()
+        await store.aclose()
+        await peer_store.aclose()
+
+
+async def test_parallel_crawl_restart_recovers_all_reserved_child_ids(tmp_path, monkeypatch):
+    storage = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    first_store, second_store = Store(storage), Store(storage)
+    entered = {name: asyncio.Event() for name in ("a", "b")}
+    calls = []
+
+    def links(storage, job_id):
+        return [{"href": "/a"}, {"href": "/b"}] if storage.fetch_run(job_id).url.endswith("/") else []
+
+    async def before_runner(**kwargs):
+        name = kwargs["url"].removeprefix("https://example.com/")
+        calls.append((name, kwargs["job_id"]))
+        if name in entered:
+            entered[name].set()
+            await asyncio.Event().wait()
+        return await _fake_runner(**kwargs)
+
+    async def after_runner(**kwargs):
+        calls.append((kwargs["url"].removeprefix("https://example.com/"), kwargs["job_id"]))
+        return await _fake_runner(**kwargs)
+
+    monkeypatch.setattr(Store, "read_links", links)
+    first = JobManager(store=first_store, runner=before_runner)
+    second = JobManager(store=second_store, runner=after_runner)
+    before, after = CrawlOrchestrator(job_manager=first), CrawlOrchestrator(job_manager=second)
+    try:
+        with queued_owner("alice"):
+            crawl_id = await before.start_crawl(crawl_config(max_concurrency=2), reuse_cache=False)
+            async with asyncio.timeout(5):
+                await entered["a"].wait()
+                await entered["b"].wait()
+            checkpoint = await before.aget_crawl_status(crawl_id)
+            assert checkpoint is not None
+            old_ids = {row["url"]: row["job_id"] for row in checkpoint["results"]}
+        await before.shutdown()
+        await first.shutdown()
+        await after.recover_pending()
+        with queued_owner("alice"):
+            result = await wait_status(after, crawl_id)
+        assert result["completed"] == 3 and result["active"] == result["failed"] == 0
+        assert {row["url"]: row["job_id"] for row in result["results"]} == old_ids
+        assert Counter(name for name, _ in calls) == {"": 1, "a": 2, "b": 2}
+        assert len({job_id for _, job_id in calls}) == 3
+        with second_store.engine.connect() as connection:
+            assert connection.exec_driver_sql("SELECT count(*) FROM runs").scalar_one() == 3
+            assert connection.exec_driver_sql("SELECT DISTINCT owner_key FROM runs").scalars().all() == ["alice"]
+    finally:
+        await before.shutdown()
+        await after.shutdown()
+        await first.shutdown()
+        await second.shutdown()
+        await first_store.aclose()
+        await second_store.aclose()
+
+
+async def test_crawl_cancel_then_pause_drains_each_pending_child_admission(tmp_path, monkeypatch):
+    """Cancellation cannot miss children whose durable admission is still pending."""
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+
+    async def runner(**kwargs):
+        if not kwargs["url"].endswith("/"):
+            await asyncio.Event().wait()
+        return await _fake_runner(**kwargs)
+
+    manager = JobManager(store=store, runner=runner)
+    crawler = CrawlOrchestrator(job_manager=manager)
+    entered = {name: asyncio.Event() for name in ("a", "b")}
+    release = asyncio.Event()
+    ensure = manager.ensure_crawl_child
+    shutdown = None
+
+    def links(storage, job_id):
+        return [{"href": "/a"}, {"href": "/b"}] if storage.fetch_run(job_id).url.endswith("/") else []
+
+    async def gated_admission(job_id, request, *, owner):
+        name = request.url.removeprefix("https://example.com/")
+        if name in entered:
+            entered[name].set()
+            await release.wait()
+        return await ensure(job_id, request, owner=owner)
+
+    monkeypatch.setattr(Store, "read_links", links)
+    monkeypatch.setattr(manager, "ensure_crawl_child", gated_admission)
+    try:
+        crawl_id = await crawler.start_crawl(crawl_config(max_concurrency=2), reuse_cache=False)
+        async with asyncio.timeout(5):
+            await entered["a"].wait()
+            await entered["b"].wait()
+        before = await crawler.aget_crawl_status(crawl_id)
+        assert before is not None
+        child_ids = [row["job_id"] for row in before["results"][1:]]
+        assert len(child_ids) == 2 and all(store.fetch_run(job_id) is None for job_id in child_ids)
+        assert await crawler.cancel_crawl(crawl_id)
+        shutdown = asyncio.create_task(crawler.shutdown())
+        await asyncio.sleep(0.03)
+        assert not shutdown.done()
+        shutdown.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(shutdown, 5)
+        for job_id in child_ids:
+            assert store.dispatch_cancel_reason(job_id) == "crawl cancelled"
+            await manager.wait_for_job_cleanup(job_id)
+            saved = store.fetch_run(job_id)
+            assert saved is not None and saved.status == "CANCELLED"
+        assert not manager._tasks
+    finally:
+        release.set()
+        if shutdown is not None:
+            await asyncio.gather(shutdown, return_exceptions=True)
+        await crawler.shutdown()
         await manager.shutdown()
         await store.aclose()

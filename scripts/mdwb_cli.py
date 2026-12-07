@@ -1796,8 +1796,11 @@ def watch(
 def crawl(
     url: str = typer.Argument(..., help="Seed URL to crawl"),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
-    max_pages: int = typer.Option(10, "--max-pages", help="Hard cap on captured pages"),
-    max_depth: int = typer.Option(1, "--max-depth", help="0=seed only, 1=seed+discovered"),
+    max_pages: int = typer.Option(10, "--max-pages", min=1, max=200, help="Hard cap on captured pages"),
+    max_depth: int = typer.Option(1, "--max-depth", min=0, max=2, help="Maximum link depth (0-2)"),
+    max_concurrency: int = typer.Option(
+        1, "--max-concurrency", min=1, max=16, help="Maximum active page captures (1-16)",
+    ),
     domain_allowlist: Optional[str] = typer.Option(
         None,
         "--domain-allowlist",
@@ -1806,7 +1809,9 @@ def crawl(
     respect_robots_txt: bool = typer.Option(
         True, "--respect-robots/--no-respect-robots", help="Honor robots.txt"
     ),
-    crawl_delay_ms: int = typer.Option(500, "--crawl-delay-ms", help="Delay between requests"),
+    crawl_delay_ms: int = typer.Option(
+        500, "--crawl-delay-ms", min=0, max=60_000, help="Minimum spacing between page admissions (ms)",
+    ),
     reuse_cache: bool = typer.Option(True, "--reuse-cache/--no-cache"),
     profile: Optional[str] = typer.Option(None, "--profile"),
     ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy"),
@@ -1815,16 +1820,17 @@ def crawl(
         "--watch/--no-watch",
         help="Poll /crawl/{id} until completion and print live progress.",
     ),
-    poll_interval: float = typer.Option(2.0, "--poll-interval", help="Seconds between polls."),
+    poll_interval: float = typer.Option(2.0, "--poll-interval", min=0.01, help="Seconds between polls."),
     json_output: bool = typer.Option(False, "--json", help="Emit final crawl status as JSON."),
     http2: bool = typer.Option(True, "--http2/--no-http2"),
 ) -> None:
-    """Crawl a seed URL with depth-1 expansion (PLAN §15)."""
+    """Crawl a seed URL with bounded breadth-first expansion (PLAN §15)."""
     api_root = _resolve_settings(api_base).base_url
     payload: dict[str, Any] = {
         "url": url,
         "max_pages": max_pages,
         "max_depth": max_depth,
+        "max_concurrency": max_concurrency,
         "domain_allowlist": [d.strip() for d in (domain_allowlist or "").split(",") if d.strip()],
         "respect_robots_txt": respect_robots_txt,
         "crawl_delay_ms": crawl_delay_ms,
@@ -1852,18 +1858,22 @@ def crawl(
                 f"crawl_id={crawl_id} seed={initial['seed_url']} "
                 f"queued={initial.get('queued_urls', [])}"
             )
-        last_status: str | None = None
+        last_progress: tuple[Any, ...] | None = None
         while True:
             poll = client.get(f"{api_root}/crawl/{crawl_id}")
             poll.raise_for_status()
             snap = poll.json()
             status = snap.get("status")
-            if status != last_status and not json_output:
+            progress = tuple(snap.get(key) for key in (
+                "status", "visited", "active", "completed", "failed", "pending",
+            ))
+            if progress != last_progress and not json_output:
                 typer.echo(
-                    f"[{snap.get('visited', 0)} visited / {snap.get('completed', 0)} done / "
+                    f"[{snap.get('visited', 0)} visited / {snap.get('active', 0)} active / "
+                    f"{snap.get('completed', 0)} done / "
                     f"{snap.get('failed', 0)} failed / {snap.get('pending', 0)} pending] status={status}"
                 )
-                last_status = status
+                last_progress = progress
             if status in {"completed", "failed", "cancelled"}:
                 if json_output:
                     typer.echo(json.dumps(snap, indent=2))

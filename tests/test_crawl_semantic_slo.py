@@ -33,6 +33,7 @@ def test_crawl_request_schema_round_trip() -> None:
         url="https://example.com",
         max_pages=5,
         max_depth=1,
+        max_concurrency=3,
         domain_allowlist=["example.com", "docs.example.com"],
         respect_robots_txt=False,
         crawl_delay_ms=250,
@@ -40,10 +41,25 @@ def test_crawl_request_schema_round_trip() -> None:
     )
     payload = req.model_dump()
     assert payload["max_pages"] == 5
+    assert payload["max_concurrency"] == 3
     assert payload["domain_allowlist"] == ["example.com", "docs.example.com"]
     # Round-trip via JSON
     again = CrawlRequest(**payload)
     assert str(again.url).startswith("https://example.com")
+    assert CrawlRequest(url="https://example.com").max_concurrency == 1
+
+
+@pytest.mark.parametrize("limit", [0, 17, True, 1.5, "2"])
+def test_crawl_rejects_invalid_concurrency_before_admission(monkeypatch, client, limit):
+    class NeverAdmit:
+        async def start_crawl(self, *args, **kwargs):
+            raise AssertionError("An invalid concurrency limit reached admission")
+
+    monkeypatch.setattr("app.main._crawler", NeverAdmit())
+    response = client.post(
+        "/jobs/crawl", json={"url": "https://example.com", "max_concurrency": limit},
+    )
+    assert response.status_code == 422
 
 
 def test_crawl_endpoint_returns_crawl_id(
@@ -55,6 +71,7 @@ def test_crawl_endpoint_returns_crawl_id(
     class _FakeOrchestrator:
         async def start_crawl(self, config, *, profile_id=None, ocr_policy=None, reuse_cache=True):  # noqa: ANN001
             fake_state["seed"] = config.seed_url
+            fake_state["max_concurrency"] = config.max_concurrency
             fake_state["options"] = (profile_id, ocr_policy, reuse_cache)
             return "crawl_test123"
 
@@ -67,6 +84,8 @@ def test_crawl_endpoint_returns_crawl_id(
                 "finished_at": None,
                 "max_pages": 10,
                 "max_depth": 1,
+                "max_concurrency": fake_state["max_concurrency"],
+                "active": 2,
                 "visited": 0,
                 "completed": 0,
                 "failed": 0,
@@ -81,6 +100,7 @@ def test_crawl_endpoint_returns_crawl_id(
         json={
             "url": "https://example.com",
             "max_pages": 5,
+            "max_concurrency": 3,
             "domain_allowlist": ["example.com"],
             "respect_robots_txt": True,
             "crawl_delay_ms": 500,
@@ -92,6 +112,11 @@ def test_crawl_endpoint_returns_crawl_id(
     assert body["crawl_id"] == "crawl_test123"
     assert body["seed_url"].rstrip("/") == "https://example.com"
     assert fake_state["options"] == (None, None, True)
+    assert body["max_concurrency"] == fake_state["max_concurrency"] == 3
+    status = client.get("/crawl/crawl_test123")
+    assert status.status_code == 200
+    assert status.json()["max_concurrency"] == 3
+    assert status.json()["active"] == 2
 
 
 def test_crawl_status_endpoint_returns_not_found(client: TestClient) -> None:
@@ -114,6 +139,7 @@ def test_crawl_cli_stops_at_terminal_state_and_keeps_json_clean(
         "started_at": "2026-01-01T00:00:00Z", "finished_at": "2026-01-01T00:01:00Z",
         "error": "capture failed" if terminal == "failed" else None,
         "cancel_requested": terminal == "cancelled", "max_pages": 3, "max_depth": 1,
+        "max_concurrency": 3, "active": 0,
         "visited": 1, "completed": int(terminal == "completed"),
         "failed": int(terminal == "failed"), "pending": 0, "queued_urls": [],
         "results": [{
@@ -125,6 +151,10 @@ def test_crawl_cli_stops_at_terminal_state_and_keeps_json_clean(
         **final, "status": "running", "finished_at": None, "error": None,
         "visited": 0, "completed": 0, "failed": 0, "pending": 1,
         "queued_urls": [url], "results": [],
+    }, {
+        **final, "status": "running", "finished_at": None, "error": None,
+        "visited": 1, "active": 1, "completed": 0, "failed": 0, "pending": 0,
+        "queued_urls": [], "results": [],
     }, final]
     calls = []
     sleeps = []
@@ -135,6 +165,7 @@ def test_crawl_cli_stops_at_terminal_state_and_keeps_json_clean(
             assert request.url.path == "/jobs/crawl"
             assert json.loads(request.content) == {
                 "url": url, "max_pages": 3, "max_depth": 1,
+                "max_concurrency": 3,
                 "domain_allowlist": ["example.org"], "respect_robots_txt": True,
                 "crawl_delay_ms": 500, "reuse_cache": False,
                 "profile_id": "research", "ocr_policy": "focr",
@@ -157,6 +188,7 @@ def test_crawl_cli_stops_at_terminal_state_and_keeps_json_clean(
     monkeypatch.setattr(mdwb_cli, "time", SimpleNamespace(sleep=sleeps.append))
     arguments = [
         "crawl", url, "--watch", "--max-pages", "3", "--domain-allowlist", "example.org",
+        "--max-concurrency", "3",
         "--profile", "research", "--ocr-policy", "focr", "--no-cache", "--poll-interval", "0.01",
     ]
     if json_output:
@@ -165,8 +197,9 @@ def test_crawl_cli_stops_at_terminal_state_and_keeps_json_clean(
     assert result.exit_code == exit_code, result.output
     assert calls == [
         ("POST", "/jobs/crawl"), ("GET", "/crawl/crawl-fixture"), ("GET", "/crawl/crawl-fixture"),
+        ("GET", "/crawl/crawl-fixture"),
     ]
-    assert sleeps == [0.01] and not snapshots
+    assert sleeps == [0.01, 0.01] and not snapshots
     assert client.is_closed
     if json_output:
         # Parsing ALL stdout rejects both initial/progress text and extra JSON.
@@ -174,8 +207,26 @@ def test_crawl_cli_stops_at_terminal_state_and_keeps_json_clean(
         assert result.stderr == ""
     else:
         assert "status=running" in result.stdout
+        assert result.stdout.count("status=running") == 2
+        assert "1 active" in result.stdout
         assert f"status={terminal}" in result.stdout
         assert f"[{result_status:>7}] {url} job_id=capture-fixture" in result.stdout
+
+
+@pytest.mark.parametrize(("option", "value"), [
+    ("--max-concurrency", "0"), ("--max-concurrency", "17"),
+    ("--max-pages", "0"), ("--max-pages", "201"),
+    ("--max-depth", "-1"), ("--max-depth", "3"),
+    ("--crawl-delay-ms", "-1"), ("--crawl-delay-ms", "60001"),
+    ("--poll-interval", "0"),
+])
+def test_crawl_cli_rejects_invalid_limits_before_http(monkeypatch, option, value):
+    def no_client(*args, **kwargs):
+        raise AssertionError("Invalid CLI limits reached HTTP admission")
+
+    monkeypatch.setattr(mdwb_cli, "_client", no_client)
+    result = CliRunner().invoke(mdwb_cli.cli, ["crawl", "https://example.com", option, value])
+    assert result.exit_code == 2, result.output
 
 
 def test_crawl_cli_no_watch_returns_only_admission_json(monkeypatch):
@@ -422,6 +473,7 @@ async def test_crawl_orchestrator_expands_persisted_links_and_serves_status(
     assert body["status"] == "completed"
     assert body["max_pages"] == 3
     assert body["max_depth"] == 1
+    assert body["max_concurrency"] == 1 and body["active"] == 0
     assert body["completed"] == 3
     assert body["failed"] == 0
     captured_urls = {r["url"] for r in body["results"] if r["status"] == "success"}

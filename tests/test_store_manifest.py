@@ -2313,3 +2313,205 @@ def test_read_paths_dont_create_directories_or_follow_outside_links(tmp_path):
     with pytest.raises(FileNotFoundError, match="escapes"):
         store.read_markdown(job_id)
     assert outside.read_text() == "private"
+
+
+def test_crawl_parallel_upgrade_preserves_children_and_cancels_all_active_pages(tmp_path):
+    from app.crawl_store import CrawlStore
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    journal = CrawlStore(store)
+    seed_url = "https://example.com/"
+    journal.create(
+        crawl_id="upgrade", owner="alice", options={}, limit=32,
+        config={
+            "seed_url": seed_url, "max_pages": 8, "max_depth": 2,
+            "max_concurrency": 2, "crawl_delay_ms": 0,
+        },
+    )
+    seed = journal.activate_page("upgrade", seed_url, owner="alice")
+    assert seed is not None
+    # Recreate the previous schema while it contains a real admitted child.
+    with store.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE UNIQUE INDEX crawl_one_active_page "
+            "ON crawl_pages(crawl_id) WHERE status='active'"
+        )
+    reopened_store = Store(store.config)
+    reopened = CrawlStore(reopened_store)
+    try:
+        assert reopened.active_pages("upgrade", owner="alice") == [seed]
+        assert reopened.next_page("upgrade", owner="alice") == seed
+        with reopened_store.engine.connect() as connection:
+            assert connection.exec_driver_sql(
+                "SELECT count(*) FROM sqlite_master WHERE name='crawl_one_active_page'"
+            ).scalar_one() == 0
+            assert connection.exec_driver_sql("SELECT count(*) FROM crawl_pages").scalar_one() == 1
+        siblings = [f"https://example.com/{letter}" for letter in "abc"]
+        reopened.complete_page(
+            "upgrade", seed, owner="alice", status="success", frontier=siblings,
+        )
+        first, second = [
+            reopened.activate_page("upgrade", url, owner="alice") for url in siblings[:2]
+        ]
+        assert first is not None and second is not None
+        assert first.job_id != second.job_id
+        assert reopened.activate_page("upgrade", siblings[2], owner="alice") is None
+        assert journal.active_pages("upgrade", owner="alice") == [first, second]
+        assert journal.active_pages("upgrade", owner="bob") == []
+        assert journal.pending_pages("upgrade", owner="bob", limit=2) == []
+        assert not journal.request_cancel("upgrade", owner="bob")
+        assert journal.request_cancel("upgrade", owner="alice")
+        assert reopened.active_pages("upgrade", owner="alice") == [first, second]
+        assert reopened.pending_pages("upgrade", owner="alice", limit=2) == []
+        assert reopened.activate_page("upgrade", siblings[2], owner="alice") is None
+        assert not reopened.finish_if_idle("upgrade", owner="alice")
+        reopened.complete_page(
+            "upgrade", first, owner="alice", status="success",
+            frontier=["https://example.com/after-cancellation"],
+        )
+        assert not reopened.finish_if_idle("upgrade", owner="alice")
+        reopened.complete_page("upgrade", second, owner="alice", status="cancelled")
+        assert reopened.finish_if_idle("upgrade", owner="alice")
+        snapshot = journal.snapshot("upgrade", owner="alice")
+        assert snapshot is not None
+        assert snapshot["status"] == "cancelled"
+        assert snapshot["max_concurrency"] == 2
+        assert snapshot["active"] == 0
+        assert snapshot["visited"] == 3
+        assert snapshot["queued_urls"] == [siblings[2]]
+        assert [row["job_id"] for row in snapshot["results"]] == [
+            seed.job_id, first.job_id, second.job_id,
+        ]
+    finally:
+        reopened_store.engine.dispose()
+        store.engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("max_concurrency", "max_pages", "expected_active"),
+    [(2, 20, 2), (16, 4, 3), (None, 20, 1)],
+)
+def test_crawl_concurrent_admission_obeys_shared_limits(
+    tmp_path, max_concurrency, max_pages, expected_active,
+):
+    from threading import Barrier
+    from app.crawl_store import CrawlStore
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    journal = CrawlStore(store)
+    config = {"seed_url": "https://example.com/", "max_pages": max_pages, "max_depth": 1}
+    if max_concurrency is not None:
+        config["max_concurrency"] = max_concurrency
+    journal.create(crawl_id="racing", owner=None, config=config, options={}, limit=32)
+    seed = journal.activate_page("racing", config["seed_url"], owner=None)
+    assert seed is not None
+    urls = [f"https://example.com/{index:02d}" for index in range(8)]
+    journal.complete_page("racing", seed, owner=None, status="success", frontier=urls)
+    # Independent journals/connections race the same database transaction.
+    journals = [CrawlStore(store) for _ in urls]
+    for sibling in journals:
+        assert sibling.get("racing", owner=None) is not None
+    barrier = Barrier(len(urls))
+
+    def admit(pair):
+        sibling, url = pair
+        barrier.wait(timeout=5)
+        return sibling.activate_page("racing", url, owner=None)
+
+    try:
+        with ThreadPoolExecutor(max_workers=len(urls)) as workers:
+            results = list(workers.map(admit, zip(journals, urls)))
+        admitted = [page for page in results if page is not None]
+        assert len(admitted) == expected_active
+        assert len({page.job_id for page in admitted}) == expected_active
+        assert len(journal.active_pages("racing", owner=None)) == expected_active
+        snapshot = journal.snapshot("racing", owner=None)
+        assert snapshot is not None
+        assert snapshot["max_concurrency"] == (max_concurrency or 1)
+        assert snapshot["active"] == expected_active
+        assert snapshot["visited"] == expected_active + 1
+        assert snapshot["pending"] == len(urls) - expected_active
+    finally:
+        store.engine.dispose()
+
+
+def test_crawl_parallel_frontier_waits_for_shallower_active_pages(tmp_path):
+    from app.crawl_store import CrawlStore
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    journal = CrawlStore(store)
+    journal.create(
+        crawl_id="breadth", owner=None, options={}, limit=32,
+        config={
+            "seed_url": "https://example.com/", "max_pages": 10,
+            "max_depth": 2, "max_concurrency": 2,
+        },
+    )
+    try:
+        seed = journal.activate_page("breadth", "https://example.com/", owner=None)
+        assert seed is not None
+        journal.complete_page(
+            "breadth", seed, owner=None, status="success",
+            frontier=["https://example.com/a", "https://example.com/b"],
+        )
+        pending = journal.pending_pages("breadth", owner=None, limit=2)
+        assert [page.url for page in pending] == ["https://example.com/a", "https://example.com/b"]
+        first, second = [journal.activate_page("breadth", page.url, owner=None) for page in pending]
+        assert first is not None and second is not None
+        leaf_url = "https://example.com/deep"
+        journal.complete_page("breadth", first, owner=None, status="success", frontier=[leaf_url])
+        assert journal.pending_pages("breadth", owner=None, limit=2) == []
+        # Enforce breadth-first ordering even for callers bypassing frontier selection.
+        assert journal.activate_page("breadth", leaf_url, owner=None) is None
+        assert not journal.finish_if_idle("breadth", owner=None)
+        journal.complete_page("breadth", second, owner=None, status="success", frontier=[leaf_url])
+        assert [page.url for page in journal.pending_pages("breadth", owner=None, limit=2)] == [leaf_url]
+        leaf = journal.activate_page("breadth", leaf_url, owner=None)
+        assert leaf is not None and leaf.depth == 2
+        assert journal.activate_page("breadth", leaf_url, owner=None) == leaf
+        journal.complete_page("breadth", leaf, owner=None, status="success")
+        assert journal.finish_if_idle("breadth", owner=None)
+        snapshot = journal.snapshot("breadth", owner=None)
+        assert snapshot is not None and snapshot["visited"] == 4 and snapshot["completed"] == 4
+    finally:
+        store.engine.dispose()
+
+
+def test_crawl_parallel_admission_pacing_survives_reopen(tmp_path, monkeypatch):
+    from app import crawl_store
+
+    now = datetime(2026, 12, 7, tzinfo=timezone.utc)
+    monkeypatch.setattr(crawl_store, "_now", lambda: now.isoformat())
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    journal = crawl_store.CrawlStore(store)
+    journal.create(
+        crawl_id="paced", owner=None, options={}, limit=32,
+        config={
+            "seed_url": "https://example.com/", "max_pages": 5,
+            "max_depth": 1, "max_concurrency": 3, "crawl_delay_ms": 500,
+        },
+    )
+    try:
+        seed = journal.activate_page("paced", "https://example.com/", owner=None)
+        assert seed is not None
+        journal.complete_page(
+            "paced", seed, owner=None, status="success",
+            frontier=["https://example.com/a", "https://example.com/b"],
+        )
+        now += timedelta(milliseconds=499)
+        assert journal.activate_page("paced", "https://example.com/a", owner=None) is None
+        reopened = crawl_store.CrawlStore(store)
+        now += timedelta(milliseconds=1)
+        first = reopened.activate_page("paced", "https://example.com/a", owner=None)
+        assert first is not None
+        # Recovery of an admitted child is exempt from spacing and preserves identity.
+        assert journal.activate_page("paced", first.url, owner=None) == first
+        assert journal.activate_page("paced", "https://example.com/b", owner=None) is None
+        now += timedelta(milliseconds=500)
+        second = journal.activate_page("paced", "https://example.com/b", owner=None)
+        assert second is not None and first.job_id != second.job_id
+        assert first.started_at is not None and second.started_at is not None
+        elapsed = datetime.fromisoformat(second.started_at) - datetime.fromisoformat(first.started_at)
+        assert elapsed == timedelta(milliseconds=500)
+    finally:
+        store.engine.dispose()
