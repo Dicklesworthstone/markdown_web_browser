@@ -494,6 +494,43 @@ async def test_account_change_clears_profile_form_and_rejects_late_list(browser_
         await page.unroute("**/profiles", delay_old_account_list)
 
 
+async def test_account_switch_in_another_tab_clears_private_navigation(browser_page, ui_server):
+    page, errors = browser_page
+    base, state = ui_server
+    state["auth_required"] = True
+    await page.goto(base + "/browser")
+    await page.get_by_role("button", name="Sign in", exact=True).wait_for()
+    await page.evaluate("window.mdwbBrowser.loadUrl('https://example.com/private-success')")
+    state["fail_next"] = True
+    await page.evaluate("window.mdwbBrowser.loadUrl('https://example.com/private-error')")
+    await expect(page.locator("#back-btn")).to_be_enabled()
+    await expect(page.locator("#error-message")).to_contain_text("fixture failure")
+
+    peer = await page.context.new_page()
+    try:
+        await peer.goto(base + "/browser")
+        await peer.get_by_role("textbox", name="API key").fill("bob-key")
+        await peer.get_by_role("button", name="Sign in", exact=True).click()
+        await expect(page.locator("#status-text")).to_contain_text("Access changed")
+        await expect(page.locator("#url-input")).to_have_value("")
+        await expect(page.locator("#back-btn")).to_be_disabled()
+        await expect(page.locator("#forward-btn")).to_be_disabled()
+        await expect(page.locator("#error-message")).to_have_text("")
+        await expect(page.locator("#rendered-content")).to_have_text("")
+        await expect(page.locator("#raw-content")).to_have_text("")
+        assert await page.evaluate("""() => {
+            const {currentUrl, history, cache} = window.mdwbBrowser.state;
+            return currentUrl === null && history.length === 0 && cache.size === 0;
+        }""")
+        await page.keyboard.press("Alt+ArrowLeft")
+        await page.keyboard.press("Control+r")
+        await expect(page.locator("#url-input")).to_have_value("")
+        assert len(state["requests"]) == 2
+        assert errors == []
+    finally:
+        await peer.close()
+
+
 async def test_superseded_navigation_cannot_overwrite_current_page(browser_page, ui_server):
     page, errors = browser_page
     _, state = ui_server

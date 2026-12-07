@@ -80,6 +80,18 @@ export async function setupAuthentication(onChange = () => {}) {
   if (!response.ok) throw new Error('Could not load authentication settings');
   const config = await response.json();
   if (!config.required) return;
+  // The HttpOnly session cookie changes for every tab on this origin.
+  // Broadcast only an invalidation, never the credential or account identity.
+  const sessionChannel = typeof BroadcastChannel === 'function'
+    ? new BroadcastChannel('mdwb-session-change') : null;
+  const resetAccess = () => {
+    clearLegacyApiKey();
+    onChange();
+  };
+  const sessionChanged = () => {
+    sessionChannel?.postMessage('changed');
+    resetAccess();
+  };
   const form = document.createElement('form');
   form.setAttribute('aria-label', 'API access');
   const label = document.createElement('label');
@@ -97,6 +109,15 @@ export async function setupAuthentication(onChange = () => {}) {
   logout.textContent = 'Sign out';
   const message = document.createElement('span');
   message.setAttribute('role', 'status');
+  const resetOtherSession = () => {
+    input.value = '';
+    message.textContent = ' Access changed. Using the current session.';
+    resetAccess();
+  };
+  if (sessionChannel) sessionChannel.onmessage = resetOtherSession;
+  window.addEventListener('pageshow', event => {
+    if (event.persisted) resetOtherSession();
+  });
   label.append(input);
   form.append(label, button, logout, message);
   document.body.prepend(form);
@@ -108,18 +129,12 @@ export async function setupAuthentication(onChange = () => {}) {
       method: 'POST', headers: { [config.header]: key },
     });
     message.textContent = result.ok ? ' Signed in' : ' Sign-in failed';
-    if (result.ok) {
-      clearLegacyApiKey();
-      onChange();
-    }
+    if (result.ok) sessionChanged();
   });
   logout.addEventListener('click', async () => {
     const result = await fetch('/auth/session', { method: 'DELETE' });
     message.textContent = result.ok ? ' Signed out' : ' Sign-out failed';
-    if (result.ok) {
-      clearLegacyApiKey();
-      onChange();
-    }
+    if (result.ok) sessionChanged();
   });
 }
 

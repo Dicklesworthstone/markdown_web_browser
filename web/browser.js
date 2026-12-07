@@ -545,34 +545,37 @@ function init() {
         host: document.querySelector('[data-profile-manager]'),
         headers: authHeaders,
         onChange: () => {
-            navigationController?.abort();
-            resetCaptureControls();
-            state.cache.clear();
-            state.currentJobId = null;
-            state.currentMarkdown = null;
-            state.currentPreview = null;
-            clearExports();
-            elements.renderedContent.textContent = '';
-            elements.rawContent.textContent = '';
-            setLoading(false);
+            clearCaptureDisplay();
             setStatus('Saved login changed. Load a page to continue.');
         },
     });
     setupAuthentication(() => {
         apiKeyOverride = '';
         profiles.reset();
-        navigationController?.abort();
-        resetCaptureControls();
-        state.cache.clear();
-        state.currentJobId = null;
-        state.currentMarkdown = null;
-        state.currentPreview = null;
-        clearExports();
-        elements.renderedContent.textContent = '';
-        elements.rawContent.textContent = '';
-        setLoading(false);
+        state.history = [];
+        state.currentIndex = -1;
+        state.currentUrl = null;
+        elements.urlInput.value = '';
+        updateNavigationButtons();
+        clearCaptureDisplay();
         setStatus('Access changed. Load a page to continue.');
     }).catch(error => showError('Access settings unavailable', error.message));
+}
+
+function clearCaptureDisplay() {
+    navigationController?.abort();
+    resetCaptureControls();
+    state.cache.clear();
+    state.currentJobId = null;
+    state.currentMarkdown = null;
+    state.currentPreview = null;
+    clearExports();
+    elements.renderedContent.textContent = '';
+    elements.rawContent.textContent = '';
+    elements.errorTitle.textContent = '';
+    elements.errorMessage.textContent = '';
+    hideError();
+    setLoading(false);
 }
 
 function attachEventListeners() {
