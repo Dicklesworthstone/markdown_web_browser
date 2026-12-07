@@ -216,7 +216,8 @@ def test_agent_rejects_nonfinite_wait_options_before_submitting(monkeypatch, opt
     assert calls == []
 
 
-def test_agent_search_preserves_complete_response_and_builds_safe_revision_bound_cite(monkeypatch):
+@pytest.mark.parametrize("all_captures", [False, True])
+def test_agent_search_preserves_complete_response_and_builds_safe_revision_bound_cite(monkeypatch, all_captures):
     span = '--revenue "12%" costs $5; $(echo unsafe) — déjà vu'
     digest = "a" * 64
     response = {
@@ -234,10 +235,14 @@ def test_agent_search_preserves_complete_response_and_builds_safe_revision_bound
         assert request.method == "POST" and request.url.path == "/jobs/search"
         query = JobSearchRequest.model_validate_json(request.content)
         assert query.query == "revenue" and query.job_id == "job" and query.context_chars == 40
+        assert query.distinct_revisions is (not all_captures)
         return httpx.Response(200, json=response)
 
     result, payload = invoke_agent(
-        monkeypatch, handler, ["search", "revenue", "--job-id", "job", "--context-chars", "40"]
+        monkeypatch, handler, [
+            "search", "revenue", "--job-id", "job", "--context-chars", "40",
+            *(["--all-captures"] if all_captures else []),
+        ]
     )
     assert result.exit_code == 2 and payload["ok"] and payload["warnings"]
     assert payload["data"] == response

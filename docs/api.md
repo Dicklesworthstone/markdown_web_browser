@@ -88,6 +88,8 @@ Set `mode` to `vector` to rank by embedding similarity, or `hybrid` to combine l
 }
 ```
 
+Set `distinct_revisions: true` to group repeat captures of the same URL with byte-identical Markdown before applying rank windows and the result limit. Different URLs, edits, and distinct sections remain separate. Each result identifies a concrete owned capture and its exact citation offsets. Equal scores favor completed captures. A vector hit identifies the copy with the strongest compatible vector for that section. `total_scanned` and `total_matched` count the original captures and eligible matches before grouping. The API defaults to individual capture results. The dashboard's all-captures scope and both search CLIs group revisions by default. Pass `--all-captures` to either CLI to return every capture individually.
+
 Omitting `model` uses the server's configured `EMBEDDING_MODEL`, matching automatic capture indexing. Both `mdwb search` and `mdwb agent search` follow this default when `--model` is omitted. An explicit `model` or `--model` always selects that backend, including when it is incompatible with a capture's existing index; the response reports those indexes as incomplete coverage.
 
 The default `hash-bucket-v1` embedder is a deterministic local projection with curated concept clusters; it has no learned model weights. Configured `openai-compatible` and `sentence-transformers` backends can also be selected. Query vectors must match the indexed backend, actual model, endpoint identity, and dimension. A requested backend failure returns HTTP 503 with `embedding-unavailable`; it does not silently change the search mode.

@@ -1994,7 +1994,8 @@ function initSearchPanel(openJob) {
     warnings.replaceChildren(...notes.map(text => node('li', text)));
     warnings.hidden = !notes.length;
     const unit = requestedMode === 'lexical' ? 'captures' : 'sections';
-    report(`${notes.length ? 'Partial results. ' : ''}Showing ${matches.length} of ${data.total_matched ?? matches.length} matching ${unit} across ${data.total_scanned ?? 0} captures.`);
+    const grouping = scope.value === 'all' ? ' Identical revisions of the same URL are grouped.' : '';
+    report(`${notes.length ? 'Partial results. ' : ''}Showing ${matches.length} of ${data.total_matched ?? matches.length} matching ${unit} across ${data.total_scanned ?? 0} captures.${grouping}`);
   };
 
   form.addEventListener('submit', async (event) => {
@@ -2020,6 +2021,7 @@ function initSearchPanel(openJob) {
       limit: Math.min(100, Math.max(1, Number(limit.value) || 25)), context_chars: 160,
     };
     if (scope.value === 'current') body.job_id = currentJobId;
+    else body.distinct_revisions = true;
     if (body.mode !== 'lexical') body.model = model.value;
     results.setAttribute('aria-busy', 'true');
     updateControls();

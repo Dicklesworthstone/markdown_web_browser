@@ -44,9 +44,10 @@ def _space(*, dim: int = EMBEDDING_DIM) -> str:
 def _capture(
     store: Store, job_id: str, markdown: str, *, owner: str | None = None,
     tags: list[str] | None = None, state: str = "DONE", index: bool = False,
+    url: str | None = None,
 ) -> None:
     paths = store.allocate_run(
-        job_id=job_id, url=f"https://example.com/{job_id}",
+        job_id=job_id, url=url or f"https://example.com/{job_id}",
         started_at=datetime.now(timezone.utc), owner=owner, tags=tags,
     )
     paths.markdown_path.write_text(markdown, encoding="utf-8", newline="")
@@ -840,3 +841,84 @@ def test_public_search_preserves_partial_diagnostics_and_empty_vector_response(
             assert payload["returned"] == 1
             assert payload["matches"][0]["lexical_rank"] == 1
             assert payload["matches"][0]["vector_rank"] is None
+
+
+def test_distinct_search_keeps_concrete_owned_sources_and_revisions(store, monkeypatch):
+    client = _search_client(store, monkeypatch)
+    article = "# Topic\nneedle\n"
+    origin = "https://example.org/article"
+    _capture(store, "00-failed", article, url=origin, state="FAILED")
+    _capture(store, "1-unindexed", article, url=origin)
+    _capture(store, "2-indexed", article, url=origin, index=True)
+    source = store.fetch_run("2-indexed")
+    assert source is not None
+    store.register_cached_run(job_id="3-copy", source=source)
+    _capture(store, "updated", article + "A correction.\n", url=origin, index=True)
+    _capture(store, "mirror", article, url=origin + "-mirror", index=True)
+    _capture(store, "foreign", article, url=origin, owner="owner:elsewhere", index=True)
+    for mode in ("lexical", "vector", "hybrid"):
+        request = {"query": "needle", "mode": mode, "distinct_revisions": True}
+        response = client.post("/jobs/search", json=request)
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["total_scanned"] == (6 if mode == "lexical" else 5)
+        assert data["total_matched"] == {"lexical": 6, "vector": 4, "hybrid": 5}[mode]
+        representative = "1-unindexed" if mode == "lexical" else "2-indexed"
+        assert {hit["job_id"] for hit in data["matches"]} == {representative, "updated", "mirror"}
+        for hit in data["matches"]:
+            markdown = store.read_markdown(hit["job_id"])
+            assert hit["quote"] == markdown[hit["match_start"]:hit["match_end"]]
+            assert hit["markdown_sha256"] == hashlib.sha256(markdown.encode()).hexdigest()
+            if mode != "lexical":
+                assert hit["vector_similarity"] is not None and hit["vector_rank"]
+        if mode == "hybrid":
+            assert all(hit["lexical_rank"] for hit in data["matches"])
+        all_hits = client.post("/jobs/search", json={**request, "distinct_revisions": False}).json()
+        assert all_hits["returned"] == data["total_matched"]
+        assert "3-copy" in {hit["job_id"] for hit in all_hits["matches"]}
+
+
+def test_distinct_search_groups_before_both_rank_windows(store, monkeypatch):
+    # More matching copies than the minimum RRF window. Deduplication after
+    # truncation would erase the independent source from both tiers.
+    client = _search_client(store, monkeypatch)
+    article = "# Topic\nneedle\n"
+    _capture(store, "a-original", article, index=True)
+    source = store.fetch_run("a-original")
+    assert source is not None
+    for index in range(101):
+        store.register_cached_run(job_id=f"b-copy-{index:03d}", source=source)
+    _capture(store, "z-independent", article, index=True)
+    for mode in ("lexical", "vector", "hybrid"):
+        response = client.post("/jobs/search", json={
+            "query": "needle", "mode": mode, "distinct_revisions": True, "limit": 2,
+        })
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["total_scanned"] == data["total_matched"] == 103
+        first, second = data["matches"]
+        assert [first["job_id"], second["job_id"]] == ["a-original", "z-independent"]
+        if mode != "lexical":
+            assert data["candidate_limit"] == 100 and second["vector_rank"] == 2
+        if mode == "hybrid":
+            assert second["lexical_rank"] == 2
+            assert second["score"] == pytest.approx(2 / 62)
+
+
+@pytest.mark.asyncio
+async def test_group_keeps_the_vector_evidence_of_the_best_concrete_copy(store):
+    article = "# Topic\nneedle\n"
+    origin = "https://example.org/article"
+    for job, url, vector in (
+        ("a-weak", origin, _vector(0, 1)),
+        ("b-other", origin + "-other", _vector(1, 1)),
+        ("c-strong", origin, _vector(1, 0)),
+    ):
+        _capture(store, job, article, url=url)
+        _bind(store, job, vector)
+    result = await _search(store, "needle", mode="hybrid", vector=_vector(1), distinct_revisions=True)
+    assert [hit.job_id for hit in result.matches] == ["c-strong", "b-other"]
+    first = result.matches[0]
+    assert first.vector_similarity == pytest.approx(1)
+    assert first.lexical_rank == first.vector_rank == 1
+    assert first.score == pytest.approx(2 / 61)

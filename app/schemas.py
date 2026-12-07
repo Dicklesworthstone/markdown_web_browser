@@ -1003,6 +1003,11 @@ class JobSearchRequest(BaseModel):
         description="Embedding backend; defaults to the configured capture backend for semantic search",
     )
     job_id: str | None = Field(default=None, description="Search one owned capture only")
+    distinct_revisions: bool = Field(
+        default=False,
+        description="Group hits from the same URL and exact Markdown revision before ranking. "
+        "Total matched still counts all eligible hits before grouping.",
+    )
     state: str | None = Field(
         default=None, description="State filter; defaults to DONE for vector/hybrid, any for lexical"
     )
@@ -1327,6 +1332,7 @@ class JobSearchTextRequest(BaseModel):
     """Alias of JobSearchRequest — kept for /jobs/search/text clarity."""
 
     query: str = Field(..., min_length=1, max_length=512)
+    distinct_revisions: bool = False
     state: str | None = Field(default=None)
     limit: int = Field(default=25, ge=1, le=200)
     url_contains: str | None = None

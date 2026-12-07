@@ -78,6 +78,34 @@ _TIMESTAMP_FORMAT = "%Y-%m-%d_%H%M%S"
 _SLUG_PATTERN = re.compile(r"[^a-z0-9]+")
 
 
+type _SearchRank = tuple[float, int, str, str, int]
+type _HitGroup = tuple[str, str, str, int]
+
+
+class _SearchWindow[T]:
+    """Keep the best concrete hit per group, using memory bounded by the rank window."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.entries: list[tuple[_SearchRank, _HitGroup, T]] = []
+        self._ranks: dict[_HitGroup, _SearchRank] = {}
+
+    def offer(self, group: _HitGroup, rank: _SearchRank, hit: T) -> None:
+        if len(self.entries) == self.limit and rank >= self.entries[-1][0]:
+            return
+        previous = self._ranks.get(group)
+        if previous is not None:
+            if rank >= previous:
+                return
+            index = bisect.bisect_left(self.entries, previous, key=lambda item: item[0])
+            self.entries.pop(index)
+        elif len(self.entries) == self.limit:
+            _, evicted, _ = self.entries.pop()
+            del self._ranks[evicted]
+        bisect.insort(self.entries, (rank, group, hit), key=lambda item: item[0])
+        self._ranks[group] = rank
+
+
 class BundleNotReadyError(RuntimeError):
     """The capture can still change the files that would be archived."""
 
@@ -2048,6 +2076,7 @@ class Store:
         tag: str | None = None,
         limit: int = 25,
         context_chars: int = 80,
+        distinct_revisions: bool = False,
         cancelled: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Search every owned capture, retaining only the best limit hits.
@@ -2090,7 +2119,7 @@ class Store:
                 ).bindparams(tag=tag)
             )
         statement = statement.order_by(col(RunRecord.id)).execution_options(yield_per=128)
-        best: list[tuple[float, str, dict[str, Any]]] = []
+        best = _SearchWindow[dict[str, Any]](limit)
         with self.session() as session:
             rows = session.exec(statement)
             try:
@@ -2114,13 +2143,17 @@ class Store:
                         url=record.url,
                         state=record.status or "UNKNOWN",
                     )
-                    bisect.insort(best, (-hit["score"], record.id, hit))
-                    if len(best) > limit:
-                        best.pop()
+                    group = (
+                        (record.url, hit["markdown_sha256"], "", 0)
+                        if distinct_revisions else (record.id, "", "", 0)
+                    )
+                    # Prefer a citable completed copy when all-state searches tie.
+                    incomplete = int(distinct_revisions and record.status != "DONE")
+                    best.offer(group, (-hit["score"], incomplete, record.id, "", 0), hit)
             finally:
                 rows.close()
-        response["matches"] = [hit for _, _, hit in best]
-        response["returned"] = len(best)
+        response["matches"] = [hit for _, _, hit in best.entries]
+        response["returned"] = len(best.entries)
         return response
 
     async def asearch_markdown(self, **options: Any) -> dict[str, Any]:

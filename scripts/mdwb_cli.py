@@ -2036,6 +2036,10 @@ def search(
         None, "--model", help="Embedding backend; defaults to the server's capture backend"
     ),
     job_id: Optional[str] = typer.Option(None, "--job-id", help="Search one owned capture"),
+    distinct_revisions: bool = typer.Option(
+        True, "--distinct-revisions/--all-captures",
+        help="Group repeated captures of the same URL and exact Markdown revision.",
+    ),
     state: Optional[str] = typer.Option(None, "--state", help="Restrict to a job state"),
     url_contains: Optional[str] = typer.Option(
         None, "--url-contains", help="Substring match on URL"
@@ -2054,6 +2058,7 @@ def search(
         body = JobSearchRequest.model_validate({
             "query": query, "mode": mode, "model": model, "job_id": job_id,
             "limit": limit, "state": state, "url_contains": url_contains, "tag": tag,
+            "distinct_revisions": distinct_revisions,
         }).model_dump(mode="json", exclude_none=True)
     except ValueError as exc:
         raise typer.BadParameter("Invalid search query, mode, or filters.") from exc
@@ -2387,6 +2392,10 @@ def agent_search(
         None, "--model", help="Embedding backend; defaults to the server's capture backend"
     ),
     job_id: Optional[str] = typer.Option(None, "--job-id", help="Search one owned capture"),
+    distinct_revisions: bool = typer.Option(
+        True, "--distinct-revisions/--all-captures",
+        help="Group repeated captures of the same URL and exact Markdown revision.",
+    ),
     limit: int = typer.Option(25, "--limit", min=1, max=200),
     context_chars: int = typer.Option(80, "--context-chars", min=0, max=400),
     tag: Optional[str] = typer.Option(None, "--tag"),
@@ -2404,6 +2413,7 @@ def agent_search(
                 "query": query, "mode": mode, "model": model, "job_id": job_id,
                 "limit": limit, "context_chars": context_chars, "tag": tag,
                 "state": state, "url_contains": url_contains,
+                "distinct_revisions": distinct_revisions,
             })
         except ValueError as exc:
             raise _AgentFailure("invalid_request", "Invalid search query or filters.") from exc

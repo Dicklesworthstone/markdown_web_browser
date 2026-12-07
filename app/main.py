@@ -1328,6 +1328,7 @@ async def search_jobs(
         tag=request.tag,
         limit=request.limit,
         context_chars=request.context_chars,
+        distinct_revisions=request.distinct_revisions,
     )
     return JobSearchResponse.model_validate(result)
 

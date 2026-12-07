@@ -25,7 +25,7 @@ from app.embeddings import (
     _validate_finite_nonzero,
     iter_retrieval_embeddings,
 )
-from app.store import RunRecord, Store, _extract_sections_for_embedding
+from app.store import RunRecord, Store, _HitGroup, _SearchWindow, _extract_sections_for_embedding
 
 MAX_MARKDOWN_BYTES = 4 * 1024 * 1024
 RRF_OFFSET = 60
@@ -41,6 +41,7 @@ class RetrievalRequest(BaseModel):
     url_contains: str | None = None
     limit: int = Field(default=25, ge=1, le=200)
     context_chars: int = Field(default=80, ge=0, le=400)
+    distinct_revisions: bool = False
 
     @field_validator("query")
     @classmethod
@@ -203,21 +204,6 @@ def _section_excerpt(
     return markdown[quote_start:quote_end], quote_start, quote_end, lexical_score
 
 
-def _retain(
-    ranked: list[tuple[tuple[float, str, str, int], _Candidate]],
-    candidate: _Candidate,
-    score: float,
-    limit: int,
-) -> None:
-    key = (-score, *candidate.identity)
-    entry = (key, candidate)
-    if len(ranked) < limit:
-        bisect.insort(ranked, entry, key=lambda item: item[0])
-    elif key < ranked[-1][0]:
-        bisect.insort(ranked, entry, key=lambda item: item[0])
-        ranked.pop()
-
-
 def _retrieve(
     store: Store,
     request: RetrievalRequest,
@@ -243,8 +229,8 @@ def _retrieve(
         dimension=len(query_vector) if vector_mode and query_vector is not None else None,
         embedding_space=embedding_space if vector_mode else None,
     )
-    lexical: list[tuple[tuple[float, str, str, int], _Candidate]] = []
-    vectors: list[tuple[tuple[float, str, str, int], _Candidate]] = []
+    lexical = _SearchWindow[_Candidate](window)
+    vectors = _SearchWindow[_Candidate](window)
     statement = store._run_listing_statement(
         state=request.state, profile_id=None, owner=owner, enforce_owner=True,
         url_contains=request.url_contains, cache_hit=None, tag=request.tag,
@@ -335,16 +321,24 @@ def _retrieve(
                     lexical_score=lexical_score, vector_similarity=similarity,
                 )
                 candidate = _Candidate(hit, lexical_score, similarity)
+                group = (
+                    run.url if request.distinct_revisions else run.id,
+                    digest if request.distinct_revisions else "",
+                    hit.section_id, start,
+                )
+                incomplete = int(request.distinct_revisions and run.status != "DONE")
                 if eligible_lexical:
                     assert lexical_score is not None
-                    _retain(lexical, candidate, lexical_score, window)
+                    lexical.offer(group, (-lexical_score, incomplete, *candidate.identity), candidate)
                 if eligible_vector:
                     assert similarity is not None
-                    _retain(vectors, candidate, similarity, window)
-    merged: dict[tuple[str, str, int], RetrievalHit] = {}
-    for ranking, kind in ((lexical, "lexical"), (vectors, "vector")):
-        for rank, (_, candidate) in enumerate(ranking, start=1):
-            hit = merged.setdefault(candidate.identity, candidate.hit)
+                    vectors.offer(group, (-similarity, incomplete, *candidate.identity), candidate)
+    merged: dict[_HitGroup, RetrievalHit] = {}
+    # Identical Markdown has identical lexical evidence. If only one copy has
+    # a compatible vector, return that concrete job with its verified binding.
+    for ranking, kind in ((vectors, "vector"), (lexical, "lexical")):
+        for rank, (_, group, candidate) in enumerate(ranking.entries, start=1):
+            hit = merged.setdefault(group, candidate.hit)
             if kind == "lexical":
                 hit.lexical_rank = rank
             else:
