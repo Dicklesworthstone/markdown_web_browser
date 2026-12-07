@@ -1768,6 +1768,13 @@ def watch(
     hook_map = _parse_event_hooks(on_event)
     shared_client: httpx.Client | None = _client(settings) if reuse_session else None
     try:
+        if follow and (after is not None or since):
+            # A cursor can already include the final transition. Once the run
+            # is terminal, only a finite journal read can still produce output.
+            with _client_ctx_or_shared(shared_client, settings) as client:
+                snapshot = client.get(f"/jobs/{job_id}")
+                snapshot.raise_for_status()
+                follow = snapshot.json().get("state") not in _TERMINAL_STATES
         _watch_events_with_fallback(
             job_id,
             settings,

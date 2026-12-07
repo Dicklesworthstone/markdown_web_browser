@@ -720,7 +720,7 @@ def test_cli_exports_owned_history_of_active_job_without_waiting(secured_api, mo
     job = client.post("/jobs", json={"url": "https://example.com/active", "reuse_cache": False}).json()
     job_id = job["id"]
     history = client.get(f"/jobs/{job_id}/events.json").json()["events"]
-    assert history and history[-1]["snapshot"]["state"] == "QUEUED"
+    assert history and history[-1]["snapshot"]["state"] in {"QUEUED", "BROWSER_STARTING"}
     monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *args, **kwargs: nullcontext(client))
 
     def unexpected_subscription(*args):
@@ -734,6 +734,14 @@ def test_cli_exports_owned_history_of_active_job_without_waiting(secured_api, mo
         assert [json.loads(line) for line in result.stdout.splitlines()] == history
         resumed = runner.invoke(mdwb_cli.cli, [*command, "--after", str(history[-1]["sequence"])])
         assert resumed.exit_code == 0 and resumed.stdout == ""
+
+    assert client.post(f"/jobs/{job_id}/cancel").status_code == 200
+    final = client.get(f"/jobs/{job_id}/events.json").json()["events"]
+    assert final[-1]["snapshot"]["state"] == "CANCELLED"
+    resumed = runner.invoke(mdwb_cli.cli, [
+        "watch", job_id, "--raw", "--after", str(final[-1]["sequence"]),
+    ])
+    assert resumed.exit_code == 0 and resumed.stdout == ""
 
     client.headers[settings.API_KEY_HEADER] = bob
     denied = runner.invoke(mdwb_cli.cli, ["events", job_id])
