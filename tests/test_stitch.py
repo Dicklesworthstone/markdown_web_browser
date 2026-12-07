@@ -489,7 +489,9 @@ def test_continued_tables_preserve_rendered_cells_extraction_and_source_tiles() 
     ]
     markdown = stitch_markdown(chunks, tiles, deduplicate_overlaps=True).markdown
     render = mistune.create_markdown(escape=False, plugins=["table"])
-    soup = BeautifulSoup(render(markdown), "html.parser")
+    html = render(markdown)
+    assert isinstance(html, str)
+    soup = BeautifulSoup(html, "html.parser")
     rows = [
         [cell.get_text(strip=True) for cell in row.select("td")]
         for row in soup.select("tbody tr")

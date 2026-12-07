@@ -1788,6 +1788,7 @@ const vm = require('node:vm');
 let mounted = false;
 const posts = [];
 const connections = [];
+const view = new AbortController();
 const storage = new Map();
 function element(value = '') {
   return {
@@ -1827,6 +1828,8 @@ const context = vm.createContext({
   fetch: async (url, options) => {
     assert.equal(url, '/jobs');
     assert.equal(options.method, 'POST');
+    assert.equal(options.signal, view.signal);
+    assert.equal(options.signal.aborted, false);
     assert.equal(elements['run-job'].disabled, true);
     posts.push({ payload: JSON.parse(options.body), headers: options.headers });
     return { ok: true, status: 202, json: async () => ({ id: 'ui-capture' }) };
@@ -1857,7 +1860,10 @@ const context = vm.createContext({
   });
   await app.evaluate();
   mounted = true;
-  app.namespace.initStreamControls({ connect(id) { connections.push(id); } });
+  app.namespace.initStreamControls({
+    signal: view.signal,
+    connect(id) { connections.push(id); view.abort(); },
+  });
   const click = elements['run-job'].listeners.get('click');
   assert.equal(typeof click, 'function');
   await click();

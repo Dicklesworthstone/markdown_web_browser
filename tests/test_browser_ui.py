@@ -675,7 +675,7 @@ async def test_dashboard_discards_previous_account_responses(browser_page, ui_se
     state["auth_required"] = True
     # A public response has already arrived, but its decoded body reaches the
     # UI after the account changes. This also exercises clients that ignore abort.
-    await page.add_init_script("""() => {
+    await page.add_init_script("""(() => {
         const request = window.fetch.bind(window);
         const pending = new Map();
         window.finishAccountReads = () => {
@@ -700,7 +700,7 @@ async def test_dashboard_discards_previous_account_responses(browser_page, ui_se
                 }
             };
         };
-    }""")
+    })();""")
     await page.goto(base)
     await page.locator("#job-url").fill("https://example.com/alice-first")
     await page.locator("#run-job").click()
