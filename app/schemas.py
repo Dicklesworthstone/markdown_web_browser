@@ -1451,6 +1451,28 @@ class ExtractedTable(BaseModel):
     source_line: int | None = None
 
 
+class TableCell(BaseModel):
+    """Displayed cell content and its exact, individually citeable Markdown spans."""
+
+    text: str
+    spans: list[ExtractedSourceSpan] = Field(default_factory=list)
+
+
+class TablePage(BaseModel):
+    """One page of body rows. Empty cells retain their column position."""
+
+    job_id: str
+    url: str
+    markdown_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    table_index: int = Field(ge=0)
+    source_line: int = Field(ge=1)
+    headers: list[TableCell]
+    rows: list[list[TableCell]] = Field(default_factory=list)
+    offset: int = Field(ge=0)
+    total_rows: int = Field(ge=0)
+    next_offset: int | None = None
+
+
 class ExtractedCodeBlock(BaseModel):
     """One code block from /jobs/{id}/extract."""
 
@@ -1476,6 +1498,7 @@ class ExtractResponse(BaseModel):
     url: str
     links: list[ExtractedLink] = Field(default_factory=list)
     tables: list[ExtractedTable] = Field(default_factory=list)
+    total_tables: int = 0
     code_blocks: list[ExtractedCodeBlock] = Field(default_factory=list)
     markdown_sha256: str | None = Field(default=None, description="Revision of result.md")
     values: list[ExtractedValue] = Field(default_factory=list)

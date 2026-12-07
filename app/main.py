@@ -33,7 +33,7 @@ from app.rate_limit import consume_shared
 from app.queue import JobQueue
 from app.crawler import CrawlConfig, get_crawler
 from app.dom_links import blend_dom_with_ocr, demo_dom_links, demo_ocr_links, serialize_links
-from app.extraction import TextExtraction, extract_markdown, extract_source_todos, summarize_source
+from app.extraction import TextExtraction, extract_markdown, extract_source_todos, extract_table_page, summarize_source
 from app.profiles import (
     MAX_PROFILE_STATE_BYTES,
     ProfileError,
@@ -111,6 +111,7 @@ from app.schemas import (
     JobSectionsResponse,
     ExtractedLink,
     ExtractResponse,
+    TablePage,
     LinkLookupResponse,
     AdminStatsResponse,
     AdminPruneRequest,
@@ -827,6 +828,7 @@ async def schema_discovery() -> dict[str, Any]:
                 "GET /jobs/{id}/manifest.json": "Full CfT + timings + OCR telemetry + autotune + warnings.",
                 "GET /jobs/{id}/result.md": "Final Markdown output (raw text/markdown).",
                 "GET /jobs/{id}/summary": "Extract first article sentences with Markdown revision and exact source spans; accepts sentences=1..12.",
+                "GET /jobs/{id}/tables/{table_index}": "Page through table cells with revision-bound quotes. Accepts offset, limit, and markdown_sha256.",
                 "GET /jobs/{id}/todos": "Extract unfinished source tasks with revision-bound spans; accepts limit=1..200 and reports omitted tasks.",
                 "POST /jobs/{id}/cite": "Resolve a unique literal span to its verified tile and available DOM element bounds.",
                 "GET /jobs/{id}/result.json": "Structured sections (heading + body) + normalized links. Use this when you want a TOC without re-parsing Markdown.",
@@ -2465,6 +2467,25 @@ async def job_extract(job_id: str) -> ExtractResponse:
     return await asyncio.to_thread(
         extract_markdown, markdown, job_id=job_id, url=record.url, links=links[:200]
     )
+
+
+@app.get("/jobs/{job_id}/tables/{table_index}", response_model=TablePage)
+async def job_table_page(
+    job_id: str, table_index: int,
+    offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=200),
+    markdown_sha256: str | None = Query(None, pattern=r"^[a-fA-F0-9]{64}$"),
+) -> TablePage:
+    """Return headers and a page of source-bound cells from a zero-based table index."""
+    if table_index < 0:
+        raise HTTPException(status_code=422, detail="Table index must be nonnegative")
+    _, url, markdown, _ = await _article_extraction_input(job_id)
+    try:
+        return await asyncio.to_thread(
+            extract_table_page, markdown, job_id=job_id, url=url, table_index=table_index,
+            offset=offset, limit=limit, markdown_sha256=markdown_sha256,
+        )
+    except CitationError as exc:
+        raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": str(exc)}) from exc
 
 
 @app.get("/jobs/{job_id}/links/{query:path}", response_model=LinkLookupResponse)

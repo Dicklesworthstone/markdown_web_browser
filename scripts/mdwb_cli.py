@@ -11,6 +11,7 @@ from urllib.parse import quote
 import math
 import os
 import shutil
+import re
 import shlex
 import subprocess
 import tempfile
@@ -2578,12 +2579,21 @@ def agent_todos(
 @agent_cli.command("extract")
 def agent_extract(
     job_id: str = typer.Argument(..., help="Completed capture to inspect"),
+    table: Optional[int] = typer.Option(None, "--table", min=0, help="Read this zero-based table index."),
+    offset: int = typer.Option(0, "--offset", min=0, help="First body row of the selected table."),
+    limit: int = typer.Option(25, "--limit", min=1, max=200, help="Body rows per page."),
+    markdown_sha256: Optional[str] = typer.Option(None, "--markdown-sha256", help="Require this table revision."),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
     """Extract tables, links, code and revision-bound numeric or date spans."""
     def operation(outcome: dict[str, Any]) -> None:
-        from app.schemas import ExtractResponse
+        from app.schemas import ExtractResponse, TablePage
+
+        if table is None and (markdown_sha256 is not None or offset or limit != 25):
+            raise _AgentFailure("invalid_request", "Select a table with --table before supplying page options.")
+        if markdown_sha256 is not None and not re.fullmatch(r"[a-fA-F0-9]{64}", markdown_sha256):
+            raise _AgentFailure("invalid_request", "Expected a 64-character hexadecimal Markdown digest.")
 
         path = f"/jobs/{quote(job_id, safe='')}"
         with _client_ctx(_resolve_settings(api_base)) as client:
@@ -2596,7 +2606,17 @@ def agent_extract(
                 outcome["status"] = "partial"
                 outcome["warnings"].append("Capture is still active; extraction is not ready.")
                 return
-            data = _agent_json(client.get(f"{path}/extract"), ExtractResponse)
+            if table is None:
+                data = _agent_json(client.get(f"{path}/extract"), ExtractResponse)
+            else:
+                params: dict[str, str | int] = {"offset": offset, "limit": limit}
+                if markdown_sha256 is not None:
+                    params["markdown_sha256"] = markdown_sha256
+                data = _agent_json(client.get(f"{path}/tables/{table}", params=params), TablePage)
+                if data["table_index"] != table or data["offset"] != offset or (
+                    markdown_sha256 is not None and data["markdown_sha256"] != markdown_sha256.lower()
+                ):
+                    raise ValueError("Table page identity changed")
             if data["job_id"] != job_id:
                 raise ValueError("Extraction identity changed")
             outcome["data"] = data
@@ -2606,6 +2626,27 @@ def agent_extract(
                 outcome["status"] = "partial"
                 outcome["warnings"].append("Value extraction reached its limit; inspect result.md for additional values.")
             outcome["next_actions"] = []
+            digest = data.get("markdown_sha256")
+            if table is None and digest:
+                for index in range(len(data["tables"])):
+                    outcome["next_actions"].append(_agent_command(
+                        "extract", "--table", str(index), "--markdown-sha256", digest, "--", job_id,
+                    ))
+                if data["total_tables"] > len(data["tables"]):
+                    outcome["warnings"].append("Table previews are limited; use --table for each additional index.")
+            elif table is not None:
+                if data.get("next_offset") is not None:
+                    outcome["next_actions"].append(_agent_command(
+                        "extract", "--table", str(table), "--offset", str(data["next_offset"]),
+                        "--limit", str(limit), "--markdown-sha256", data["markdown_sha256"], "--", job_id,
+                    ))
+                for row in data["rows"]:
+                    for cell in row:
+                        for span in cell["spans"]:
+                            outcome["next_actions"].append(_agent_command(
+                                "cite", "--markdown-sha256", data["markdown_sha256"], "--start-char",
+                                str(span["start_char"]), "--", job_id, span["quote"],
+                            ))
     _run_agent("extract", operation, json_output=json_output, api_base=api_base)
 
 

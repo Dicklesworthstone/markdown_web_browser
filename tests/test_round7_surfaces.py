@@ -553,3 +553,56 @@ def test_cli_shell_hook_keeps_remote_payload_literal(
     assert stdout.startswith("operator-hook-ran\n")
     assert attack in stdout
     assert not marker.exists(), "Remote event data executed as shell code"
+
+def test_agent_table_pages_cite_repeated_cells_through_real_api(secured_cli_api):
+    import hashlib
+    import io
+
+    from PIL import Image
+
+    from app.stitch import stitch_markdown
+    from app.tiler import TileSlice
+
+    base, key, _, store = secured_cli_api
+    job_id = "cli-fixture"
+    png = io.BytesIO()
+    Image.new("RGB", (96, 32), "white").save(png, "PNG")
+    tile = TileSlice(index=0, png_bytes=png.getvalue(), sha256=hashlib.sha256(png.getvalue()).hexdigest(),
+                     width=96, height=32, scale=1.0, source_y_offset=0, viewport_y_offset=0,
+                     overlap_px=0, top_overlap_sha256=None, bottom_overlap_sha256=None)
+    body = "# Receipts\n\n| Region | Paid |\n|---|---|\n| 東京 | €20 |\n| Oslo | €20 |"
+    markdown = stitch_markdown([body], [tile], job_id=job_id).markdown
+    store.write_tiles(job_id=job_id, tiles=[tile])
+    store.write_markdown(job_id=job_id, content=markdown)
+    store.write_manifest(job_id=job_id, manifest={"url": "https://example.com/cli-fixture"})
+    store.write_dom_overlay(job_id=job_id, overlay=[])
+    runner = CliRunner()
+
+    def invoke(arguments, expected=0):
+        result = runner.invoke(mdwb_cli.cli, arguments)
+        assert result.exit_code == expected, result.output
+        return json.loads(result.stdout)
+
+    overview = invoke(["agent", "extract", job_id, "--api-base", base])
+    assert overview["data"]["total_tables"] == 1
+    assert len(overview["next_actions"]) == 1
+    page_one = invoke([*shlex.split(overview["next_actions"][0])[1:3], "--limit", "1",
+                       *shlex.split(overview["next_actions"][0])[3:]])
+    assert page_one["data"]["next_offset"] == 1
+    advance = shlex.split(page_one["next_actions"][0])[1:]
+    page_two = invoke(advance)
+    assert page_two["data"]["rows"][0][0]["text"] == "Oslo"
+    cite = shlex.split(page_two["next_actions"][-1])[1:]
+    cited = invoke(cite, expected=2)["data"]  # This fixture supplies tile-level support.
+    assert cited["start_char"] == markdown.rindex("€20") and cited["span"] == "€20"
+    assert cited["tile_sha256"] == tile.sha256 and cited["support"] == "tile"
+
+    with store.session() as session:
+        peer, _ = create_api_key(session, "other operator", owner="peer")
+    forbidden = httpx.get(base + f"/jobs/{job_id}/tables/0", headers={"X-CLI-Test-Key": peer})
+    assert forbidden.status_code == 404
+    store.write_markdown(job_id=job_id, content=markdown + "\nChanged revision.")
+    stale = invoke(advance, expected=1)
+    assert stale["diagnostics"]["error"]["code"] == "stale_capture"
+    assert key not in json.dumps(stale)
+

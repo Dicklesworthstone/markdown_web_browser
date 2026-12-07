@@ -236,3 +236,60 @@ def test_grounded_api_enforces_ownership_and_citations_resolve_same_revision(tmp
         "markdown_sha256": summary["markdown_sha256"],
     })
     assert stale.status_code == 409 and stale.json()["detail"]["code"] == "stale_capture"
+
+def test_table_pages_retain_cell_offsets_and_ignore_non_article_tables():
+    from app.citations import CitationError
+    from app.extraction import extract_table_page
+
+    markdown = (
+        "😀 report\r\n\r\n"
+        "```\r\n| fake | values |\r\n|---|---|\r\n```\r\n\r\n"
+        "| Region | Amount | Note |\r\n|---|---|---|\r\n"
+        "| 東京 | €20 | [Review](https://example.org/private/7391) |\r\n"
+        "| Net \\| gross | €20 | |\r\n\r\n"
+        "| H |\r\n|---|\r\n\r\n"
+        "## Links Appendix\r\n<!-- links-appendix: 1 -->\r\n| Fake |\r\n|---|\r\n"
+    )
+    summary = extract(markdown)
+    assert summary.total_tables == 2
+    assert summary.tables[0].rows[1] == ["Net | gross", "€20", ""]
+
+    def page(index=0, offset=0, digest=None):
+        return extract_table_page(markdown, job_id="job", url="https://example.org", table_index=index,
+                                  offset=offset, limit=1, markdown_sha256=digest)
+
+    first = page()
+    assert first.markdown_sha256 == hashlib.sha256(markdown.encode()).hexdigest()
+    assert [cell.text for cell in first.headers] == ["Region", "Amount", "Note"]
+    assert [cell.text for cell in first.rows[0]] == ["東京", "€20", "Review"]
+    assert first.total_rows == 2 and first.next_offset == 1
+    second = page(offset=first.next_offset, digest=first.markdown_sha256)
+    assert second.total_rows == 2 and second.next_offset is None
+    assert [cell.text for cell in second.rows[0]] == ["Net | gross", "€20", ""]
+    assert second.rows[0][0].spans[0].quote == r"Net \| gross"
+    assert second.rows[0][2].spans == []
+    assert second.rows[0][1].spans[0].start_char == markdown.rindex("€20")
+    for row in (first.headers, *first.rows, *second.rows):
+        for cell in row:
+            for span in cell.spans:
+                assert markdown[span.start_char:span.end_char] == span.quote
+                assert "7391" not in span.quote
+    assert page(index=1).rows == [] and page(index=1).total_rows == 0
+    assert page(offset=10).rows == []
+    with pytest.raises(CitationError, match="No table"):
+        page(index=2)
+    with pytest.raises(CitationError, match="changed"):
+        page(digest="0" * 64)
+
+
+def test_table_pages_beyond_preview_and_long_cell_quotations():
+    from app.extraction import extract_table_page
+
+    block = "| H |\n|---|\n| " + "x" * 8200 + " |\n\n"
+    markdown = ("| A |\n|---|\n| b |\n\n" * 50) + block
+    summary = extract(markdown)
+    assert len(summary.tables) == 50 and summary.total_tables == 51
+    page = extract_table_page(markdown, job_id="j", url="u", table_index=50, offset=0,
+                              limit=1, markdown_sha256=None)
+    assert [len(span.quote) for span in page.rows[0][0].spans] == [8192, 8]
+

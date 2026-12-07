@@ -11,7 +11,7 @@ from typing import Any, Iterator, Sequence
 
 from mistune import InlineParser, InlineState
 
-from app.citations import _source_evidence
+from app.citations import CitationError, _source_evidence
 from app.schemas import (
     ExtractedCodeBlock,
     ExtractedLink,
@@ -20,6 +20,8 @@ from app.schemas import (
     ExtractedValue,
     ExtractResponse,
     GroundedText,
+    TableCell,
+    TablePage,
 )
 
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -361,47 +363,48 @@ def _hide_comments(line: str, in_comment: bool) -> tuple[str, bool]:
     return "".join(pieces), in_comment
 
 
-def _cells(line: str) -> list[str]:
-    stripped = line.strip()
-    if "|" not in stripped:
-        return []
-    parts = re.split(r"(?<!\\)\|", stripped)
-    if len(parts) < 2:
-        return []
-    start = 1 if parts[0] == "" else 0
-    end = len(parts) - 1 if parts[-1] == "" else len(parts)
-    return [part.strip().replace(r"\|", "|") for part in parts[start:end]]
+@dataclass
+class _TableRow:
+    line_no: int
+    offset: int
+    line: str
+    cells: list[tuple[int, int]]
+    header: bool = False
+
+    def texts(self) -> list[str]:
+        return [self.line[left:right].strip().replace(r"\|", "|") for left, right in self.cells]
 
 
-def extract_markdown(
-    markdown: str, *, job_id: str, url: str, links: list[ExtractedLink]
-) -> ExtractResponse:
-    """Read document order once, keeping offsets in the original UTF-8-decoded artifact."""
-    result = ExtractResponse(
-        job_id=job_id,
-        url=url,
-        links=links,
-        markdown_sha256=hashlib.sha256(markdown.encode()).hexdigest(),
-    )
+def _table_cells(line: str) -> list[tuple[int, int]]:
+    """Split at unescaped pipes, retaining column positions and source coordinates."""
+    if "|" not in line:
+        return []
+    pipes = [m.start() for m in re.finditer(r"\\.|\|", line) if m[0] == "|"]
+    if not pipes:
+        return []
+    starts, ends = [0, *(p + 1 for p in pipes)], [*pipes, len(line)]
+    first = 0 if line[:pipes[0]].strip() else 1
+    last = len(starts) if line[pipes[-1] + 1:].strip() else len(starts) - 1
+    return list(zip(starts[first:last], ends[first:last], strict=True))
+
+
+def _extraction_parts(markdown: str) -> Iterator[ExtractedCodeBlock | _TableRow | tuple[int, int, str]]:
+    """Identify articles, tables and fenced blocks once, in original document order."""
     offset = 0
     in_comment = False
-    possible_header: list[str] = []
-    active_table: ExtractedTable | None = None
+    possible_header: _TableRow | None = None
+    in_table = False
     fence_marker = ""
     fence_start = 0
     fence_line = 0
     language: str | None = None
     previous_heading = False
 
-    def end_code(end: int) -> None:
-        if len(result.code_blocks) < 50:
-            result.code_blocks.append(
-                ExtractedCodeBlock(
-                    language=language,
-                    content=markdown[fence_start : min(end, fence_start + 2000)],
-                    source_line=fence_line,
-                )
-            )
+    def code_block(end: int) -> ExtractedCodeBlock:
+        return ExtractedCodeBlock(
+            language=language, content=markdown[fence_start:min(end, fence_start + 2000)],
+            source_line=fence_line,
+        )
 
     for line_no, raw in enumerate(markdown.splitlines(keepends=True), 1):
         start = offset
@@ -410,14 +413,14 @@ def extract_markdown(
         fence = _FENCE.match(line)
         if fence_marker:
             if fence and fence[1].startswith(fence_marker) and not fence[2].strip():
-                end_code(start)
+                yield code_block(start)
                 fence_marker = ""
             continue
         if fence and not in_comment:
             fence_marker, fence_line, fence_start = fence[1], line_no, offset
             info = fence[2].strip().split(maxsplit=1)
             language = info[0] if info else None
-            possible_header, active_table, previous_heading = [], None, False
+            possible_header, in_table, previous_heading = None, False, False
             continue
         if previous_heading and line.startswith("<!-- links-appendix:"):
             break
@@ -425,22 +428,49 @@ def extract_markdown(
         line, in_comment = _hide_comments(line, in_comment)
         previous_heading = line == "## Links Appendix"
         if indented:
-            possible_header, active_table = [], None
+            possible_header, in_table = None, False
             continue
-        cells = _cells(line)
-        if active_table and cells:
-            active_table.rows.append(cells)
+        cells = _table_cells(line)
+        row = _TableRow(line_no, start, line, cells)
+        if in_table and cells:
+            yield row
         elif (
-            cells
-            and len(cells) == len(possible_header)
-            and all(_TABLE_DELIMITER.fullmatch(c) for c in cells)
+            cells and possible_header and len(cells) == len(possible_header.cells)
+            and all(_TABLE_DELIMITER.fullmatch(value) for value in row.texts())
         ):
-            if len(result.tables) < 50:
-                active_table = ExtractedTable(headers=possible_header, source_line=line_no - 1)
-                result.tables.append(active_table)
+            possible_header.header = True
+            yield possible_header
+            in_table = True
         else:
-            active_table = None
-        possible_header = cells
+            in_table = False
+        possible_header = row if cells else None
+        yield line_no, start, line
+    if fence_marker:
+        yield code_block(len(markdown))
+
+
+def extract_markdown(
+    markdown: str, *, job_id: str, url: str, links: list[ExtractedLink]
+) -> ExtractResponse:
+    """Read document order once, keeping offsets in the original UTF-8-decoded artifact."""
+    result = ExtractResponse(
+        job_id=job_id, url=url, links=links,
+        markdown_sha256=hashlib.sha256(markdown.encode()).hexdigest(),
+    )
+    for part in _extraction_parts(markdown):
+        if isinstance(part, ExtractedCodeBlock):
+            if len(result.code_blocks) < 50:
+                result.code_blocks.append(part)
+            continue
+        if isinstance(part, _TableRow):
+            if part.header:
+                result.total_tables += 1
+                if result.total_tables <= 50:
+                    result.tables.append(ExtractedTable(headers=part.texts(), source_line=part.line_no))
+            elif result.total_tables <= 50:
+                result.tables[-1].rows.append(part.texts())
+            continue
+        line_no, start, line = part
         if result.values_truncated:
             continue
         visible = _INLINE_SYNTAX.sub(lambda m: " " * len(m[0]), line)
@@ -460,6 +490,69 @@ def extract_markdown(
                     end_char=start + match.end(),
                 )
             )
-    if fence_marker:
-        end_code(len(markdown))
     return result
+
+
+def _ground_table_cells(source: _ArticleSource, row: _TableRow) -> list[TableCell]:
+    cells = []
+    regions = source.evidence.visible
+    for begin, end in row.cells:
+        left, right = row.offset + begin, row.offset + end
+        text = _plain_text(source.visible[left:right])
+        spans = []
+        pos = bisect_right(regions, left, key=lambda region: region[1])
+        while pos < len(regions) and regions[pos][0] < right:
+            a, b = max(left, regions[pos][0]), min(right, regions[pos][1])
+            # A link destination or source comment can split a single displayed cell.
+            # Bound each resulting quotation to the cite endpoint's input size.
+            while a < b:
+                while a < b and source.visible[a].isspace():
+                    a += 1
+                stop = min(a + _MAX_EXCERPT_CHARS, b)
+                quote_end = stop
+                while quote_end > a and source.visible[quote_end - 1].isspace():
+                    quote_end -= 1
+                if quote_end > a:
+                    spans.append(ExtractedSourceSpan(
+                        quote=source.markdown[a:quote_end], start_char=a, end_char=quote_end,
+                        source_line=row.line_no,
+                    ))
+                a = stop
+            pos += 1
+        cells.append(TableCell(text=text, spans=spans))
+    return cells
+
+
+def extract_table_page(
+    markdown: str, *, job_id: str, url: str, table_index: int, offset: int, limit: int,
+    markdown_sha256: str | None,
+) -> TablePage:
+    """Page through captured rows without retaining skipped cell payloads."""
+    digest = hashlib.sha256(markdown.encode()).hexdigest()
+    if markdown_sha256 is not None and digest != markdown_sha256.lower():
+        raise CitationError(409, "stale_capture", "Captured Markdown changed since table extraction")
+    index = -1
+    page = None
+    for part in _extraction_parts(markdown):
+        if not isinstance(part, _TableRow):
+            continue
+        if part.header:
+            index += 1
+            if index > table_index:
+                break
+            if index == table_index:
+                source = _ArticleSource(markdown)
+                page = TablePage(
+                    job_id=job_id, url=url, markdown_sha256=digest, table_index=index,
+                    source_line=part.line_no, headers=_ground_table_cells(source, part),
+                    offset=offset, total_rows=0,
+                )
+        elif page is not None:
+            if offset <= page.total_rows < offset + limit:
+                page.rows.append(_ground_table_cells(source, part))
+            page.total_rows += 1
+    if page is None:
+        raise CitationError(404, "table_not_found", "No table at this zero-based index")
+    if offset + len(page.rows) < page.total_rows:
+        page.next_offset = offset + len(page.rows)
+    return page
