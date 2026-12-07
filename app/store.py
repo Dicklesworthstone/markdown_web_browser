@@ -3762,19 +3762,26 @@ def _extract_sections_for_embedding(
         )
 
     out: list[dict[str, Any]] = []
-    seen_ids: dict[str, int] = {}
+    # Reserve every natural slug first. A repeated "Topic" must never take
+    # the ID of a literal "Topic-2" elsewhere in the same document.
+    natural_ids = {str(section["anchor"]) for section in raw_sections}
+    next_suffix: dict[str, int] = {}
     max_tile_default = max(0, (tiles_total - 1) if isinstance(tiles_total, int) and tiles_total > 0 else current_tile)
 
-    for idx, sec in enumerate(raw_sections):
+    for sec in raw_sections:
         heading = str(sec.get("heading") or "").strip()
         body = "\n".join(sec.get("lines") or []).strip()
         combined = f"{heading}\n{body}".strip() if heading else body
         if not combined:
             continue
-        base_anchor = str(sec.get("anchor") or f"section-{idx}").strip() or f"section-{idx}"
-        count = seen_ids.get(base_anchor, 0)
-        seen_ids[base_anchor] = count + 1
-        section_id = base_anchor if count == 0 else f"{base_anchor}-{count + 1}"
+        base_anchor = str(sec["anchor"])
+        section_id = base_anchor
+        suffix = next_suffix.get(base_anchor, 1)
+        if suffix > 1:
+            while f"{base_anchor}-{suffix}" in natural_ids:
+                suffix += 1
+            section_id = f"{base_anchor}-{suffix}"
+        next_suffix[base_anchor] = suffix + 1
 
         tiles = sec.get("tiles") or []
         if tiles:

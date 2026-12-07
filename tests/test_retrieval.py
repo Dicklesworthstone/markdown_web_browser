@@ -922,3 +922,43 @@ async def test_group_keeps_the_vector_evidence_of_the_best_concrete_copy(store):
     assert first.vector_similarity == pytest.approx(1)
     assert first.lexical_rank == first.vector_rank == 1
     assert first.score == pytest.approx(2 / 61)
+
+
+def test_reindex_restores_numbered_and_duplicate_headings_as_separate_sources(store, monkeypatch):
+    markdown = (
+        "# Topic\nFirst article.\n\n"
+        "# Topic\nMonthly invoice total.\n\n"
+        "# Topic-2\nOrbital telescope optics.\n\n"
+        "# Topic\nThird article.\n"
+    )
+    job = "numbered"
+    _capture(store, job, markdown)
+    sections = _bind(store, job, _vector(1))
+    assert [section.section_id for section in sections] == ["topic", "topic-3", "topic-2", "topic-4"]
+    # The legacy index had only three IDs. Its last 'topic-2' row points
+    # at the literal numbered heading, while 'topic-3' points at Third article.
+    legacy = [sections[0], sections[2], replace(sections[3], section_id="topic-3")]
+    store.upsert_embeddings(run_id=job, sections=legacy)
+    client = _search_client(store, monkeypatch)
+    query = {"mode": "vector", "query": "invoice", "job_id": job}
+    before = client.post("/jobs/search", json=query).json()
+    assert before["partial"] and before["unindexed"] == before["stale"] == 1
+    assert {hit["section_id"] for hit in before["matches"]} == {"topic", "topic-2"}
+    assert all("Monthly invoice" not in hit["quote"] for hit in before["matches"])
+    # Even an otherwise valid subset must not masquerade as full vector coverage.
+    store.upsert_embeddings(run_id=job, sections=[sections[0], sections[2]])
+    incomplete = client.post("/jobs/search", json=query).json()
+    assert incomplete["partial"] and incomplete["unindexed"] == 1 and incomplete["stale"] == 0
+
+    rebuilt = client.post(f"/jobs/{job}/embeddings/store", json={"replace": True})
+    assert rebuilt.status_code == 200, rebuilt.text
+    assert rebuilt.json()["stored"] == 4
+    result = client.post("/jobs/search", json={**query, "mode": "hybrid"}).json()
+    assert not result["partial"]
+    assert {hit["section_id"] for hit in result["matches"]} == {"topic", "topic-2", "topic-3", "topic-4"}
+    for hit in result["matches"]:
+        assert markdown[hit["match_start"]:hit["match_end"]] == hit["quote"]
+        if hit["section_id"] == "topic-3":
+            assert hit["lexical_rank"] == 1 and "invoice" in hit["quote"]
+        else:
+            assert hit["lexical_rank"] is None

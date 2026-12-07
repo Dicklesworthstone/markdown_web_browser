@@ -266,7 +266,7 @@ def _retrieve(
             unindexed = stale = incompatible = False
             if vector_mode:
                 assert query_vector is not None
-                saw_bound = False
+                missing_sections = set(by_id)
                 for row in iter_retrieval_embeddings(
                     session=session, run_id=run.id, query_vector=query_vector,
                 ):
@@ -275,7 +275,7 @@ def _retrieve(
                     if row["markdown_sha256"] is None:
                         unindexed = True
                         continue
-                    saw_bound = True
+                    missing_sections.discard(str(row["section_id"]))
                     if (
                         row["model"] != request.model or row["dim"] != len(query_vector)
                         or row["embedding_space"] != embedding_space
@@ -294,7 +294,9 @@ def _retrieve(
                         stale = True
                         continue
                     scores[str(row["section_id"])] = round(1.0 - float(row["distance"]), 6)
-                response.unindexed += int(bool(sections) and (unindexed or not saw_bound))
+                # A historical partial index may still have valid rows for
+                # some sections. Report any missing canonical section.
+                response.unindexed += int(bool(sections) and (unindexed or bool(missing_sections)))
                 response.stale += int(stale)
                 response.incompatible += int(incompatible)
             for section in sections:
