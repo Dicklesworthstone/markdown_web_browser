@@ -45,7 +45,11 @@ from app.tiler import (
 from app.worker_capacity import SharedResourceCapacity, async_capacity_slot
 
 LOGGER = logging.getLogger(__name__)
-CAPTURE_PIPELINE_VERSION = "table-aware-stitch-v8"
+CAPTURE_PIPELINE_VERSION = "visible-image-readiness-v9"
+
+# Do not spend one full network timeout per picture or per scroll step.
+_IMAGE_WAIT_PER_VIEWPORT_MS = 2000
+_IMAGE_WAIT_PER_CAPTURE_MS = 5000
 
 _VERSION_NUM_RE = re.compile(r"(\d+\.\d+\.\d+(?:\.\d+)?)")
 
@@ -614,6 +618,7 @@ async def _perform_viewport_sweeps(
     dom_overlay_entries: list[dict[str, object]] = []
     seen_overlay_keys: set[tuple[str, str, int, str]] = set()
     validation_failures: list[str] = []
+    remaining_image_wait_ms = _IMAGE_WAIT_PER_CAPTURE_MS
     viewport_step = max(1, config.viewport_height - viewport_overlap_px)
 
     scroll_height = await _scroll_height(page)
@@ -651,6 +656,7 @@ async def _perform_viewport_sweeps(
         previous_tile = None
         dom_overlay_entries.clear()
         seen_overlay_keys.clear()
+        validation_failures.clear()
         y_offset = 0.0
         scroll_height = new_height
         attempt_count += 1
@@ -660,6 +666,12 @@ async def _perform_viewport_sweeps(
             busy_timeout_count += 1
 
     while sweep_count < max_steps:
+        # An image can change layout when its intrinsic size becomes known.
+        # Measure coordinates only after waiting for the visible image requests.
+        pending_images, broken_images, waited_ms = await _settle_visible_images(
+            page, min(_IMAGE_WAIT_PER_VIEWPORT_MS, remaining_image_wait_ms)
+        )
+        remaining_image_wait_ms = max(0, remaining_image_wait_ms - waited_ms)
         # A requested scroll offset is not evidence of where the browser landed:
         # scroll snapping, anchoring and layout shrink can all move the viewport.
         x_offset, y_offset, observed_height = await _viewport_geometry(page)
@@ -713,6 +725,11 @@ async def _perform_viewport_sweeps(
             raise RuntimeError(
                 "Viewport moved while taking the screenshot; "
                 "refusing to attach incorrect pixel coordinates"
+            )
+        if pending_images or broken_images:
+            validation_failures.append(
+                f"Viewport sweep {sweep_count} at y={y_offset:g}: "
+                f"{pending_images} visible image(s) still loading, {broken_images} failed to load"
             )
         for box_entry in step_boxes:
             css_box = box_entry.get("css_box")
@@ -825,6 +842,13 @@ async def _perform_viewport_sweeps(
         # The next iteration observes the actual viewport and current height.
         # Never advance coordinates merely because scrollTo was requested.
 
+    if validation_failures:
+        warning_entries.append(CaptureWarningEntry(
+            code="visible-images-incomplete",
+            message="Some visible images were unavailable at capture time; see validation_failures.",
+            count=float(len(validation_failures)),
+            threshold=0.0,
+        ))
     truncated_by_max_steps = (
         not reached_bottom
         and sweep_count >= max_steps
@@ -1120,6 +1144,41 @@ async ({ busyTimeoutMs, quietWindowMs }) => {
     if isinstance(res, dict):
         return res
     return {"supported": False, "busy_timed_out": False, "busy_count": 0}
+
+
+async def _settle_visible_images(page: Page, timeout_ms: int) -> tuple[int, int, int]:
+    """Return pending/failed image counts and time spent waiting for this viewport."""
+    result = await page.evaluate(
+        """
+async (timeoutMs) => {
+  const start = performance.now();
+  while (true) {
+    let pending = 0, broken = 0;
+    for (const img of document.images) {
+      if (img.complete && img.naturalWidth > 0) continue;
+      if (!img.currentSrc && !img.getAttribute('src')?.trim() && !img.srcset
+          && !img.closest('picture')?.querySelector('source[srcset]')) continue;
+      if (!img.checkVisibility({opacityProperty: true, visibilityProperty: true})
+          || !img.getClientRects().length) continue;
+      const rect = img.getBoundingClientRect();
+      // An image without dimensions can be a zero-sized inline box until its
+      // bytes arrive. Include it if that position lies inside the viewport.
+      if (rect.left >= innerWidth || rect.top >= innerHeight
+          || (rect.width ? rect.right <= 0 : rect.left < 0)
+          || (rect.height ? rect.bottom <= 0 : rect.top < 0)) continue;
+      if (img.complete) broken++;
+      else pending++;
+    }
+    const elapsed = performance.now() - start;
+    if (!pending || elapsed >= timeoutMs) return [pending, broken, Math.ceil(elapsed)];
+    await new Promise(resolve => setTimeout(resolve, Math.min(50, timeoutMs - elapsed)));
+  }
+}
+        """,
+        timeout_ms,
+    )
+    pending, broken, elapsed = result
+    return pending, broken, elapsed
 
 
 async def _viewport_geometry(page: Page) -> tuple[float, float, int]:

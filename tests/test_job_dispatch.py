@@ -124,7 +124,10 @@ async def test_redis_worker_rechecks_cache_after_queue_wait(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("case", ["capture", "current-hit", "settings-drift"])
-async def test_claimed_v7_reservation_executes_with_v8_identity(tmp_path, monkeypatch, case):
+@pytest.mark.parametrize("previous_version", ["observed-viewport-geometry-v7", "table-aware-stitch-v8"])
+async def test_claimed_reservation_executes_with_current_identity(
+    tmp_path, monkeypatch, case, previous_version
+):
     from app import jobs
     from app.auth import queued_owner
     from app.queue import process_capture_job
@@ -157,8 +160,8 @@ async def test_claimed_v7_reservation_executes_with_v8_identity(tmp_path, monkey
         )
 
     try:
-        with queued_owner(owner), monkeypatch.context() as v7:
-            v7.setattr(jobs, "CAPTURE_PIPELINE_VERSION", "observed-viewport-geometry-v7")
+        with queued_owner(owner), monkeypatch.context() as previous:
+            previous.setattr(jobs, "CAPTURE_PIPELINE_VERSION", previous_version)
             old_id = (await api.create_job(force))["id"]
             reserved_id = (await api.create_job(request))["id"]
             await deliver(old_id, force)
@@ -193,7 +196,7 @@ async def test_claimed_v7_reservation_executes_with_v8_identity(tmp_path, monkey
         run = store.fetch_run(reserved_id)
         assert run is not None and run.status == "DONE" and run.cache_key != old.cache_key
         assert store.fetch_dispatch(reserved_id, owner=owner) == (reservation[0], run.cache_key)
-        assert store.read_manifest(reserved_id)["capture_pipeline_version"] == "table-aware-stitch-v8"
+        assert store.read_manifest(reserved_id)["capture_pipeline_version"] == jobs.CAPTURE_PIPELINE_VERSION
         assert run.cache_source_job_id == fresh_id
         assert calls == [old_id, fresh_id or reserved_id]
         await deliver(reserved_id, request, cache_key=old.cache_key)

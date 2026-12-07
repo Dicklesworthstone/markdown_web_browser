@@ -767,18 +767,20 @@ class JobManager:
             )
             cache_key = _build_cache_key(config=capture_config, settings=active_settings)
             if expected_cache_key is not None and expected_cache_key != cache_key:
-                # Only a claimed reservation may cross the v7 -> v8 rollout.
-                # Recompute every other input, including profile and owner.
-                if not preallocated or CAPTURE_PIPELINE_VERSION != "table-aware-stitch-v8":
+                # Old queued requests can run the current pipeline. Recompute
+                # their entire original fingerprint before upgrading the key.
+                if not preallocated:
                     raise ValueError("Capture cache key disagrees with the request configuration")
-                v7_seed = _build_cache_seed(
-                    config=capture_config, settings=active_settings,
-                    pipeline_version="observed-viewport-geometry-v7",
-                )
-                v7_key = _build_cache_key(
-                    config=replace(capture_config, cache_seed=v7_seed), settings=active_settings,
-                )
-                if expected_cache_key != v7_key:
+                for previous in ("table-aware-stitch-v8", "observed-viewport-geometry-v7"):
+                    old_seed = _build_cache_seed(
+                        config=capture_config, settings=active_settings, pipeline_version=previous
+                    )
+                    old_key = _build_cache_key(
+                        config=replace(capture_config, cache_seed=old_seed), settings=active_settings
+                    )
+                    if expected_cache_key == old_key:
+                        break
+                else:
                     raise ValueError("Capture cache key disagrees with the request configuration")
             return active_settings, capture_config, cache_key
 

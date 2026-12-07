@@ -478,7 +478,7 @@ class ManifestMetadata(BaseModel):
     )
     validation_failures: list[str] = Field(
         default_factory=list,
-        description="Tile validation failures (checksums, PNG decode, dimensions)",
+        description="Capture validation failures (visible images, tile checksums, PNG decode, dimensions)",
     )
     ocr_batches: list[ManifestOCRBatch] = Field(
         default_factory=list,

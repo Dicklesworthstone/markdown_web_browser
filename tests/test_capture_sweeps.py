@@ -47,6 +47,8 @@ class _FakePage:
         return pyvips.Image.black(100, 800).pngsave_buffer()
 
     async def evaluate(self, script: str, *args: Any) -> Any:
+        if "for (const img of document.images)" in script:
+            return [0, 0, 0]
         if script == "document.scrollingElement.scrollHeight":
             try:
                 self._current_height = next(self._heights)
@@ -264,6 +266,16 @@ async def _stub_collect_warnings(page, settings: WarningSettings) -> list[Captur
 async def test_perform_viewport_sweeps_handles_shrink_retry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # A failed image in the abandoned attempt consumes the capture's budget
+    # but must not invalidate the replacement pixels.
+    image_budgets = []
+
+    async def settle_images(_page, budget):
+        image_budgets.append(budget)
+        return (1, 0, budget) if len(image_budgets) == 1 else (0, 0, 0)
+
+    monkeypatch.setattr(capture_module, "_IMAGE_WAIT_PER_CAPTURE_MS", 1500)
+    monkeypatch.setattr(capture_module, "_settle_visible_images", settle_images)
     page = _FakePage(scroll_heights=[3000, 2500, 2500, 2500, 2500, 2500])
     context = cast(Any, _FakeContext(page))
     blocklist_config = BlocklistConfig(version="test", global_selectors=(), domain_selectors={})
@@ -310,6 +322,8 @@ async def test_perform_viewport_sweeps_handles_shrink_retry(
     assert stats.retry_attempts == 1
     assert stats.attempt_count == 2
     assert stats.abandoned_tile_count == 1
+    assert image_budgets == [1500, 0, 0, 0, 0]
+    assert all(warning.code != "visible-images-incomplete" for warning in warnings)
     assert len(stats.attempt_history) == 2
     assert stats.attempt_history[0]["reason"] == "scroll_height_shrank"
     assert stats.attempt_history[1]["reason"] == "completed"
@@ -331,6 +345,91 @@ async def test_perform_viewport_sweeps_handles_shrink_retry(
     # Ensure scrollTo was invoked with the expected offsets (0 for reset plus >0 for sweeps).
     assert page.scroll_calls[0] == 0
     assert any(offset > 0 for offset in page.scroll_calls[1:])
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("incomplete", [False, True])
+async def test_visible_images_settle_before_their_viewport_is_captured(
+    incomplete: bool, monkeypatch: pytest.MonkeyPatch, operator_network_settings,
+) -> None:
+    """Exercise actual network, scrolling, PNG decoding and manifest completeness on CfT."""
+    from dataclasses import replace
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    import time
+    import pyvips
+
+    next_src = "/unresolved.png" if incomplete else "/second.png"
+    broken = '<img src="/broken.png" width="20" height="20">' if incomplete else ""
+    html = f"""<!doctype html><style>body{{margin:0}}section{{height:160px}}</style>
+    <section><img src="/first.png"></section>
+    <section><img id="chart" width="64" height="64">{broken}</section>
+    <div style="opacity:0;position:fixed;top:0"><img src="/hidden.png" width="20" height="20"></div>
+    <img style="position:fixed;left:200px;top:0" src="/offscreen.png" width="20" height="20">
+    <script>addEventListener('scroll', () => {{
+      if (scrollY > 0) document.querySelector('#chart').srcset = '{next_src} 1x';
+    }}, {{once:true}})</script>""".encode()
+    colors = {"/first.png": [25, 160, 30], "/second.png": [20, 40, 190]}
+    images = {
+        path: pyvips.Image.black(64, 64).new_from_image(color).pngsave_buffer()
+        for path, color in colors.items()
+    }
+    finish = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/":
+                data, mime = html, "text/html"
+            elif self.path in images:
+                time.sleep(0.45)  # Later than the DOM quiet window.
+                data, mime = images[self.path], "image/png"
+            elif self.path == "/unresolved.png":
+                finish.wait(10)
+                return
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    settings = replace(operator_network_settings, browser=replace(
+        operator_network_settings.browser, playwright_channel="cft", scroll_settle_ms=0,
+        viewport_overlap_px=0, tile_overlap_px=0,
+    ))
+    monkeypatch.setattr(capture_module, "get_settings", lambda: settings)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            result = await capture_module.capture_tiles(CaptureConfig(
+                url=f"http://127.0.0.1:{server.server_port}/", viewport_width=160,
+                viewport_height=160, device_scale_factor=1, long_side_px=160,
+            ))
+        finally:
+            finish.set()
+            server.shutdown()
+            thread.join()
+
+    assert [tile.source_y_offset for tile in result.tiles] == [0, 160]
+    pixels = [pyvips.Image.new_from_buffer(tile.png_bytes, "").getpoint(20, 20)[:3]
+              for tile in result.tiles]
+    assert pixels[0] == colors["/first.png"]
+    warning_codes = [entry.code for entry in result.manifest.warnings]
+    if incomplete:
+        assert result.manifest.validation_failures == [
+            "Viewport sweep 1 at y=160: 1 visible image(s) still loading, 1 failed to load"
+        ]
+        assert warning_codes.count("visible-images-incomplete") == 1
+    else:
+        assert pixels[1] == colors["/second.png"]
+        assert result.manifest.validation_failures == []
+        assert "visible-images-incomplete" not in warning_codes
 
 
 @pytest.mark.asyncio()
