@@ -964,6 +964,113 @@ async def test_cache_key_respects_overrides(tmp_path: Path, monkeypatch: pytest.
     await manager._tasks[different_override["id"]]
 
 
+@pytest.mark.parametrize("first_url,second_url", [
+    ("https://example.com/app#/invoices", "https://example.com/app#/customers"),
+    ("https://example.com\\Case", "https://example.com\\case"),
+    ("https://example.com/docs", "https://example.com/docs/"),
+    ("https://example.com/?a=1&b=2", "https://example.com/?b=2&a=1"),
+    ("https://example.com/?tag=a&tag=b", "https://example.com/?tag=b&tag=a"),
+    ("https://example.com/?q=a+b", "https://example.com/?q=a%20b"),
+    ("https://example.com/?flag", "https://example.com/?flag="),
+    ("https://example.com/", "https://example.com/?"),
+    ("https://example.com/", "https://example.com/#"),
+])
+@pytest.mark.parametrize("async_invalidation", [False, True])
+async def test_capture_cache_preserves_browser_url_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    first_url: str, second_url: str, async_invalidation: bool,
+) -> None:
+    """Real cache reads and invalidation cannot substitute another browser route."""
+    import json
+    from app.cache import CacheManager, compute_cache_key
+
+    base = jobs_module.global_settings
+    monkeypatch.setattr(jobs_module, "global_settings", replace(
+        base, ocr=replace(base.ocr, local_url=""),
+    ))
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    calls: list[str] = []
+
+    async def capture(**kwargs):
+        calls.append(kwargs["url"])
+        result, artifacts = await _fake_runner(**kwargs)
+        store.write_markdown(
+            job_id=kwargs["job_id"], content=f"Captured {kwargs['url']}", index_sections=False,
+        )
+        return result, artifacts
+
+    manager = JobManager(store=store, runner=capture)
+
+    async def submit(url: str):
+        snapshot = await manager.create_job(JobCreateRequest(url=url))
+        task = manager._tasks.get(snapshot["id"])
+        if task is not None:
+            await task
+        final = manager.get_snapshot(snapshot["id"])
+        assert final is not None and final["state"] == JobState.DONE.value
+        assert store.read_markdown(final["id"]) == f"Captured {url}"
+        return final
+
+    try:
+        first, second = await submit(first_url), await submit(second_url)
+        assert not first["cache_hit"] and not second["cache_hit"]
+        first_run, second_run = store.fetch_run(first["id"]), store.fetch_run(second["id"])
+        assert first_run is not None and second_run is not None
+        assert first_run.cache_key and second_run.cache_key
+        assert first_run.cache_key != second_run.cache_key
+        warm_first, warm_second = await submit(first_url), await submit(second_url)
+        assert warm_first["cache_hit"] and warm_second["cache_hit"]
+        assert warm_first["cache_source_job_id"] == first["id"]
+        assert warm_second["cache_source_job_id"] == second["id"]
+        if async_invalidation:
+            invalidated = await store.ainvalidate_cache_key(first_url)
+        else:
+            invalidated = store.invalidate_cache_key(first_url)
+        assert invalidated == 2
+        assert (await submit(second_url))["cache_hit"]
+        assert not (await submit(first_url))["cache_hit"]
+        assert calls == [first_url, second_url, first_url]
+        assert Path(first["manifest_path"]).exists()
+        assert Path(second["manifest_path"]).exists()
+
+        # The standalone filesystem cache must preserve the same distinctions.
+        options: dict[str, Any] = {
+            "viewport_width": 1280, "viewport_height": 2000, "device_scale_factor": 2,
+            "color_scheme": "light", "long_side_px": 1288, "viewport_overlap_px": 120,
+            "tile_overlap_px": 120, "scroll_settle_ms": 350, "screenshot_style_hash": "fixture",
+            "mask_selectors": [], "blocklist_selectors": [], "ocr_model": "fixture",
+            "ocr_use_fp8": False,
+        }
+        keys = [compute_cache_key(url=url, **options) for url in (first_url, second_url)]
+        assert keys[0] != keys[1]
+        filesystem = CacheManager(tmp_path / "standalone")
+        manifests = []
+        for key, url in zip(keys, (first_url, second_url)):
+            path = filesystem.get_cache_path(key) / "manifest.json"
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({"url": url, "finished_at": datetime.now().isoformat()}))
+            manifests.append(path)
+            assert filesystem.is_cache_valid(key)
+        assert filesystem.invalidate_url(first_url) == 1
+        assert not filesystem.is_cache_valid(keys[0])
+        assert filesystem.is_cache_valid(keys[1])
+        assert all(path.exists() for path in manifests)
+    finally:
+        await manager.shutdown()
+        await store.aclose()
+
+
+@pytest.mark.parametrize("url,expected", [
+    ("HTTPS://EXAMPLE.COM", "https://example.com/"),
+    ("https://User:Pass@EXAMPLE.COM?", "https://User:Pass@example.com/?"),
+    ("https://[FE80::1%ethX]/", "https://[fe80::1%ethX]/"),
+])
+def test_capture_cache_url_normalizes_only_case_insensitive_authority(url, expected):
+    from app.cache import normalize_capture_url
+
+    assert normalize_capture_url(url) == expected
+
+
 @pytest.mark.asyncio
 async def test_job_manager_webhook_delivery(tmp_path: Path):
     config = StorageConfig(cache_root=tmp_path / "cache", db_path=tmp_path / "runs.db")

@@ -25,6 +25,7 @@ import httpcore
 
 from app import metrics
 from app.auth import claim_resource, current_owner, owns_resource, queued_owner
+from app.cache import CAPTURE_URL_IDENTITY_VERSION, normalize_capture_url
 from app.capture import (
     CAPTURE_PIPELINE_VERSION,
     CaptureConfig,
@@ -767,15 +768,23 @@ class JobManager:
             )
             cache_key = _build_cache_key(config=capture_config, settings=active_settings)
             if expected_cache_key is not None and expected_cache_key != cache_key:
-                # Old queued requests can run the current pipeline. Recompute
-                # their entire original fingerprint before upgrading the key.
+                # Upgrade only claimed requests whose entire old fingerprint
+                # still matches. Legacy URL identity is never used for lookup:
+                # it can alias different browser routes and query strings.
                 if not preallocated:
                     raise ValueError("Capture cache key disagrees with the request configuration")
-                for previous in (
-                    "visible-image-readiness-v9", "table-aware-stitch-v8", "observed-viewport-geometry-v7"
-                ):
+                previous_identities = (
+                    (previous, legacy)
+                    for previous in dict.fromkeys((
+                        CAPTURE_PIPELINE_VERSION, "visible-image-readiness-v9", "table-aware-stitch-v8",
+                        "observed-viewport-geometry-v7",
+                    ))
+                    for legacy in (False, True)
+                )
+                for previous, legacy in previous_identities:
                     old_seed = _build_cache_seed(
-                        config=capture_config, settings=active_settings, pipeline_version=previous
+                        config=capture_config, settings=active_settings,
+                        pipeline_version=previous, legacy_url_identity=legacy,
                     )
                     old_key = _build_cache_key(
                         config=replace(capture_config, cache_seed=old_seed), settings=active_settings
@@ -3731,11 +3740,14 @@ _OCR_PROMPT_VERSION = "v8_plain_text_accepted"
 
 
 def _build_cache_seed(
-    *, config: CaptureConfig, settings: Settings, pipeline_version: str | None = None
+    *, config: CaptureConfig, settings: Settings, pipeline_version: str | None = None,
+    legacy_url_identity: bool = False,
 ) -> str:
     """Build the capture and requested OCR configuration identity."""
 
-    normalized_url = _normalize_url(config.url)
+    normalized_url = (
+        _legacy_capture_url(config.url) if legacy_url_identity else normalize_capture_url(config.url)
+    )
     owner = config.owner if config.owner is not None else current_owner()
     pipeline_version = pipeline_version or CAPTURE_PIPELINE_VERSION
     payload: dict[str, Any] = {
@@ -3774,6 +3786,8 @@ def _build_cache_seed(
         "owner_key": owner,
         "network_policy": network_policy(settings, owner=owner).summary(),
     }
+    if not legacy_url_identity:
+        payload["url_identity_version"] = CAPTURE_URL_IDENTITY_VERSION
     if settings.embedders.default_model == "openai-compatible":
         # Credentials do not define a vector space. Model and endpoint changes
         # do, so they must not reuse a capture with the old semantic index.
@@ -3892,7 +3906,8 @@ def _refresh_manifest_cache_key(manifest: CaptureManifest) -> None:
     )
 
 
-def _normalize_url(url: str) -> str:
+def _legacy_capture_url(url: str) -> str:
+    """Reconstruct old pending fingerprints, never identify reusable captures."""
     parsed = urlparse(url)
     scheme = (parsed.scheme or "http").lower()
     netloc = (parsed.netloc or "").lower()

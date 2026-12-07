@@ -32,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlmodel import Field, Session, SQLModel, col, create_engine, select
 from sqlmodel.sql.expression import SelectOfScalar
 
+from app.cache import normalize_capture_url
 from app.tiler import TileSlice
 
 if TYPE_CHECKING:
@@ -1425,7 +1426,7 @@ class Store:
         raw = str(target or "").strip()
         if not raw:
             return 0
-        normalized_target = _normalize_cache_url(raw)
+        normalized_target = normalize_capture_url(raw)
         invalidated = 0
         with self.session() as session:
             rows = list(session.exec(select(RunRecord)))
@@ -1435,7 +1436,7 @@ class Store:
                 matched = (
                     record.cache_key == raw
                     or record.url == raw
-                    or _normalize_cache_url(record.url) == normalized_target
+                    or normalize_capture_url(record.url) == normalized_target
                 )
                 if not matched:
                     continue
@@ -3134,13 +3135,13 @@ class Store:
         cleaned = str(target or "").strip()
         if not cleaned:
             return 0
-        normalized_url = _normalize_cache_url(cleaned) if "://" in cleaned else None
+        normalized_url = normalize_capture_url(cleaned) if "://" in cleaned else None
         async with self.async_session() as session:
             rows = list((await session.scalars(select(RunRecord))).all())
             invalidated = 0
             for r in rows:
                 match_key = r.cache_key == cleaned
-                match_url = normalized_url is not None and _normalize_cache_url(r.url) == normalized_url
+                match_url = normalized_url is not None and normalize_capture_url(r.url) == normalized_url
                 if (match_key or match_url) and not bool(getattr(r, "cache_invalidated", False)):
                     r.cache_invalidated = True
                     session.add(r)
@@ -3422,31 +3423,6 @@ def _split_url(url: str) -> tuple[str, str]:
     # Add a short hash of the full URL so distinct query strings do not collide.
     digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:8]
     return host.replace(":", "-"), f"{slug}-{digest}"
-
-
-def _normalize_cache_url(url: str) -> str:
-    from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
-
-    raw = str(url or "").strip()
-    if not raw or "://" not in raw:
-        return raw
-    parsed = urlparse(raw)
-    scheme = (parsed.scheme or "http").lower()
-    netloc = (parsed.netloc or "").lower()
-    path = parsed.path or "/"
-    if path != "/" and path.endswith("/"):
-        path = path.rstrip("/")
-    query_pairs = parse_qsl(parsed.query, keep_blank_values=True)
-    canonical_query = urlencode(sorted(query_pairs))
-    return urlunparse(
-        parsed._replace(
-            scheme=scheme,
-            netloc=netloc,
-            path=path,
-            query=canonical_query,
-            fragment="",
-        )
-    )
 
 
 def _build_runtime_cache_key(

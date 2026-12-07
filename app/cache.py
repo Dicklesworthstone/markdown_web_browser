@@ -6,9 +6,44 @@ import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
-from app.capture import CaptureConfig
+if TYPE_CHECKING:
+    from app.capture import CaptureConfig
+
+
+CAPTURE_URL_IDENTITY_VERSION = "browser-url-v2"
+
+
+def normalize_capture_url(url: str) -> str:
+    """Preserve every browser-visible URL distinction in capture identity.
+
+    Fragments can select SPA routes. Path trailing slashes, query ordering,
+    duplicate parameters and their original encoding can all change the page.
+    Only fold the HTTP scheme and DNS authority's case, and supply the implicit
+    root path. Keep empty query/fragment delimiters because scripts can read
+    them from ``location.href`` too.
+    """
+    raw = str(url or "").strip()
+    scheme, separator, rest = raw.partition("://")
+    if not separator or scheme.lower() not in {"http", "https"}:
+        return raw
+    # HTTP(S) browsers also treat backslashes as authority/path separators.
+    # Preserve that suffix verbatim instead of case-folding it with the host.
+    boundary = min((rest.index(char) for char in "/\\?#" if char in rest), default=len(rest))
+    authority, suffix = rest[:boundary], rest[boundary:]
+    userinfo, user_separator, hostport = authority.rpartition("@")
+    # User information and an IPv6 interface zone are case-sensitive. They are
+    # normally rejected at capture admission, but must never alias here either.
+    if hostport.startswith("[") and "%" in hostport:
+        host, zone = hostport.split("%", 1)
+        hostport = host.lower() + "%" + zone
+    else:
+        hostport = hostport.lower()
+    authority = (userinfo + user_separator if user_separator else "") + hostport
+    if not suffix or suffix.startswith(("?", "#")):
+        suffix = "/" + suffix
+    return scheme.lower() + "://" + authority + suffix
 
 
 def compute_cache_key(
@@ -51,24 +86,10 @@ def compute_cache_key(
     Returns:
         Hex-encoded SHA256 hash (64 characters)
     """
-    # Normalize URL (remove trailing slash, lowercase scheme/host)
-    from urllib.parse import urlparse, urlunparse
-
-    parsed = urlparse(url)
-    normalized_url = urlunparse(
-        (
-            parsed.scheme.lower(),
-            parsed.netloc.lower(),
-            parsed.path.rstrip("/") or "/",
-            parsed.params,
-            parsed.query,
-            "",  # Remove fragment
-        )
-    )
-
     # Create deterministic representation
     cache_data = {
-        "url": normalized_url,
+        "url": normalize_capture_url(url),
+        "url_identity_version": CAPTURE_URL_IDENTITY_VERSION,
         "viewport": {
             "width": viewport_width,
             "height": viewport_height,
@@ -298,19 +319,7 @@ class CacheManager:
         Returns:
             Number of cache entries invalidated
         """
-        from urllib.parse import urlparse, urlunparse
-
-        parsed = urlparse(url)
-        normalized_url = urlunparse(
-            (
-                parsed.scheme.lower(),
-                parsed.netloc.lower(),
-                parsed.path.rstrip("/") or "/",
-                parsed.params,
-                parsed.query,
-                "",
-            )
-        )
+        normalized_url = normalize_capture_url(url)
 
         count = 0
         cache_base = self.cache_root / "cache"
@@ -327,7 +336,7 @@ class CacheManager:
                     continue
 
                 metadata = self.get_cache_metadata(cache_dir.name)
-                if metadata and metadata.get("url") in (url, normalized_url):
+                if metadata and normalize_capture_url(metadata.get("url", "")) == normalized_url:
                     if self.invalidate_cache(cache_dir.name):
                         count += 1
 

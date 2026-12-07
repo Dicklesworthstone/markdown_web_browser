@@ -124,11 +124,17 @@ async def test_redis_worker_rechecks_cache_after_queue_wait(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("case", ["capture", "current-hit", "settings-drift"])
-@pytest.mark.parametrize("previous_version", [
-    "observed-viewport-geometry-v7", "table-aware-stitch-v8", "visible-image-readiness-v9",
+@pytest.mark.parametrize("previous_version,legacy_url_identity", [
+    ("observed-viewport-geometry-v7", False),
+    ("table-aware-stitch-v8", False),
+    ("visible-image-readiness-v9", False),
+    ("observed-viewport-geometry-v7", True),
+    ("table-aware-stitch-v8", True),
+    ("visible-image-readiness-v9", True),
+    ("source-aware-links-v10", True),
 ])
 async def test_claimed_reservation_executes_with_current_identity(
-    tmp_path, monkeypatch, case, previous_version
+    tmp_path, monkeypatch, case, previous_version, legacy_url_identity
 ):
     from app import jobs
     from app.auth import queued_owner
@@ -142,7 +148,7 @@ async def test_claimed_reservation_executes_with_current_identity(
     monkeypatch.setattr(jobs, "global_settings", settings)
     calls = []
     owner = "owner:rolling-upgrade"
-    request = JobCreateRequest(url="https://example.com/rolling-upgrade")
+    request = JobCreateRequest(url="https://example.com/rolling-upgrade/?b=2&a=1#/invoices")
     force = request.model_copy(update={"reuse_cache": False})
 
     async def capture(**kwargs):
@@ -164,6 +170,12 @@ async def test_claimed_reservation_executes_with_current_identity(
     try:
         with queued_owner(owner), monkeypatch.context() as previous:
             previous.setattr(jobs, "CAPTURE_PIPELINE_VERSION", previous_version)
+            current_seed = jobs._build_cache_seed
+
+            def original_identity(**kwargs):
+                return current_seed(**{**kwargs, "legacy_url_identity": legacy_url_identity})
+
+            previous.setattr(jobs, "_build_cache_seed", original_identity)
             old_id = (await api.create_job(force))["id"]
             reserved_id = (await api.create_job(request))["id"]
             await deliver(old_id, force)
