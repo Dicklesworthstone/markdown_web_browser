@@ -36,7 +36,9 @@ from app.ocr_client import OCRBatchTelemetry, OCRQuotaStatus, SubmitTilesResult 
 from app.tiler import TileSlice  # noqa: E402
 
 
-async def _fake_runner(*, job_id: str, url: str, store: Store, config=None, request=None):  # noqa: ANN001
+async def _fake_runner(
+    *, job_id: str, url: str, store: Store, config=None, request=None, write_markdown: bool = True
+):  # noqa: ANN001
     manifest = CaptureManifest(
         url=url,
         cft_label="Stable-1",
@@ -145,7 +147,8 @@ async def _fake_runner(*, job_id: str, url: str, store: Store, config=None, requ
             bottom_overlap_sha256=None,
         )
     ]
-    store.write_markdown(job_id=job_id, content="Fixture article", index_sections=False)
+    if write_markdown:
+        store.write_markdown(job_id=job_id, content="Fixture article", index_sections=False)
     artifacts = store.write_tiles(job_id=job_id, tiles=tiles)
     store.write_manifest(job_id=job_id, manifest=manifest)
     return CaptureResult(tiles=tiles, manifest=manifest), artifacts
@@ -4650,6 +4653,29 @@ async def test_anonymous_submission_cannot_reuse_owned_artifacts_with_matching_k
         await store.aclose()
 
 
+@pytest.mark.parametrize("error_type", [RuntimeError, asyncio.CancelledError])
+def test_repeated_shutdown_preserves_closed_loop_drain_failure(tmp_path, monkeypatch, error_type):
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store)
+    attempts = 0
+
+    async def fail_drain():
+        nonlocal attempts
+        attempts += 1
+        raise error_type("interrupted shutdown")
+
+    monkeypatch.setattr(manager, "_drain_shutdown", fail_drain)
+    try:
+        for _ in range(2):
+            with pytest.raises(error_type) as raised:
+                asyncio.run(manager.shutdown())
+            if error_type is RuntimeError:
+                assert str(raised.value) == "interrupted shutdown"
+        assert attempts == 1
+    finally:
+        asyncio.run(store.aclose())
+
+
 async def test_ocr_preview_streams_source_bound_text_before_completion_and_survives_cancel(
     tmp_path, monkeypatch
 ):
@@ -4679,7 +4705,7 @@ async def test_ocr_preview_streams_source_bound_text_before_completion_and_survi
 
     async def runner(*, job_id, url, store, config, request):
         result, artifacts = await _fake_runner(
-            job_id=job_id, url=url, store=store, config=config, request=request
+            job_id=job_id, url=url, store=store, config=config, request=request, write_markdown=False
         )
         result.tiles = [result.tiles[0], replace(result.tiles[0], index=1, source_y_offset=100)]
         result.manifest.tiles_total = 2
@@ -4705,7 +4731,9 @@ async def test_ocr_preview_streams_source_bound_text_before_completion_and_survi
         assert preview["state"] == "OCR_WAITING"
         assert preview["markdown"] == "# Read before completion"
         assert preview["completed_tiles"] == 1 and preview["total_tiles"] == 2
-        assert preview["chunks"][0]["source_sha256"] == "sha0"
+        tile = storage.read_artifacts(job["id"])[0]
+        source_digest = hashlib.sha256(storage.resolve_artifact(job["id"], tile["path"]).read_bytes()).hexdigest()
+        assert preview["chunks"][0]["source_sha256"] == source_digest
         assert preview["chunks"][0]["source_y_offset"] == 0
         with pytest.raises(FileNotFoundError):
             storage.read_markdown(job["id"])
@@ -4731,7 +4759,7 @@ async def test_ocr_preview_streams_source_bound_text_before_completion_and_survi
                         data = entry["data"]
                     assert data["markdown"] == "# Read before completion"
                     assert data["generation"] == preview["generation"]
-                    assert data["source_sha256"] == "sha0" and data["incomplete"] is True
+                    assert data["source_sha256"] == source_digest and data["incomplete"] is True
                     break
                 else:
                     pytest.fail("Stream ended without provisional Markdown")

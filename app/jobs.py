@@ -167,7 +167,7 @@ async def _await_admitted_task[T](task: asyncio.Task[T]) -> T:
     return result
 
 
-async def _try_capture_lease(db_path: Path, identity: str) -> Any:
+async def _try_capture_lease(db_path: Path, identity: str, *, transport: bool = False) -> Any:
     """Acquire a nonblocking writer fence without losing it to caller cancellation."""
     from arq import Retry
     from app.queue import capture_writer_lock
@@ -175,7 +175,7 @@ async def _try_capture_lease(db_path: Path, identity: str) -> Any:
     lease = None
 
     def acquire() -> Any:
-        candidate = capture_writer_lock(db_path, identity, retry_delay=1)
+        candidate = capture_writer_lock(db_path, identity, retry_delay=1, transport=transport)
         try:
             candidate.__enter__()
         except Retry:
@@ -2199,11 +2199,13 @@ class JobManager:
         if not math.isfinite(timeout_s) or timeout_s < 0:
             raise ValueError("shutdown timeout must be finite and nonnegative")
         cleanup = self._begin_shutdown()
-        done, _ = await asyncio.wait({cleanup}, timeout=timeout_s)
-        if not done:
-            raise JobShutdownTimeout(
-                f"Job shutdown exceeded {timeout_s:g}s; cleanup retains ownership until wait_closed"
-            )
+        if not cleanup.done():
+            done, _ = await asyncio.wait({cleanup}, timeout=timeout_s)
+            if not done:
+                raise JobShutdownTimeout(
+                    f"Job shutdown exceeded {timeout_s:g}s; cleanup retains ownership until wait_closed"
+                )
+        # A completed drain can be inspected even after its event loop closes.
         cleanup.result()
 
     def _begin_shutdown(self) -> asyncio.Task[None]:

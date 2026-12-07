@@ -7,7 +7,7 @@ import errno
 import hashlib
 import logging
 import os
-from collections.abc import Generator, Sequence
+from collections.abc import Coroutine, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from arq import Retry, create_pool
 from arq.connections import ArqRedis, RedisSettings
-from arq.constants import in_progress_key_prefix
+from arq.constants import in_progress_key_prefix, retry_key_prefix
 from arq.jobs import DeserializationError, Job, JobStatus, deserialize_result
 from arq.utils import timestamp_ms
 from arq.worker import JobExecutionFailed, Worker, func, get_kwargs
@@ -120,7 +120,9 @@ def get_redis_settings(config: QueueConfig | None = None) -> RedisSettings:
 
 
 @contextmanager
-def capture_writer_lock(db_path: Path, job_id: str, *, retry_delay: int) -> Generator[BinaryIO]:
+def capture_writer_lock(
+    db_path: Path, job_id: str, *, retry_delay: int, transport: bool = False,
+) -> Generator[BinaryIO]:
     """Fence capture writers across worker processes sharing a run database.
 
     Keep the lock file's inode stable across attempts. Closing its descriptor,
@@ -129,7 +131,8 @@ def capture_writer_lock(db_path: Path, job_id: str, *, retry_delay: int) -> Gene
     # Match shared capacity's database identity: a symlinked RUNS_DB_PATH must
     # not give a second worker a different fence for the same durable capture.
     db_path = db_path.resolve()
-    directory = db_path.parent / (db_path.name + ".capture-locks")
+    suffix = ".arq-locks" if transport else ".capture-locks"
+    directory = db_path.parent / (db_path.name + suffix)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     digest = hashlib.sha256(job_id.encode("utf-8")).hexdigest()
     with (directory / digest).open("a+b") as handle:
@@ -150,26 +153,8 @@ def capture_writer_lock(db_path: Path, job_id: str, *, retry_delay: int) -> Gene
         yield handle
 
 
-_ATTEMPT_PREFIX = b"mdwb-attempt:"
-
-
-@contextmanager
-def _stamp_capture_attempt(handle: BinaryIO, token: bytes | None) -> Generator[None]:
-    """Only a process that dies while owning the writer leaves an armed stamp."""
-    if token is None:
-        yield
-        return
-    handle.seek(0)
-    handle.truncate()
-    handle.write(token)
-    handle.flush()
-    try:
-        yield
-    finally:
-        # Arq still has to finish the receipt after our writer exits. A normal
-        # exit must disarm recovery before releasing its OS fence.
-        handle.seek(0)
-        handle.truncate()
+_ATTEMPT_PREFIX = b"mdwb-attempt:"  # writer-stamped claims from older workers
+_DELIVERY_PREFIX = b"mdwb-delivery:"
 
 
 def _abandoned_capture_attempt(store: Store, job_id: str, token: bytes) -> bool:
@@ -242,8 +227,7 @@ async def process_capture_job(
     store = ctx["capture_store"]
     with (
         queued_owner(owner),
-        capture_writer_lock(store.db_path, job_id, retry_delay=ctx.get("capture_retry_delay", 60)) as writer,
-        _stamp_capture_attempt(writer, ctx.get("_capture_attempts", {}).get(job_id)),
+        capture_writer_lock(store.db_path, job_id, retry_delay=ctx.get("capture_retry_delay", 60)),
     ):
         manager = JobManager(
             store=store,
@@ -586,58 +570,118 @@ class SharedCaptureWorker(Worker):
         self._priority_rotation = priority_rotation
         self._close_task: asyncio.Task[None] | None = None
         self.ctx["_capture_capacity_worker"] = True
-        self.ctx["_capture_attempts"] = {}
+        self._receipt_drains: dict[str, asyncio.Future[None]] = {}
+        self._transport_releases: set[asyncio.Task[None]] = set()
 
     async def _start_capture_attempt(self, job_id: str) -> None:
-        """Claim using Arq's queue/lease transaction with an attempt-specific value."""
+        """Own the transport from before the Redis claim through the receipt."""
+        from app.jobs import _try_capture_lease, _await_thread_write
+
         await self.sem.acquire()
         if self.job_counter >= self.max_jobs:
             self.sem.release()
             return
-        started = False
         self.job_counter += 1
+        started = False
+        fence = None
         try:
+            store = self.ctx["capture_store"]
+            fence = await _try_capture_lease(store.db_path, job_id, transport=True)
+            if fence is None:
+                return
             key = in_progress_key_prefix + job_id
-            token = _ATTEMPT_PREFIX + uuid4().hex.encode("ascii")
+            retry_key = retry_key_prefix + job_id
             async with self.pool.pipeline(transaction=True) as pipe:
-                await pipe.watch(key)
+                await pipe.watch(key, retry_key)
                 previous = await pipe.get(key)
-                if previous is not None:
-                    store = self.ctx.get("capture_store")
+                # Arq increments this counter inside run_job. A killed process
+                # may own a claim before the increment reaches Redis.
+                tries = int(await pipe.get(retry_key) or 0)
+                floor = tries
+                receipt_only = False
+                if isinstance(previous, bytes) and previous.startswith(_DELIVERY_PREFIX):
+                    suffix = previous[len(_DELIVERY_PREFIX):]
+                    if len(suffix) != 24 or await asyncio.to_thread(store.dispatch_backend, job_id) != "redis":
+                        return
+                    floor = max(tries, int.from_bytes(suffix[:8], "big"))
+                    if floor >= self.max_tries:
+                        # Publishing an already committed result consumes no
+                        # capture retry, even after repeated receipt loss.
+                        run = await asyncio.to_thread(store.fetch_run, job_id)
+                        receipt_only = run is not None and run.status in {"DONE", "FAILED", "CANCELLED"}
+                elif previous is not None:
                     if not (
                         isinstance(previous, bytes) and previous.startswith(_ATTEMPT_PREFIX)
-                        and len(previous) == len(_ATTEMPT_PREFIX) + 32 and store is not None
+                        and len(previous) == len(_ATTEMPT_PREFIX) + 32
                         and await asyncio.to_thread(_abandoned_capture_attempt, store, job_id, previous)
                     ):
                         return
                 score = await pipe.zscore(self.queue_name, job_id)
                 if score is None or score > timestamp_ms():
                     return
+                ordinal = min(floor, self.max_tries + 1) + 1
+                token = _DELIVERY_PREFIX + ordinal.to_bytes(8, "big") + uuid4().bytes
                 pipe.multi()
-                # The exact observed lease must still be current. Replace it in
-                # place, preserving the queued payload, job ID, and retry budget.
+                if receipt_only:
+                    pipe.setex(retry_key, 88400, self.max_tries - 1)
+                elif floor > tries:
+                    pipe.setex(retry_key, 88400, min(floor, self.max_tries))
                 pipe.psetex(key, int(self.in_progress_timeout_s * 1000), token)
                 try:
                     await pipe.execute()
                 except (ResponseError, WatchError):
                     return
-            attempts = self.ctx["_capture_attempts"]
-            attempts[job_id] = token
             task = self.loop.create_task(self.run_job(job_id, int(score)))
             self.tasks[job_id] = task
 
             def finished(_: asyncio.Task) -> None:
-                if attempts.get(job_id) == token:
-                    del attempts[job_id]
+                # Also runs if run_job was cancelled before its first instruction.
+                drain = self._receipt_drains.pop(job_id, None)
+                release = self.loop.create_task(self._release_transport(fence, drain))
+                self._transport_releases.add(release)
+                release.add_done_callback(self._transport_releases.discard)
                 self._release_sem_dec_counter_on_complete()
 
             task.add_done_callback(finished)
             started = True
         finally:
             if not started:
-                self._release_sem_dec_counter_on_complete()
+                try:
+                    if fence is not None:
+                        await _await_thread_write(lambda: fence.__exit__(None, None, None))
+                finally:
+                    self._release_sem_dec_counter_on_complete()
 
-    async def finish_failed_job(self, job_id: str, result_data: bytes | None) -> None:
+    async def _release_transport(self, fence: Any, drain: asyncio.Future[None] | None) -> None:
+        try:
+            if drain is not None:
+                await drain
+        finally:
+            await asyncio.to_thread(fence.__exit__, None, None, None)
+
+    def _track_receipt(self, job_id: str, operation: Coroutine[Any, Any, None]) -> Coroutine[Any, Any, None]:
+        # Arq shields the receipt independently of run_job. Register before
+        # returning its coroutine so cancellation cannot miss a pending receipt.
+        if not self.ctx.get("handles_capture"):
+            return operation
+        drain = self.loop.create_future()
+        self._receipt_drains[job_id] = drain
+
+        async def finish() -> None:
+            try:
+                await operation
+            finally:
+                drain.set_result(None)
+
+        return finish()
+
+    def finish_job(self, job_id: str, *args: Any, **kwargs: Any) -> Coroutine[Any, Any, None]:
+        return self._track_receipt(job_id, super().finish_job(job_id, *args, **kwargs))
+
+    def finish_failed_job(self, job_id: str, result_data: bytes | None) -> Coroutine[Any, Any, None]:
+        return self._track_receipt(job_id, self._finish_failed_job(job_id, result_data))
+
+    async def _finish_failed_job(self, job_id: str, result_data: bytes | None) -> None:
         # Arq can reject a delivery before invoking the capture coroutine.
         store = self.ctx.get("capture_store")
         if store is not None and await asyncio.to_thread(store.dispatch_backend, job_id) == "redis":
@@ -778,7 +822,8 @@ class SharedCaptureWorker(Worker):
             if not task.done():
                 task.cancel()
         results = await asyncio.gather(*active, return_exceptions=True)
-        errors = [result for result in results if isinstance(result, Exception)]
+        releases = await asyncio.gather(*self._transport_releases, return_exceptions=True)
+        errors = [result for result in (*results, *releases) if isinstance(result, Exception)]
         pool = self._pool
         try:
             try:
