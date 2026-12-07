@@ -6,9 +6,11 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, List, Literal, Mapping, Sequence
-from urllib.parse import urldefrag, urljoin, urlparse
+from urllib.parse import quote, unquote, urldefrag, urljoin, urlparse
 
 from bs4 import BeautifulSoup
+
+from app.citations import _source_evidence, inline_markdown_links
 
 
 @dataclass(slots=True)
@@ -23,6 +25,7 @@ class LinkRecord:
     target: str | None = None
     kind: str = "anchor"
     domain: str = ""
+    original_href: str | None = None
 
 
 @dataclass(slots=True)
@@ -238,6 +241,7 @@ def extract_links_from_dom(
                 target=target,
                 kind="anchor",
                 domain=_derive_domain(href),
+                original_href=str(raw_href),
             )
         )
 
@@ -331,123 +335,103 @@ def extract_links_from_dom_boxes(
             target=target_window if isinstance(target_window, str) else None,
             kind="anchor",
             domain=domain,
+            original_href=raw,
         )
     return list(records.values())
 
 
-_MARKDOWN_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(([^)\s]+)\)")
+def _markdown_destination(href: str, *, angled: bool = False) -> str:
+    value = quote(href, safe=":/?#[]@!$&'()*+,;=%")
+    return value if angled else value.replace("(", r"\(").replace(")", r"\)")
 
 
-def _resolve_ocr_link_target(
-    text: str,
-    raw_href: str,
-    *,
-    base_url: str | None = None,
-    dom_links: Sequence[LinkRecord] | None = None,
-) -> str | None:
-    href_value = raw_href.strip()
-    if not href_value:
-        return None
-    if href_value.startswith(("http://", "https://")):
-        return href_value
+def _format_link(label: str, href: str) -> str:
+    label = re.sub(r"([\\\[\]])", r"\\\1", " ".join(label.splitlines()))
+    return f"[{label}]({_markdown_destination(href)})"
 
-    norm_text = normalize_heading_text(text)
-    if dom_links and norm_text:
-        for dom_rec in dom_links:
-            if normalize_heading_text(dom_rec.text) == norm_text and dom_rec.href:
-                return dom_rec.href
-            if dom_rec.href.endswith("/" + href_value.lstrip("./")):
-                return dom_rec.href
 
-    if base_url and (
-        href_value.startswith(("/", "./", "../", "?"))
-        or "." in href_value
-        or "/" in href_value
-        or normalize_heading_text(href_value) != norm_text
-    ):
-        return _resolve_href(href_value, base_url)
+class _ObservedTargets:
+    """Resolve against the actual href first; only placeholders can match by label alone."""
 
-    return None
+    def __init__(self, records: Sequence[LinkRecord]) -> None:
+        self.by_href: dict[str, set[str]] = {}
+        self.by_label: dict[str, set[str]] = {}
+        for record in records:
+            if record.kind != "anchor" or not record.href:
+                continue
+            if record.original_href:
+                key = quote(record.original_href.strip(), safe=":/?#@!$&()*+,;=%")
+                self.by_href.setdefault(key, set()).add(record.href)
+            if record.text:
+                key = " ".join(record.text.casefold().split())
+                self.by_label.setdefault(key, set()).add(record.href)
+
+    def resolve(self, label: str, href: str, base_url: str | None) -> str | None:
+        if href.startswith("#") or urlparse(href).scheme:
+            return href
+        labels = self.by_label.get(" ".join(label.casefold().split()), set())
+        exact = self.by_href.get(href)
+        if exact:
+            candidates = exact & labels or exact
+            return next(iter(candidates)) if len(candidates) == 1 else None
+
+        # A label-shaped OCR placeholder such as [Getting Started](Getting-Started)
+        # can be repaired from a unique observed label. A concrete relative
+        # target still belongs to its own path, regardless of shared link text.
+        decoded = unquote(href)
+        if re.fullmatch(r"[\w\s-]+", decoded):
+            key = re.sub(r"[-_\s]+", "", decoded.casefold())
+            if key == re.sub(r"[-_\s]+", "", label.casefold()) and labels:
+                return next(iter(labels)) if len(labels) == 1 else None
+        return urljoin(base_url, href) if base_url else None
+
+
+def resolve_and_extract_markdown_links(
+    markdown: str, *, base_url: str | None = None, dom_links: Sequence[LinkRecord] | None = None,
+) -> tuple[str, list[LinkRecord]]:
+    """Resolve actual inline anchors without reserializing the rest of the document."""
+    if "](" not in markdown:
+        return markdown, []
+    observed = _ObservedTargets(dom_links or ())
+    records: list[LinkRecord] = []
+    pieces: list[str] = []
+    cursor = 0
+    for link in inline_markdown_links(markdown):
+        try:
+            target = observed.resolve(link.label, link.href, base_url)
+            if not target:
+                continue
+            parsed = urlparse(target)
+            if not target.startswith("#") and parsed.scheme.lower() not in {"http", "https", "mailto", "tel"}:
+                continue
+            domain = _derive_domain(target)
+        except ValueError:
+            # A malformed destination cannot invalidate the other anchors.
+            continue
+        if target != link.href:
+            pieces.extend((markdown[cursor:link.start], _markdown_destination(target, angled=link.angled)))
+            cursor = link.end
+        records.append(LinkRecord(
+            text=link.label, href=target, source="OCR", delta="OCR only", kind="markdown", domain=domain,
+        ))
+    if pieces:
+        pieces.append(markdown[cursor:])
+        markdown = "".join(pieces)
+    return markdown, records
 
 
 def resolve_markdown_links(
-    markdown: str,
-    *,
-    base_url: str | None = None,
-    dom_links: Sequence[LinkRecord] | None = None,
+    markdown: str, *, base_url: str | None = None, dom_links: Sequence[LinkRecord] | None = None,
 ) -> str:
-    """Resolve relative or placeholder `[Text](Text)` links in Markdown against DOM links and base_url."""
-    if not markdown or (not base_url and not dom_links):
+    if not base_url and not dom_links:
         return markdown
-
-    def _replace(match: re.Match[str]) -> str:
-        text, raw_href = match.groups()
-        if raw_href.startswith(("http://", "https://", "#", "mailto:", "tel:")):
-            return match.group(0)
-        resolved = _resolve_ocr_link_target(
-            text, raw_href, base_url=base_url, dom_links=dom_links
-        )
-        if resolved:
-            return f"[{text}]({resolved})"
-        return match.group(0)
-
-    out_lines: list[str] = []
-    in_fence = False
-    for line in markdown.splitlines():
-        stripped = line.strip()
-        if stripped.startswith(("```", "~~~")):
-            in_fence = not in_fence
-            out_lines.append(line)
-            continue
-        if in_fence:
-            out_lines.append(line)
-            continue
-        out_lines.append(_MARKDOWN_LINK_RE.sub(_replace, line))
-    return "\n".join(out_lines)
+    return resolve_and_extract_markdown_links(markdown, base_url=base_url, dom_links=dom_links)[0]
 
 
 def extract_links_from_markdown(
-    markdown: str,
-    *,
-    base_url: str | None = None,
-    dom_links: Sequence[LinkRecord] | None = None,
+    markdown: str, *, base_url: str | None = None, dom_links: Sequence[LinkRecord] | None = None,
 ) -> Sequence[LinkRecord]:
-    """Heuristically parse Markdown links (e.g., `[text](https://example.com)`)."""
-
-    if not markdown:
-        return []
-    records: list[LinkRecord] = []
-    in_fence = False
-    for line in markdown.splitlines():
-        stripped = line.strip()
-        if stripped.startswith(("```", "~~~")):
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            continue
-        if stripped == "## Links Appendix":
-            break
-        for match in _MARKDOWN_LINK_RE.finditer(line):
-            text, raw_href = match.groups()
-            resolved = _resolve_ocr_link_target(
-                text,
-                raw_href,
-                base_url=base_url,
-                dom_links=dom_links,
-            )
-            if not resolved:
-                continue
-            records.append(
-                LinkRecord(
-                    text=text.strip(),
-                    href=resolved,
-                    source="OCR",
-                    delta="OCR only",
-                    kind="markdown",
-                    domain=_derive_domain(resolved),
-                )
-            )
-    return records
+    return resolve_and_extract_markdown_links(markdown, base_url=base_url, dom_links=dom_links)[1]
 
 
 def format_links_appendix(records: Sequence[LinkRecord]) -> str:
@@ -470,7 +454,7 @@ def format_links_appendix(records: Sequence[LinkRecord]) -> str:
     ]
     for rec in records:
         label = (rec.text or rec.href).strip() or rec.href
-        lines.append(f"- [{label}]({rec.href}) — source: {rec.source} ({rec.delta})")
+        lines.append(f"- {_format_link(label, rec.href)} — source: {rec.source} ({rec.delta})")
     return "\n".join(lines)
 
 
@@ -478,7 +462,7 @@ def append_links_appendix(markdown: str, records: Sequence[LinkRecord]) -> str:
     """Append the `## Links Appendix` section to stitched Markdown when links exist."""
     if not records:
         return markdown
-    if "## Links Appendix" in markdown:
+    if "<!-- links-appendix:" in markdown and _source_evidence(markdown).regions[-1][1] < len(markdown):
         return markdown
     appendix = format_links_appendix(records)
     if not appendix:
@@ -554,7 +538,7 @@ def serialize_links(records: Iterable[LinkRecord]) -> list[dict[str, object]]:
                 "target": record.target,
                 "kind": record.kind,
                 "domain": domain,
-                "markdown": f"[{markdown_text}]({record.href})",
+                "markdown": _format_link(markdown_text, record.href),
             }
         )
     return payload

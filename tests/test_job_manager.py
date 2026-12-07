@@ -479,6 +479,7 @@ def test_capture_embedding_setting_validates_supported_backends(
 @pytest.mark.parametrize(("markdown", "section_count"), [
     ("Introductory paragraph.\n\n# Earlier articles\nRead more.\n\n## Last article\nLast.\n", 3),
     ("[hidden]: https://metadata.example/only\n", 0),
+    ("See [Read more](last). A literal `[example](https://site.example/manual-only)`.\n", 1),
 ])
 async def test_persisted_sweep_links_survive_virtualized_dom_and_expand_crawl(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, markdown: str, section_count: int,
@@ -545,6 +546,9 @@ async def test_persisted_sweep_links_survive_virtualized_dom_and_expand_crawl(
         assert last["text"] == "Last article"
         assert last["rel"] == ["noopener"] and last["target"] == "_blank"
         saved_markdown = store.read_markdown(job_id)
+        assert saved_markdown.startswith(markdown.replace(
+            "[Read more](last)", "[Read more](https://site.example/latest/last)"
+        ).rstrip())
         assert "## Links Appendix" in saved_markdown
         assert all(target in saved_markdown for target in expected_pages)
         assert "guessed" not in saved_markdown and "javascript:" not in saved_markdown

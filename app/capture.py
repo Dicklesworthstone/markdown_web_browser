@@ -45,7 +45,7 @@ from app.tiler import (
 from app.worker_capacity import SharedResourceCapacity, async_capacity_slot
 
 LOGGER = logging.getLogger(__name__)
-CAPTURE_PIPELINE_VERSION = "visible-image-readiness-v9"
+CAPTURE_PIPELINE_VERSION = "source-aware-links-v10"
 
 # Do not spend one full network timeout per picture or per scroll step.
 _IMAGE_WAIT_PER_VIEWPORT_MS = 2000

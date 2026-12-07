@@ -47,7 +47,7 @@ from app.dom_links import (
     extract_links_from_dom_boxes,
     extract_links_from_markdown,
     overlays_from_dom_boxes,
-    resolve_markdown_links,
+    resolve_and_extract_markdown_links,
     serialize_links,
 )
 from app.hardware import get_host_capabilities
@@ -771,7 +771,9 @@ class JobManager:
                 # their entire original fingerprint before upgrading the key.
                 if not preallocated:
                     raise ValueError("Capture cache key disagrees with the request configuration")
-                for previous in ("table-aware-stitch-v8", "observed-viewport-geometry-v7"):
+                for previous in (
+                    "visible-image-readiness-v9", "table-aware-stitch-v8", "observed-viewport-geometry-v7"
+                ):
                     old_seed = _build_cache_seed(
                         config=capture_config, settings=active_settings, pipeline_version=previous
                     )
@@ -3159,17 +3161,8 @@ def _persist_capture_artifacts(
         ]
     if markdown and (dom_links or base_url):
         try:
-            markdown = resolve_markdown_links(
-                markdown,
-                base_url=base_url,
-                dom_links=dom_links,
-            )
-            ocr_links = list(
-                extract_links_from_markdown(
-                    markdown,
-                    base_url=base_url,
-                    dom_links=dom_links,
-                )
+            markdown, ocr_links = resolve_and_extract_markdown_links(
+                markdown, base_url=base_url, dom_links=dom_links,
             )
         except Exception as exc:  # pragma: no cover - defensive logging
             LOGGER.warning("Failed to normalize markdown links for %s: %s", job_id, exc)
@@ -4052,7 +4045,6 @@ def _webhook_matches(entry: dict[str, Any], webhook_id: int | None, url: str | N
 
 _HEADING_LINE_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _PROVENANCE_COMMENT_RE = re.compile(r"<!--\s*source:\s*tile_(\d+)[^>]*-->", re.IGNORECASE)
-_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 
@@ -4149,13 +4141,8 @@ def _parse_markdown_sections(
 
 
 def _extract_markdown_links(markdown: str) -> list[str]:
-    """Pull http(s) hrefs out of [text](href) Markdown links."""
-    if not markdown:
-        return []
-    out: list[str] = []
-    seen: set[str] = set()
-    for href in _LINK_RE.findall(markdown):
-        if href.startswith(("http://", "https://")) and href not in seen:
-            seen.add(href)
-            out.append(href)
-    return out
+    """Use the same article anchors as the capture's canonical links artifact."""
+    return list(dict.fromkeys(
+        record.href for record in extract_links_from_markdown(markdown)
+        if record.href.startswith(("http://", "https://"))
+    ))

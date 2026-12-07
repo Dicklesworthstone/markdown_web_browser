@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote, urlencode
 
 from mistune import BlockParser, BlockState, InlineParser, InlineState
+from mistune.helpers import parse_link_href
 from PIL import Image
 from pydantic import BaseModel
 
@@ -154,6 +155,11 @@ class _EvidenceBlockParser(BlockParser):
             state.child_cursor = previous_cursor
         if end is not None and len(state.tokens) > count and state.last_token()["type"] == "block_code":
             self._record_span(state, "code_blocks", m.start(), end)
+        if (
+            end is not None and "raw_html_blocks" in state.env and len(state.tokens) > count
+            and state.last_token()["type"] == "block_html"
+        ):
+            self._record_span(state, "raw_html_blocks", m.start(), end)
         return end
 
     def _parse_indent_code_fast(self, state: BlockState) -> int | None:
@@ -185,6 +191,26 @@ class _EvidenceBlockParser(BlockParser):
         return end
 
 
+@dataclass(frozen=True)
+class MarkdownLinkTarget:
+    """A recognized inline anchor and the exact editable destination in its source."""
+
+    label: str
+    href: str
+    start: int
+    end: int
+    angled: bool
+
+
+def _link_label(tokens: list[dict[str, Any]]) -> str:
+    return "".join(
+        _link_label(token["children"]) if "children" in token
+        else token["raw"] if token["type"] in {"text", "codespan"}
+        else " " if token["type"] in {"linebreak", "softbreak"} else ""
+        for token in tokens
+    )
+
+
 class _EvidenceInlineParser(InlineParser):
     def parse_codespan(self, m: re.Match[str], state: InlineState) -> int:
         end = super().parse_codespan(m, state)
@@ -198,11 +224,27 @@ class _EvidenceInlineParser(InlineParser):
             # Mistune has recognized a real link/image and consumed its entire
             # destination/title or reference suffix, including balanced escapes.
             state.env["hidden_links"].append((m.end(), end))
+            token = state.tokens[-1]
+            if (
+                "raw_html_blocks" in state.env and token["type"] == "link" and "ref" not in token
+                and state.src.startswith("(", m.end())
+            ):
+                # Mistune has validated balanced parentheses, titles, escapes,
+                # and angle-wrapped destinations. Retain only the URL span.
+                raw, stop = parse_link_href(state.src, m.end() + 1)
+                if raw and stop is not None:
+                    angled = state.src[m.end() + 1:stop].lstrip().startswith("<")
+                    right = stop - int(angled)
+                    token["_mdwb_target"] = MarkdownLinkTarget(
+                        _link_label(token["children"]), token["attrs"]["url"],
+                        right - len(raw), right, angled,
+                    )
         return end
 
 
 def _parse_link_evidence(
     markdown: str, *, block_code: list[tuple[int, int]] | None = None,
+    inline_links: list[MarkdownLinkTarget] | None = None,
 ) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
     """Locate nonvisual link syntax with the Markdown parser, preserving offsets.
 
@@ -221,6 +263,8 @@ def _parse_link_evidence(
     state.env["hidden_links"] = []
     state.env["code_blocks"] = []
     state.env["source_length"] = len(markdown)
+    if inline_links is not None:
+        state.env["raw_html_blocks"] = []
     _EvidenceBlockParser().parse(state)
     hidden: list[tuple[int, int]] = state.env["hidden_links"]
     code: list[tuple[int, int]] = state.env["code_blocks"]
@@ -230,7 +274,7 @@ def _parse_link_evidence(
     # contributing inline links while keeping the parser's source coordinates.
     masked: list[str] = []
     cursor = 0
-    for left, right in sorted([*code, *hidden]):
+    for left, right in sorted([*code, *hidden, *state.env.get("raw_html_blocks", [])]):
         left = max(cursor, left)
         if right <= left:
             continue
@@ -241,6 +285,18 @@ def _parse_link_evidence(
     inline_state = InlineState(state.env)
     inline_state.src = "".join(masked)
     _EvidenceInlineParser().parse(inline_state)
+    if inline_links is not None:
+        # Only retain anchors that survived parsing. In particular a link
+        # inside image alt text has no independently navigable destination.
+        pending = list(reversed(inline_state.tokens))
+        while pending:
+            token = pending.pop()
+            if token["type"] == "image":
+                continue
+            if target := token.get("_mdwb_target"):
+                inline_links.append(target)
+            elif "children" in token:
+                pending.extend(reversed(token["children"]))
     # Merge nested/adjacent ranges so consumers can scan monotonically.
     ranges: list[tuple[int, int]] = []
     for left, right in sorted(hidden):
@@ -252,6 +308,15 @@ def _parse_link_evidence(
         else:
             ranges.append((left, right))
     return ranges, sorted(code)
+
+
+def inline_markdown_links(markdown: str) -> list[MarkdownLinkTarget]:
+    """Read article links with the same code and appendix boundaries as citations."""
+    links: list[MarkdownLinkTarget] = []
+    hidden, code = _parse_link_evidence(markdown, inline_links=links)
+    regions = _citation_regions(markdown, code_ranges=code, hidden_ranges=hidden)
+    end = regions[-1][1]
+    return [link for link in links if link.end <= end]
 
 
 @dataclass(frozen=True)

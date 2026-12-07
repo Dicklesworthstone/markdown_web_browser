@@ -124,7 +124,9 @@ async def test_redis_worker_rechecks_cache_after_queue_wait(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("case", ["capture", "current-hit", "settings-drift"])
-@pytest.mark.parametrize("previous_version", ["observed-viewport-geometry-v7", "table-aware-stitch-v8"])
+@pytest.mark.parametrize("previous_version", [
+    "observed-viewport-geometry-v7", "table-aware-stitch-v8", "visible-image-readiness-v9",
+])
 async def test_claimed_reservation_executes_with_current_identity(
     tmp_path, monkeypatch, case, previous_version
 ):

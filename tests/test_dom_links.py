@@ -95,10 +95,10 @@ def test_invalid_raw_fragment_cannot_replace_a_valid_resolved_target(raw: str) -
 
 
 def test_extract_links_from_markdown_parses_basic_links() -> None:
-    markdown = """
-    Welcome to [Docs](https://example.com/docs)!
-    Need help? Try [Support](https://example.com/support).
-    """
+    markdown = (
+        "Welcome to [Docs](https://example.com/docs)!\n"
+        "Need help? Try [Support](https://example.com/support).\n"
+    )
     records = extract_links_from_markdown(markdown)
 
     assert len(records) == 2
@@ -274,3 +274,69 @@ def test_extract_links_from_dom_resolves_relative_urls_and_appends_links_appendi
     assert "<!-- links-appendix: total=2, matched=2, mismatched=0, dom_only=0, ocr_only=0 -->" in final_md
     assert "- [Getting Started](https://example.com/docs/getting-started) — source: DOM+OCR (✓)" in final_md
 
+
+
+def test_capture_only_rewrites_actual_link_destinations_and_preserves_bytes() -> None:
+    from app.dom_links import resolve_and_extract_markdown_links
+
+    document = "\r\n".join([
+        "See [**Report**](<annual (final).pdf> 'source title') and [units](data_(v2).csv).",
+        "", "``[`code`](inert.csv)`` and \\[escaped](ignored.csv).",
+        "", "    [indented](no.md)",
+        "", "> ~~~~md", "> [fenced](none.md)", "> ~~~", "> [still fenced](none-2.md)", "> ~~~~",
+        "", "<!-- [comment](ghost.md) -->",
+        "", "<div>", "[HTML block](hidden.md)", "</div>",
+        "", "![image](cover.png)", "",
+    ])
+    expected = document.replace("<annual (final).pdf>", "<https://site.example/annual%20(final).pdf>").replace(
+        "(data_(v2).csv)", r"(https://site.example/data_\(v2\).csv)",
+    )
+    resolved, records = resolve_and_extract_markdown_links(document, base_url="https://site.example/")
+    assert resolved == expected
+    assert [(record.text, record.href) for record in records] == [
+        ("Report", "https://site.example/annual%20(final).pdf"),
+        ("units", "https://site.example/data_(v2).csv"),
+    ]
+
+
+def test_same_label_anchors_resolve_by_observed_href_and_refuse_ambiguous_placeholders() -> None:
+    from app.dom_links import extract_links_from_dom, resolve_and_extract_markdown_links
+
+    base = "https://site.example/manual/"
+    dom = extract_links_from_dom(
+        '<base href="/catalog/"><a href="apple">Read more</a><a href="pear">Read more</a>', base_url=base,
+    )
+    source = "[Read more](pear), [Read more](apple), [Read more](./plum), [Read more](Read-more)"
+    markdown, records = resolve_and_extract_markdown_links(source, dom_links=dom, base_url=base)
+    assert [record.href for record in records] == [
+        "https://site.example/catalog/pear", "https://site.example/catalog/apple",
+        "https://site.example/manual/plum",
+    ]
+    assert markdown.endswith("[Read more](Read-more)")
+    assert "catalog/apple" in markdown and markdown.index("catalog/pear") < markdown.index("catalog/apple")
+
+
+def test_observed_href_preserves_spaces_and_query_delimiters() -> None:
+    from app.dom_links import resolve_and_extract_markdown_links
+
+    href = "annual report?kind=A&fee=$5"
+    target = "https://site.example/catalog/annual%20report?kind=A&fee=$5"
+    observed = extract_links_from_dom_boxes([{
+        "tag": "a", "text": "Download", "href": href, "resolved_href": target,
+    }])
+    markdown, records = resolve_and_extract_markdown_links(
+        f'[Download](<{href}> "CSV")', dom_links=observed, base_url="https://site.example/manual/",
+    )
+    assert markdown == f'[Download](<{target}> "CSV")'
+    assert [record.href for record in records] == [target]
+
+
+def test_literal_appendix_does_not_suppress_real_appendix_or_reharvest_it() -> None:
+    from app.dom_links import append_links_appendix
+
+    article = "~~~md\n## Links Appendix\n<!-- links-appendix: example -->\n~~~\n\n[Article](https://site.example/)"
+    records = extract_links_from_markdown(article)
+    saved = append_links_appendix(article, records)
+    assert saved.startswith(article + "\n\n## Links Appendix\n")
+    assert append_links_appendix(saved, records) == saved
+    assert [record.href for record in extract_links_from_markdown(saved)] == ["https://site.example/"]
