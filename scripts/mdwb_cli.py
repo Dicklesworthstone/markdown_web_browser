@@ -1212,6 +1212,14 @@ def _iter_event_lines(
     client: httpx.Client | None = None,
 ):
     with nullcontext(client) if client is not None else _client_ctx(settings) as active_client:
+        if not follow:
+            response = active_client.get(
+                f"/jobs/{job_id}/events.json", params={"since": cursor} if cursor else {}
+            )
+            response.raise_for_status()
+            for entry in response.json()["events"]:
+                yield json.dumps(entry, ensure_ascii=False)
+            return
         while True:
             params: dict[str, str] = {}
             if cursor:
@@ -1223,8 +1231,6 @@ def _iter_event_lines(
                         continue
                     yield line
                     cursor = _cursor_from_line(line, cursor)
-            if not follow:
-                break
             time.sleep(interval)
 
 
@@ -1263,7 +1269,6 @@ def _watch_job_events_pretty(
     progress_meter: _ProgressMeter | None = None,
     on_terminal: Optional[Callable[[str, dict[str, Any] | None], None]] = None,
 ) -> None:
-    terminal_states = {"DONE", "FAILED"}
     for line in _iter_event_lines(
         job_id,
         settings,
@@ -1272,39 +1277,30 @@ def _watch_job_events_pretty(
         interval=interval,
         client=client,
     ):
-        entry: dict[str, Any] | None = None
-        try:
-            entry = json.loads(line)
-        except json.JSONDecodeError:
-            entry = None
-
-        if entry is not None:
+        entry = _parse_json_payload(line)
+        if isinstance(entry, dict):
             _trigger_event_hooks(entry, hooks)
 
         if raw:
+            typer.echo(line)
+        elif not isinstance(entry, dict):
             console.print(line)
-            continue
-
-        if entry is None:
-            console.print(line)
-            continue
-        event_name = entry.get("event")
-        if isinstance(event_name, str) and event_name == "dom_assist":
+        elif entry.get("event") == "dom_assist":
             _print_dom_assist_event(entry)
-            continue
-        if isinstance(event_name, str) and event_name == "seams":
+        elif entry.get("event") == "seams":
             _print_seam_event(entry)
-            continue
-        snapshot = entry.get("snapshot")
-        if isinstance(snapshot, dict):
-            _render_snapshot(snapshot, meter=progress_meter)
-            state = snapshot.get("state")
-            if follow and isinstance(state, str) and state.upper() in terminal_states:
-                if on_terminal:
-                    on_terminal(state.upper(), snapshot)
-                break
+        elif isinstance(entry.get("snapshot"), dict):
+            _render_snapshot(entry["snapshot"], meter=progress_meter)
         else:
             console.print_json(data=entry)
+
+        snapshot = entry.get("snapshot") if isinstance(entry, dict) else None
+        if follow and isinstance(snapshot, dict):
+            state = str(snapshot.get("state", "")).upper()
+            if state in {"DONE", "FAILED", "CANCELLED"}:
+                if on_terminal:
+                    on_terminal(state, snapshot)
+                return
 
 
 def _watch_events_with_fallback(
@@ -1336,6 +1332,8 @@ def _watch_events_with_fallback(
             on_terminal=on_terminal,
         )
     except httpx.HTTPError as exc:
+        if not follow:
+            raise
         console.print(f"[yellow]Events feed unavailable ({exc}); falling back to SSE stream.[/]")
         _stream_job(
             job_id,
@@ -1743,9 +1741,6 @@ def watch(
             client=shared_client,
         )
     finally:
-        if shared_client is not None:
-            shared_client.close()
-
         if shared_client is not None:
             shared_client.close()
 

@@ -22,38 +22,6 @@ API_SETTINGS = mdwb_cli.APISettings(
 runner = CliRunner()
 
 
-class FakeResponse:
-    def __init__(self, lines: list[str]) -> None:
-        self._lines = lines
-
-    def __enter__(self) -> "FakeResponse":
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:  # noqa: ANN001
-        return None
-
-    def iter_lines(self):  # noqa: D401
-        yield from self._lines
-
-    def raise_for_status(self) -> None:
-        return None
-
-
-class FakeClient:
-    def __init__(self, responses: list[FakeResponse]) -> None:
-        self._responses = responses
-        self.calls: list[str | None] = []
-        self.closed = False
-
-    def stream(self, method: str, url: str, params=None, **kwargs):  # noqa: ANN001
-        since = params.get("since") if params else None
-        self.calls.append(since)
-        return self._responses.pop(0)
-
-    def close(self) -> None:
-        self.closed = True
-
-
 def test_cursor_from_line_prefers_top_level_timestamp():
     base = "2025-11-08T00:00:00+00:00"
     line = json.dumps({"timestamp": base})
@@ -70,9 +38,15 @@ def test_cursor_from_line_uses_snapshot_timestamp_when_missing_top_level():
     assert datetime.fromisoformat(bumped) > datetime.fromisoformat(base)
 
 
-def test_iter_event_lines_updates_cursor_and_closes_client(monkeypatch):
-    responses = [FakeResponse([json.dumps({"timestamp": "2025-11-08T00:00:00+00:00"})])]
-    fake_client = FakeClient(responses)
+def test_one_shot_reads_finite_history_and_closes_client(monkeypatch):
+    timestamp = "2025-11-08T00:00:00+00:00"
+
+    def handle(request):
+        assert request.url.path == "/jobs/job123/events.json"
+        assert dict(request.url.params) == {"since": timestamp}
+        return httpx.Response(200, json={"events": [{"timestamp": timestamp}]})
+
+    fake_client = httpx.Client(base_url="http://api", transport=httpx.MockTransport(handle))
 
     @contextmanager
     def fake_client_ctx(settings, **_):  # noqa: ANN001
@@ -88,15 +62,14 @@ def test_iter_event_lines_updates_cursor_and_closes_client(monkeypatch):
         mdwb_cli._iter_event_lines(
             "job123",
             API_SETTINGS,
-            cursor=None,
+            cursor=timestamp,
             follow=False,
             interval=0.1,
         )
     )
 
     assert lines == [json.dumps({"timestamp": "2025-11-08T00:00:00+00:00"})]
-    assert fake_client.calls == [None]
-    assert fake_client.closed
+    assert fake_client.is_closed
 
 
 def test_client_ctx_preserves_explicit_timeout(monkeypatch):
@@ -230,7 +203,7 @@ def test_watch_events_with_fallback_streams_sse_on_http_error(monkeypatch):
             }
         )
 
-    fake_client = httpx.Client(base_url="http://localhost")
+    fake_client = httpx.Client(base_url="http://localhost", trust_env=False)
     monkeypatch.setattr(mdwb_cli, "_watch_job_events_pretty", fake_watch_job_events_pretty)
     monkeypatch.setattr(mdwb_cli, "_stream_job", fake_stream_job)
 
@@ -255,7 +228,7 @@ def test_watch_events_with_fallback_streams_sse_on_http_error(monkeypatch):
     fake_client.close()
 
 
-def test_watch_job_events_pretty_triggers_hooks_in_raw_mode(monkeypatch):
+def test_watch_job_events_pretty_triggers_hooks_in_raw_mode(monkeypatch, capsys):
     events = [
         json.dumps(
             {
@@ -273,20 +246,31 @@ def test_watch_job_events_pretty_triggers_hooks_in_raw_mode(monkeypatch):
         mdwb_cli, "_trigger_event_hooks", lambda entry, hooks: received.append(entry)
     )
 
-    with mdwb_cli.console.capture() as capture:
-        mdwb_cli._watch_job_events_pretty(
-            "job-hooks",
-            API_SETTINGS,
-            cursor=None,
-            follow=False,
-            interval=0.1,
-            raw=True,
-            hooks={"snapshot": ["echo"]},
-        )
-
-    output = capture.get()
-    assert '"event": "snapshot"' in output
+    mdwb_cli._watch_job_events_pretty(
+        "job-hooks", API_SETTINGS, cursor=None, follow=False, interval=0.1,
+        raw=True, hooks={"snapshot": ["echo"]},
+    )
+    assert capsys.readouterr().out == events[0] + "\n"
     assert received and received[0]["snapshot"]["state"] == "BROWSER_STARTING"
+
+
+@pytest.mark.parametrize("state", ["DONE", "CANCELLED", "FAILED"])
+def test_raw_watch_emits_one_intact_terminal_record_and_finishes(state, monkeypatch, capsys):
+    snapshot = {"state": state, "url": "https://example.org/" + "[red]α" * 50}
+    line = json.dumps({"event": "snapshot", "snapshot": snapshot}, ensure_ascii=False)
+
+    def event_feed(*args, **kwargs):
+        yield line
+        pytest.fail("watch stayed connected after the terminal record")
+
+    monkeypatch.setattr(mdwb_cli, "_iter_event_lines", event_feed)
+    completed = []
+    mdwb_cli._watch_job_events_pretty(
+        "job", API_SETTINGS, cursor=None, follow=True, interval=0,
+        raw=True, on_terminal=lambda *args: completed.append(args),
+    )
+    assert capsys.readouterr().out == line + "\n"
+    assert completed == [(state, snapshot)]
 
 
 def test_iter_sse_parses_events():
