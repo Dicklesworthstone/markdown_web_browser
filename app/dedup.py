@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+import re
 from typing import Any, Sequence, TYPE_CHECKING
 
 import numpy as np
@@ -456,6 +457,18 @@ def _find_exact_boundary_match(prev_tail: list[str], curr_head: list[str]) -> in
     return max_match
 
 
+_NUMBER = re.compile(r"(?<!\w)(?:[-+−]?[$£€¥]?|[$£€¥][-+−]?)\d+(?:[.,:/-]\d+)*%?(?!\w)")
+
+
+def _can_fuzzily_match(previous: str, current: str) -> bool:
+    """Approximate OCR prose, but never discard a changed cell or numeric value."""
+    if previous == current:
+        return True
+    if "|" in previous or "|" in current:
+        return False
+    return _NUMBER.findall(previous) == _NUMBER.findall(current)
+
+
 def _find_overlap_sequence_matching(
     prev_tail: list[str],
     curr_head: list[str],
@@ -505,6 +518,11 @@ def _find_overlap_sequence_matching(
             p_stripped = prev_line.strip()
             c_stripped = curr_line.strip()
 
+            # A changed value vetoes the whole candidate even when many surrounding
+            # lines are identical and would otherwise hide it in the average.
+            if not _can_fuzzily_match(p_stripped, c_stripped):
+                break
+
             # Handle empty lines
             if not p_stripped and not c_stripped:
                 # Both empty - perfect match
@@ -517,12 +535,11 @@ def _find_overlap_sequence_matching(
                 line_sim = SequenceMatcher(None, p_stripped, c_stripped).ratio()
                 total_similarity += line_sim
 
-        avg_similarity = total_similarity / overlap_size
-
-        # Check if average similarity meets threshold
-        if avg_similarity >= min_similarity:
-            best_match = (overlap_size, avg_similarity)
-            break  # Found longest match with sufficient average similarity
+        else:
+            avg_similarity = total_similarity / overlap_size
+            if avg_similarity >= min_similarity:
+                best_match = (overlap_size, avg_similarity)
+                break  # Found longest match with sufficient average similarity
 
     return best_match
 
@@ -575,6 +592,10 @@ def _find_overlap_fuzzy(
 
             # One empty, one not → no match
             if not prev_line or not curr_line:
+                all_match = False
+                break
+
+            if not _can_fuzzily_match(prev_line, curr_line):
                 all_match = False
                 break
 

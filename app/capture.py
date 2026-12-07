@@ -45,7 +45,7 @@ from app.tiler import (
 from app.worker_capacity import SharedResourceCapacity, async_capacity_slot
 
 LOGGER = logging.getLogger(__name__)
-CAPTURE_PIPELINE_VERSION = "observed-viewport-geometry-v7"
+CAPTURE_PIPELINE_VERSION = "table-aware-stitch-v8"
 
 _VERSION_NUM_RE = re.compile(r"(\d+\.\d+\.\d+(?:\.\d+)?)")
 

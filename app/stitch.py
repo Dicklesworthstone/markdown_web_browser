@@ -192,12 +192,6 @@ class StitchResult:
     dedup_events: list[DeduplicationResult] = field(default_factory=list)
 
 
-@dataclass(slots=True)
-class TrimmedHeaderInfo:
-    reason: str
-    similarity: float | None = None
-
-
 class HeadingGuide:
     """DOM-aware helper that aligns OCR headings with the source outline."""
 
@@ -355,12 +349,26 @@ def stitch_markdown(
         lines = _split_lines(chunk)
         tile = tiles[idx] if tiles and idx < len(tiles) else None
 
-        # Deduplicate overlaps before other processing
-        if dedup_enabled and tile and previous_tile and previous_chunk:
-            prev_lines = _split_lines(previous_chunk)
-            lines, dedup_result = deduplicate_tile_overlap(
-                prev_lines=prev_lines,
-                curr_lines=lines,
+        markers: list[str] = []
+        # A repeated table header is structure. Comparing the entire table as
+        # prose can discard distinct cells along with its repeated header.
+        leading_table = _extract_table_header_signature(lines)
+
+        overlap_match, used_seam_marker = _tiles_share_overlap(previous_tile, tile)
+        continuation = bool(
+            leading_table and last_table_signature and overlap_match
+            and _same_table_columns(leading_table[0], last_table_signature)
+        )
+        if (
+            dedup_enabled and tile and previous_tile and previous_chunk
+            and (leading_table is None or continuation)
+        ):
+            # Compare data rows to data rows. Repeated headers cannot vouch
+            # for any following row, even when its OCR text looks similar.
+            data_start = leading_table[1] + 2 if leading_table else 0
+            remaining, dedup_result = deduplicate_tile_overlap(
+                prev_lines=_split_lines(previous_chunk),
+                curr_lines=lines[data_start:],
                 prev_tile=previous_tile,
                 curr_tile=tile,
                 enabled=True,
@@ -370,20 +378,20 @@ def stitch_markdown(
                 max_search_window=settings.deduplication.max_search_window,
             )
 
+            if data_start and not remaining and dedup_result.lines_removed:
+                # Fully duplicated continuation needs no empty second table.
+                lines = lines[:data_start - 2]
+            else:
+                lines = lines[:data_start] + remaining
+
             # Track all overlap deduplication attempts on overlapping tile pairs
             if dedup_result.method not in ("disabled", "no_overlap"):
                 dedup_events.append(dedup_result)
             if dedup_result.lines_removed > 0 and settings.deduplication.log_events:
-                processed.append(_format_dedup_comment(dedup_result))
+                markers.append(_format_dedup_comment(dedup_result))
 
         lines, last_heading_level, heading_changes = _normalize_headings(
             lines, last_heading_level, heading_guide
-        )
-        lines, last_table_signature, table_trim = _trim_duplicate_table_header(
-            lines,
-            last_table_signature,
-            previous_tile,
-            tile,
         )
 
         if overlay_index:
@@ -396,38 +404,58 @@ def stitch_markdown(
             if assists:
                 dom_assists.extend(assists)
                 for assist in assists:
-                    processed.append(_format_dom_assist_comment(assist))
+                    markers.append(_format_dom_assist_comment(assist))
 
-        if tile and previous_tile:
-            overlap_match, used_seam_marker = _tiles_share_overlap(previous_tile, tile)
-            if overlap_match:
-                if used_seam_marker:
-                    seam_events.append(
-                        SeamMarkerEvent(
-                            prev_tile_index=previous_tile.index,
-                            curr_tile_index=tile.index,
-                            seam_hash=previous_tile.seam_bottom_hash or tile.seam_top_hash,
-                            prev_overlap_hash=previous_tile.bottom_overlap_sha256,
-                            curr_overlap_hash=tile.top_overlap_sha256,
-                        )
+        if tile and previous_tile and overlap_match:
+            if used_seam_marker:
+                seam_events.append(
+                    SeamMarkerEvent(
+                        prev_tile_index=previous_tile.index,
+                        curr_tile_index=tile.index,
+                        seam_hash=previous_tile.seam_bottom_hash or tile.seam_top_hash,
+                        prev_overlap_hash=previous_tile.bottom_overlap_sha256,
+                        curr_overlap_hash=tile.top_overlap_sha256,
                     )
-                processed.append(_format_seam_marker(previous_tile, tile))
+                )
+            markers.append(_format_seam_marker(previous_tile, tile))
         if tile:
-            processed.append(_format_provenance(tile, job_id=job_id))
+            markers.append(_format_provenance(tile, job_id=job_id))
         for original in heading_changes:
-            processed.append(f"<!-- normalized-heading: {original} -->")
-        if table_trim:
-            processed.append(_format_table_trim_comment(table_trim))
+            markers.append(f"<!-- normalized-heading: {original} -->")
+        # A pipe table ends at a blank line or standalone HTML comment. Embed
+        # the next tile's metadata in its first continued cell, before the text
+        # it describes, so both Markdown renderers and citations see one table.
+        table = _extract_table_header_signature(lines)
+        joined = False
+        if table:
+            signature, start = table
+            rows = lines[start + 2:]
+            if (
+                continuation and rows and _is_table_row(rows[0])
+                and last_table_signature and _same_table_columns(signature, last_table_signature)
+            ):
+                reason = "identical" if signature == last_table_signature else "similar"
+                prefix = [line.strip() for line in lines[:start] if line.strip()]
+                boundary = [*markers, *prefix, f"<!-- table-header-trimmed reason={reason} -->"]
+                # A pipe in a comment is still a Markdown cell separator.
+                if all("|" not in part and "\n" not in part for part in boundary):
+                    first = rows[0].lstrip()
+                    rows[0] = "|" + "".join(boundary) + first.removeprefix("|")
+                    processed.append("\n" + "\n".join(rows).rstrip("\n"))
+                    joined = True
 
-        body = "\n".join(lines).strip("\n")
-        if body and body.strip():
-            processed.append(body)
-        previous_tile = tile if tile else previous_tile
-        if chunk and chunk.strip():
-            previous_chunk = chunk  # Save cleaned chunk for next iteration's deduplication
+        if not joined:
+            body = "\n".join(lines).strip("\n")
+            if body.strip():
+                markers.append(body)
+            if markers:
+                processed.append(("\n\n" if processed else "") + "\n\n".join(markers))
+        last_table_signature = _ending_table_signature(lines)
+        previous_tile = tile
+        previous_chunk = chunk
 
     return StitchResult(
-        markdown="\n\n".join(processed),
+        markdown="".join(processed),
         dom_assists=dom_assists,
         seam_marker_events=seam_events,
         dedup_events=dedup_events,
@@ -475,41 +503,40 @@ def _normalize_headings(
     return normalized, last_level, changed_headings
 
 
-def _trim_duplicate_table_header(
-    lines: list[str],
-    last_signature: str | None,
-    prev_tile: TileSlice | None,
-    tile: TileSlice | None,
-) -> tuple[list[str], str | None, TrimmedHeaderInfo | None]:
-    """Drop repeated Markdown table header rows emitted across tiles."""
+def _is_table_row(line: str) -> bool:
+    return (
+        "|" in line and not line.startswith(("    ", "\t")) and not line.lstrip().startswith("<!--")
+    )
 
-    extraction = _extract_table_header_signature(lines)
-    if not extraction:
-        return lines, last_signature, None
 
-    header_signature, header_start = extraction
-    header_end = header_start + 2
-    prefix = lines[:header_start]
-    suffix = lines[header_end:]
+def _ending_table_signature(lines: list[str]) -> str | None:
+    """Find the header for a table reaching the bottom of this tile."""
+    start = len(lines)
+    while start and _is_table_row(lines[start - 1]):
+        start -= 1
+    if len(lines) - start < 2:
+        return None
+    table = _extract_table_header_signature(lines[start:])
+    if not table:
+        return None
+    # The apparent trailing rows may be a literal example in a fence.
+    fence = ""
+    for line in lines[:start]:
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if marker:
+            if not fence:
+                fence = marker[1]
+            elif marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+    return None if fence else table[0]
 
-    overlap_match, _ = _tiles_share_overlap(prev_tile, tile)
-    identical = header_signature == last_signature and overlap_match
-    trimmed_info: TrimmedHeaderInfo | None = None
 
-    if identical:
-        trimmed = prefix + suffix
-        trimmed_info = TrimmedHeaderInfo(reason="identical")
-        return trimmed, header_signature, trimmed_info
-
-    similarity = None
-    if overlap_match and last_signature:
-        similarity = _header_similarity(header_signature, last_signature)
-        if similarity >= 0.92:
-            trimmed = prefix + suffix
-            trimmed_info = TrimmedHeaderInfo(reason="similar", similarity=similarity)
-            return trimmed, header_signature, trimmed_info
-
-    return lines, header_signature, None
+def _same_table_columns(first: str, second: str) -> bool:
+    # Formatting whitespace may vary. Similar-looking labels can denote
+    # different fields (e.g. Amount 2025 and Amount 2026).
+    return tuple(cell.strip() for cell in first.split("|")) == tuple(
+        cell.strip() for cell in second.split("|")
+    )
 
 
 def _extract_table_header_signature(lines: list[str]) -> tuple[str, int] | None:
@@ -520,7 +547,7 @@ def _extract_table_header_signature(lines: list[str]) -> tuple[str, int] | None:
     separator = lines[start + 1].strip()
     if "|" not in header or "|" not in separator:
         return None
-    if "---" not in separator:
+    if not all(re.fullmatch(r":?-+:?", cell.strip()) for cell in separator.strip("|").split("|")):
         return None
     signature = f"{header}\n{separator}"
     return signature, start
@@ -546,10 +573,6 @@ def _locate_table_header_start(lines: list[str]) -> int | None:
 
 def _is_inline_comment(line: str) -> bool:
     return line.startswith("<!--") and line.endswith("-->")
-
-
-def _header_similarity(sig_a: str, sig_b: str) -> float:
-    return difflib.SequenceMatcher(a=sig_a, b=sig_b).ratio()
 
 
 def _tiles_share_overlap(prev_tile: TileSlice | None, tile: TileSlice | None) -> tuple[bool, bool]:
@@ -661,7 +684,9 @@ def _apply_dom_overlays(
                 code_delimiter = fence
             updated.append(line)
             continue
-        if in_code_fence or _is_indented_code_block(line):
+        # A whole-line DOM replacement loses cell boundaries and may substitute
+        # a neighboring cell's number for the screenshot transcription.
+        if in_code_fence or _is_indented_code_block(line) or _is_table_row(line):
             updated.append(line)
             continue
         next_line = lines[line_idx + 1] if line_idx + 1 < len(lines) else None
@@ -763,13 +788,6 @@ def _format_dom_assist_comment(entry: DomAssistEntry) -> str:
         f"<!-- dom-assist: tile={entry.tile_index}, line={entry.line}, reason={entry.reason}, "
         f"replacement={entry.dom_text!r} -->"
     )
-
-
-def _format_table_trim_comment(info: TrimmedHeaderInfo) -> str:
-    parts = ["table-header-trimmed", f"reason={info.reason}"]
-    if info.similarity is not None:
-        parts.append(f"similarity={info.similarity:.2f}")
-    return f"<!-- {' '.join(parts)} -->"
 
 
 def _format_dedup_comment(result: DeduplicationResult) -> str:

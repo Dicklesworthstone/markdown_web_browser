@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+from bs4 import BeautifulSoup
+import mistune
 import pytest
+
+from app.citations import _source_evidence
+from app.extraction import extract_markdown
 
 from app.dom_links import (
     DomHeading,
@@ -468,3 +473,88 @@ def test_dom_assist_requires_observed_positive_overlap(y, height, should_patch) 
     assert bool(result.dom_assists) is should_patch
     if not should_patch:
         assert "## Reven0e Gr0wth" in result.markdown
+
+
+def test_continued_tables_preserve_rendered_cells_extraction_and_source_tiles() -> None:
+    header = "| Quarter | Revenue |\n| --- | --- |\n"
+    tiles = [
+        _tile(0, 0, bottom_sha="a"),
+        _tile(1, 100, top_sha="a", bottom_sha="b"),
+        _tile(2, 200, top_sha="b"),
+    ]
+    chunks = [
+        "# Quarterly accounts\n\n" + header + "| 2024 Q1 | 105.60 |\n| 2024 Q2 | 106.60 |",
+        header + "| 2025 Q1 | 105.61 |\n| 2025 Q2 | 106.61 |",
+        header + "| 2025 Q1 | 105.61 |\n| 2025 Q2 | 106.61 |\n| 2026 Q1 | 107.61 |",
+    ]
+    markdown = stitch_markdown(chunks, tiles, deduplicate_overlaps=True).markdown
+    render = mistune.create_markdown(escape=False, plugins=["table"])
+    soup = BeautifulSoup(render(markdown), "html.parser")
+    rows = [
+        [cell.get_text(strip=True) for cell in row.select("td")]
+        for row in soup.select("tbody tr")
+    ]
+    expected = [
+        ["2024 Q1", "105.60"], ["2024 Q2", "106.60"], ["2025 Q1", "105.61"],
+        ["2025 Q2", "106.61"], ["2026 Q1", "107.61"],
+    ]
+    assert len(soup.select("table")) == 1
+    assert rows == expected
+    result = extract_markdown(markdown, job_id="tables", url="https://example.org", links=[])
+    assert [table.rows for table in result.tables] == [expected]
+    evidence = _source_evidence(markdown)
+    for cell, tile_index in [("105.60", 0), ("105.61", 1), ("107.61", 2)]:
+        offset = markdown.index(cell)
+        marker = next(marker for start, end, marker, _ in evidence.regions if start <= offset < end)
+        assert f"source: tile_{tile_index:04d}," in marker
+
+
+@pytest.mark.parametrize("intervening", ["", "This section begins a separate report."])
+def test_intervening_tile_ends_table_and_overlap_context(intervening: str) -> None:
+    header = "| Code | Value |\n| ---- | ----- |\n"
+    tiles = [
+        _tile(0, 0, bottom_sha="a"),
+        _tile(1, 100, top_sha="a", bottom_sha="b"),
+        _tile(2, 200, top_sha="b"),
+    ]
+    markdown = stitch_markdown(
+        [header + "| A | 10 |", intervening, header + "| B | 20 |"], tiles,
+    ).markdown
+    assert markdown.count(header) == 2
+    assert "table-header-trimmed" not in markdown
+
+
+def test_similar_table_labels_with_distinct_years_are_separate() -> None:
+    tiles = [_tile(0, 0, bottom_sha="a"), _tile(1, 100, top_sha="a")]
+    output = stitch_markdown([
+        "| Department | Annual revenue 2024 |\n| --- | --- |\n| Finance | 20 |",
+        "| Department | Annual revenue 2025 |\n| --- | --- |\n| Finance | 21 |",
+    ], tiles).markdown
+    assert "Annual revenue 2025" in output
+    assert "table-header-trimmed" not in output
+
+
+def test_fuzzy_overlap_preserves_distinct_values_in_similar_prose() -> None:
+    tiles = [_tile(0, 0, bottom_sha="a"), _tile(1, 100, top_sha="a")]
+    before = "First quarterly total was 1023.10.\nSecond quarterly total was 1094.20."
+    after = "First quarterly total was 1023.11.\nSecond quarterly total was 1094.21."
+    result = stitch_markdown([before, after], tiles, deduplicate_overlaps=True)
+    assert before in result.markdown
+    assert after in result.markdown
+
+
+def test_whole_line_dom_repair_cannot_replace_table_cells() -> None:
+    tile = _tile(0, 0)
+    row = "| 109.12 | 101.26 |"
+    overlay = DomTextOverlay(
+        text="109.12 101.26",
+        normalized=normalize_heading_text(row),
+        source="table",
+        y=5,
+        height=10,
+    )
+    result = stitch_markdown(
+        ["| A | B |\n| --- | --- |\n" + row], [tile], dom_overlays=[overlay],
+    )
+    assert row in result.markdown
+    assert result.dom_assists == []
