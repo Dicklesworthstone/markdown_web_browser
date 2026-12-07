@@ -3205,39 +3205,17 @@ class Store:
         model: str | None = None,
         replace_run: bool = True,
     ) -> None:
-        if "upsert_embeddings" in self.__dict__:
-            await asyncio.to_thread(
-                partial(
-                    self.upsert_embeddings,
-                    run_id=run_id,
-                    sections=sections,
-                    model=model,
-                    replace_run=replace_run,
-                )
+        # SQLAlchemy run_sync yields on database I/O, but vector validation and
+        # serialization still execute on its caller's thread.
+        await self._run_file_io(
+            partial(
+                self.upsert_embeddings,
+                run_id=run_id,
+                sections=sections,
+                model=model,
+                replace_run=replace_run,
             )
-            return
-        from .embeddings import upsert_embeddings as _upsert
-
-        section_list = list(sections)
-        if not section_list:
-            return
-        async with self.async_session() as session:
-            await session.execute(text("BEGIN IMMEDIATE"))
-            metadata = await session.run_sync(
-                lambda sync_s: _upsert(
-                    session=sync_s,
-                    run_id=run_id,
-                    sections=section_list,
-                    model=model,
-                    replace_run=replace_run,
-                    commit=False,
-                )
-            )
-            run = await session.get(RunRecord, run_id)
-            if run is not None and metadata is not None:
-                run.embedding_model, run.embedding_dim = metadata
-                session.add(run)
-            await session.commit()
+        )
 
     async def adelete_section_embeddings(
         self,

@@ -177,17 +177,17 @@ async def test_embedding_replacement_rolls_back_if_run_metadata_write_fails(
 ) -> None:
     """Vector rows and their run metadata must survive or roll back together."""
     from sqlalchemy import event
+    from sqlalchemy.engine import Engine
 
     store.upsert_embeddings(
         run_id="first", sections=[SectionEmbedding("original", 0, 1, _vector(1, 0))]
     )
-    target_engine = store.async_engine.sync_engine if async_write else store.engine
 
     def fail_run_update(conn, cursor, statement, parameters, context, executemany):
         if statement.startswith("UPDATE runs SET"):
             raise RuntimeError("injected metadata write failure")
 
-    event.listen(target_engine, "before_cursor_execute", fail_run_update)
+    event.listen(Engine, "before_cursor_execute", fail_run_update)
     try:
         replacement = [
             SectionEmbedding(
@@ -205,7 +205,7 @@ async def test_embedding_replacement_rolls_back_if_run_metadata_write_fails(
             else:
                 store.upsert_embeddings(run_id="first", sections=replacement)
     finally:
-        event.remove(target_engine, "before_cursor_execute", fail_run_update)
+        event.remove(Engine, "before_cursor_execute", fail_run_update)
 
     reopened = Store(store.config)
     try:
@@ -905,6 +905,50 @@ def test_across_runs_search_and_http_embedding_endpoints(
     assert stats_res.status_code == 200
     stats = stats_res.json()
     assert stats["counts"].get("hash-bucket-v1", 0) >= 2
+
+
+@pytest.mark.asyncio
+async def test_liveness_responds_during_embedding_persistence(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import threading
+
+    import app.embeddings as embeddings
+    import app.main as main_mod
+
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    pad = embeddings._pad_to_storage_dim
+
+    def held_pad(vector):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5), "The API loop could not respond during vector preparation"
+        return pad(vector)
+
+    monkeypatch.setattr(embeddings, "_pad_to_storage_dim", held_pad)
+    monkeypatch.setattr(main_mod, "store", store)
+    monkeypatch.setattr(main_mod, "_EMBEDDER_SEMAPHORE", asyncio.Semaphore(1))
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=main_mod.app), base_url="http://test"
+        ) as client:
+            write = asyncio.create_task(
+                client.post("/jobs/first/embeddings/store", json={"sections": ["Security"]})
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=5)
+                health = await asyncio.wait_for(client.get("/health/live"), timeout=2)
+                assert health.status_code == 200
+                assert not write.done()
+            finally:
+                release.set()
+                response = await write
+            assert response.status_code == 200, response.text
+            assert response.json()["stored"] == 1
+    finally:
+        await store.aclose()
 
 
 @pytest.fixture

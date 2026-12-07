@@ -1130,9 +1130,19 @@ async def _attach_search_capture(page, job_id):
 async def test_search_owned_captures_and_verify_revision_bound_source(search_browser):
     fixture = search_browser
     page = fixture.page
+    token = AUTH_CONTEXT.set(authenticate(fixture.keys["alice"], fixture.store, main.settings))
+    try:
+        source_run = fixture.store.fetch_run("alice-pricing")
+        assert source_run is not None
+        claim_resource(fixture.store, "job:alice-pricing-copy")
+        fixture.store.register_cached_run(job_id="alice-pricing-copy", source=source_run)
+    finally:
+        AUTH_CONTEXT.reset(token)
     result = await _search_captures(page, "invoice")
     assert {hit["job_id"] for hit in result["matches"]} == {"alice-pricing", "alice-guide"}
-    assert result["total_scanned"] == 2
+    assert result["total_scanned"] == result["total_matched"] == 3
+    assert result["returned"] == 2
+    await expect(page.locator("[data-search-status]")).to_contain_text("Identical revisions")
     assert "bob-private" not in await page.locator("[data-search-results]").inner_text()
     for hit in result["matches"]:
         original = fixture.markdown[hit["job_id"]]
