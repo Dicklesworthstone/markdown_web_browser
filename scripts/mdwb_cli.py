@@ -2037,7 +2037,9 @@ def diff(
 def search(
     query: str = typer.Argument(..., help="Search query. Quoted phrases match literally."),
     mode: str = typer.Option("lexical", "--mode", help="lexical, vector, or hybrid"),
-    model: str = typer.Option("hash-bucket-v1", "--model", help="Embedding backend for vector/hybrid"),
+    model: Optional[str] = typer.Option(
+        None, "--model", help="Embedding backend; defaults to the server's capture backend"
+    ),
     job_id: Optional[str] = typer.Option(None, "--job-id", help="Search one owned capture"),
     state: Optional[str] = typer.Option(None, "--state", help="Restrict to a job state"),
     url_contains: Optional[str] = typer.Option(
@@ -2057,7 +2059,7 @@ def search(
         body = JobSearchRequest.model_validate({
             "query": query, "mode": mode, "model": model, "job_id": job_id,
             "limit": limit, "state": state, "url_contains": url_contains, "tag": tag,
-        }).model_dump(mode="json")
+        }).model_dump(mode="json", exclude_none=True)
     except ValueError as exc:
         raise typer.BadParameter("Invalid search query, mode, or filters.") from exc
     with _client(_resolve_settings(api_root), http2=http2, timeout=60.0) as client:
@@ -2386,7 +2388,9 @@ def agent_watch(
 def agent_search(
     query: str = typer.Argument(..., help="Terms or quoted phrases to find in stored captures"),
     mode: str = typer.Option("lexical", "--mode", help="lexical, vector, or hybrid"),
-    model: str = typer.Option("hash-bucket-v1", "--model", help="Embedding backend for vector/hybrid"),
+    model: Optional[str] = typer.Option(
+        None, "--model", help="Embedding backend; defaults to the server's capture backend"
+    ),
     job_id: Optional[str] = typer.Option(None, "--job-id", help="Search one owned capture"),
     limit: int = typer.Option(25, "--limit", min=1, max=200),
     context_chars: int = typer.Option(80, "--context-chars", min=0, max=400),
@@ -2415,7 +2419,8 @@ def agent_search(
             response_model = RetrievalResponse
         with _client_ctx(_resolve_settings(api_base)) as client:
             data = _agent_json(
-                client.post("/jobs/search", json=request.model_dump(mode="json")), response_model
+                client.post("/jobs/search", json=request.model_dump(mode="json", exclude_none=True)),
+                response_model,
             )
         outcome["data"] = data
         if data.get("partial") or data.get("unreadable", 0):

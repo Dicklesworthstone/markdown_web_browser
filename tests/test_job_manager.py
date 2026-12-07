@@ -153,11 +153,16 @@ async def _fake_runner(*, job_id: str, url: str, store: Store, config=None, requ
 async def test_capture_indexing_uses_configured_backend_and_default_semantic_search(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str,
 ) -> None:
+    from contextlib import nullcontext
     import hashlib
+    import json
     import httpx
+    from fastapi.testclient import TestClient
+    from typer.testing import CliRunner
     import app.embedders as embedders
     import app.main as main
-    from app.schemas import ManifestMetadata
+    from app.schemas import AgentEnvelope, ManifestMetadata
+    from scripts import mdwb_cli
 
     batches: list[list[str]] = []
 
@@ -244,6 +249,62 @@ async def test_capture_indexing_uses_configured_backend_and_default_semantic_sea
                 assert explicit.status_code == 200, explicit.text
                 assert explicit.json()["model"] == "hash-bucket-v1"
                 assert explicit.json()["matches"] == []
+
+        # Both CLI surfaces must use the same server-selected backend as the
+        # automatic capture index. The persisted source and public handlers are
+        # real; SemanticEmbedder above is a controlled provider contract fixture.
+        cli_client = TestClient(main.app)
+        monkeypatch.setattr(mdwb_cli, "_client", lambda *args, **kwargs: nullcontext(cli_client))
+        monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *args, **kwargs: nullcontext(cli_client))
+        try:
+            runner = CliRunner()
+            for prefix in ([], ["agent"]):
+                for mode in ("vector", "hybrid"):
+                    arguments = [
+                        *prefix, "search", "API keys", "--mode", mode,
+                        "--job-id", job_id, "--json",
+                    ]
+                    default = runner.invoke(mdwb_cli.cli, arguments)
+                    assert default.exit_code == 0, default.output
+                    result = json.loads(default.stdout)
+                    if prefix:
+                        AgentEnvelope.model_validate(result)
+                        assert result["status"] == "complete" and result["ok"]
+                        assert result["next_actions"]
+                        result = result["data"]
+                    assert (result["model"], result["dimension"]) == (backend, dim)
+                    assert result["matches"] and not result["partial"]
+                    assert result["incompatible"] == 0
+                    for hit in result["matches"]:
+                        assert hit["job_id"] == job_id and hit["vector_rank"] is not None
+                        assert hit["quote"] == markdown[hit["match_start"]:hit["match_end"]]
+                        assert hit["markdown_sha256"] == hashlib.sha256(markdown.encode()).hexdigest()
+
+                    # Explicit --model remains authoritative, including when it
+                    # selects an incompatible space. Hybrid may keep a lexical
+                    # match, but cannot invent a vector rank or complete status.
+                    override = runner.invoke(mdwb_cli.cli, [
+                        *arguments, "--model", "hash-bucket-v1",
+                    ])
+                    incompatible = backend != "hash-bucket-v1"
+                    assert override.exit_code == (2 if prefix and incompatible else 0), override.output
+                    explicit = json.loads(override.stdout)
+                    if prefix:
+                        AgentEnvelope.model_validate(explicit)
+                        assert explicit["status"] == ("partial" if incompatible else "complete")
+                        explicit = explicit["data"]
+                    assert explicit["model"] == "hash-bucket-v1"
+                    assert explicit["incompatible"] == int(incompatible)
+                    assert explicit["partial"] is incompatible
+                    if incompatible:
+                        assert explicit["warnings"]
+                        if mode == "vector":
+                            assert explicit["matches"] == []
+                        else:
+                            assert explicit["matches"]
+                            assert all(hit["vector_rank"] is None for hit in explicit["matches"])
+        finally:
+            cli_client.close()
     finally:
         if reopened is not None:
             await reopened.aclose()

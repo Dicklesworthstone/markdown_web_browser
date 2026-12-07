@@ -88,6 +88,8 @@ Set `mode` to `vector` to rank by embedding similarity, or `hybrid` to combine l
 }
 ```
 
+Omitting `model` uses the server's configured `EMBEDDING_MODEL`, matching automatic capture indexing. Both `mdwb search` and `mdwb agent search` follow this default when `--model` is omitted. An explicit `model` or `--model` always selects that backend, including when it is incompatible with a capture's existing index; the response reports those indexes as incomplete coverage.
+
 The default `hash-bucket-v1` embedder is a deterministic local projection with curated concept clusters; it has no learned model weights. Configured `openai-compatible` and `sentence-transformers` backends can also be selected. Query vectors must match the indexed backend, actual model, endpoint identity, and dimension. A requested backend failure returns HTTP 503 with `embedding-unavailable`; it does not silently change the search mode.
 
 Capture indexing now binds each vector to the full Markdown revision, original section offsets, and embedding input. Changed files, incompatible embedding spaces, and historical unbound indexes are excluded from vector ranking and reported by `stale`, `incompatible`, and `unindexed`. Hybrid search can retain exact lexical matches from those captures while reporting `partial: true`. Reads are limited to 4 MiB per capture; `oversized` and `unreadable` report skipped sources. These are SQLite-backed search results; tile evidence is still verified separately by `/cite`.
