@@ -340,3 +340,26 @@ def test_literal_appendix_does_not_suppress_real_appendix_or_reharvest_it() -> N
     assert saved.startswith(article + "\n\n## Links Appendix\n")
     assert append_links_appendix(saved, records) == saved
     assert [record.href for record in extract_links_from_markdown(saved)] == ["https://site.example/"]
+
+
+def test_crawl_only_follows_links_rendered_inside_one_markdown_block() -> None:
+    from app.dom_links import resolve_and_extract_markdown_links
+
+    source = (
+        "[broken\n\nlabel](false-paragraph)\n\n"
+        "[broken\n# heading](false-heading)\n\n"
+        "- [broken\n- item](false-list)\n\n"
+        "an unmatched backtick `\n\n# [Real](heading) `\n\n"
+        "> [valid\n> quote](quoted)\n\n"
+        "- [valid\n  item](listed)\n\n"
+        "[soft\nwrap](wrapped)\n---\n"
+    )
+    resolved, records = resolve_and_extract_markdown_links(source, base_url="https://example.org/")
+    expected = source
+    targets = [("Real", "heading"), ("valid quote", "quoted"), ("valid item", "listed"), ("soft wrap", "wrapped")]
+    for _, href in targets:
+        expected = expected.replace(f"({href})", f"(https://example.org/{href})")
+    assert resolved == expected
+    assert [(record.text, record.href) for record in records] == [
+        (label, f"https://example.org/{href}") for label, href in targets
+    ]

@@ -100,6 +100,14 @@ class _EvidenceBlockState(BlockState):
         self.child_cursor = 0
         self.source_lines: list[tuple[int, int, int]] = []
 
+    def add_paragraph(self, text: str) -> None:
+        previous = self.last_token()
+        super().add_paragraph(text)
+        token = self.last_token()
+        if self.env["collect_links"] and token is not None and token is not previous:
+            # The same token can become a Setext heading or a tight list item.
+            token["_source_block"] = self, self.cursor
+
     def child_state(self, src: str, lazy_line_starts: set[int] | None = None) -> _EvidenceBlockState:
         child = _EvidenceBlockState(self)
         child.process(src)
@@ -155,11 +163,14 @@ class _EvidenceBlockParser(BlockParser):
             state.child_cursor = previous_cursor
         if end is not None and len(state.tokens) > count and state.last_token()["type"] == "block_code":
             self._record_span(state, "code_blocks", m.start(), end)
-        if (
-            end is not None and "raw_html_blocks" in state.env and len(state.tokens) > count
-            and state.last_token()["type"] == "block_html"
-        ):
-            self._record_span(state, "raw_html_blocks", m.start(), end)
+        return end
+
+    def parse_atx_heading(self, m: re.Match[str], state: BlockState) -> int:
+        end = super().parse_atx_heading(m, state)
+        token = state.last_token()
+        if state.env["collect_links"] and token is not None:
+            offset = state.src.index(token["text"], m.start("atx_2"), end)
+            token["_source_block"] = state, offset
         return end
 
     def _parse_indent_code_fast(self, state: BlockState) -> int | None:
@@ -212,10 +223,16 @@ def _link_label(tokens: list[dict[str, Any]]) -> str:
 
 
 class _EvidenceInlineParser(InlineParser):
+    @staticmethod
+    def _source_span(state: InlineState, start: int, end: int) -> tuple[int, int] | None:
+        block, offset = state.env["inline_source"]
+        return block.original_span(offset + start, offset + end)
+
     def parse_codespan(self, m: re.Match[str], state: InlineState) -> int:
         end = super().parse_codespan(m, state)
         if state.tokens[-1]["type"] == "codespan":
-            state.env["code_blocks"].append((m.start(), end))
+            if span := self._source_span(state, m.start(), end):
+                state.env["code_blocks"].append(span)
         return end
 
     def parse_link_close(self, m: re.Match[str], state: InlineState) -> int:
@@ -223,10 +240,11 @@ class _EvidenceInlineParser(InlineParser):
         if end > m.end():
             # Mistune has recognized a real link/image and consumed its entire
             # destination/title or reference suffix, including balanced escapes.
-            state.env["hidden_links"].append((m.end(), end))
+            span = self._source_span(state, m.end(), end)
+            state.env["hidden_links"].append(span or (0, state.env["source_length"]))
             token = state.tokens[-1]
             if (
-                "raw_html_blocks" in state.env and token["type"] == "link" and "ref" not in token
+                state.env["collect_links"] and token["type"] == "link" and "ref" not in token
                 and state.src.startswith("(", m.end())
             ):
                 # Mistune has validated balanced parentheses, titles, escapes,
@@ -235,11 +253,35 @@ class _EvidenceInlineParser(InlineParser):
                 if raw and stop is not None:
                     angled = state.src[m.end() + 1:stop].lstrip().startswith("<")
                     right = stop - int(angled)
-                    token["_mdwb_target"] = MarkdownLinkTarget(
-                        _link_label(token["children"]), token["attrs"]["url"],
-                        right - len(raw), right, angled,
-                    )
+                    if span := self._source_span(state, right - len(raw), right):
+                        token["_mdwb_target"] = MarkdownLinkTarget(
+                            _link_label(token["children"]), token["attrs"]["url"], *span, angled,
+                        )
         return end
+
+
+def _collect_rendered_links(state: _EvidenceBlockState, inline_links: list[MarkdownLinkTarget]) -> None:
+    # Match the renderer: parse each paragraph, list item or heading separately
+    # after all reference definitions are known. Keep container prefixes in
+    # the original source while parsing the text that the renderer displays.
+    parser = _EvidenceInlineParser()
+    pending = list(reversed(state.tokens))
+    while pending:
+        token = pending.pop()
+        if source_block := token.pop("_source_block", None):
+            block, offset = source_block
+            raw = token["text"]
+            content = raw.strip(" \r\n\t\f")
+            if content:
+                state.env["inline_source"] = block, offset + (len(raw) - len(raw.lstrip(" \r\n\t\f")))
+                children = parser(content, state.env)
+                pending.extend(reversed(children))
+        elif token["type"] != "image":
+            if target := token.get("_mdwb_target"):
+                inline_links.append(target)
+            elif "children" in token:
+                pending.extend(reversed(token["children"]))
+    state.env.pop("inline_source", None)
 
 
 def _parse_link_evidence(
@@ -263,40 +305,31 @@ def _parse_link_evidence(
     state.env["hidden_links"] = []
     state.env["code_blocks"] = []
     state.env["source_length"] = len(markdown)
-    if inline_links is not None:
-        state.env["raw_html_blocks"] = []
+    state.env["collect_links"] = inline_links is not None
     _EvidenceBlockParser().parse(state)
     hidden: list[tuple[int, int]] = state.env["hidden_links"]
     code: list[tuple[int, int]] = state.env["code_blocks"]
     if block_code is not None:
         block_code.extend(code)
-    # References are already parsed. Prevent code examples and definitions from
-    # contributing inline links while keeping the parser's source coordinates.
-    masked: list[str] = []
-    cursor = 0
-    for left, right in sorted([*code, *hidden, *state.env.get("raw_html_blocks", [])]):
-        left = max(cursor, left)
-        if right <= left:
-            continue
-        masked.append(source[cursor:left])
-        masked.append(re.sub(r"[^\n]", " ", source[left:right]))
-        cursor = right
-    masked.append(source[cursor:])
-    inline_state = InlineState(state.env)
-    inline_state.src = "".join(masked)
-    _EvidenceInlineParser().parse(inline_state)
+
     if inline_links is not None:
-        # Only retain anchors that survived parsing. In particular a link
-        # inside image alt text has no independently navigable destination.
-        pending = list(reversed(inline_state.tokens))
-        while pending:
-            token = pending.pop()
-            if token["type"] == "image":
+        _collect_rendered_links(state, inline_links)
+    else:
+        # Citation provenance must detect when stitching inserts a tile marker
+        # between an OCR chunk's opening and closing code delimiters.
+        masked: list[str] = []
+        cursor = 0
+        for left, right in sorted([*code, *hidden]):
+            left = max(cursor, left)
+            if right <= left:
                 continue
-            if target := token.get("_mdwb_target"):
-                inline_links.append(target)
-            elif "children" in token:
-                pending.extend(reversed(token["children"]))
+            masked.append(source[cursor:left])
+            masked.append(re.sub(r"[^\n]", " ", source[left:right]))
+            cursor = right
+        masked.append(source[cursor:])
+        state.env["inline_source"] = state, 0
+        _EvidenceInlineParser()("".join(masked), state.env)
+        state.env.pop("inline_source")
     # Merge nested/adjacent ranges so consumers can scan monotonically.
     ranges: list[tuple[int, int]] = []
     for left, right in sorted(hidden):
