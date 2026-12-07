@@ -776,7 +776,8 @@ class JobManager:
                 previous_identities = (
                     (previous, legacy)
                     for previous in dict.fromkeys((
-                        CAPTURE_PIPELINE_VERSION, "visible-image-readiness-v9", "table-aware-stitch-v8",
+                        CAPTURE_PIPELINE_VERSION, "source-aware-links-v10",
+                        "visible-image-readiness-v9", "table-aware-stitch-v8",
                         "observed-viewport-geometry-v7",
                     ))
                     for legacy in (False, True)

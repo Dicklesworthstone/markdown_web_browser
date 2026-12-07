@@ -17,6 +17,9 @@ class _FakeLocator:
 
 
 class _FakePage:
+    def on(self, event, callback):
+        self.listeners[event] = callback
+
     def __init__(self, scroll_heights: Sequence[int], dom_html: str = "<html></html>") -> None:
         self._heights: Iterator[int] = iter(scroll_heights)
         self._current_height = scroll_heights[0]
@@ -27,6 +30,7 @@ class _FakePage:
         self.scroll_x = 0.0
         self.scroll_y = 0.0
         self.screenshot_calls = 0
+        self.listeners: dict[str, Any] = {}
 
     async def add_init_script(self, script: str) -> None:  # noqa: ARG002
         return None
@@ -189,6 +193,27 @@ async def test_screenshot_scroll_race_refuses_incorrect_coordinates(monkeypatch)
     assert page.screenshot_calls == 1
 
 
+@pytest.mark.parametrize("resource_type", ["xhr", "fetch", "image"])
+async def test_data_request_during_pixels_qualifies_capture(monkeypatch, resource_type) -> None:
+    class ObservedRequest:
+        def __init__(self, kind):
+            self.resource_type = kind
+
+    class ActivePage(_FakePage):
+        async def screenshot(self, **kwargs: Any) -> bytes:
+            request = ObservedRequest(resource_type)
+            self.listeners["request"](request)
+            pixels = await super().screenshot(**kwargs)
+            self.listeners["requestfinished"](request)
+            return pixels
+
+    page = ActivePage([240] * 3)
+    tiles, _, _, _, warnings, _, failures, _ = await _sweep_geometry_fixture(page, monkeypatch)
+    assert tiles
+    assert bool(failures) == (resource_type != "image")
+    assert ("viewport-data-pending" in {entry.code for entry in warnings}) == bool(failures)
+
+
 async def test_continued_shrink_after_retry_limit_refuses_mixed_attempt(monkeypatch) -> None:
     page = _FakePage([1000, 900, 800])
     with pytest.raises(RuntimeError, match="kept shrinking"):
@@ -345,6 +370,126 @@ async def test_perform_viewport_sweeps_handles_shrink_retry(
     # Ensure scrollTo was invoked with the expected offsets (0 for reset plus >0 for sweeps).
     assert page.scroll_calls[0] == 0
     assert any(offset > 0 for offset in page.scroll_calls[1:])
+
+
+@pytest.mark.parametrize("status", [200, 404, 503])
+async def test_redirected_main_document_status_qualifies_capture(
+    status, monkeypatch, operator_network_settings,
+):
+    from dataclasses import asdict, replace
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/start":
+                self.send_response(302)
+                self.send_header("Location", "/article")
+                self.end_headers()
+                return
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<h1>Response body</h1>")
+
+        def log_message(self, *args):
+            pass
+
+    settings = replace(operator_network_settings, browser=replace(
+        operator_network_settings.browser, playwright_channel="cft", scroll_settle_ms=0,
+    ))
+    monkeypatch.setattr(capture_module, "get_settings", lambda: settings)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        origin = f"http://127.0.0.1:{server.server_port}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            result = await capture_module.capture_tiles(CaptureConfig(
+                url=origin + "/start", viewport_width=200, viewport_height=160,
+                device_scale_factor=1, long_side_px=200,
+            ))
+        finally:
+            server.shutdown()
+            thread.join()
+    manifest = asdict(result.manifest)
+    assert result.tiles and manifest["url"] == origin + "/start"
+    assert manifest["navigation"] == {
+        "status": status, "redirect_count": 1, "response_url": origin + "/article",
+        "document_url": origin + "/article",
+    }
+    assert bool(manifest["validation_failures"]) == (status >= 400)
+    assert ("navigation-http-error" in {w["code"] for w in manifest["warnings"]}) == (status >= 400)
+
+
+@pytest.mark.parametrize("stalled", [False, True])
+async def test_capture_waits_for_hydration_and_scroll_fetches(
+    stalled, monkeypatch, operator_network_settings,
+):
+    from dataclasses import replace
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    import time
+
+    import pyvips
+
+    release = threading.Event()
+    html = b"""<!doctype html><style>*{margin:0}section{height:160px}</style>
+    <section id="lead"></section><script>
+    const more = color => {
+      const row = document.createElement('section');
+      row.style.background = color; document.body.appendChild(row);
+    };
+    fetch('/first').then(r => r.text()).then(color => {
+      lead.style.background = color; more('#114477');
+      addEventListener('scroll', () => {
+        fetch('/next').then(r => r.text()).then(more);
+      }, {once:true});
+    });
+    </script>"""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/":
+                data, mime = html, "text/html"
+            else:
+                if self.path == "/next" and stalled:
+                    release.wait(8)
+                    return
+                time.sleep(0.55)
+                data = b"#33aa55" if self.path == "/first" else b"#cc6622"
+                mime = "text/plain"
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    settings = replace(operator_network_settings, browser=replace(
+        operator_network_settings.browser, playwright_channel="cft", scroll_settle_ms=0,
+        viewport_overlap_px=0, tile_overlap_px=0,
+    ))
+    monkeypatch.setattr(capture_module, "get_settings", lambda: settings)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        try:
+            result = await capture_module.capture_tiles(CaptureConfig(
+                url=f"http://127.0.0.1:{server.server_port}/", viewport_width=160,
+                viewport_height=160, device_scale_factor=1, long_side_px=160,
+            ))
+        finally:
+            release.set()
+            server.shutdown()
+            server_thread.join()
+    colors = [
+        pyvips.Image.new_from_buffer(t.png_bytes, "").getpoint(20, 20)[:3] for t in result.tiles
+    ]
+    assert colors == [[51, 170, 85], [17, 68, 119]] + ([] if stalled else [[204, 102, 34]])
+    assert ("viewport-data-pending" in {w.code for w in result.manifest.warnings}) == stalled
+    assert bool(result.manifest.validation_failures) == stalled
 
 
 @pytest.mark.asyncio()

@@ -17,7 +17,7 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Sequence
 
-from playwright.async_api import Browser, BrowserContext, Page, async_playwright
+from playwright.async_api import Browser, BrowserContext, Page, Request, async_playwright
 
 from app.auth import current_owner
 from app.blocklist import BlocklistConfig, apply_blocklist, cached_blocklist
@@ -45,11 +45,13 @@ from app.tiler import (
 from app.worker_capacity import SharedResourceCapacity, async_capacity_slot
 
 LOGGER = logging.getLogger(__name__)
-CAPTURE_PIPELINE_VERSION = "source-aware-links-v10"
+CAPTURE_PIPELINE_VERSION = "viewport-data-readiness-v11"
 
 # Do not spend one full network timeout per picture or per scroll step.
 _IMAGE_WAIT_PER_VIEWPORT_MS = 2000
 _IMAGE_WAIT_PER_CAPTURE_MS = 5000
+_DATA_WAIT_PER_VIEWPORT_S = 2.0
+_DATA_WAIT_PER_CAPTURE_S = 5.0
 
 _VERSION_NUM_RE = re.compile(r"(\d+\.\d+\.\d+(?:\.\d+)?)")
 
@@ -209,6 +211,7 @@ class CaptureManifest:
     embedding_requested_model: str | None = None
     embedding_status: str | None = None
     network_policy: dict[str, object] = field(default_factory=dict)
+    navigation: dict[str, object] = field(default_factory=dict)
 
     def metadata_checklist(self) -> dict[str, Any]:
         """Return the mandatory 6-item capture metadata checklist."""
@@ -538,6 +541,7 @@ async def _capture_tiles(config: CaptureConfig, settings: Settings) -> CaptureRe
         requested_browser_channels=settings.browser.playwright_channel,
         fontconfig_sha256=fontconfig_digest(getattr(settings.browser, "fontconfig_file", None)),
         network_policy=egress.summary(),
+        navigation=extra_artifacts.get("navigation", {}),
     )
 
     manifest_payload.seam_markers = seam_markers
@@ -576,6 +580,25 @@ async def _perform_viewport_sweeps(
     list[dict[str, object]],
 ]:
     page = await context.new_page()
+    pending_data: set[Request] = set()
+    data_finished = asyncio.Event()
+    requests_started = 0
+
+    def request_started(request: Request) -> None:
+        nonlocal requests_started
+        if request.resource_type in {"fetch", "xhr"}:
+            requests_started += 1
+            pending_data.add(request)
+            data_finished.clear()
+
+    def request_ended(request: Request) -> None:
+        pending_data.discard(request)
+        if not pending_data:
+            data_finished.set()
+
+    page.on("request", request_started)
+    page.on("requestfinished", request_ended)
+    page.on("requestfailed", request_ended)
     await _mask_automation(page)
     mask_locators = [page.locator(selector) for selector in mask_selectors]
 
@@ -583,7 +606,15 @@ async def _perform_viewport_sweeps(
     response = await page.goto(config.url, wait_until="domcontentloaded", timeout=30000)
     if response is not None and "x-mdwb-egress-denied" in response.headers:
         raise EgressDenied("Capture navigation refused by the network policy")
-    blocklist_hits = await apply_blocklist(page, url=config.url, config=blocklist_config)
+    navigation: dict[str, object] = {}
+    if response is not None:
+        hops = 0
+        previous = response.request.redirected_from
+        while previous is not None:
+            hops += 1
+            previous = previous.redirected_from
+        navigation = {"response_url": response.url, "status": response.status, "redirect_count": hops}
+    blocklist_hits = await apply_blocklist(page, url=page.url, config=blocklist_config)
     await _install_viewport_observers(page)
     warning_entries: list[CaptureWarningEntry] = await collect_capture_warnings(
         page, warning_settings
@@ -619,6 +650,8 @@ async def _perform_viewport_sweeps(
     seen_overlay_keys: set[tuple[str, str, int, str]] = set()
     validation_failures: list[str] = []
     remaining_image_wait_ms = _IMAGE_WAIT_PER_CAPTURE_MS
+    remaining_data_wait = _DATA_WAIT_PER_CAPTURE_S
+    unsettled_sweeps = 0
     viewport_step = max(1, config.viewport_height - viewport_overlap_px)
 
     scroll_height = await _scroll_height(page)
@@ -630,6 +663,7 @@ async def _perform_viewport_sweeps(
         nonlocal shrink_events, retry_attempts, attempt_count, tile_index, sweep_count
         nonlocal overlap_pairs, overlap_matches, previous_tile, y_offset, scroll_height
         nonlocal busy_timeout_count
+        nonlocal unsettled_sweeps
         shrink_events += 1
         if retry_attempts >= shrink_retry_limit:
             raise RuntimeError(
@@ -657,6 +691,7 @@ async def _perform_viewport_sweeps(
         dom_overlay_entries.clear()
         seen_overlay_keys.clear()
         validation_failures.clear()
+        unsettled_sweeps = 0
         y_offset = 0.0
         scroll_height = new_height
         attempt_count += 1
@@ -666,6 +701,20 @@ async def _perform_viewport_sweeps(
             busy_timeout_count += 1
 
     while sweep_count < max_steps:
+        # DOM quietness can precede hydration or a new batch of feed rows.
+        # Observe actual browser requests before sampling geometry and pixels.
+        if pending_data and remaining_data_wait > 0:
+            started = time.monotonic()
+            try:
+                async with asyncio.timeout(min(remaining_data_wait, _DATA_WAIT_PER_VIEWPORT_S)):
+                    while pending_data:
+                        await data_finished.wait()
+                        await _stabilize_viewport(page, settle_ms=0)
+            except TimeoutError:
+                pass
+            remaining_data_wait -= time.monotonic() - started
+        data_unsettled = bool(pending_data)
+        starts_before_sampling = requests_started
         # An image can change layout when its intrinsic size becomes known.
         # Measure coordinates only after waiting for the visible image requests.
         pending_images, broken_images, waited_ms = await _settle_visible_images(
@@ -731,6 +780,10 @@ async def _perform_viewport_sweeps(
                 f"Viewport sweep {sweep_count} at y={y_offset:g}: "
                 f"{pending_images} visible image(s) still loading, {broken_images} failed to load"
             )
+        # A request may start and finish between measuring the DOM and reading
+        # the pixels. Even an empty pending set then cannot establish readiness.
+        if data_unsettled or requests_started != starts_before_sampling:
+            unsettled_sweeps += 1
         for box_entry in step_boxes:
             css_box = box_entry.get("css_box")
             css_y = int(round(float(css_box.get("y", 0)))) if isinstance(css_box, dict) else 0
@@ -849,6 +902,20 @@ async def _perform_viewport_sweeps(
             count=float(len(validation_failures)),
             threshold=0.0,
         ))
+    if unsettled_sweeps:
+        validation_failures.append(f"Data requests were unsettled on {unsettled_sweeps} viewport(s)")
+        warning_entries.append(CaptureWarningEntry(
+            code="viewport-data-pending",
+            message="Data requests were pending or began while the viewport was being captured.",
+            count=float(unsettled_sweeps),
+            threshold=0.0,
+        ))
+    if response is not None and response.status >= 400:
+        failure = f"Main document navigation returned HTTP {response.status}"
+        validation_failures.append(failure)
+        warning_entries.append(CaptureWarningEntry(
+            code="navigation-http-error", message=failure, count=1.0, threshold=0.0,
+        ))
     truncated_by_max_steps = (
         not reached_bottom
         and sweep_count >= max_steps
@@ -905,6 +972,7 @@ async def _perform_viewport_sweeps(
         _artifacts_out["abandoned_tiles"] = abandoned_tiles
         _artifacts_out["dom_overlay"] = dom_overlay_entries
         _artifacts_out["document_url"] = document_url
+        _artifacts_out["navigation"] = {**navigation, "document_url": document_url}
     return (
         tiles,
         stats,

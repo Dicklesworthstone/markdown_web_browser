@@ -131,6 +131,7 @@ async def test_redis_worker_rechecks_cache_after_queue_wait(tmp_path, monkeypatc
     ("observed-viewport-geometry-v7", True),
     ("table-aware-stitch-v8", True),
     ("visible-image-readiness-v9", True),
+    ("source-aware-links-v10", False),
     ("source-aware-links-v10", True),
 ])
 async def test_claimed_reservation_executes_with_current_identity(
