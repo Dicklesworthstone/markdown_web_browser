@@ -502,7 +502,8 @@ class CrawlOrchestrator:
         finally:
             async def drain() -> None:
                 for task in children.values():
-                    task.cancel()
+                    if not task.cancelling():
+                        task.cancel()
                 if children:
                     await asyncio.gather(*children.values(), return_exceptions=True)
 
@@ -1053,28 +1054,37 @@ class CrawlOrchestrator:
         self._shutting_down = True
         from app.jobs import _await_admitted_task
 
-        if self._admissions:
-            async def drain_admissions() -> None:
+        async def drain() -> None:
+            # Cancellation must not stop between these stages: admission can
+            # create a traversal, and each traversal can own an admitted write.
+            if self._admissions:
                 await asyncio.gather(*self._admissions, return_exceptions=True)
-
-            await _await_admitted_task(asyncio.create_task(drain_admissions()))
-        paused: list[asyncio.Task[None]] = []
-        if self._recovery_task is not None:
-            self._recovery_task.cancel()
-            paused.append(self._recovery_task)
-        for crawl_id, task in tuple(self._tasks.items()):
-            if crawl_id in self._durable_ids:
-                task.cancel()
-                paused.append(task)
-        if paused:
-            async def drain() -> None:
+            paused: list[asyncio.Task[None]] = []
+            if self._recovery_task is not None:
+                if not self._recovery_task.cancelling():
+                    self._recovery_task.cancel()
+                paused.append(self._recovery_task)
+            for crawl_id, task in tuple(self._tasks.items()):
+                if crawl_id in self._durable_ids:
+                    if not task.cancelling():
+                        task.cancel()
+                    paused.append(task)
+            if paused:
                 await asyncio.gather(*paused, return_exceptions=True)
+            ephemeral = {
+                crawl_id: task for crawl_id, task in self._tasks.items()
+                if crawl_id not in self._durable_ids
+            }
+            try:
+                async with asyncio.TaskGroup() as group:
+                    for crawl_id in ephemeral:
+                        group.create_task(self.cancel_crawl(crawl_id))
+            finally:
+                # Public cancellation has a response deadline. Resource shutdown
+                # still owns cleanup that continues beyond that deadline.
+                await asyncio.gather(*ephemeral.values(), return_exceptions=True)
 
-            await _await_admitted_task(asyncio.create_task(drain()))
-        async with asyncio.TaskGroup() as group:
-            for crawl_id in tuple(self._tasks):
-                if crawl_id not in self._durable_ids:
-                    group.create_task(self.cancel_crawl(crawl_id))
+        await _await_admitted_task(asyncio.create_task(drain()))
 
 
 # Global crawler instance
@@ -1263,7 +1273,7 @@ async def run_crawl(
         max_concurrency=max_concurrency,
     )
 
-    from app.jobs import JobManager
+    from app.jobs import JobManager, JobShutdownTimeout, _await_admitted_task
 
     manager = job_manager or JobManager()
     crawler = CrawlOrchestrator(job_manager=manager)
@@ -1278,5 +1288,10 @@ async def run_crawl(
             if job_manager is None:
                 try:
                     await manager.shutdown()
+                except (JobShutdownTimeout, asyncio.CancelledError):
+                    # Keep the owned Store alive until admitted writes release
+                    # their fences, even after a deadline or caller cancellation.
+                    await _await_admitted_task(asyncio.create_task(manager.wait_closed()))
+                    raise
                 finally:
                     await manager.store.aclose()

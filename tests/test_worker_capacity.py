@@ -1473,6 +1473,300 @@ async def test_watchdog_actual_timeout_keeps_writer_fenced_until_cleanup_finishe
         await store.aclose()
 
 
+@pytest.mark.parametrize("blocked_status", ["CAPTURING", "DONE"])
+async def test_shutdown_deadline_retains_admitted_native_write_and_writer_fence(
+    tmp_path, monkeypatch, blocked_status,
+):
+    from app.jobs import JobCapacityError, JobManager, JobShutdownTimeout
+    from app.schemas import JobCreateRequest
+    from app.store import StorageConfig, Store
+    from tests.test_job_manager import _fake_runner
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store, runner=_fake_runner, max_active_jobs=1)
+    entered, release = Event(), Event()
+    update = store.update_status
+
+    def gated_update(**kwargs):
+        effective = update(**kwargs)
+        if kwargs["status"] == blocked_status:
+            entered.set()
+            assert release.wait(10), "test must release the admitted status write"
+        return effective
+
+    monkeypatch.setattr(store, "update_status", gated_update)
+    waiter = None
+    try:
+        job_id = (await manager.create_job(JobCreateRequest(
+            url="https://example.com/shutdown-native-write", reuse_cache=False,
+        )))["id"]
+        capture = manager._tasks[job_id]
+        assert await asyncio.to_thread(entered.wait, 3)
+        waiter = asyncio.create_task(manager.shutdown(timeout_s=0.03))
+        done, _ = await asyncio.wait({waiter}, timeout=0.5)
+        assert done, "the caller deadline must not wait for a running native write"
+        with pytest.raises(JobShutdownTimeout):
+            waiter.result()
+        drain = manager._shutdown_task
+        assert drain is not None and not drain.done() and not manager.shutdown_complete
+        assert manager._tasks[job_id] is capture and not capture.done()
+        assert manager._capture_slots.locked()
+        with pytest.raises(Retry), capture_writer_lock(store.db_path, job_id, retry_delay=1):
+            pytest.fail("shutdown abandoned a writer still returning from its commit")
+        with pytest.raises(JobCapacityError):
+            await manager.create_job(JobCreateRequest(url="https://example.com/after-shutdown"))
+        with pytest.raises(RuntimeError, match="shutdown is draining"):
+            manager.start_watchdog()
+        with pytest.raises(JobShutdownTimeout):
+            await manager.shutdown(timeout_s=0)
+        assert manager._shutdown_task is drain
+
+        release.set()
+        await asyncio.wait_for(manager.wait_closed(), 3)
+        assert manager.shutdown_complete and not manager._tasks
+        assert not manager._capture_slots.locked()
+        record = store.fetch_run(job_id)
+        assert record is not None and record.status == blocked_status
+        assert store.dispatch_cancel_reason(job_id) is None
+        with capture_writer_lock(store.db_path, job_id, retry_delay=1):
+            pass
+        await manager.shutdown(timeout_s=0)
+    finally:
+        release.set()
+        if waiter is not None:
+            await asyncio.gather(waiter, return_exceptions=True)
+        await manager.wait_closed()
+        await store.aclose()
+
+
+async def test_cancelling_shutdown_waiter_preserves_shared_cleanup(tmp_path):
+    from app.jobs import JobManager, JobShutdownTimeout
+    from app.schemas import JobCreateRequest
+    from app.store import StorageConfig, Store
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    entered, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def runner(**kwargs):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            draining.set()
+            await release.wait()
+
+    manager = JobManager(store=store, runner=runner, job_timeout_seconds=0, max_active_jobs=1)
+    waiter = None
+    try:
+        job_id = (await manager.create_job(JobCreateRequest(
+            url="https://example.com/cancel-shutdown", reuse_cache=False,
+        )))["id"]
+        capture = manager._tasks[job_id]
+        await asyncio.wait_for(entered.wait(), 3)
+        waiter = asyncio.create_task(manager.shutdown(timeout_s=30))
+        await asyncio.wait_for(draining.wait(), 3)
+        drain = manager._shutdown_task
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(waiter, 1)
+        assert drain is not None and not drain.done() and not drain.cancelling()
+        with pytest.raises(JobShutdownTimeout):
+            await manager.shutdown(timeout_s=0.03)
+        assert manager._shutdown_task is drain
+        assert not capture.done() and capture.cancelling() == 1
+        assert manager._capture_slots.locked()
+        with pytest.raises(Retry), capture_writer_lock(store.db_path, job_id, retry_delay=1):
+            pytest.fail("a cancelled shutdown waiter released the active writer")
+        release.set()
+        await asyncio.wait_for(manager.wait_closed(), 3)
+        assert manager.shutdown_complete and not manager._tasks
+    finally:
+        release.set()
+        if waiter is not None:
+            await asyncio.gather(waiter, return_exceptions=True)
+        await manager.wait_closed()
+        await store.aclose()
+
+
+async def test_shutdown_tracks_writer_release_after_capture_completed(tmp_path, monkeypatch):
+    import app.jobs as jobs_module
+    from app.jobs import JobManager, JobShutdownTimeout
+    from app.schemas import JobCreateRequest
+    from app.store import StorageConfig, Store
+    from tests.test_job_manager import _fake_runner
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store, runner=_fake_runner)
+    entered, release = Event(), Event()
+    acquire = jobs_module._try_capture_lease
+
+    class DelayedRelease:
+        def __init__(self, lease):
+            self.lease = lease
+
+        def __exit__(self, *args):
+            entered.set()
+            assert release.wait(10), "test must release the writer fence"
+            return self.lease.__exit__(*args)
+
+    async def gated_acquire(*args):
+        lease = await acquire(*args)
+        return DelayedRelease(lease) if lease is not None else None
+
+    monkeypatch.setattr(jobs_module, "_try_capture_lease", gated_acquire)
+    try:
+        job_id = (await manager.create_job(JobCreateRequest(
+            url="https://example.com/shutdown-unlock", reuse_cache=False,
+        )))["id"]
+        capture = manager._tasks[job_id]
+        assert await asyncio.to_thread(entered.wait, 3)
+        record = store.fetch_run(job_id)
+        assert record is not None and record.status == "DONE"
+        assert manager._tasks[job_id] is capture and not capture.done()
+        with pytest.raises(JobShutdownTimeout):
+            await manager.shutdown(timeout_s=0.03)
+        assert not manager.shutdown_complete
+        with pytest.raises(Retry), capture_writer_lock(store.db_path, job_id, retry_delay=1):
+            pytest.fail("shutdown ignored the outer writer release")
+        release.set()
+        await asyncio.wait_for(manager.wait_closed(), 3)
+        assert manager.shutdown_complete and not manager._tasks
+        assert store.read_job_events(job_id, owner=None)[-1]["snapshot"]["state"] == "DONE"
+        with capture_writer_lock(store.db_path, job_id, retry_delay=1):
+            pass
+    finally:
+        release.set()
+        await manager.wait_closed()
+        await store.aclose()
+
+
+async def test_shutdown_cancels_recovered_dispatch_once_and_drains_its_child(tmp_path):
+    from app.jobs import JobManager, JobShutdownTimeout
+    from app.schemas import JobCreateRequest
+    from app.store import StorageConfig, Store
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    started = asyncio.Event()
+
+    async def interrupted_runner(**kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    initial = JobManager(store=store, runner=interrupted_runner, job_timeout_seconds=0)
+    entered, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def recovered_runner(**kwargs):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            draining.set()
+            await release.wait()
+
+    recovered = JobManager(store=store, runner=recovered_runner, job_timeout_seconds=0)
+    try:
+        job_id = (await initial.create_job(JobCreateRequest(
+            url="https://example.com/recovered-shutdown", reuse_cache=False,
+        )))["id"]
+        await asyncio.wait_for(started.wait(), 3)
+        await initial.shutdown()
+        await recovered.recover_dispatches()
+        await asyncio.wait_for(entered.wait(), 3)
+        wrapper, capture = recovered._dispatch_tasks[job_id], recovered._tasks[job_id]
+        with pytest.raises(JobShutdownTimeout):
+            await recovered.shutdown(timeout_s=0.03)
+        assert draining.is_set() and not wrapper.done() and not capture.done()
+        assert wrapper.cancelling() == 1 and capture.cancelling() == 1
+        with pytest.raises(JobShutdownTimeout):
+            await recovered.shutdown(timeout_s=0)
+        assert capture.cancelling() == 1
+        with pytest.raises(Retry), capture_writer_lock(store.db_path, job_id, retry_delay=1):
+            pytest.fail("the recovered dispatch released its child's writer fence")
+        release.set()
+        await asyncio.wait_for(recovered.wait_closed(), 3)
+        assert recovered.shutdown_complete and not recovered._tasks and not recovered._dispatch_tasks
+        record = store.fetch_run(job_id)
+        assert record is not None and record.status == "CAPTURING"
+        assert store.dispatch_cancel_reason(job_id) is None
+        with capture_writer_lock(store.db_path, job_id, retry_delay=1):
+            pass
+    finally:
+        release.set()
+        await initial.wait_closed()
+        await recovered.wait_closed()
+        await store.aclose()
+
+
+async def test_worker_finalizer_retains_execution_capacity_after_shutdown_deadline(
+    tmp_path, monkeypatch,
+):
+    from app.jobs import JobManager
+    from app.queue import _finalize_job_manager
+    from app.schemas import JobCreateRequest
+    from app.store import StorageConfig, Store
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    entered, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def runner(**kwargs):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            draining.set()
+            await release.wait()
+
+    manager = JobManager(store=store, runner=runner, job_timeout_seconds=0)
+    shutdown = manager.shutdown
+
+    async def short_shutdown():
+        await shutdown(timeout_s=0.03)
+
+    monkeypatch.setattr(manager, "shutdown", short_shutdown)
+    capacity = SharedResourceCapacity(store.db_path, 1)
+    slot = capacity.try_acquire()
+    assert slot is not None
+
+    async def finish_worker():
+        try:
+            await _finalize_job_manager(manager)
+        finally:
+            slot.close()
+
+    finalizer = None
+    try:
+        job_id = (await manager.create_job(JobCreateRequest(
+            url="https://example.com/worker-drain", reuse_cache=False,
+        )))["id"]
+        await asyncio.wait_for(entered.wait(), 3)
+        finalizer = asyncio.create_task(finish_worker())
+        await asyncio.wait_for(draining.wait(), 3)
+        done, _ = await asyncio.wait({finalizer}, timeout=0.1)
+        assert not done and not manager.shutdown_complete
+        finalizer.cancel()
+        await asyncio.sleep(0)
+        finalizer.cancel()
+        await asyncio.sleep(0)
+        assert not finalizer.done() and capacity.try_acquire() is None
+        with pytest.raises(Retry), capture_writer_lock(store.db_path, job_id, retry_delay=1):
+            pytest.fail("the worker released capture ownership before admitted work drained")
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(finalizer, 3)
+        assert manager.shutdown_complete
+        replacement = capacity.try_acquire()
+        assert replacement is not None
+        replacement.close()
+    finally:
+        release.set()
+        if finalizer is not None:
+            await asyncio.gather(finalizer, return_exceptions=True)
+        await manager.wait_closed()
+        slot.close()
+        capacity.close()
+        await store.aclose()
+
+
 def test_worker_launcher_defaults_to_all_priorities(monkeypatch):
     from scripts import run_worker
 

@@ -1147,6 +1147,82 @@ async def test_application_shutdown_drains_crawler_before_manager_and_store(monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("timed_out", [False, True])
+@pytest.mark.parametrize("interrupt_drain", [False, True])
+async def test_application_shutdown_keeps_store_open_until_interrupted_cleanup_drains(
+    monkeypatch, timed_out, interrupt_drain,
+):
+    import asyncio
+    from app import main as api
+    from app.jobs import JobShutdownTimeout
+
+    drain_started = asyncio.Event()
+    release = asyncio.Event()
+    closed = asyncio.Event()
+    order = []
+
+    class Crawler:
+        def startup(self):
+            pass
+
+        async def recover_pending(self):
+            pass
+
+        async def shutdown(self):
+            order.append("crawler-stop")
+
+    class Manager:
+        def start_watchdog(self):
+            pass
+
+        async def shutdown(self):
+            order.append("manager-stop")
+            if timed_out:
+                raise JobShutdownTimeout("controlled cleanup deadline")
+            raise asyncio.CancelledError
+
+        async def wait_closed(self):
+            drain_started.set()
+            await release.wait()
+            order.append("manager-drained")
+
+    class Storage:
+        async def aclose(self):
+            order.append("store-close")
+            closed.set()
+
+    async def exporter():
+        pass
+
+    async def use_lifespan():
+        async with api._lifespan(api.app):
+            pass
+
+    monkeypatch.setattr(api, "_crawler", Crawler())
+    monkeypatch.setattr(api, "JOB_MANAGER", Manager())
+    monkeypatch.setattr(api, "_active_store", lambda: Storage())
+    monkeypatch.setattr(api, "_start_prometheus_exporter", exporter)
+    task = asyncio.create_task(use_lifespan())
+    try:
+        await asyncio.wait_for(drain_started.wait(), 1)
+        assert not closed.is_set() and not task.done()
+        if interrupt_drain:
+            for _ in range(2):
+                task.cancel()
+                await asyncio.sleep(0)
+            assert not closed.is_set() and not task.done()
+        release.set()
+        error = JobShutdownTimeout if timed_out and not interrupt_drain else asyncio.CancelledError
+        with pytest.raises(error):
+            await task
+        assert closed.is_set()
+        assert order == ["crawler-stop", "manager-stop", "manager-drained", "store-close"]
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("child_state", "expected_status"),
     [

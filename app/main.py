@@ -58,8 +58,10 @@ from app.jobs import (
     GlobalEventHistoryGap,
     JobCapacityError,
     JobManager,
+    JobShutdownTimeout,
     JobSnapshot,
     JobState,
+    _await_admitted_task,
     _await_thread_write,
     _parse_markdown_sections,
     build_signed_webhook_sender,
@@ -190,6 +192,13 @@ async def _lifespan(_: FastAPI):
         finally:
             try:
                 await JOB_MANAGER.shutdown()
+            except (JobShutdownTimeout, asyncio.CancelledError):
+                # A deadline bounds the caller's wait, not an admitted native
+                # write. Keep the owning lifespan and Store alive until the
+                # writer releases its fence, then propagate the interruption.
+                LOGGER.warning("Application shutdown is waiting for admitted capture cleanup")
+                await _await_admitted_task(asyncio.create_task(JOB_MANAGER.wait_closed()))
+                raise
             finally:
                 active_store = _active_store()
                 if hasattr(active_store, "aclose"):

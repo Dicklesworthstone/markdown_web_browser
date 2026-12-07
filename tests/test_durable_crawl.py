@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from dataclasses import asdict, replace
+from datetime import datetime, timezone
 from threading import Event
 from typing import cast
 
@@ -1057,3 +1058,162 @@ async def test_crawl_cancel_then_pause_drains_each_pending_child_admission(tmp_p
         await crawler.shutdown()
         await manager.shutdown()
         await store.aclose()
+
+
+@pytest.mark.parametrize("stage", ["admission", "durable-parent"])
+async def test_cancelled_shutdown_finishes_every_crawl_cleanup_stage(tmp_path, monkeypatch, stage):
+    from app.jobs import _try_capture_lease
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    capture_entered, ephemeral_entered, ephemeral_cleaned = (asyncio.Event() for _ in range(3))
+    coordinator_cleaning, release_coordinator = asyncio.Event(), asyncio.Event()
+    admission_entered, release_admission = Event(), Event()
+    coordinator_cancellations = []
+
+    async def runner(**kwargs):
+        capture_entered.set()
+        await asyncio.Event().wait()
+
+    async def ephemeral_capture(url):
+        ephemeral_entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            ephemeral_cleaned.set()
+
+    manager = JobManager(store=store, runner=runner)
+    crawler = CrawlOrchestrator(job_manager=manager)
+    complete_page = crawler._complete_durable_page
+
+    async def blocked_coordinator(*args, **kwargs):
+        try:
+            await complete_page(*args, **kwargs)
+        finally:
+            coordinator_cleaning.set()
+            await release_coordinator.wait()
+            task = asyncio.current_task()
+            assert task is not None
+            coordinator_cancellations.append(task.cancelling())
+
+    monkeypatch.setattr(crawler, "_complete_durable_page", blocked_coordinator)
+    admission = shutdown = None
+    try:
+        crawl_id = await crawler.start_crawl(crawl_config(max_depth=0), reuse_cache=False)
+        await asyncio.wait_for(capture_entered.wait(), 3)
+        await crawler.start_crawl(crawl_config(max_depth=0), capture_fn=ephemeral_capture)
+        await asyncio.wait_for(ephemeral_entered.wait(), 3)
+        if stage == "admission":
+            assert crawler._durable is not None
+            create = crawler._durable.create
+
+            def blocked_create(**kwargs):
+                admission_entered.set()
+                assert release_admission.wait(5)
+                return create(**kwargs)
+
+            monkeypatch.setattr(crawler._durable, "create", blocked_create)
+            admission = asyncio.create_task(crawler.start_crawl(crawl_config(max_depth=0)))
+            assert await asyncio.to_thread(admission_entered.wait, 3)
+        shutdown = asyncio.create_task(crawler.shutdown())
+        if stage == "admission":
+            await asyncio.sleep(0)
+            shutdown.cancel()
+            release_admission.set()
+            assert admission is not None
+            admitted_id = await asyncio.wait_for(admission, 3)
+            assert crawler._durable is not None
+            assert crawler._durable.get(admitted_id, owner=None) is not None
+        await asyncio.wait_for(coordinator_cleaning.wait(), 3)
+        shutdown.cancel()
+        await asyncio.sleep(0)
+        shutdown.cancel()
+        assert not shutdown.done() and not ephemeral_cleaned.is_set()
+        assert await _try_capture_lease(store.db_path, f"crawl:{crawl_id}") is None
+        release_coordinator.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(shutdown, 3)
+        assert ephemeral_cleaned.is_set()
+        assert coordinator_cancellations == [1]
+        assert all(task.done() for task in crawler._tasks.values())
+        lease = await _try_capture_lease(store.db_path, f"crawl:{crawl_id}")
+        assert lease is not None
+        lease.__exit__(None, None, None)
+    finally:
+        release_admission.set()
+        release_coordinator.set()
+        if admission is not None:
+            await asyncio.gather(admission, return_exceptions=True)
+        if shutdown is not None:
+            await asyncio.gather(shutdown, return_exceptions=True)
+        await crawler.shutdown()
+        await manager.shutdown()
+        await store.aclose()
+
+
+@pytest.mark.parametrize("interruption", ["timeout", "cancellation"])
+async def test_owned_sdk_manager_drains_before_store_close(tmp_path, monkeypatch, interruption):
+    import app.jobs as jobs_module
+    from app.crawler import RobotsChecker, run_crawl
+    from app.jobs import JobShutdownTimeout
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    cancelling, release, shutdown_started, timed_out = (asyncio.Event() for _ in range(4))
+    closed = []
+
+    async def allow(self, url):
+        return True
+
+    async def runner(**kwargs):
+        await _fake_runner(**kwargs)
+        store.update_status(
+            job_id=kwargs["job_id"], status="DONE", finished_at=datetime.now(timezone.utc)
+        )
+        await manager._adopt_committed_terminal(kwargs["job_id"])
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelling.set()
+            await release.wait()
+            raise
+
+    manager = JobManager(store=store, runner=runner)
+    shutdown, close = manager.shutdown, store.aclose
+
+    async def bounded_shutdown():
+        shutdown_started.set()
+        try:
+            await shutdown(timeout_s=0.02 if interruption == "timeout" else 30)
+        except JobShutdownTimeout:
+            timed_out.set()
+            raise
+
+    async def close_after_cleanup():
+        assert manager.shutdown_complete
+        closed.append(True)
+        await close()
+
+    monkeypatch.setattr(RobotsChecker, "can_fetch", allow)
+    monkeypatch.setattr(jobs_module, "JobManager", lambda: manager)
+    monkeypatch.setattr(manager, "shutdown", bounded_shutdown)
+    monkeypatch.setattr(store, "aclose", close_after_cleanup)
+    caller = asyncio.create_task(run_crawl("https://example.com/", max_depth=0, max_pages=1))
+    try:
+        await asyncio.wait_for(shutdown_started.wait(), 5)
+        await asyncio.wait_for(cancelling.wait(), 3)
+        if interruption == "timeout":
+            await asyncio.wait_for(timed_out.wait(), 3)
+        else:
+            caller.cancel()
+        await asyncio.sleep(0.03)
+        assert not caller.done() and closed == []
+        assert not manager.shutdown_complete
+        release.set()
+        with pytest.raises(JobShutdownTimeout if interruption == "timeout" else asyncio.CancelledError):
+            await asyncio.wait_for(caller, 3)
+        assert manager.shutdown_complete and closed == [True]
+    finally:
+        release.set()
+        caller.cancel()
+        await asyncio.gather(caller, return_exceptions=True)
+        await manager.wait_closed()
+        await close()

@@ -2824,7 +2824,7 @@ async def test_cache_lifecycle_accounting_invalidation_and_clear(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     """Verify miss -> hit -> refresh accounting, URL invalidation, and clear without deleting files."""
-    from fastapi.testclient import TestClient
+    from httpx import ASGITransport, AsyncClient
     import app.main as main_module
 
     base_settings = jobs_module.global_settings
@@ -2873,8 +2873,12 @@ async def test_cache_lifecycle_accounting_invalidation_and_clear(
     assert by_id[hit_snap["id"]]["cache_source_job_id"] == miss_snap["id"]
     assert by_id[refresh_snap["id"]]["cache_hit"] is False
 
-    with TestClient(main_module.app) as client:
-        metrics_resp = client.get("/metrics/cache")
+    # Captures and the application lifespan must share their task-owning loop.
+    async with (
+        main_module.app.router.lifespan_context(main_module.app),
+        AsyncClient(transport=ASGITransport(app=main_module.app), base_url="http://testserver") as client,
+    ):
+        metrics_resp = await client.get("/metrics/cache")
         assert metrics_resp.status_code == 200
         metrics_data = metrics_resp.json()
         assert metrics_data["enabled"] is True
@@ -2884,14 +2888,14 @@ async def test_cache_lifecycle_accounting_invalidation_and_clear(
         assert abs(metrics_data["hit_rate"] - (1 / 3)) < 1e-6
 
         # 4. Invalidate URL via JSON body and confirm next request is a miss while files remain on disk
-        inv_resp = client.post("/admin/cache/invalidate", json={"url": url})
+        inv_resp = await client.post("/admin/cache/invalidate", json={"url": url})
         assert inv_resp.status_code == 200
         inv_data = inv_resp.json()
         assert inv_data["removed"] is True
         assert inv_data["invalidated_entries"] >= 1
         assert manifest_file.exists(), "Cache invalidation must never delete artifact files"
 
-        metrics_after_inv = client.get("/metrics/cache").json()
+        metrics_after_inv = (await client.get("/metrics/cache")).json()
         assert metrics_after_inv["entries"] == 0
 
         post_inv_snap = await manager.create_job(JobCreateRequest(url=url))
@@ -2899,12 +2903,12 @@ async def test_cache_lifecycle_accounting_invalidation_and_clear(
         await manager._tasks[post_inv_snap["id"]]
 
         # 5. Clear all cache entries and confirm non-destructive metadata invalidation
-        clear_resp = client.post("/admin/cache/clear")
+        clear_resp = await client.post("/admin/cache/clear")
         assert clear_resp.status_code == 200
         clear_data = clear_resp.json()
         assert clear_data["cleared_entries"] >= 1
         assert manifest_file.exists(), "Cache clear must never delete artifact files"
-        assert client.get("/metrics/cache").json()["entries"] == 0
+        assert (await client.get("/metrics/cache")).json()["entries"] == 0
 
 
 def test_cache_key_sensitive_to_style_blocklist_prompt_semantic_and_profile_state(

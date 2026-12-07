@@ -19,6 +19,7 @@ import json
 import re
 from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
 import logging
+import math
 
 import httpx
 import httpcore
@@ -74,6 +75,15 @@ from app.stitch import StitchResult, stitch_markdown
 from app.warning_log import append_warning_log, summarize_dom_assists
 
 LOGGER = logging.getLogger(__name__)
+
+
+class JobShutdownTimeout(TimeoutError):
+    """Shutdown stopped waiting while owned cleanup is still draining.
+
+    The manager remains closed to admission. Call ``wait_closed`` before
+    disposing its Store or releasing an enclosing worker's execution slot.
+    """
+
 
 WebhookSender = Callable[[str, dict[str, Any]], Awaitable[None]]
 _EVENT_HISTORY_LIMIT = 500
@@ -438,6 +448,7 @@ class JobManager:
         self._tag_locks: dict[str, asyncio.Lock] = {}
         self._job_owners: Dict[str, str | None] = {}
         self._watchdog_task: asyncio.Task[None] | None = None
+        self._shutdown_task: asyncio.Task[None] | None = None
         self._started_at = datetime.now(timezone.utc)
         self._shutdown = False
 
@@ -715,7 +726,6 @@ class JobManager:
             try:
                 await self.flush_events()
             finally:
-                self._tasks.pop(job_id, None)
                 self._cache_keys.pop(job_id, None)
 
     async def create_job(
@@ -965,7 +975,7 @@ class JobManager:
                     )
                 )
                 self._tasks[job_id] = task
-                task.add_done_callback(self._job_finished)
+                task.add_done_callback(lambda completed: self._job_finished(job_id, completed))
                 return self._snapshot_payload(job_id)
 
         async def run() -> None:
@@ -985,7 +995,7 @@ class JobManager:
         self._tasks[job_id] = task
         if preallocated or local_options is not None:
             self._resumable_jobs.add(job_id)
-        task.add_done_callback(self._job_finished)
+        task.add_done_callback(lambda completed: self._job_finished(job_id, completed))
         return self._snapshot_payload(job_id)
 
     def _inflight_cache_source(self, cache_key: str, owner: str | None) -> str | None:
@@ -1088,7 +1098,6 @@ class JobManager:
                     await self.flush_events()
                 finally:
                     self._local_writers.discard(job_id)
-                    self._tasks.pop(job_id, None)
                     self._cache_keys.pop(job_id, None)
                     if lease is not None:
                         await asyncio.to_thread(lease.__exit__, None, None, None)
@@ -1107,8 +1116,15 @@ class JobManager:
                 return
             await asyncio.sleep(0.25)
 
-    @staticmethod
-    def _job_finished(task: asyncio.Task[None]) -> None:
+    def _job_finished(self, job_id: str, task: asyncio.Task[None]) -> None:
+        # Keep the actual owner reachable until its outer cleanup releases the
+        # writer fence. The pipeline's inner finally can finish before that.
+        if self._tasks.get(job_id) is task:
+            self._tasks.pop(job_id, None)
+            self._cache_keys.pop(job_id, None)
+            self._resumable_jobs.discard(job_id)
+            self._timed_out_jobs.discard(job_id)
+        self._dispatch_wakeup.set()
         if not task.cancelled():
             error = task.exception()
             if error is not None:
@@ -2091,6 +2107,11 @@ class JobManager:
 
     def start_watchdog(self) -> None:
         """Start the background watchdog task to monitor for stuck jobs."""
+        if self._shutdown_task is not None:
+            if not self._shutdown_task.done():
+                raise RuntimeError("Cannot restart a job manager while shutdown is draining")
+            self._shutdown_task.result()
+            self._shutdown_task = None
         if self._watchdog_task is None or self._watchdog_task.done():
             self._shutdown = False
             self._started_at = datetime.now(timezone.utc)
@@ -2101,24 +2122,46 @@ class JobManager:
             self.start_webhook_dispatcher()
             LOGGER.info("Job watchdog started with %ds timeout", self._job_timeout_seconds)
 
+    def _shutdown_tasks(self) -> set[asyncio.Future[Any]]:
+        """Snapshot live owners, including admission and outer writer cleanup."""
+        tasks: set[asyncio.Future[Any] | None] = {
+            self._watchdog_task,
+            self._local_recovery_task,
+            self._webhook_dispatcher,
+            *self._tasks.values(),
+            *self._dispatch_tasks.values(),
+            *self._webhook_tasks,
+            *self._admission_tasks,
+        }
+        return {task for task in tasks if task is not None and not task.done()}
+
+    def _request_shutdown(self, tasks: set[asyncio.Future[Any]]) -> None:
+        # Recovered dispatch wrappers await their capture child directly. A
+        # cancellation of that wrapper already reaches the child; cancelling
+        # both can interrupt the child's first cancellation cleanup.
+        delegated = {
+            self._tasks.get(job_id)
+            for job_id, wrapper in self._dispatch_tasks.items()
+            if wrapper in tasks
+        }
+        for task in tasks:
+            if task in delegated:
+                continue
+            # A second shutdown waiter must not interrupt an earlier caller's
+            # cancellation cleanup. The task retains its original drain.
+            if not isinstance(task, asyncio.Task) or not task.cancelling():
+                task.cancel()
+
     async def stop_watchdog(self) -> None:
-        """Stop the watchdog task gracefully."""
+        """Request service shutdown and bound the wait for its current tasks.
+
+        ``shutdown`` reports an incomplete drain explicitly; this helper keeps
+        its historical non-raising behavior for callers stopping monitoring.
+        """
         self._shutdown = True
         deadline = asyncio.get_running_loop().time() + self._shutdown_timeout_seconds
-        active: list[asyncio.Future[Any]] = []
-        if self._watchdog_task and not self._watchdog_task.done():
-            active.append(self._watchdog_task)
-        if self._local_recovery_task and not self._local_recovery_task.done():
-            active.append(self._local_recovery_task)
-        if self._webhook_dispatcher and not self._webhook_dispatcher.done():
-            active.append(self._webhook_dispatcher)
-        for job_id, task in list(self._tasks.items()):
-            if not task.done():
-                active.append(task)
-        active.extend(task for task in self._webhook_tasks if not task.done())
-        active.extend(task for task in self._admission_tasks if not task.done())
-        for task in active:
-            task.cancel()
+        active = self._shutdown_tasks()
+        self._request_shutdown(active)
         if active:
             _, pending = await asyncio.wait(active, timeout=self._shutdown_timeout_seconds)
             if pending:
@@ -2133,25 +2176,58 @@ class JobManager:
                 LOGGER.error("Shutdown deadline exceeded with pending event commits")
 
     async def shutdown(self, *, timeout_s: float = 5.0) -> None:
-        """Pause durable captures and cancel transient jobs with bounded wait."""
-        await self.stop_watchdog()
-        active_tasks = [
-            task for task in {*self._tasks.values(), *self._admission_tasks} if not task.done()
-        ]
-        for job_id in list(self._tasks.keys()):
-            if job_id not in self._resumable_jobs:
-                await self.cancel_job(job_id, reason="server shutdown")
-        if active_tasks:
-            try:
-                await asyncio.wait_for(
-                    asyncio.gather(*active_tasks, return_exceptions=True),
-                    timeout=max(0.1, float(timeout_s)),
-                )
-            except asyncio.TimeoutError:
-                LOGGER.warning(
-                    "Timed out waiting for %d job tasks on shutdown", len(active_tasks)
-                )
-        self._tasks.clear()
+        """Pause captures, raising on a deadline without abandoning their cleanup.
+
+        A timeout bounds this caller's wait, not an already admitted native
+        write. That write retains its task, writer fence, and capacity until it
+        exits. The Store must stay open until ``wait_closed`` finishes.
+        """
+        timeout_s = float(timeout_s)
+        if not math.isfinite(timeout_s) or timeout_s < 0:
+            raise ValueError("shutdown timeout must be finite and nonnegative")
+        cleanup = self._begin_shutdown()
+        done, _ = await asyncio.wait({cleanup}, timeout=timeout_s)
+        if not done:
+            raise JobShutdownTimeout(
+                f"Job shutdown exceeded {timeout_s:g}s; cleanup retains ownership until wait_closed"
+            )
+        cleanup.result()
+
+    def _begin_shutdown(self) -> asyncio.Task[None]:
+        self._shutdown = True
+        if self._shutdown_task is None:
+            self._shutdown_task = asyncio.create_task(self._drain_shutdown(), context=Context())
+            self._shutdown_task.add_done_callback(self._observe_shutdown)
+        return self._shutdown_task
+
+    async def wait_closed(self) -> None:
+        """Wait for the owned drain before closing storage or worker capacity.
+
+        This is the deliberate, unbounded cleanup path. Cancelling a waiter
+        does not cancel the drain, so another owner can continue waiting.
+        """
+        await asyncio.shield(self._begin_shutdown())
+
+    @property
+    def shutdown_complete(self) -> bool:
+        task = self._shutdown_task
+        return (
+            task is not None and task.done() and not task.cancelled()
+            and task.exception() is None
+        )
+
+    @staticmethod
+    def _observe_shutdown(task: asyncio.Task[None]) -> None:
+        if not task.cancelled() and task.exception() is not None:
+            LOGGER.error("Job shutdown cleanup failed: %s", type(task.exception()).__name__)
+
+    async def _drain_shutdown(self) -> None:
+        while active := self._shutdown_tasks():
+            self._request_shutdown(active)
+            await asyncio.gather(*active, return_exceptions=True)
+            # An admission/recovery operation can finish handing off a child
+            # while it drains. Collect those owners before declaring completion.
+        await self.flush_events()
         if self.dispatch_queue is not None:
             await self.dispatch_queue.close()
 
@@ -2166,6 +2242,9 @@ class JobManager:
         jobs_to_clean = []
 
         for job_id, snapshot in list(self._snapshots.items()):
+            task = self._tasks.get(job_id)
+            if task is not None and not task.done():
+                continue
             if not self._is_terminal_value(snapshot["state"]):
                 continue
 
@@ -2198,8 +2277,6 @@ class JobManager:
             self._pending_webhooks.pop(job_id, None)
             self._cache_keys.pop(job_id, None)
             self._tag_locks.pop(job_id, None)
-            # Defensive cleanup of tasks (should already be cleaned up, but just in case)
-            self._tasks.pop(job_id, None)
 
         if jobs_to_clean:
             LOGGER.info("Cleaned up memory for %d completed jobs", len(jobs_to_clean))
@@ -2495,14 +2572,7 @@ class JobManager:
             if slot_acquired:
                 self._capture_started.pop(job_id, None)
                 self._capture_slots.release()
-            try:
-                await self.flush_events()
-            finally:
-                self._tasks.pop(job_id, None)
-                self._cache_keys.pop(job_id, None)
-                self._resumable_jobs.discard(job_id)
-                self._timed_out_jobs.discard(job_id)
-                self._dispatch_wakeup.set()
+            await self.flush_events()
 
     async def _persist_terminal_state(self, job_id: str, state: JobState) -> JobState:
         await self._publish_committed_job_events(job_id)

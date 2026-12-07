@@ -199,7 +199,7 @@ def _reconcile_idle_dispatch(
 
 async def _finalize_job_manager(manager: JobManager) -> None:
     """Keep the worker's slot until callbacks and capture cleanup have drained."""
-    from app.jobs import _await_admitted_task
+    from app.jobs import JobShutdownTimeout, _await_admitted_task
 
     async def finalize() -> None:
         try:
@@ -207,6 +207,9 @@ async def _finalize_job_manager(manager: JobManager) -> None:
         finally:
             try:
                 await manager.shutdown()
+            except JobShutdownTimeout:
+                LOGGER.warning("Worker shutdown deadline exceeded; retaining capture ownership")
+                await manager.wait_closed()
             finally:
                 await manager.flush_events()
 
