@@ -126,6 +126,30 @@ other filters. A semantic-to-lexical continuation explicitly retains the default
 `DONE` state filter. These are suggested commands; the requested search mode is
 never changed automatically.
 
+### Find every occurrence in one capture
+
+`POST /jobs/{id}/find` searches the visible Markdown of a completed capture in document order.
+The query is literal, including spaces and punctuation. Matching is case-insensitive by
+default. It skips link destinations, source comments and the generated links appendix.
+
+```json
+{"query": "annual fee", "limit": 10, "context_chars": 50}
+```
+
+Each match contains its exact `quote`, `start_char`, `end_char`, one-based `source_line`,
+and surrounding `context` beginning at `context_start`. Character offsets count Unicode
+characters in the original Markdown. A recorded `tile_index` identifies the source marker.
+Use the quote, offset and response `markdown_sha256` with `/cite` to verify the stored PNG.
+
+To continue, submit the same options with `start_char` set to `next_start_char` and
+`markdown_sha256` set to the returned digest. A null cursor marks the last page. An
+edited capture returns HTTP 409 with `stale_capture`. The page default is 25 matches
+and the maximum is 100. Set `case_sensitive` to true for case-sensitive matching.
+
+```bash
+mdwb agent find <job-id> "annual fee" --limit 10
+```
+
 ### Citations from exact captured occurrences
 
 `POST /jobs/{id}/cite` accepts a literal span and optional occurrence and revision checks:

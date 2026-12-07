@@ -19,12 +19,13 @@ from typing import Any, Literal, Sequence
 from pydantic import BaseModel, Field, field_validator
 from sqlmodel import col
 
-from app.citations import _source_evidence
+from app.citations import CitationError, _SOURCE, _SOURCE_HASH, _source_evidence
 from app.embeddings import (
     DEFAULT_EMBEDDING_MODEL,
     _validate_finite_nonzero,
     iter_retrieval_embeddings,
 )
+from app.schemas import FindMatch, FindRequest, FindResponse
 from app.store import RunRecord, Store, _HitGroup, _SearchWindow, _extract_sections_for_embedding
 
 MAX_MARKDOWN_BYTES = 4 * 1024 * 1024
@@ -122,6 +123,46 @@ def read_index_source(store: Store, job_id: str) -> tuple[str, list[dict[str, An
         hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
         _extract_sections_for_embedding(markdown, job_id=job_id),
     )
+
+
+def find_occurrences(
+    markdown: str, *, job_id: str, url: str, request: FindRequest,
+) -> FindResponse:
+    """Page through visible literal occurrences without retaining earlier or later matches."""
+    digest = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+    if request.markdown_sha256 is not None and request.markdown_sha256.lower() != digest:
+        raise CitationError(409, "stale_capture", "Captured Markdown changed; restart the find operation")
+    result = FindResponse(
+        job_id=job_id, url=url, query=request.query, case_sensitive=request.case_sensitive,
+        start_char=request.start_char, markdown_sha256=digest,
+    )
+    if request.start_char >= len(markdown):
+        return result
+    pattern = re.compile(re.escape(request.query), 0 if request.case_sensitive else re.IGNORECASE)
+    evidence = _source_evidence(markdown)
+    line_number = markdown.count("\n", 0, request.start_char) + 1
+    counted_until = request.start_char
+    first_region = bisect.bisect_right(evidence.visible, request.start_char, key=lambda r: r[1])
+    for region_index in range(first_region, len(evidence.visible)):
+        left, right = evidence.visible[region_index]
+        for match in pattern.finditer(markdown, max(left, request.start_char), right):
+            start, end = match.span()
+            if len(result.matches) == request.limit:
+                result.next_start_char = start
+                return result
+            source_index = bisect.bisect_right(evidence.regions, start, key=lambda r: r[0]) - 1
+            marker = evidence.regions[source_index][2]
+            tile = _SOURCE.match(marker)
+            tile_index = int(tile[1]) if tile and _SOURCE_HASH.search(marker) else None
+            context_start = max(left, start - request.context_chars)
+            line_number += markdown.count("\n", counted_until, start)
+            counted_until = start
+            result.matches.append(FindMatch(
+                quote=match[0], start_char=start, end_char=end, source_line=line_number,
+                context=markdown[context_start:min(right, end + request.context_chars)],
+                context_start=context_start, tile_index=tile_index,
+            ))
+    return result
 
 
 def _patterns(query: str) -> list[re.Pattern[str]]:

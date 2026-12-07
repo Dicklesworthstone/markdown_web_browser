@@ -42,7 +42,7 @@ class AgentEnvelope(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     schema_name: Literal["mdwb.agent.v1"] = Field(default="mdwb.agent.v1", alias="schema")
-    verb: Literal["capture", "watch", "search", "summarize", "todos", "extract", "cite"]
+    verb: Literal["capture", "watch", "search", "find", "summarize", "todos", "extract", "cite"]
     ok: bool
     status: Literal["complete", "partial", "error"]
     started_at: datetime
@@ -1301,6 +1301,53 @@ class ExtractedSourceSpan(BaseModel):
         if self.end_char - self.start_char != len(self.quote):
             raise ValueError("Source offsets must cover the exact quotation")
         return self
+
+
+class FindRequest(BaseModel):
+    """Find literal non-overlapping occurrences in a single captured Markdown revision."""
+
+    model_config = ConfigDict(extra="forbid")
+    query: str = Field(min_length=1, max_length=512)
+    case_sensitive: bool = False
+    start_char: int = Field(default=0, ge=0)
+    limit: int = Field(default=25, ge=1, le=100)
+    context_chars: int = Field(default=80, ge=0, le=400)
+    markdown_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
+
+    @field_validator("query")
+    @classmethod
+    def require_visible_query(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Find requires a nonblank literal query")
+        return value
+
+
+class FindMatch(ExtractedSourceSpan):
+    """Exact occurrence plus context from the same visible source region."""
+
+    context: str
+    context_start: int = Field(ge=0)
+    tile_index: int | None = Field(default=None, ge=0, description="Tile marker hint; /cite verifies the PNG")
+
+    @model_validator(mode="after")
+    def quote_within_context(self) -> FindMatch:
+        relative = self.start_char - self.context_start
+        if relative < 0 or self.context[relative:relative + len(self.quote)] != self.quote:
+            raise ValueError("Find context must contain this exact quotation at its reported offset")
+        return self
+
+
+class FindResponse(BaseModel):
+    job_id: str
+    url: str
+    query: str
+    case_sensitive: bool
+    start_char: int = Field(ge=0)
+    markdown_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    matches: list[FindMatch] = Field(default_factory=list)
+    next_start_char: int | None = Field(default=None, ge=0)
+    partial: bool = False
+    warnings: list[str] = Field(default_factory=list)
 
 
 class GroundedText(BaseModel):

@@ -653,3 +653,96 @@ def test_agent_overview_bounds_large_tables_and_continues_at_first_omitted_row(s
         assert len(trimmed.content) * 30 < len(default.content)
         assert trimmed.json()["tables"][0]["rows"] == [[labels[0], "Reviewed"]]
         assert client.get(endpoint, params={"table_preview_rows": -1}).status_code == 422
+
+def test_find_pages_distinguish_captured_occurrences_and_verify_their_tiles(secured_cli_api):
+    import hashlib
+    import io
+
+    from PIL import Image, ImageDraw
+
+    from app.stitch import stitch_markdown
+    from app.tiler import TileSlice
+
+    base, key, _, store = secured_cli_api
+    job = "cli-fixture"
+    tiles = []
+    bodies = []
+    for i, (region, label, amount) in enumerate([("North", "Rate", "$20"), ("South", "RATE", "$45")]):
+        line = f"{region} {label}: {amount} per month."
+        image = Image.new("RGB", (240, 72), "white")
+        ImageDraw.Draw(image).text((5, 5), line, fill="black")
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        png = buffer.getvalue()
+        tiles.append(TileSlice(
+            index=i, png_bytes=png, sha256=hashlib.sha256(png).hexdigest(), width=240, height=72,
+            scale=1.0, source_y_offset=72*i, viewport_y_offset=72*i, overlap_px=0,
+            top_overlap_sha256=None, bottom_overlap_sha256=None,
+        ))
+        bodies.append(f"# {region}\n\n東京 😀. {line}\n\n[Details](https://example.com/Rate)\n<!-- Rate -->")
+    markdown = stitch_markdown(bodies, tiles, job_id=job).markdown
+    store.write_tiles(job_id=job, tiles=tiles)
+    store.write_markdown(job_id=job, content=markdown, index_sections=False)
+    store.write_manifest(job_id=job, manifest={"url": "https://example.com/cli-fixture"})
+    store.write_dom_overlay(job_id=job, overlay=[])
+    runner = CliRunner()
+
+    def invoke(args, code=0):
+        result = runner.invoke(mdwb_cli.cli, args)
+        assert result.exit_code == code, result.output
+        return json.loads(result.stdout)
+
+    search = invoke(["agent", "search", '"rate"', "--job-id", job, "--limit", "1",
+                     "--context-chars", "20", "--api-base", base])
+    single, = search["data"]["matches"]
+    digest = single["markdown_sha256"]
+    action, = [args for cmd in search["next_actions"] if (args := shlex.split(cmd))[2] == "find"]
+    assert action[-1] == "rate" and digest in action and base in action
+    first = invoke(action[1:])
+    more = shlex.split(first["next_actions"][0])[1:]
+    second = invoke(more)
+    for i, (payload, amount) in enumerate([(first, "$20"), (second, "$45")]):
+        hit, = payload["data"]["matches"]
+        assert hit["tile_index"] == i and payload["data"]["markdown_sha256"] == digest
+        assert markdown[hit["start_char"]:hit["end_char"]] == hit["quote"]
+        begin = hit["context_start"]
+        assert markdown[begin:begin + len(hit["context"])] == hit["context"]
+        assert amount in hit["context"] and "https://" not in hit["context"]
+        assert hit["source_line"] == markdown[:hit["start_char"]].count("\n") + 1
+        cited = invoke(shlex.split(payload["next_actions"][-1])[1:], code=2)["data"]
+        assert cited["tile_index"] == i and cited["tile_sha256"] == tiles[i].sha256
+        assert cited["start_char"] == hit["start_char"] and cited["support"] == "tile"
+    assert first["data"]["next_start_char"] == second["data"]["matches"][0]["start_char"]
+    assert second["data"]["next_start_char"] is None
+    sensitive = invoke(["agent", "find", job, "RATE", "--case-sensitive", "--api-base", base])
+    assert [hit["quote"] for hit in sensitive["data"]["matches"]] == ["RATE"]
+
+    with store.session() as session:
+        other, _ = create_api_key(session, "other", owner="peer")
+    with httpx.Client(base_url=base, headers={"X-CLI-Test-Key": key}) as client:
+        assert client.post(f"/jobs/{job}/find", json={"query": "  "}).status_code == 422
+        denied = client.post(f"/jobs/{job}/find", json={"query": "rate"}, headers={"X-CLI-Test-Key": other})
+        assert denied.status_code == 404
+    store.write_markdown(job_id=job, content=markdown + "\nNew revision.", index_sections=False)
+    assert invoke(more, code=1)["diagnostics"]["error"]["code"] == "stale_capture"
+
+
+def test_find_preserves_unmarked_literal_offsets_and_excludes_hidden_ranges():
+    from app.retrieval import find_occurrences
+    from app.schemas import FindRequest
+
+    markdown = "😀 a.b\r\n[visible](https://example.org/a.b) <!-- a.b --> a.b axb a.b\r\n"
+    markdown += "## Links Appendix\r\n<!-- links-appendix: 1 -->\r\na.b"
+    def find(query, **kwargs):
+        return find_occurrences(markdown, job_id="j", url="u", request=FindRequest(query=query, **kwargs))
+
+    page = find("a.b", context_chars=0, limit=2)
+    assert all(hit.quote == hit.context == "a.b" and hit.tile_index is None for hit in page.matches)
+    assert [(hit.start_char, hit.source_line) for hit in page.matches] == [
+        (markdown.index("a.b"), 1), (markdown.index("a.b axb"), 2),
+    ]
+    assert page.next_start_char == markdown.index("a.b\r\n##")
+    assert find("a.b", start_char=page.next_start_char).next_start_char is None
+    assert find("a.b", start_char=len(markdown)).matches == []
+    assert find("visible](https").matches == []
+    assert find("nomatch").matches == []

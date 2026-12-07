@@ -70,6 +70,8 @@ from app.schemas import (
     BatchJobRequest,
     BatchJobResponse,
     CitationRequest,
+    FindRequest,
+    FindResponse,
     CrawlListResponse,
     CrawlRequest,
     CrawlResponse,
@@ -144,7 +146,7 @@ from app.schemas import (
 from app import bundled_path
 from app.settings import settings
 from app.store import BundleNotReadyError, RunPaths, build_store
-from app.retrieval import RetrievalRequest, RetrievalResponse, retrieve
+from app.retrieval import RetrievalRequest, RetrievalResponse, find_occurrences, retrieve
 from app.warning_log import summarize_dom_assists
 
 WEB_ROOT = bundled_path("web")
@@ -833,6 +835,7 @@ async def schema_discovery() -> dict[str, Any]:
                 "GET /jobs/{id}/summary": "Extract first article sentences with Markdown revision and exact source spans; accepts sentences=1..12.",
                 "GET /jobs/{id}/tables/{table_index}": "Page through table cells with revision-bound quotes. Accepts offset, limit, and markdown_sha256.",
                 "GET /jobs/{id}/todos": "Extract unfinished source tasks with revision-bound spans; accepts limit=1..200 and reports omitted tasks.",
+                "POST /jobs/{id}/find": "Page through literal occurrences in one capture with context, offsets and revision-pinned continuation.",
                 "POST /jobs/{id}/cite": "Resolve a unique literal span to its verified tile and available DOM element bounds.",
                 "GET /jobs/{id}/result.json": "Structured sections (heading + body) + normalized links. Use this when you want a TOC without re-parsing Markdown.",
                 "GET /jobs/{id}/artifact/highlight?tile=...&y0=...&y1=...": "HTML viewer for a tile region referenced by a provenance comment.",
@@ -875,6 +878,7 @@ async def schema_discovery() -> dict[str, Any]:
             "mdwb replay manifest <manifest.json>": "Resubmit a stored manifest.",
             "mdwb jobs ocr-metrics <job_id>": "OCR batch telemetry.",
             "mdwb jobs embeddings search <job_id>": "sqlite-vec section search.",
+            "mdwb agent find <job_id> <query>": "Read each visible literal occurrence with revision-pinned pagination and citation commands.",
             "mdwb agent cite <job_id> <span>": "Resolve a Markdown quotation to its source tile.",
             "mdwb agent summarize <job_id> [--sentences 5]": "Source-grounded extractive summary with exact citation continuations.",
             "mdwb agent todos <job_id> [--limit 8]": "Source tasks with exact citation continuations and explicit partial coverage.",
@@ -2769,7 +2773,7 @@ async def _article_extraction_input(job_id: str) -> tuple[Any, str, str, dict[st
     return active_store, record.url, markdown, manifest if isinstance(manifest, dict) else {}
 
 
-def _article_capture_warnings(result: TextExtraction, manifest: dict[str, Any]) -> None:
+def _article_capture_warnings(result: TextExtraction | FindResponse, manifest: dict[str, Any]) -> None:
     sweeps = manifest.get("sweep_stats")
     if isinstance(sweeps, dict) and sweeps.get("truncated_by_max_steps"):
         result.partial = True
@@ -2777,6 +2781,18 @@ def _article_capture_warnings(result: TextExtraction, manifest: dict[str, Any]) 
     if manifest.get("validation_failures"):
         result.partial = True
         result.warnings.append("Capture completed with validation failures; inspect its manifest.")
+
+
+@app.post("/jobs/{job_id}/find", response_model=FindResponse)
+async def find_in_capture(job_id: str, request: FindRequest) -> FindResponse:
+    """Find each visible occurrence in capture order and return its exact source offsets."""
+    _, url, markdown, manifest = await _article_extraction_input(job_id)
+    try:
+        result = await asyncio.to_thread(find_occurrences, markdown, job_id=job_id, url=url, request=request)
+    except CitationError as exc:
+        raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": str(exc)}) from exc
+    _article_capture_warnings(result, manifest)
+    return result
 
 
 @app.get("/jobs/{job_id}/summary", response_model=JobSummaryResponse)

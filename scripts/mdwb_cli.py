@@ -2683,6 +2683,9 @@ def agent_search(
         if data.get("unreadable", 0):
             outcome["warnings"].append("Some captures have absent or unreadable Markdown; see data.unreadable.")
         outcome["warnings"].extend(data.get("warnings") or [])
+        find_actions = []
+        phrase = re.fullmatch(r'"([^"]+)"', request.query)
+        literal = phrase[1] if phrase else request.query
         for match in data["matches"][:5]:
             span, digest = match.get("quote"), match.get("markdown_sha256")
             if isinstance(span, str) and span and isinstance(digest, str) and digest:
@@ -2695,6 +2698,14 @@ def agent_search(
                         "--start-char", str(position), "--", match["job_id"], span,
                     )
                 )
+                if match.get("state") == "DONE" and re.search(re.escape(literal), span, re.IGNORECASE):
+                    command = _agent_command(
+                        "find", "--markdown-sha256", digest, "--context-chars", str(request.context_chars),
+                        "--limit", str(min(100, request.limit)), "--", match["job_id"], literal,
+                    )
+                    if command not in find_actions:
+                        find_actions.append(command)
+        outcome["next_actions"].extend(find_actions)
         if outcome["status"] == "partial":
             outcome["next_actions"].append(retry)
             if request.mode != "lexical":
@@ -2732,6 +2743,59 @@ def _agent_article_extraction(
         )
         for source in data["sources"] for span in source["spans"]
     ]
+
+
+@agent_cli.command("find")
+def agent_find(
+    job_id: str = typer.Argument(..., help="Completed capture to search"),
+    query: str = typer.Argument(..., help="Literal text to find in capture order"),
+    case_sensitive: bool = typer.Option(False, "--case-sensitive"),
+    start_char: int = typer.Option(0, "--start-char", min=0),
+    limit: int = typer.Option(25, "--limit", min=1, max=100),
+    context_chars: int = typer.Option(80, "--context-chars", min=0, max=400),
+    markdown_sha256: Optional[str] = typer.Option(None, "--markdown-sha256"),
+    api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
+    json_output: bool = typer.Option(True, "--json/--text"),
+) -> None:
+    """Find repeated wording in one revision and cite a specific occurrence."""
+    def operation(outcome: dict[str, Any]) -> None:
+        from app.schemas import FindRequest, FindResponse
+
+        try:
+            request = FindRequest(
+                query=query, start_char=start_char, case_sensitive=case_sensitive,
+                markdown_sha256=markdown_sha256, context_chars=context_chars, limit=limit,
+            )
+        except ValueError as exc:
+            raise _AgentFailure("invalid_request", "Invalid literal query, limits or Markdown revision.") from exc
+        with _client_ctx(_resolve_settings(api_base)) as client:
+            data = _agent_json(client.post(
+                f"/jobs/{quote(job_id, safe='')}/find", json=request.model_dump(exclude_none=True),
+            ), FindResponse)
+        digest = data["markdown_sha256"]
+        if (data["job_id"] != job_id or data["query"] != query or data["start_char"] != start_char
+                or data["case_sensitive"] != case_sensitive
+                or (markdown_sha256 is not None and digest != markdown_sha256.lower())):
+            raise ValueError("Find response identity changed")
+        outcome["data"] = data
+        outcome["warnings"].extend(data.get("warnings", []))
+        if data.get("partial"):
+            outcome["status"] = "partial"
+        if data.get("next_start_char") is not None:
+            options = ["--case-sensitive"] if case_sensitive else []
+            outcome["next_actions"].append(_agent_command(
+                "find", "--markdown-sha256", digest, "--start-char", str(data["next_start_char"]),
+                "--limit", str(limit), "--context-chars", str(context_chars), *options, "--", job_id, query,
+            ))
+        for hit in data["matches"]:
+            if hit.get("tile_index") is not None:
+                outcome["next_actions"].append(_agent_command(
+                    "cite", "--markdown-sha256", digest, "--start-char", str(hit["start_char"]),
+                    "--", job_id, hit["quote"],
+                ))
+        if any(hit.get("tile_index") is None for hit in data["matches"]):
+            outcome["warnings"].append("Some occurrences lack a source tile marker; their Markdown offsets are available.")
+    _run_agent("find", operation, json_output=json_output, api_base=api_base)
 
 
 @agent_cli.command("summarize")
