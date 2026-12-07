@@ -194,6 +194,8 @@ Reconnect with `?after=<last sequence received>` to resume strictly after that
 entry. `?after=-1` requests history from the first entry. `?since=<ISO timestamp>`
 is a timestamp filter; use the sequence cursor for exact reconnection.
 `GET /jobs/{id}/events.json` returns the same retained entries in one response.
+
+Use `mdwb events JOB` to export that history as NDJSON or `mdwb watch JOB --once` to print it once. Both accept `--after SEQUENCE` (exclusive) and `--since TIMESTAMP`. A live watch resumes from its last journal sequence after a disconnect and exits on `DONE`, `FAILED`, or `CANCELLED`. `mdwb events JOB --follow` continues tailing the journal. If the requested sequence has expired, the CLI exits with an error so a caller can inspect the current job before choosing a new cursor.
 Unknown jobs return 404. Invalid cursors return 400/422; expired or future cursors
 return 409 with `code: event-history-gap`, the available sequence range and the
 job snapshot URL to reload.

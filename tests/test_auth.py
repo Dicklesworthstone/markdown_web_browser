@@ -708,6 +708,38 @@ def test_authenticated_event_cursors_preserve_first_entry_and_refuse_gaps(secure
     assert manager._event_subscribers == {}
 
 
+def test_cli_exports_owned_history_of_active_job_without_waiting(secured_api, monkeypatch):
+    import json
+    from contextlib import nullcontext
+
+    from typer.testing import CliRunner
+    from scripts import mdwb_cli
+
+    client, _, manager, settings, alice, bob, _ = secured_api
+    client.headers[settings.API_KEY_HEADER] = alice
+    job = client.post("/jobs", json={"url": "https://example.com/active", "reuse_cache": False}).json()
+    job_id = job["id"]
+    history = client.get(f"/jobs/{job_id}/events.json").json()["events"]
+    assert history and history[-1]["snapshot"]["state"] == "QUEUED"
+    monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *args, **kwargs: nullcontext(client))
+
+    def unexpected_subscription(*args):
+        pytest.fail("a single-shot request opened a live subscription")
+
+    monkeypatch.setattr(manager, "subscribe_live_job_events", unexpected_subscription)
+    runner = CliRunner()
+    for command in (["events", job_id], ["watch", job_id, "--once", "--raw"]):
+        result = runner.invoke(mdwb_cli.cli, command)
+        assert result.exit_code == 0, result.exception
+        assert [json.loads(line) for line in result.stdout.splitlines()] == history
+        resumed = runner.invoke(mdwb_cli.cli, [*command, "--after", str(history[-1]["sequence"])])
+        assert resumed.exit_code == 0 and resumed.stdout == ""
+
+    client.headers[settings.API_KEY_HEADER] = bob
+    denied = runner.invoke(mdwb_cli.cli, ["events", job_id])
+    assert denied.exit_code != 0 and not denied.stdout
+
+
 def test_public_shell_and_health_require_no_key(secured_api):
     client, *_ = secured_api
     for path in ("/", "/browser", "/health", "/health/live", "/static/client.js"):

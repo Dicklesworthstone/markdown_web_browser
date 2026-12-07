@@ -1159,6 +1159,9 @@ def _iter_sse(response: httpx.Response) -> Iterable[Tuple[str, str]]:
         yield event, "\n".join(data_lines)
 
 
+_TERMINAL_STATES = {"DONE", "FAILED", "CANCELLED"}
+
+
 def _stream_job(
     job_id: str,
     settings: APISettings,
@@ -1168,38 +1171,37 @@ def _stream_job(
     on_terminal: Optional[Callable[[str, dict[str, Any] | None], None]] = None,
     progress_meter: _ProgressMeter | None = None,
     client: httpx.Client | None = None,
+    watch: bool = False,
 ) -> None:
     with _client_ctx_or_shared(client, settings, timeout=None) as active_client:
         with active_client.stream("GET", f"/jobs/{job_id}/stream") as response:
             response.raise_for_status()
             for event, payload in _iter_sse(response):
+                data = _parse_json_payload(payload)
+                entry = {"event": event, "payload": payload if data is None else data}
                 if raw:
-                    console.print(f"{event}\t{payload}")
+                    typer.echo(json.dumps(entry, ensure_ascii=False) if watch else f"{event}\t{payload}")
                 else:
                     formatted = payload
-                    if event == "progress" and progress_meter:
-                        data = _parse_json_payload(payload)
-                        if isinstance(data, dict):
-                            text = _format_progress_text(data, meter=progress_meter)
-                            if text:
-                                formatted = text
+                    if event == "progress" and progress_meter and isinstance(data, dict):
+                        formatted = _format_progress_text(data, meter=progress_meter) or payload
                     _log_event(event, formatted)
                 if hooks:
-                    entry_payload: Mapping[str, Any]
-                    try:
-                        entry_payload = json.loads(payload)
-                    except json.JSONDecodeError:
-                        entry_payload = {"raw": payload}
-                    _trigger_event_hooks({"event": event, "payload": entry_payload}, hooks)
-                if on_terminal and event == "state":
-                    state_value = payload.strip().upper()
-                    if state_value in {"DONE", "FAILED"}:
-                        on_terminal(state_value, None)
+                    _trigger_event_hooks(entry, hooks)
+                if event in {"gap", "error"}:
+                    _event_feed_error(job_id, data)
+                if event == "state" and (watch or on_terminal):
+                    state = payload.strip().upper()
+                    if state in _TERMINAL_STATES:
+                        if on_terminal:
+                            on_terminal(state, None)
                         return
-                if on_terminal and event == "state":
-                    state_value = payload.strip().upper()
-                    if state_value in {"DONE", "FAILED"}:
-                        on_terminal(state_value, None)
+
+
+def _event_feed_error(job_id: str, detail: Any) -> NoReturn:
+    code = detail.get("code", "event-feed-error") if isinstance(detail, dict) else "event-feed-error"
+    typer.echo(f"{code}: event history interrupted. Inspect /jobs/{job_id} before resuming.", err=True)
+    raise typer.Exit(1)
 
 
 def _iter_event_lines(
@@ -1210,27 +1212,55 @@ def _iter_event_lines(
     follow: bool,
     interval: float,
     client: httpx.Client | None = None,
+    after: int | None = None,
 ):
+    params = {"since": cursor} if cursor else {}
+    if after is not None:
+        params["after"] = str(after)
     with nullcontext(client) if client is not None else _client_ctx(settings) as active_client:
         if not follow:
-            response = active_client.get(
-                f"/jobs/{job_id}/events.json", params={"since": cursor} if cursor else {}
-            )
+            response = active_client.get(f"/jobs/{job_id}/events.json", params=params)
+            if response.status_code == 409:
+                _event_feed_error(job_id, response.json().get("detail"))
             response.raise_for_status()
             for entry in response.json()["events"]:
                 yield json.dumps(entry, ensure_ascii=False)
             return
+
+        connected = False
         while True:
-            params: dict[str, str] = {}
-            if cursor:
-                params["since"] = cursor
-            with active_client.stream("GET", f"/jobs/{job_id}/events", params=params) as response:
-                response.raise_for_status()
-                for line in response.iter_lines():
-                    if not line:
-                        continue
-                    yield line
-                    cursor = _cursor_from_line(line, cursor)
+            try:
+                with active_client.stream("GET", f"/jobs/{job_id}/events", params=params) as response:
+                    if response.status_code == 409:
+                        response.read()
+                        _event_feed_error(job_id, response.json().get("detail"))
+                    if connected and response.status_code in {404, 405, 406, 501}:
+                        _event_feed_error(job_id, {"code": "event-feed-unavailable"})
+                    response.raise_for_status()
+                    connected = True
+                    for line in response.iter_lines():
+                        if not line:
+                            continue
+                        entry = _parse_json_payload(line)
+                        if isinstance(entry, dict):
+                            event = entry.get("event")
+                            if event in {"gap", "error"}:
+                                yield line
+                                _event_feed_error(job_id, entry)
+                            sequence = entry.get("sequence")
+                            if type(sequence) is int:
+                                if after is not None and sequence <= after:
+                                    continue
+                                after = sequence
+                                params = {"after": str(sequence)}
+                            elif after is None and event != "heartbeat":
+                                cursor = _cursor_from_line(line, cursor)
+                                if cursor:
+                                    params["since"] = cursor
+                        yield line
+            except httpx.TransportError:
+                if not connected:
+                    raise
             time.sleep(interval)
 
 
@@ -1243,6 +1273,7 @@ def _watch_job_events(
     interval: float,
     output: TextIO,
     client: httpx.Client | None = None,
+    after: int | None = None,
 ) -> None:
     for line in _iter_event_lines(
         job_id,
@@ -1251,6 +1282,7 @@ def _watch_job_events(
         follow=follow,
         interval=interval,
         client=client,
+        after=after,
     ):
         output.write(line + "\n")
         output.flush()
@@ -1268,6 +1300,7 @@ def _watch_job_events_pretty(
     client: httpx.Client | None = None,
     progress_meter: _ProgressMeter | None = None,
     on_terminal: Optional[Callable[[str, dict[str, Any] | None], None]] = None,
+    after: int | None = None,
 ) -> None:
     for line in _iter_event_lines(
         job_id,
@@ -1276,6 +1309,7 @@ def _watch_job_events_pretty(
         follow=follow,
         interval=interval,
         client=client,
+        after=after,
     ):
         entry = _parse_json_payload(line)
         if isinstance(entry, dict):
@@ -1297,7 +1331,7 @@ def _watch_job_events_pretty(
         snapshot = entry.get("snapshot") if isinstance(entry, dict) else None
         if follow and isinstance(snapshot, dict):
             state = str(snapshot.get("state", "")).upper()
-            if state in {"DONE", "FAILED", "CANCELLED"}:
+            if state in _TERMINAL_STATES:
                 if on_terminal:
                     on_terminal(state, snapshot)
                 return
@@ -1315,6 +1349,7 @@ def _watch_events_with_fallback(
     on_terminal: Optional[Callable[[str, dict[str, Any] | None], None]] = None,
     progress_meter: _ProgressMeter | None = None,
     client: httpx.Client | None = None,
+    after: int | None = None,
 ) -> None:
     """Stream `/jobs/{id}/events`, falling back to SSE when unavailable."""
 
@@ -1328,13 +1363,14 @@ def _watch_events_with_fallback(
             raw=raw,
             hooks=hooks,
             client=client,
+            after=after,
             progress_meter=progress_meter,
             on_terminal=on_terminal,
         )
-    except httpx.HTTPError as exc:
-        if not follow:
+    except httpx.HTTPStatusError as exc:
+        if not follow or cursor or after is not None or exc.response.status_code not in {404, 405, 406, 501}:
             raise
-        console.print(f"[yellow]Events feed unavailable ({exc}); falling back to SSE stream.[/]")
+        typer.echo("Events endpoint unavailable; falling back to SSE stream.", err=True)
         _stream_job(
             job_id,
             settings,
@@ -1343,6 +1379,7 @@ def _watch_events_with_fallback(
             on_terminal=on_terminal,
             progress_meter=progress_meter,
             client=client,
+            watch=True,
         )
 
 
@@ -1672,11 +1709,12 @@ def events(
     job_id: str = typer.Argument(..., help="Job identifier"),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     since: Optional[str] = typer.Option(None, help="ISO timestamp cursor for incremental polling."),
+    after: Optional[int] = typer.Option(None, min=-1, help="Resume after this job event sequence."),
     follow: bool = typer.Option(
         False, "--follow/--no-follow", help="Continue polling for new events."
     ),
     interval: float = typer.Option(
-        2.0, "--interval", help="Polling interval in seconds when following."
+        2.0, "--interval", min=0.05, help="Delay in seconds before reconnecting."
     ),
     output_path: str = typer.Option(
         "-", "--output", "-o", help="File to append NDJSON events to (default stdout)."
@@ -1688,7 +1726,7 @@ def events(
     output, should_close = _open_output_stream(output_path)
     try:
         _watch_job_events(
-            job_id, settings, cursor=since, follow=follow, interval=interval, output=output
+            job_id, settings, cursor=since, follow=follow, interval=interval, output=output, after=after
         )
     finally:
         if should_close:
@@ -1700,11 +1738,12 @@ def watch(
     job_id: str = typer.Argument(..., help="Job identifier"),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     since: Optional[str] = typer.Option(None, help="ISO timestamp cursor for incremental polling."),
+    after: Optional[int] = typer.Option(None, min=-1, help="Resume after this job event sequence."),
     follow: bool = typer.Option(
         True, "--follow/--once", help="Keep polling for new events instead of exiting."
     ),
     interval: float = typer.Option(
-        2.0, "--interval", help="Polling interval in seconds when following."
+        2.0, "--interval", min=0.05, help="Delay in seconds before reconnecting."
     ),
     raw: bool = typer.Option(
         False, "--raw", help="Print raw NDJSON events instead of formatted output."
@@ -1733,6 +1772,7 @@ def watch(
             job_id,
             settings,
             cursor=since,
+            after=after,
             follow=follow,
             interval=interval,
             raw=raw,

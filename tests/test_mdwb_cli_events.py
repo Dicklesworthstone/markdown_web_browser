@@ -143,7 +143,7 @@ def test_log_event_formats_blocklist_and_sweep():
 def test_cli_events_invokes_watch_job_events(monkeypatch, tmp_path: Path) -> None:
     called: dict[str, Any] = {}
 
-    def fake_watch_job_events(job_id, settings, cursor, follow, interval, output):  # noqa: ANN001
+    def fake_watch_job_events(job_id, settings, cursor, follow, interval, output, after):  # noqa: ANN001
         called.update(
             {
                 "job_id": job_id,
@@ -151,6 +151,7 @@ def test_cli_events_invokes_watch_job_events(monkeypatch, tmp_path: Path) -> Non
                 "cursor": cursor,
                 "follow": follow,
                 "interval": interval,
+                "after": after,
             }
         )
         output.write("{}\n")
@@ -167,6 +168,7 @@ def test_cli_events_invokes_watch_job_events(monkeypatch, tmp_path: Path) -> Non
             "job123",
             "--since",
             "2025-11-08T00:00:00Z",
+            "--after", "0",
             "--follow",
             "--interval",
             "0.5",
@@ -181,51 +183,30 @@ def test_cli_events_invokes_watch_job_events(monkeypatch, tmp_path: Path) -> Non
     assert called["cursor"] == "2025-11-08T00:00:00Z"
     assert called["follow"] is True
     assert called["interval"] == 0.5
+    assert called["after"] == 0
     assert log_path.read_text(encoding="utf-8") == "existing\n{}\n"
 
 
-def test_watch_events_with_fallback_streams_sse_on_http_error(monkeypatch):
-    called: dict[str, Any] = {}
+def test_missing_ndjson_route_falls_back_to_sse_until_cancellation(capsys):
+    seen = []
 
-    def fake_watch_job_events_pretty(*_args, **_kwargs):  # noqa: ANN001
-        raise httpx.HTTPError("boom")
+    def handle(request):
+        seen.append(request.url.path)
+        if request.url.path.endswith("/events"):
+            return httpx.Response(405)
+        return httpx.Response(200, text="event: state\ndata: CANCELLED\n\nevent: state\ndata: DONE\n\n")
 
-    def fake_stream_job(job_id, settings, raw, hooks, on_terminal, progress_meter, client):  # noqa: ANN001
-        called.update(
-            {
-                "job_id": job_id,
-                "settings": settings,
-                "raw": raw,
-                "hooks": hooks,
-                "on_terminal": on_terminal,
-                "progress_meter": progress_meter,
-                "client": client,
-            }
-        )
-
-    fake_client = httpx.Client(base_url="http://localhost", trust_env=False)
-    monkeypatch.setattr(mdwb_cli, "_watch_job_events_pretty", fake_watch_job_events_pretty)
-    monkeypatch.setattr(mdwb_cli, "_stream_job", fake_stream_job)
-
-    with mdwb_cli.console.capture() as capture:
+    completed = []
+    with httpx.Client(base_url="http://api", transport=httpx.MockTransport(handle)) as client:
         mdwb_cli._watch_events_with_fallback(
-            "job-xyz",
-            API_SETTINGS,
-            cursor="2025-11-08T00:00:00Z",
-            follow=True,
-            interval=0.5,
-            raw=False,
-            hooks={"snapshot": ["echo"]},
-            on_terminal=lambda *_: None,
-            progress_meter=mdwb_cli._ProgressMeter(),
-            client=fake_client,
+            "job", API_SETTINGS, cursor=None, follow=True, interval=0, raw=True,
+            on_terminal=lambda *args: completed.append(args), client=client,
         )
-
-    output = capture.get()
-    assert "falling back to SSE stream" in output
-    assert called["job_id"] == "job-xyz"
-    assert called["client"] is fake_client
-    fake_client.close()
+    out = capsys.readouterr()
+    assert json.loads(out.out) == {"event": "state", "payload": "CANCELLED"}
+    assert "falling back to SSE" in out.err
+    assert seen == ["/jobs/job/events", "/jobs/job/stream"]
+    assert completed == [("CANCELLED", None)]
 
 
 def test_watch_job_events_pretty_triggers_hooks_in_raw_mode(monkeypatch, capsys):
@@ -479,6 +460,7 @@ def test_cli_watch_invokes_fallback_with_hooks(monkeypatch):
         hooks,
         progress_meter,
         client,
+        after,
     ):  # noqa: ANN001
         called.update(
             {
@@ -529,44 +511,58 @@ def test_cli_watch_invokes_fallback_with_hooks(monkeypatch):
     assert dummy_client.closed
 
 
-def test_watch_events_with_fallback_streams_via_sse(monkeypatch):
-    def fake_watch(*args, **kwargs):
-        raise httpx.RequestError("boom", request=httpx.Request("GET", "http://test"))
+def test_reconnect_resumes_from_sequence_after_read_error_and_ignores_heartbeats(capsys):
+    timestamp = "2026-01-01T00:00:00Z"
+    first = {"sequence": 0, "timestamp": timestamp, "snapshot": {"state": "QUEUED"}}
+    heartbeat = {"event": "heartbeat", "timestamp": "2027-01-01T00:00:00Z"}
+    done = {"sequence": 1, "timestamp": timestamp, "snapshot": {"state": "DONE"}}
+    calls = []
 
-    calls: dict[str, object] = {}
+    class Interrupted(httpx.SyncByteStream):
+        def __iter__(self):
+            yield (json.dumps(first) + "\n" + json.dumps(heartbeat) + "\n").encode()
+            raise httpx.ReadError("connection dropped")
 
-    def fake_stream(
-        job_id: str,
-        settings: mdwb_cli.APISettings,
-        raw: bool,
-        hooks=None,
-        progress_meter=None,
-        client=None,
-        **_,
-    ):  # noqa: ANN001,E501
-        calls["job_id"] = job_id
-        calls["raw"] = raw
-        calls["progress_meter"] = progress_meter
-        calls["client"] = client
+    def handle(request):
+        calls.append(dict(request.url.params))
+        if len(calls) == 1:
+            return httpx.Response(200, stream=Interrupted())
+        assert len(calls) == 2
+        return httpx.Response(200, text=json.dumps(first) + "\n" + json.dumps(done) + "\n")
 
-    monkeypatch.setattr(mdwb_cli, "_watch_job_events_pretty", fake_watch)
-    monkeypatch.setattr(mdwb_cli, "_stream_job", fake_stream)
-
-    with mdwb_cli.console.capture() as capture:
+    completed = []
+    with httpx.Client(base_url="http://api", transport=httpx.MockTransport(handle)) as client:
         mdwb_cli._watch_events_with_fallback(
-            "job123",
-            API_SETTINGS,
-            cursor=None,
-            follow=True,
-            interval=1.0,
-            raw=True,
-            progress_meter=None,
-            client=None,
+            "job", API_SETTINGS, cursor=timestamp, follow=True, interval=0, raw=True,
+            on_terminal=lambda *args: completed.append(args), client=client,
         )
+    assert calls == [{"since": timestamp}, {"after": "0"}]
+    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == [first, heartbeat, done]
+    assert completed == [("DONE", done["snapshot"])]
 
-    output = capture.get()
-    assert "falling back to SSE stream" in output
-    assert calls == {"job_id": "job123", "raw": True, "progress_meter": None, "client": None}
+
+@pytest.mark.parametrize("in_band", [False, True])
+def test_history_gap_exits_without_silently_replaying_hooks(in_band, capsys):
+    detail = {"code": "event-history-gap", "first_available": 27, "snapshot_url": "/jobs/job"}
+    calls = []
+
+    def handle(request):
+        calls.append(request.url.path)
+        assert dict(request.url.params) == {"after": "0"}
+        if in_band:
+            return httpx.Response(200, text=json.dumps({"event": "gap", **detail}) + "\n")
+        return httpx.Response(409, json={"detail": detail})
+
+    with httpx.Client(base_url="http://api", transport=httpx.MockTransport(handle)) as client:
+        with pytest.raises(typer.Exit) as exc:
+            mdwb_cli._watch_events_with_fallback(
+                "job", API_SETTINGS, cursor=None, after=0, follow=True, interval=0,
+                raw=True, client=client,
+            )
+    assert exc.value.exit_code == 1
+    streams = capsys.readouterr()
+    assert "event-history-gap" in streams.err and "/jobs/job" in streams.err
+    assert calls == ["/jobs/job/events"]
 
 
 def test_watch_command_invokes_helper(monkeypatch):
