@@ -746,3 +746,28 @@ def test_find_preserves_unmarked_literal_offsets_and_excludes_hidden_ranges():
     assert find("a.b", start_char=len(markdown)).matches == []
     assert find("visible](https").matches == []
     assert find("nomatch").matches == []
+
+
+def test_find_distinguishes_literal_markers_from_retained_tiles_in_code():
+    from app.citations import _locate_span
+    from app.retrieval import find_occurrences
+    from app.schemas import FindRequest
+
+    sources = {(i, str(i) * 64) for i in range(3)}
+    def marker(index, digit):
+        return f"<!-- source: tile_{index}, sha256={digit * 64} -->"
+
+    markdown = "\r\n".join([
+        marker(0, "0"), "```html", marker(1, "f"), "literal example",
+        marker(1, "1"), "unconfirmed quote", "```", "still uncertain",
+        marker(2, "2"), "resumed attribution",
+    ])
+    for query, tile in [(marker(1, "f"), 0), ("literal example", 0),
+                        ("unconfirmed quote", None), ("still uncertain", None), ("resumed attribution", 2)]:
+        result = find_occurrences(
+            markdown, job_id="j", url="u", known_sources=sources, request=FindRequest(query=query),
+        )
+        hit, = result.matches
+        assert hit.tile_index == tile and hit.start_char == markdown.index(query)
+        if tile is not None:
+            assert _locate_span(markdown, query, start_char=hit.start_char, known_sources=sources)[1] == tile

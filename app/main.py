@@ -27,7 +27,7 @@ from prometheus_client import start_http_server
 from prometheus_fastapi_instrumentator import Instrumentator
 
 from app import metrics
-from app.citations import CitationError, SpanCitation, cite_span
+from app.citations import CitationError, SpanCitation, artifact_source_identities, cite_span
 from app.auth import AUTH_CONTEXT, authenticate, current_owner, owns_resource
 from app.rate_limit import consume_shared
 from app.queue import JobQueue
@@ -2795,9 +2795,12 @@ def _article_capture_warnings(result: TextExtraction | FindResponse, manifest: d
 @app.post("/jobs/{job_id}/find", response_model=FindResponse)
 async def find_in_capture(job_id: str, request: FindRequest) -> FindResponse:
     """Find each visible occurrence in capture order and return its exact source offsets."""
-    _, url, markdown, manifest = await _article_extraction_input(job_id)
+    active_store, url, markdown, manifest = await _article_extraction_input(job_id)
+    sources = artifact_source_identities(await active_store.aread_artifacts(job_id))
     try:
-        result = await asyncio.to_thread(find_occurrences, markdown, job_id=job_id, url=url, request=request)
+        result = await asyncio.to_thread(
+            find_occurrences, markdown, job_id=job_id, url=url, request=request, known_sources=sources,
+        )
     except CitationError as exc:
         raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": str(exc)}) from exc
     _article_capture_warnings(result, manifest)

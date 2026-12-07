@@ -54,8 +54,23 @@ _MARKDOWN_CONTROL = re.compile(
 )
 
 
+def _source_identity(marker: str) -> tuple[int, str] | None:
+    index, digest = _SOURCE.match(marker), _SOURCE_HASH.search(marker)
+    return (int(index[1]), digest[1]) if index and digest else None
+
+
+def artifact_source_identities(artifacts: list[dict[str, Any]]) -> set[tuple[int, str]]:
+    return {
+        (tile["index"], tile["sha256"])
+        for tile in artifacts
+        if isinstance(tile, dict) and type(tile.get("index")) is int
+        and isinstance(tile.get("sha256"), str)
+    }
+
+
 def _citation_regions(
     markdown: str, *, code_ranges: list[tuple[int, int]], hidden_ranges: list[tuple[int, int]],
+    known_sources: set[tuple[int, str]] | None = None,
 ) -> list[tuple[int, int, str, int]]:
     """Keep exact offsets while distinguishing source metadata from visible code.
 
@@ -71,12 +86,24 @@ def _citation_regions(
     while match := _MARKDOWN_CONTROL.search(markdown, cursor):
         cursor = match.end()
         protected = False
-        for ranges in (code_ranges, hidden_ranges):
+        for ranges, tile_sources in ((code_ranges, known_sources), (hidden_ranges, None)):
             if not ranges:
                 continue
             index = bisect.bisect_right(ranges, match.start(), key=lambda item: item[0])
             if index and match.start() < ranges[index - 1][1]:
                 cursor = ranges[index - 1][1]
+                if tile_sources:
+                    # Stitching can insert a real tile boundary inside an OCR
+                    # chunk's open fence or code span. Withhold the boundary
+                    # itself and retire a conflicting tile until the next
+                    # unambiguous structural source marker.
+                    for boundary in _SOURCE_COMMENT.finditer(markdown, match.start(), cursor):
+                        identity = _source_identity(boundary[0])
+                        if identity in tile_sources:
+                            regions.append((visible_start, boundary.start(), marker, marker_start))
+                            visible_start = boundary.end()
+                            if identity != _source_identity(marker):
+                                marker, marker_start = "", boundary.start()
                 protected = True
                 break
         if protected:
@@ -395,11 +422,15 @@ class _SourceEvidence:
     hidden_links: list[tuple[int, int]]
 
 
-def _source_evidence(markdown: str) -> _SourceEvidence:
+def _source_evidence(
+    markdown: str, *, known_sources: set[tuple[int, str]] | None = None,
+) -> _SourceEvidence:
     """Parse visibility, literal code and provenance together for indexing/search."""
     block_code: list[tuple[int, int]] = []
     hidden, code = _parse_link_evidence(markdown, block_code=block_code)
-    regions = _citation_regions(markdown, code_ranges=code, hidden_ranges=hidden)
+    regions = _citation_regions(
+        markdown, code_ranges=code, hidden_ranges=hidden, known_sources=known_sources,
+    )
     result: list[tuple[int, int]] = []
     hidden_index = 0
     for start, end, _, _ in regions:
@@ -437,7 +468,9 @@ def _locate_span(
         if markdown[start_char : start_char + len(span)] != span:
             raise CitationError(409, "span_mismatch", "Span does not match the requested character offset")
     hidden, code = _parse_link_evidence(markdown)
-    regions = _citation_regions(markdown, code_ranges=code, hidden_ranges=hidden)
+    regions = _citation_regions(
+        markdown, code_ranges=code, hidden_ranges=hidden, known_sources=known_sources,
+    )
 
     def nonvisual(position: int) -> bool:
         index = bisect.bisect_right(hidden, position, key=lambda item: item[1])
@@ -447,9 +480,8 @@ def _locate_span(
         raise CitationError(409, "source_unavailable", "Link metadata is not visual evidence")
     position: int | None = None
     hidden_match = False
-    region_start = 0
     source = ""
-    for start, end, marker, marker_start in regions:
+    for start, end, marker, _ in regions:
         if start_char is not None:
             hit = start_char if start <= start_char and start_char + len(span) <= end else -1
         else:
@@ -460,7 +492,7 @@ def _locate_span(
             elif position is not None:
                 raise CitationError(409, "ambiguous_span", "Span appears more than once")
             else:
-                position, source, region_start = hit, marker, marker_start
+                position, source = hit, marker
             if start_char is not None:
                 break
             hit = markdown.find(span, hit + 1, end)
@@ -470,31 +502,10 @@ def _locate_span(
         if start_char is not None:
             raise CitationError(409, "source_unavailable", "Selected span crosses or contains generated metadata")
         raise CitationError(404, "span_not_found", "Span absent from captured Markdown")
-    index = _SOURCE.match(source)
-    digest = _SOURCE_HASH.search(source)
-    if not index or not digest:
+    identity = _source_identity(source)
+    if identity is None:
         raise CitationError(409, "source_unavailable", "Span has no verifiable tile marker")
-    if known_sources:
-        # Stitching can insert a real tile boundary inside an OCR chunk's
-        # unclosed fence/code span. Do not mistake that boundary for a literal
-        # example and silently attribute later text to the preceding tile.
-        for code_start, code_end in code:
-            if code_end <= region_start or code_start >= position + len(span):
-                continue
-            for boundary in _SOURCE_COMMENT.finditer(markdown, max(code_start, region_start), code_end):
-                hidden_index = _SOURCE.match(boundary[0])
-                hidden_digest = _SOURCE_HASH.search(boundary[0])
-                if not hidden_index or not hidden_digest or boundary.start() >= position + len(span):
-                    continue
-                identity = (int(hidden_index[1]), hidden_digest[1])
-                if identity in known_sources and (
-                    identity != (int(index[1]), digest[1]) or boundary.end() > position
-                ):
-                    raise CitationError(
-                        409, "source_unavailable",
-                        "Code contains a captured tile boundary; source attribution is uncertain",
-                    )
-    return position, int(index[1]), digest[1], source
+    return position, identity[0], identity[1], source
 
 
 def _coordinate(value: object) -> float:
@@ -607,12 +618,7 @@ def cite_span(
         if document_digest != markdown_sha256.lower():
             raise CitationError(409, "stale_capture", "Captured Markdown changed; repeat the search or extraction before citing")
     artifacts = store.read_artifacts(job_id)
-    known_sources = {
-        (tile["index"], tile["sha256"])
-        for tile in artifacts
-        if isinstance(tile, dict) and type(tile.get("index")) is int
-        and isinstance(tile.get("sha256"), str)
-    }
+    known_sources = artifact_source_identities(artifacts)
     position, index, digest, marker = _locate_span(
         markdown_bytes.decode("utf-8"), span, start_char=start_char, known_sources=known_sources,
     )

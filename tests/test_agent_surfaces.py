@@ -478,6 +478,17 @@ def test_cite_repeated_occurrences_are_revision_bound(
             })
             assert refused.status_code == 409, refused.text
             assert refused.json()["detail"]["code"] == "source_unavailable"
+            found = runner.invoke(mdwb_cli.cli, ["agent", "find", job_id, span])
+            assert found.exit_code == 0, found.output
+            result = json.loads(found.stdout)
+            match, = result["data"]["matches"]
+            assert match["tile_index"] is None and match["start_char"] == crossed.index(span)
+            assert tiles[1].sha256 not in match["context"]
+            assert not any(shlex.split(cmd)[2] == "cite" for cmd in result["next_actions"])
+        hidden = client.post(f"/jobs/{job_id}/find", json={"query": tiles[1].sha256})
+        assert hidden.status_code == 200 and hidden.json()["matches"] == []
+        earlier = client.post(f"/jobs/{job_id}/find", json={"query": "An unfinished code example."})
+        assert earlier.status_code == 200 and earlier.json()["matches"][0]["tile_index"] == 0
 
     isolated_store.write_markdown(job_id=job_id, content="A revised introduction.\r\n" + markdown)
     stale = client.post(endpoint, json={

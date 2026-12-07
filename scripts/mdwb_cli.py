@@ -2800,7 +2800,7 @@ def agent_find(
                     "--", job_id, hit["quote"],
                 ))
         if any(hit.get("tile_index") is None for hit in data["matches"]):
-            outcome["warnings"].append("Some occurrences lack a source tile marker; their Markdown offsets are available.")
+            outcome["warnings"].append("Some occurrences have no unambiguous source tile. Their Markdown offsets are available.")
     _run_agent("find", operation, json_output=json_output, api_base=api_base)
 
 

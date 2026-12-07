@@ -19,7 +19,7 @@ from typing import Any, Literal, Sequence
 from pydantic import BaseModel, Field, field_validator
 from sqlmodel import col
 
-from app.citations import CitationError, _SOURCE, _SOURCE_HASH, _source_evidence
+from app.citations import CitationError, _source_evidence, _source_identity
 from app.embeddings import (
     DEFAULT_EMBEDDING_MODEL,
     _validate_finite_nonzero,
@@ -127,6 +127,7 @@ def read_index_source(store: Store, job_id: str) -> tuple[str, list[dict[str, An
 
 def find_occurrences(
     markdown: str, *, job_id: str, url: str, request: FindRequest,
+    known_sources: set[tuple[int, str]] | None = None,
 ) -> FindResponse:
     """Page through visible literal occurrences without retaining earlier or later matches."""
     digest = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
@@ -139,7 +140,7 @@ def find_occurrences(
     if request.start_char >= len(markdown):
         return result
     pattern = re.compile(re.escape(request.query), 0 if request.case_sensitive else re.IGNORECASE)
-    evidence = _source_evidence(markdown)
+    evidence = _source_evidence(markdown, known_sources=known_sources)
     line_number = markdown.count("\n", 0, request.start_char) + 1
     counted_until = request.start_char
     first_region = bisect.bisect_right(evidence.visible, request.start_char, key=lambda r: r[1])
@@ -152,8 +153,8 @@ def find_occurrences(
                 return result
             source_index = bisect.bisect_right(evidence.regions, start, key=lambda r: r[0]) - 1
             marker = evidence.regions[source_index][2]
-            tile = _SOURCE.match(marker)
-            tile_index = int(tile[1]) if tile and _SOURCE_HASH.search(marker) else None
+            identity = _source_identity(marker)
+            tile_index = identity[0] if identity and known_sources and identity in known_sources else None
             context_start = max(left, start - request.context_chars)
             line_number += markdown.count("\n", counted_until, start)
             counted_until = start
