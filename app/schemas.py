@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, TypedDict
 from urllib.parse import urlparse
 
 from pydantic import (
@@ -367,10 +367,25 @@ class ManifestDeduplicationStats(BaseModel):
     )
 
 
+class PageSourceMetadata(TypedDict, total=False):
+    """Publisher declarations and the retained artifact that supports them."""
+
+    requested_url: str
+    document_url: str
+    canonical_url: str
+    title: str
+    language: str
+    published_at: str
+    dom_artifact: str
+    dom_sha256: str
+    declarations: dict[str, str]
+
+
 class ManifestMetadata(BaseModel):
     """Top-level manifest metadata for a capture run (CfT/Playwright/timings/OCR telemetry)."""
 
     environment: ManifestEnvironment
+    source_metadata: PageSourceMetadata = Field(default_factory=dict)
     timings: ManifestTimings = Field(default_factory=ManifestTimings)
     backend_id: str | None = Field(
         default=None,
@@ -840,6 +855,7 @@ class StructuredResult(BaseModel):
     state: str
     word_count: int
     char_count: int
+    source_metadata: PageSourceMetadata = Field(default_factory=dict)
     sections: list[StructuredSection]
     links: list[StructuredLink]
     cache_hit: bool = False

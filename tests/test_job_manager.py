@@ -4756,3 +4756,79 @@ async def test_ocr_preview_streams_source_bound_text_before_completion_and_survi
         await asyncio.gather(task, return_exceptions=True)
         await manager.shutdown()
         await storage.aclose()
+
+
+async def test_source_identity_survives_redirect_persistence_restart_and_agent_watch(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    from contextlib import nullcontext
+
+    from fastapi.testclient import TestClient
+    from typer.testing import CliRunner
+
+    import app.main as main
+    from scripts import mdwb_cli
+
+    requested = "https://start.example/story"
+    document = "https://news.example/archive/2026/landing"
+    job_id = "attribution"
+    dom = (
+        '<html lang="fr-CA"><head><title>  Étude &amp; Résultats  </title>'
+        '<base href="../editions/"><link rel="alternate CANONICAL" href="edition">'
+        '<meta property="article:modified_time" content="2025-04-01">'
+        '<meta property="article:published_time" content="2025-03-04T10:12:00-05:00">'
+        '</head><body>Retained text</body></html>'
+    ).encode()
+    cfg = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    storage = Store(cfg)
+    storage.allocate_run(job_id=job_id, url=requested, started_at=datetime.now())
+    monkeypatch.setattr(jobs_module, "append_warning_log", lambda **kwargs: None)
+    result, _ = await _fake_runner(job_id=job_id, url=requested, store=storage)
+    result.dom_snapshot, result.document_url = dom, document
+    result.manifest.navigation = {"document_url": document, "response_url": "https://news.example/intermediate"}
+    jobs_module._persist_capture_artifacts(
+        storage=storage, job_id=job_id, url=requested, capture_result=result,
+        markdown="Retained text", ocr_links=[],
+    )
+    storage.update_status(job_id=job_id, status="DONE", finished_at=datetime.now())
+    await storage.aclose()
+    reopened = Store(cfg)
+    manager = JobManager(store=reopened)
+    monkeypatch.setattr(main, "store", reopened)
+    monkeypatch.setattr(main, "JOB_MANAGER", manager)
+    try:
+        persisted = reopened.read_manifest(job_id)
+        source = persisted["source_metadata"]
+        assert source == {
+            "requested_url": requested, "document_url": document,
+            "canonical_url": "https://news.example/archive/editions/edition",
+            "title": "Étude & Résultats", "language": "fr-CA", "published_at": "2025-03-04T10:12:00-05:00",
+            "dom_artifact": "artifact/dom.html", "dom_sha256": hashlib.sha256(dom).hexdigest(),
+            "declarations": {
+                "title": "head title", "canonical_url": 'link[rel~="canonical"]',
+                "language": "html[lang]", "published_at": 'meta[property="article:published_time" i]',
+            },
+        }
+        with TestClient(main.app) as client:
+            detail = client.get(f"/jobs/{job_id}/result.json")
+            assert detail.status_code == 200, detail.text
+            assert detail.json()["source_metadata"] == source and detail.json()["url"] == requested
+            evidence = client.get(f"/jobs/{job_id}/artifact/" + source["dom_artifact"])
+            assert evidence.status_code == 200 and evidence.content == dom
+            monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *args, **kwargs: nullcontext(client))
+            watched = CliRunner().invoke(mdwb_cli.cli, ["agent", "watch", job_id, "--once", "--api-base", "http://test"])
+            assert watched.exit_code == 0, watched.output
+            assert json.loads(watched.stdout)["data"]["source_metadata"] == source
+
+        # Pre-existing captures have the raw artifact and navigation record but no new manifest field.
+        persisted.pop("source_metadata")
+        reopened.write_manifest(job_id=job_id, manifest=persisted)
+        legacy = JobManager(store=reopened)
+        try:
+            assert legacy.get_structured_result(job_id)["source_metadata"] == source
+            assert "source_metadata" not in reopened.read_manifest(job_id)
+        finally:
+            await legacy.shutdown()
+    finally:
+        await manager.shutdown()
+        await reopened.aclose()

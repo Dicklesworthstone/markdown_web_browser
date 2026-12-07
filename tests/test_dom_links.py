@@ -433,3 +433,52 @@ def test_explicit_autolinks_only_contribute_rendered_article_anchors() -> None:
         ("ops+faq@example.org", "mailto:ops+faq@example.org"),
         ("quoted <https://nested.example/>", "https://actual.example/"),
     ]
+
+
+def test_metadata_rejects_unsupported_canonical_and_unrelated_publication_claims():
+    from app.dom_links import parse_dom_snapshot, retained_source_metadata, source_identity
+
+    identity = source_identity("https://start.example/a", {"navigation": {"document_url": "https://news.example/final"}})
+    dom = b'''<html lang="not a language"><head><link rel="canonical" href="ftp://mirror.example/issue">
+      <meta property="og:title" content="Fallback title"><meta property="article:published_time" content="2025-02-29">
+      <meta property="article:modified_time" content="2025-03-22">
+      <script type="application/ld+json">{"@context":"https://schema.org","@graph":[
+        {"@type":"Article","url":"https://other.example/story","@id":"#other","datePublished":"2001-01-01"},
+        {"@type":"Article","@id":"#unrelated","datePublished":"2003-01-01"}
+      ]}</script></head><body><time datetime="1990-01-01">Comment</time></body></html>'''
+    source = retained_source_metadata(parse_dom_snapshot(dom), dom, identity)
+    assert source["title"] == "Fallback title"
+    assert source["declarations"] == {"title": 'meta[property="og:title"]'}
+    assert {"canonical_url", "language", "published_at"}.isdisjoint(source)
+    authoritative = dom.replace(b"https://other.example/story", b"https://news.example/final")
+    source = retained_source_metadata(parse_dom_snapshot(authoritative), authoritative, identity)
+    assert source["published_at"] == "2001-01-01"
+    assert source["declarations"]["published_at"] == "JSON-LD datePublished"
+
+    old = source_identity("https://start.example/a", {"navigation": {"response_url": "https://intermediate.example/"}})
+    assert old == {"requested_url": "https://start.example/a"}
+    relative = b'<html><head><link rel="canonical" href="relative"></head></html>'
+    assert "canonical_url" not in retained_source_metadata(parse_dom_snapshot(relative), relative, old)
+    unsupported = relative.replace(b"<head>", b'<head><base href="ftp://archive.example/">')
+    assert "canonical_url" not in retained_source_metadata(parse_dom_snapshot(unsupported), unsupported, identity)
+
+
+def test_large_publisher_declarations_stay_in_the_dom_and_out_of_manifests():
+    import hashlib
+    import json
+    from app.dom_links import parse_dom_snapshot, retained_source_metadata, source_identity
+
+    url = "https://news.example/article"
+    oversized = "x" * (1024 * 1024)
+    document = (
+        '<html><head><title>' + oversized + '</title><link rel="canonical" href="' + url + oversized + '">'
+        '<script type="application/ld+json">' + json.dumps({
+            "@context": "https://schema.org", "@type": "Article", "url": url,
+            "datePublished": "2024-12-29", "articleBody": oversized,
+        }) + '</script></head><body></body></html>'
+    ).encode()
+    identity = source_identity(url, {"navigation": {"document_url": url}})
+    result = retained_source_metadata(parse_dom_snapshot(document), document, identity)
+    assert result == {**identity, "dom_artifact": "artifact/dom.html", "dom_sha256": hashlib.sha256(document).hexdigest()}
+    assert len(json.dumps(result)) < 512 and document.count(oversized.encode()) == 3
+    assert "document_url" not in source_identity(url, {"navigation": {"document_url": url + oversized}})

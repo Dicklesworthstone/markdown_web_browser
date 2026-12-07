@@ -2563,6 +2563,12 @@ def _agent_capture_result(
     outcome["data"].update(
         markdown=markdown, markdown_sha256=hashlib.sha256(markdown.encode("utf-8")).hexdigest()
     )
+    from app.dom_links import source_identity
+
+    manifest = snapshot.get("manifest")
+    outcome["data"]["source_metadata"] = source_identity(
+        snapshot["url"], manifest if isinstance(manifest, dict) else {},
+    )
     outcome["next_actions"] = [
         _agent_command("extract", job_id),
         _agent_command("summarize", job_id),

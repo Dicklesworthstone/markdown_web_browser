@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+from datetime import date, datetime
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, List, Literal, Mapping, Sequence
 from urllib.parse import quote, unquote, urldefrag, urljoin, urlparse
 
 from bs4 import BeautifulSoup
+from pydantic import AnyHttpUrl
 
 from app.citations import _source_evidence, inline_markdown_links
 
@@ -195,29 +199,194 @@ def _resolve_href(href: str, base_url: str | None) -> str:
         return cleaned
 
 
+def parse_dom_snapshot(dom_snapshot: Path | bytes | str) -> BeautifulSoup:
+    if isinstance(dom_snapshot, Path):
+        dom_snapshot = dom_snapshot.read_bytes()
+    html = dom_snapshot.decode("utf-8", errors="replace") if isinstance(dom_snapshot, bytes) else dom_snapshot
+    return BeautifulSoup(html, "html.parser")
+
+
+# Metadata travels through manifests, job snapshots and agent results. The DOM remains complete.
+_MAX_SOURCE_URL_CHARS = 8192
+_MAX_TITLE_CHARS = 1024
+_MAX_JSON_LD_CHARS = 512 * 1024
+
+
+def _source_title(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) > _MAX_TITLE_CHARS * 4:
+        return None
+    title = " ".join(value.split())
+    return title if title and len(title) <= _MAX_TITLE_CHARS else None
+
+
+def _http_source_url(value: object, base: str | None = None) -> str | None:
+    if not isinstance(value, str) or len(value) > _MAX_SOURCE_URL_CHARS or not value.strip():
+        return None
+    raw = value.strip()
+    if re.search(r"[\s\x00-\x1f\x7f\\]", raw):
+        return None
+    try:
+        original = urlparse(raw)
+        if original.scheme and not original.netloc:
+            return None
+        resolved = urljoin(base or "", raw)
+        if len(resolved) > _MAX_SOURCE_URL_CHARS:
+            return None
+        parsed = AnyHttpUrl(resolved)
+        if not parsed.host or parsed.username is not None or parsed.password is not None or parsed.port == 0:
+            return None
+        return resolved
+    except (ValueError, UnicodeError):
+        return None
+
+
+def _declared_date(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) > 64:
+        return None
+    text = value.strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?", text):
+        return None
+    try:
+        if len(text) == 10:
+            date.fromisoformat(text)
+        else:
+            datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return text
+
+
+def source_identity(requested_url: str, manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """Use recorded identity only; a navigation response can precede a client redirect."""
+    saved = manifest.get("source_metadata")
+    identity = dict(saved) if isinstance(saved, dict) else {}
+    if original := _http_source_url(manifest.get("url") or requested_url):
+        identity.setdefault("requested_url", original)
+    navigation = manifest.get("navigation")
+    if isinstance(navigation, dict) and (document_url := _http_source_url(navigation.get("document_url"))):
+        identity.setdefault("document_url", document_url)
+    return identity
+
+
+def retained_source_metadata(
+    soup: BeautifulSoup, dom: bytes, identity: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Read publisher declarations from the retained serialization without following links."""
+    data = {**identity, "dom_artifact": "artifact/dom.html", "dom_sha256": hashlib.sha256(dom).hexdigest()}
+    declarations: dict[str, str] = {}
+    head = soup.head
+    base = data.get("document_url")
+    if head is not None:
+        title = head.find("title")
+        title_text = _source_title(title.get_text()) if title else None
+        if title_text:
+            data["title"], declarations["title"] = title_text, "head title"
+        else:
+            tag = head.select_one('meta[property="og:title" i][content]')
+            if tag and (text := _source_title(tag.get("content"))):
+                data["title"], declarations["title"] = text, 'meta[property="og:title"]'
+        base_tag = head.find("base", href=True)
+        if base_tag is not None and base_tag.get("href"):
+            # A non-HTTP base cannot turn a relative publisher declaration into an HTTP source.
+            base = _http_source_url(base_tag.get("href"), base)
+        for tag in head.find_all("link", href=True):
+            if "canonical" in _normalize_rel(tag.get("rel")):
+                canonical = _http_source_url(tag.get("href"), base)
+                if canonical:
+                    data["canonical_url"], declarations["canonical_url"] = canonical, 'link[rel~="canonical"]'
+                    break
+        for selector in ('meta[property="article:published_time" i]', 'meta[itemprop~="datePublished" i]',
+                         'meta[name="citation_publication_date" i]'):
+            published = next((stamp for tag in head.select(selector)
+                              if (stamp := _declared_date(tag.get("content")))), None)
+            if published:
+                data["published_at"], declarations["published_at"] = published, selector
+                break
+    language = soup.html.get("lang") if soup.html else None
+    if isinstance(language, str) and len(language) <= 255 and re.fullmatch(
+        r"(?:[a-z]{2,8}(?:-[a-z]{3}){0,3}(?:-[a-z]{4})?(?:-[a-z]{2}|-\d{3})?"
+        r"(?:-[a-z0-9]{5,8}|-\d[a-z0-9]{3})*(?:-[0-9a-wy-z](?:-[a-z0-9]{2,8})+)*"
+        r"(?:-x(?:-[a-z0-9]{1,8})+)?|x(?:-[a-z0-9]{1,8})+)", language.strip(), re.I | re.ASCII,
+    ):
+        data["language"], declarations["language"] = language.strip(), "html[lang]"
+    if "published_at" not in data:
+        published = _linked_publication_date(soup, data, base)
+        if published:
+            data["published_at"], declarations["published_at"] = published, "JSON-LD datePublished"
+    if declarations:
+        data["declarations"] = declarations
+    return data
+
+
+def _linked_publication_date(
+    soup: BeautifulSoup, identity: Mapping[str, Any], base: str | None,
+) -> str | None:
+    """Consider JSON-LD page/article nodes that explicitly identify this document."""
+    targets = {url for key in ("document_url", "canonical_url") if isinstance(url := identity.get(key), str)}
+    targets.update(urldefrag(url).url for url in tuple(targets))
+    dates: set[str] = set()
+    remaining = _MAX_JSON_LD_CHARS
+    for script in soup.select('script[type="application/ld+json" i]'):
+        raw = script.string or ""
+        remaining -= len(raw)
+        if remaining < 0:
+            return None
+        try:
+            payload = json.loads(raw)
+        except (ValueError, RecursionError):
+            continue
+        nodes = payload if isinstance(payload, list) else [payload]
+        for root in nodes:
+            if not isinstance(root, dict):
+                continue
+            context = root.get("@context")
+            contexts = context if isinstance(context, list) else [context]
+            if not any(isinstance(item, str) and item.rstrip("/") in ("http://schema.org", "https://schema.org")
+                       for item in contexts):
+                continue
+            graph = root.get("@graph")
+            for node in [root, *(graph if isinstance(graph, list) else [])]:
+                if not isinstance(node, dict) or not (stamp := _declared_date(node.get("datePublished"))):
+                    continue
+                types = node.get("@type")
+                types = types if isinstance(types, list) else [types]
+                if not any(t in ("WebPage", "Article", "NewsArticle", "BlogPosting", "ScholarlyArticle")
+                           for t in types):
+                    continue
+                # A local #fragment can name anything embedded in the page, including
+                # a related article. Require an explicit page URL or unfragmented ID.
+                references = [node[key] for key in ("url", "mainEntityOfPage") if key in node]
+                node_id = node.get("@id")
+                if not references and isinstance(node_id, str) and "#" not in node_id:
+                    references.append(node_id)
+                for ref in references:
+                    if isinstance(ref, dict):
+                        ref = ref.get("@id")
+                    url = _http_source_url(ref, base)
+                    if url in targets:
+                        dates.add(stamp)
+                        break
+    return next(iter(dates)) if len(dates) == 1 else None
+
+
 def extract_links_from_dom(
-    dom_snapshot: Path | bytes | str,
+    dom_snapshot: Path | bytes | str | BeautifulSoup,
     *,
     base_url: str | None = None,
 ) -> Sequence[LinkRecord]:
     """Parse the DOM snapshot and return structured link records."""
 
-    if isinstance(dom_snapshot, Path):
-        html = dom_snapshot.read_text(encoding="utf-8", errors="ignore")
-    elif isinstance(dom_snapshot, bytes):
-        html = dom_snapshot.decode("utf-8", errors="ignore")
-    else:
-        html = str(dom_snapshot)
-    soup = BeautifulSoup(html, "html.parser")
+    soup = dom_snapshot if isinstance(dom_snapshot, BeautifulSoup) else parse_dom_snapshot(dom_snapshot)
     effective_base = base_url
-    base_tag = soup.find("base")
+    base_tag = soup.find("base", href=True)
     if base_tag is not None:
         base_href_attr = base_tag.get("href")
         base_href = base_href_attr[0] if isinstance(base_href_attr, list) else base_href_attr
         if isinstance(base_href, str) and base_href.strip():
-            effective_base = (
-                urljoin(base_url, base_href.strip()) if base_url else base_href.strip()
-            )
+            try:
+                effective_base = urljoin(base_url, base_href.strip()) if base_url else base_href.strip()
+            except ValueError:
+                pass
     records: list[LinkRecord] = []
 
     for anchor in soup.find_all("a"):

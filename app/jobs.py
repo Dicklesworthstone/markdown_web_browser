@@ -49,6 +49,9 @@ from app.dom_links import (
     extract_links_from_dom_boxes,
     extract_links_from_markdown,
     overlays_from_dom_boxes,
+    parse_dom_snapshot,
+    retained_source_metadata,
+    source_identity,
     resolve_and_extract_markdown_links,
     serialize_links,
 )
@@ -2011,6 +2014,14 @@ class JobManager:
         except Exception:
             markdown = ""
         sections = _parse_markdown_sections(markdown)
+        source = source_identity(snap.get("url") or "", manifest)
+        if not manifest.get("source_metadata") and hasattr(self.store, "resolve_artifact"):
+            # Historical captures can still supply their original DOM. Do not mutate their manifest.
+            try:
+                dom = self.store.resolve_artifact(job_id, "artifact/dom.html").read_bytes()
+                source = retained_source_metadata(parse_dom_snapshot(dom), dom, source)
+            except (FileNotFoundError, KeyError, OSError):
+                pass
         links_raw: list[dict[str, Any]] = []
         try:
             links_payload = self.store.read_links(job_id)
@@ -2049,6 +2060,7 @@ class JobManager:
             "state": str(state),
             "word_count": len(markdown.split()) if markdown else 0,
             "char_count": len(markdown) if markdown else 0,
+            "source_metadata": source,
             "sections": sections,
             "links": links_raw[:200],  # cap so agent calls stay cheap
             "cache_hit": bool(snap.get("cache_hit")),
@@ -3217,6 +3229,10 @@ def _persist_capture_artifacts(
         getattr(capture_result, "document_url", None)
         or getattr(capture_result.manifest, "url", None) or url
     )
+    navigation = dict(getattr(capture_result.manifest, "navigation", {}) or {})
+    if getattr(capture_result, "document_url", None):
+        navigation["document_url"] = capture_result.document_url
+    capture_result.manifest.source_metadata = source_identity(url, {"navigation": navigation})
     if dom_snapshot:
         dom_path = storage.write_dom_snapshot(job_id=job_id, html=dom_snapshot)
     dom_overlay = getattr(capture_result, "dom_overlay", None)
@@ -3229,7 +3245,13 @@ def _persist_capture_artifacts(
     dom_source: Any = dom_path if dom_path is not None else dom_snapshot
     if dom_source is not None:
         try:
-            dom_links = list(extract_links_from_dom(dom_source, base_url=base_url))
+            retained = dom_path.read_bytes() if isinstance(dom_path, Path) else None
+            soup = parse_dom_snapshot(retained if retained is not None else dom_source)
+            if retained is not None:
+                capture_result.manifest.source_metadata = retained_source_metadata(
+                    soup, retained, capture_result.manifest.source_metadata,
+                )
+            dom_links = list(extract_links_from_dom(soup, base_url=base_url))
         except Exception as exc:  # pragma: no cover - log and continue
             LOGGER.warning("Failed to extract DOM links for %s: %s", job_id, exc)
     if dom_overlay:
