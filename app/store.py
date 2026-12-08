@@ -185,6 +185,17 @@ class CaptureSourceCheckpoint(SQLModel, table=True):
     created_at: datetime
 
 
+@dataclass(frozen=True)
+class PreparedCaptureSourceAdmission:
+    """Complete private source files awaiting atomic job admission."""
+
+    run: RunRecord
+    checkpoint: CaptureSourceCheckpoint
+    source_job_id: str
+    source_descriptor_sha256: str
+    source_request_sha256: str
+
+
 class LinkRecord(SQLModel, table=True):
     """Persisted DOM/OCR links for quick agent retrieval."""
 
@@ -255,6 +266,7 @@ class CaptureDispatch(SQLModel, table=True):
     request: dict[str, Any] = Field(sa_column=Column(SQLITE_JSON, nullable=False))
     cancel_reason: str | None = None
     cache_key: str
+    reprocess_source_sha256: str | None = None
     backend: str = Field(
         default="redis",
         sa_column=Column(String, nullable=False, server_default="redis", index=True),
@@ -540,6 +552,10 @@ class Store:
                     "ALTER TABLE capture_dispatch ADD COLUMN backend "
                     "TEXT NOT NULL DEFAULT 'redis'"
                 )
+            if "reprocess_source_sha256" not in columns:
+                conn.exec_driver_sql(
+                    "ALTER TABLE capture_dispatch ADD COLUMN reprocess_source_sha256 TEXT"
+                )
             conn.exec_driver_sql(
                 "CREATE INDEX IF NOT EXISTS ix_capture_dispatch_backend ON capture_dispatch (backend)"
             )
@@ -708,10 +724,15 @@ class Store:
         """Retain public request inputs and revision hashes, never login state."""
         from app.schemas import JobCreateRequest
 
-        if not isinstance(identity, Mapping) or set(identity) != {
+        required = {
             "schema_version", "request", "capture_cache_seed", "capture_cache_key",
             "profile_state_sha256",
-        } or type(identity["schema_version"]) is not int or identity["schema_version"] != 1:
+        }
+        if (
+            not isinstance(identity, Mapping) or not required <= set(identity)
+            or set(identity) - required - {"reprocess_source_sha256"}
+            or type(identity["schema_version"]) is not int or identity["schema_version"] != 1
+        ):
             raise ValueError("Invalid capture source request identity")
         request = identity["request"]
         if not isinstance(request, dict) or set(request) - set(JobCreateRequest.model_fields):
@@ -730,6 +751,14 @@ class Store:
             or request.get("profile_id") is None
         ):
             raise ValueError("Invalid capture source profile revision")
+        if "reprocess_source_sha256" in identity:
+            parent_digest = identity["reprocess_source_sha256"]
+            if (
+                not isinstance(parent_digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", parent_digest)
+                or request.get("reuse_cache", True)
+            ):
+                raise ValueError("Invalid capture source reprocessing identity")
         try:
             return json.loads(cls._capture_source_json(identity))
         except (TypeError, ValueError):
@@ -799,6 +828,19 @@ class Store:
                 or checkpoint.profile_id != run.profile_id
             ):
                 raise ValueError("Capture source checkpoint conflicts with its admitted run")
+            identity = self._capture_source_identity_from_checkpoint(checkpoint) if checkpoint else None
+            dispatch = session.get(CaptureDispatch, job_id)
+            reprocess_digest = dispatch.reprocess_source_sha256 if dispatch is not None else None
+            if reprocess_digest is not None and (
+                checkpoint is None or checkpoint.descriptor_sha256 != reprocess_digest
+                or identity is None or identity.get("reprocess_source_sha256") != reprocess_digest
+            ):
+                raise ValueError("Reprocessing requires its admitted capture source checkpoint")
+            if (
+                identity is not None and "reprocess_source_sha256" in identity
+                and reprocess_digest is None
+            ):
+                raise ValueError("Capture source reprocessing admission is missing")
             return checkpoint
 
     def has_capture_source(self, *, job_id: str, owner: str | None) -> bool:
@@ -825,9 +867,51 @@ class Store:
         if (
             normalize_capture_url(request["url"]) != normalize_capture_url(checkpoint.url)
             or request.get("profile_id") != checkpoint.profile_id
+            or (
+                "reprocess_source_sha256" in identity
+                and identity["reprocess_source_sha256"] != checkpoint.descriptor_sha256
+            )
         ):
             raise ValueError("Capture source request receipt conflicts with its admitted run")
         return identity
+
+    def _persist_capture_source_files(
+        self, *, run: RunRecord, descriptor: bytes, artifacts: Mapping[str, bytes],
+    ) -> str:
+        """Make an independent immutable source durable before publishing its pointer."""
+        paths = self._paths_for_record(run)
+        checkpoint_parent = self._capture_source_file(paths.root.resolve(), "capture-source")
+        checkpoint_parent.mkdir(mode=0o700, exist_ok=True)
+        root = checkpoint_parent / uuid4().hex
+        root.mkdir(mode=0o700)
+        directories = {root, checkpoint_parent, paths.root.resolve()}
+        for relative, payload in sorted(artifacts.items()):
+            if relative == "capture.json" or not isinstance(payload, bytes):
+                raise ValueError("Invalid capture source artifact")
+            path = self._capture_source_file(root, relative)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            parent = path.parent
+            while parent != root:
+                directories.add(parent)
+                parent = parent.parent
+            with path.open("xb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+        with (root / "capture.json").open("xb") as stream:
+            stream.write(descriptor)
+            stream.flush()
+            os.fsync(stream.fileno())
+        cache_root = self.config.cache_root.resolve()
+        parent = root.parent
+        while parent.is_relative_to(cache_root):
+            directories.add(parent)
+            if parent == cache_root:
+                break
+            parent = parent.parent
+        for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
+            self._sync_capture_source_directory(directory)
+        return root.relative_to(cache_root).as_posix()
 
     def write_capture_source(
         self, *, job_id: str, capture: CaptureResult, request_identity: Mapping[str, Any],
@@ -869,38 +953,9 @@ class Store:
             self.read_capture_source(job_id=job_id, owner=run.owner_key, request_identity=identity)
             return digest
 
-        paths = self._paths_for_record(run)
-        checkpoint_parent = self._capture_source_file(paths.root.resolve(), "capture-source")
-        checkpoint_parent.mkdir(mode=0o700, exist_ok=True)
-        root = checkpoint_parent / uuid4().hex
-        root.mkdir(mode=0o700)
-        directories = {root, checkpoint_parent, paths.root.resolve()}
-        for relative, payload in sorted(artifacts.items()):
-            if relative == "capture.json" or not isinstance(payload, bytes):
-                raise ValueError("Invalid capture source artifact")
-            path = self._capture_source_file(root, relative)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            parent = path.parent
-            while parent != root:
-                directories.add(parent)
-                parent = parent.parent
-            with path.open("xb") as stream:
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
-        with (root / "capture.json").open("xb") as stream:
-            stream.write(descriptor)
-            stream.flush()
-            os.fsync(stream.fileno())
-        cache_root = self.config.cache_root.resolve()
-        parent = root.parent
-        while parent.is_relative_to(cache_root):
-            directories.add(parent)
-            if parent == cache_root:
-                break
-            parent = parent.parent
-        for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
-            self._sync_capture_source_directory(directory)
+        artifact_root = self._persist_capture_source_files(
+            run=run, descriptor=descriptor, artifacts=artifacts,
+        )
 
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
@@ -930,7 +985,7 @@ class Store:
             session.add(CaptureSourceCheckpoint(
                 job_id=job_id, owner_key=run.owner_key, url=run.url, profile_id=run.profile_id,
                 request_identity=identity, request_sha256=request_sha256,
-                artifact_root=root.relative_to(cache_root).as_posix(),
+                artifact_root=artifact_root,
                 descriptor_sha256=digest, descriptor_size=len(descriptor),
                 created_at=datetime.now(timezone.utc),
             ))
@@ -941,14 +996,20 @@ class Store:
         self, *, job_id: str, request_identity: Mapping[str, Any], owner: str | None,
     ) -> CaptureResult | None:
         """Restore exact browser evidence; published corruption never becomes a cache miss."""
-        from app.capture import hydrate_capture_source
-
         checkpoint = self._capture_source_checkpoint(job_id=job_id, owner=owner)
         if checkpoint is None:
             return None
         identity = self._capture_source_identity_from_checkpoint(checkpoint)
         if self._validate_capture_source_identity(request_identity) != identity:
             raise ValueError("Capture source checkpoint request identity changed")
+        capture, _, _ = self._read_capture_source_payload(checkpoint=checkpoint, identity=identity)
+        return capture
+
+    def _read_capture_source_payload(
+        self, *, checkpoint: CaptureSourceCheckpoint, identity: Mapping[str, Any],
+    ) -> tuple[CaptureResult, bytes, dict[str, bytes]]:
+        from app.capture import hydrate_capture_source
+
         try:
             cache_root = self.config.cache_root.resolve()
             root = self._capture_source_file(cache_root, checkpoint.artifact_root)
@@ -985,9 +1046,70 @@ class Store:
                 or capture.manifest.profile_state_sha256 != identity["profile_state_sha256"]
             ):
                 raise ValueError("Capture source does not match its admitted URL or profile revision")
-            return capture
+            return capture, payload, artifacts
         except (OSError, TypeError, KeyError, ValueError) as exc:
             raise ValueError(f"Invalid published capture source checkpoint: {exc}") from exc
+
+    def prepare_capture_source_admission(
+        self, *, job_id: str, source_job_id: str, owner: str | None,
+        request_identity: Mapping[str, Any], limit: int | None = None,
+    ) -> PreparedCaptureSourceAdmission:
+        """Copy a terminal job's verified source without admitting runnable work yet."""
+        checkpoint = self._capture_source_checkpoint(job_id=source_job_id, owner=owner)
+        source = self.fetch_run(source_job_id)
+        if source is None or source.owner_key != owner:
+            raise KeyError(f"Run {source_job_id} not found")
+        if source.status not in {"DONE", "FAILED", "CANCELLED"}:
+            raise ValueError("Reprocessing requires a terminal source job")
+        if checkpoint is None:
+            raise ValueError("Reprocessing requires a published capture source checkpoint")
+        if job_id == source_job_id:
+            raise ValueError("Reprocessing requires a new job ID")
+        source_identity = self._capture_source_identity_from_checkpoint(checkpoint)
+        identity = self._validate_capture_source_identity(request_identity)
+        request = identity["request"]
+        if (
+            identity.get("reprocess_source_sha256") != checkpoint.descriptor_sha256
+            or normalize_capture_url(request["url"]) != normalize_capture_url(checkpoint.url)
+            or request.get("profile_id") != checkpoint.profile_id
+            or identity["profile_state_sha256"] != source_identity["profile_state_sha256"]
+        ):
+            raise ValueError("Reprocessing request conflicts with its frozen source")
+        if limit is not None:
+            # Avoid retaining a full copy for ordinary retries against a full
+            # durable queue. Admission repeats this check under its writer lock.
+            with self.session() as session:
+                count = session.connection().exec_driver_sql(
+                    "SELECT count(*) FROM capture_dispatch d JOIN runs r ON r.id=d.job_id "
+                    "WHERE r.status NOT IN ('DONE','FAILED','CANCELLED')"
+                ).scalar_one()
+            if count >= limit:
+                raise DispatchCapacityError("Capture queue unavailable, retry later")
+        _, descriptor, artifacts = self._read_capture_source_payload(
+            checkpoint=checkpoint, identity=source_identity,
+        )
+        now = datetime.now(timezone.utc)
+        run, _ = self._new_run(
+            job_id, request["url"], now, request.get("profile_id"), owner,
+            identity["capture_cache_key"], request.get("tags"), None,
+        )
+        run.status = "QUEUED"
+        artifact_root = self._persist_capture_source_files(
+            run=run, descriptor=descriptor, artifacts=artifacts,
+        )
+        return PreparedCaptureSourceAdmission(
+            run=run,
+            checkpoint=CaptureSourceCheckpoint(
+                job_id=job_id, owner_key=owner, url=run.url, profile_id=run.profile_id,
+                request_identity=identity,
+                request_sha256=hashlib.sha256(self._capture_source_json(identity)).hexdigest(),
+                artifact_root=artifact_root, descriptor_sha256=checkpoint.descriptor_sha256,
+                descriptor_size=checkpoint.descriptor_size, created_at=now,
+            ),
+            source_job_id=source_job_id,
+            source_descriptor_sha256=checkpoint.descriptor_sha256,
+            source_request_sha256=checkpoint.request_sha256,
+        )
 
     def reserve_dispatch(
         self,
@@ -1000,10 +1122,40 @@ class Store:
         limit: int,
         backend: str = "redis",
         source_job_id: str | None = None,
+        prepared_source: PreparedCaptureSourceAdmission | None = None,
     ) -> bool:
         """Commit admission once, or reuse an identical stable child reservation."""
         if backend not in {"local", "redis"}:
             raise ValueError("Capture backend must be local or redis")
+        identity = None
+        reprocess_digest = None
+        if prepared_source is not None:
+            checkpoint = prepared_source.checkpoint
+            record = prepared_source.run
+            identity = self._capture_source_identity_from_checkpoint(checkpoint)
+            reprocess_digest = prepared_source.source_descriptor_sha256
+            if (
+                source_job_id is not None or prepared_source.source_job_id == job_id
+                or record.id != job_id or checkpoint.job_id != job_id
+                or record.owner_key != owner or checkpoint.owner_key != owner
+                or record.url != request["url"] or checkpoint.url != record.url
+                or record.profile_id != request.get("profile_id")
+                or checkpoint.profile_id != record.profile_id
+                or record.cache_key != cache_key or identity["capture_cache_key"] != cache_key
+                or identity["request"] != request
+                or identity.get("reprocess_source_sha256") != reprocess_digest
+                or record.status != "QUEUED" or record.finished_at is not None
+                or record.cache_hit or record.cache_source_job_id is not None
+                or record.cache_invalidated or list(record.tags or []) != request.get("tags", [])
+            ):
+                raise ValueError("Prepared capture source conflicts with its admission")
+            root = self._capture_source_file(
+                self.config.cache_root.resolve(), checkpoint.artifact_root,
+            )
+            target_root = self._paths_for_record(record).root.resolve()
+            if not root.resolve().is_relative_to(target_root / "capture-source"):
+                raise ValueError("Prepared capture source must have independent target artifacts")
+            self._read_capture_source_payload(checkpoint=checkpoint, identity=identity)
         now = datetime.now(timezone.utc)
         with self.session() as session:
             conn = session.connection()
@@ -1017,8 +1169,18 @@ class Store:
                     or existing.owner_key != owner
                     or dispatch.request != request
                     or dispatch.backend != backend
+                    or (prepared_source is not None and dispatch.cache_key != cache_key)
+                    or dispatch.reprocess_source_sha256 != reprocess_digest
                 ):
                     raise ValueError("Stable capture ID conflicts with an existing run")
+                if prepared_source is not None:
+                    checkpoint = session.get(CaptureSourceCheckpoint, job_id)
+                    if (
+                        checkpoint is None or checkpoint.owner_key != owner
+                        or checkpoint.request_sha256 != prepared_source.checkpoint.request_sha256
+                        or checkpoint.descriptor_sha256 != reprocess_digest
+                    ):
+                        raise ValueError("Stable reprocessing ID conflicts with its source checkpoint")
                 snapshot["manifest_path"] = existing.manifest_path
                 snapshot["state"] = existing.status
                 return False
@@ -1035,23 +1197,57 @@ class Store:
                     or source.owner_key != owner or not request.get("reuse_cache", True)
                 ):
                     raise ValueError("Capture cache source conflicts with its admission")
-            record, paths = self._new_run(
-                job_id,
-                request["url"],
-                now,
-                request.get("profile_id"),
-                owner,
-                cache_key,
-                request["tags"],
-                None,
-            )
+            if prepared_source is not None:
+                source = session.get(RunRecord, prepared_source.source_job_id)
+                checkpoint = session.get(CaptureSourceCheckpoint, prepared_source.source_job_id)
+                if (
+                    source is None or checkpoint is None or source.owner_key != owner
+                    or source.status not in {"DONE", "FAILED", "CANCELLED"}
+                    or checkpoint.owner_key != owner or checkpoint.url != source.url
+                    or checkpoint.profile_id != source.profile_id
+                    or checkpoint.descriptor_sha256 != reprocess_digest
+                    or checkpoint.request_sha256 != prepared_source.source_request_sha256
+                    or checkpoint.artifact_root == prepared_source.checkpoint.artifact_root
+                ):
+                    raise ValueError("Reprocessing admission lost its terminal source job")
+                source_identity = self._capture_source_identity_from_checkpoint(checkpoint)
+                if (
+                    identity is None
+                    or identity["profile_state_sha256"] != source_identity["profile_state_sha256"]
+                    or normalize_capture_url(request["url"]) != normalize_capture_url(source.url)
+                    or request.get("profile_id") != source.profile_id
+                ):
+                    raise ValueError("Reprocessing request conflicts with its frozen source")
+                source_dispatch = session.get(CaptureDispatch, prepared_source.source_job_id)
+                source_marker = (
+                    source_dispatch.reprocess_source_sha256 if source_dispatch is not None else None
+                )
+                if source_marker != source_identity.get("reprocess_source_sha256"):
+                    raise ValueError("Reprocessing source admission changed")
+                # Keep the caller's prepared models detached and usable after commit.
+                record = RunRecord(**prepared_source.run.model_dump())
+                paths = self._paths_for_record(record)
+            else:
+                record, paths = self._new_run(
+                    job_id,
+                    request["url"],
+                    now,
+                    request.get("profile_id"),
+                    owner,
+                    cache_key,
+                    request["tags"],
+                    None,
+                )
             record.status = "QUEUED"
             record.cache_source_job_id = source_job_id
             session.add(record)
             session.flush()
             session.add(CaptureDispatch(
-                job_id=job_id, request=request, cache_key=cache_key, backend=backend
+                job_id=job_id, request=request, cache_key=cache_key, backend=backend,
+                reprocess_source_sha256=reprocess_digest,
             ))
+            if prepared_source is not None:
+                session.add(CaptureSourceCheckpoint(**prepared_source.checkpoint.model_dump()))
             if owner:
                 session.add(ResourceOwner(resource=f"job:{job_id}", owner_key=owner))
             session.flush()

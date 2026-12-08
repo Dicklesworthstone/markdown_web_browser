@@ -115,6 +115,8 @@ from app.schemas import (
     EmbedderStatsResponse,
     JobReplayRequest,
     JobReplayResponse,
+    JobReprocessRequest,
+    JobReprocessResponse,
     JobDeleteResponse,
     JobSectionsResponse,
     ExtractedLink,
@@ -829,6 +831,7 @@ async def schema_discovery() -> dict[str, Any]:
                 "POST /jobs": "Submit a single URL. Returns 202 + JobSnapshot.",
                 "POST /jobs/batch": "Submit up to 200 URLs in one request. Returns 202 + BatchJobResponse with per-URL cache_hit and job_id.",
                 "POST /jobs/crawl": "Start a durable breadth-first crawl with max_depth 0-2 and max_concurrency 1-16.",
+                "POST /jobs/{id}/reprocess": "Create a new OCR job from verified saved pixels and DOM. Optional OCR/semantic overrides; no browser navigation. Returns 202 + JobReprocessResponse.",
                 "POST /replay": "Replay a stored manifest by enqueueing a new capture.",
             },
             "live": {
@@ -887,6 +890,7 @@ async def schema_discovery() -> dict[str, Any]:
             "mdwb diag <job_id>": "CfT/Playwright/timings triage.",
             "mdwb dom links --job-id <id>": "Render stored links.json.",
             "mdwb replay manifest <manifest.json>": "Resubmit a stored manifest.",
+            "mdwb jobs reprocess <job_id> [--ocr-policy] [--semantic-post/--no-semantic-post] [--no-watch] [--json]": "Reprocess frozen capture evidence as a new job; waits for completion by default.",
             "mdwb jobs ocr-metrics <job_id>": "OCR batch telemetry.",
             "mdwb jobs embeddings search <job_id>": "sqlite-vec section search.",
             "mdwb agent find <job_id> <query>": "Read each visible literal occurrence with revision-pinned pagination and citation commands.",
@@ -2954,6 +2958,28 @@ async def metrics_embedders() -> EmbedderStatsResponse:
         default=settings.embedders.default_model,
         counts=counts,
     )
+
+
+@app.post(
+    "/jobs/{job_id}/reprocess",
+    response_model=JobReprocessResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def job_reprocess(
+    job_id: str,
+    request: JobReprocessRequest,
+    http_request: Request,
+) -> JobReprocessResponse:
+    """Create a new OCR job from this owner's verified, completed browser capture."""
+    try:
+        receipt = await JOB_MANAGER.reprocess_job(
+            job_id, request, owner=get_request_owner(http_request),
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Job not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return JobReprocessResponse.model_validate(receipt)
 
 
 @app.post(

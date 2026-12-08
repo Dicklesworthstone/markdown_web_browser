@@ -3576,7 +3576,9 @@ async def test_ocr_postprocessing_keeps_health_and_stream_live_and_drains_capaci
 
     async def fixture_capture(config):
         capture_calls.append(config.url)
-        return copy.deepcopy(source)
+        result = copy.deepcopy(source)
+        result.manifest.url = config.url
+        return result
 
     async def fixture_ocr(*, requests, settings, on_progress, on_preview=None):
         on_progress(1, 1)

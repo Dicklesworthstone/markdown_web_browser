@@ -816,3 +816,135 @@ def test_r6_cli_metrics_combines_two_endpoints(monkeypatch: pytest.MonkeyPatch) 
     # Both endpoints hit
     assert any("job-counts" in u for u in captured_urls)
     assert any("embedders" in u for u in captured_urls)
+
+
+async def test_public_reprocess_recovers_frozen_capture_after_source_removal(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise public admission, durable recovery, and independent source retention."""
+    import copy
+    from dataclasses import replace
+
+    import httpx
+
+    import app.jobs as jobs_module
+    from app.store import CaptureSourceCheckpoint
+    from tests.test_job_manager import _checkpoint_fixture
+
+    url = "https://example.com/frozen-invoice"
+    source = await _checkpoint_fixture(tmp_path, url)
+    storage_config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    storage = Store(storage_config)
+    manager = JobManager(store=storage)
+    managers = [manager]
+    stores = [storage]
+    captures: list[str] = []
+    ocr_requests: list[dict] = []
+    target_ocr_started = asyncio.Event()
+    monkeypatch.setattr(main_mod, "store", storage)
+    monkeypatch.setattr(main_mod, "JOB_MANAGER", manager)
+    monkeypatch.setattr(main_mod, "settings", replace(main_mod.settings, REQUIRE_API_KEY=False))
+
+    async def capture(config):
+        captures.append(config.url)
+        assert len(captures) == 1, "Reprocessing must never navigate again"
+        return copy.deepcopy(source)
+
+    async def ocr(**kwargs):
+        result = kwargs["capture_result"]
+        request = kwargs["request"]
+        ocr_requests.append(request.model_dump(mode="json"))
+        assert result.tiles[0].png_bytes == source.tiles[0].png_bytes
+        assert result.dom_snapshot == source.dom_snapshot
+        assert result.dom_overlay == source.dom_overlay
+        if len(ocr_requests) == 1:
+            raise RuntimeError("Controlled OCR outage after capture")
+        assert request.semantic_post_enabled is False
+        assert request.semantic_post_max_chars == 4096
+        assert result.manifest.capture_reused is True
+        if len(ocr_requests) == 2:
+            target_ocr_started.set()
+            await asyncio.Event().wait()
+        return "# Invoice\n\nInvoice 7319.\n", 1, 1, []
+
+    monkeypatch.setattr(jobs_module, "capture_tiles", capture)
+    monkeypatch.setattr(jobs_module, "_run_ocr_pipeline", ocr)
+
+    async def terminal(client: httpx.AsyncClient, job_id: str) -> dict:
+        async with asyncio.timeout(5):
+            while True:
+                response = await client.get(f"/jobs/{job_id}")
+                assert response.status_code == 200, response.text
+                snapshot = response.json()
+                if snapshot["state"] in {"DONE", "FAILED", "CANCELLED"}:
+                    return snapshot
+                await asyncio.sleep(0.01)
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ) as client:
+            created = await client.post("/jobs", json={
+                "url": url, "reuse_cache": False, "semantic_post_enabled": True,
+                "tags": ["frozen-invoice"],
+            })
+            assert created.status_code == 202, created.text
+            source_id = created.json()["id"]
+            failed = await terminal(client, source_id)
+            assert failed["state"] == "FAILED"
+            await manager.wait_for_job_cleanup(source_id)
+            digest = failed["manifest"]["source_checkpoint_sha256"]
+            original_manifest = storage.read_manifest(source_id)
+
+            response = await client.post(f"/jobs/{source_id}/reprocess", json={
+                "semantic_post_enabled": False, "semantic_post_max_chars": 4096,
+            })
+            assert response.status_code == 202, response.text
+            receipt = response.json()
+            target_id = receipt["new_job_id"]
+            assert target_id != source_id
+            assert receipt["original_job_id"] == source_id
+            assert receipt["source_checkpoint_sha256"] == digest
+            await asyncio.wait_for(target_ocr_started.wait(), 5)
+            assert (await client.get(f"/jobs/{source_id}")).json()["state"] == "FAILED"
+            assert storage.read_manifest(source_id) == original_manifest
+
+            # Stop mid-OCR, remove the parent's database row, and make its files
+            # inaccessible at their original path without deleting the evidence.
+            await manager.shutdown()
+            with storage.session() as session:
+                parent = session.get(CaptureSourceCheckpoint, source_id)
+                child = session.get(CaptureSourceCheckpoint, target_id)
+                assert parent is not None and child is not None
+                assert parent.artifact_root != child.artifact_root
+                parent_root = storage.config.cache_root / parent.artifact_root
+            assert storage.delete_run(source_id)
+            parent_root.rename(parent_root.with_name(parent_root.name + "-retained"))
+            await storage.aclose()
+
+            recovered_store = Store(storage_config)
+            stores.append(recovered_store)
+            recovered = JobManager(store=recovered_store)
+            managers.append(recovered)
+            monkeypatch.setattr(main_mod, "store", recovered_store)
+            monkeypatch.setattr(main_mod, "JOB_MANAGER", recovered)
+            await recovered.recover_dispatches()
+            completed = await terminal(client, target_id)
+            assert completed["state"] == "DONE", completed.get("error")
+            await recovered.wait_for_job_cleanup(target_id)
+            assert completed["tags"] == ["frozen-invoice"]
+            manifest = completed["manifest"]
+            assert manifest["source_checkpoint_sha256"] == digest
+            assert manifest["source_capture_job_id"] == source_id
+            assert manifest["capture_reused"] is True
+            assert manifest["request_options"]["semantic_post_enabled"] is False
+            assert manifest["request_options"]["semantic_post_max_chars"] == 4096
+            assert "Invoice 7319." in recovered_store.read_markdown(target_id)
+            assert recovered_store.dom_snapshot_path(job_id=target_id).read_bytes() == source.dom_snapshot
+            assert captures == [url]
+            assert len(ocr_requests) == 3
+    finally:
+        for active_manager in managers:
+            await active_manager.shutdown()
+        for active_store in stores:
+            await active_store.aclose()

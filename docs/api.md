@@ -54,6 +54,61 @@ Retry-After: 30
 ## Endpoints
 
 
+### Reprocess saved capture evidence
+
+`POST /jobs/{id}/reprocess` creates a new job that runs OCR and subsequent processing
+on the original captured PNG tiles, DOM, and geometry. It makes no browser request.
+The source job must belong to the caller, have stopped, and retain a complete,
+verified source checkpoint. This also lets a capture whose OCR failed be processed
+again after fixing its provider configuration. The original job remains unchanged.
+
+Send `{}` to inherit the source request, or provide these optional overrides:
+
+```json
+{
+  "ocr_policy": "luna",
+  "semantic_post_enabled": false,
+  "semantic_post_max_chars": 50000
+}
+```
+
+Omitted or null fields inherit their original values. An explicit `false` disables
+semantic post-processing. The character limit accepts integers from 1 to 200000.
+URL, profile, viewport, tile size, tags, and cache options are not accepted here;
+the source evidence stays fixed. An OCR policy incompatible with the saved tile
+size is rejected.
+
+The HTTP 202 receipt identifies the new job and the exact frozen source:
+
+```json
+{
+  "original_job_id": "source-job",
+  "new_job_id": "new-job",
+  "url": "https://example.com/article",
+  "state": "QUEUED",
+  "source_checkpoint_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+```
+
+Poll or watch `new_job_id` for completion. Missing and foreign jobs return 404.
+An active source, absent or corrupt checkpoint, or incompatible processing
+configuration returns 409. Invalid or unsupported request fields return 422;
+unavailable admission capacity returns 503. Each successful POST admits a distinct
+new job. Its checkpoint copy remains independent of the original job's lifetime,
+and its cache identity includes the frozen source revision.
+
+```bash
+mdwb jobs reprocess <job-id> --ocr-policy luna --json
+mdwb jobs reprocess <job-id> --no-semantic-post --semantic-post-max-chars 25000
+mdwb jobs reprocess <job-id> --no-watch --json
+```
+
+The command waits for the new job's final outcome by default and exits nonzero
+when it fails, is cancelled, or becomes unavailable. `--no-watch` returns the
+admission receipt immediately. JSON output contains one object, with a
+`completion` field when watching.
+
+
 ### Search across captured pages
 
 `POST /jobs/search` scans every capture belonging to the caller that matches the filters; it does not stop at the newest 500 jobs. Matching runs off the API event loop and retains bounded ranking windows while streaming database rows. The default `mode` is `lexical`.

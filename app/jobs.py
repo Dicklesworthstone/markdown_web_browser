@@ -66,10 +66,10 @@ from app.egress import (
 from app.ocr_client import OCRRequest, SubmitTilesResult, resolve_ocr_backend, submit_tiles
 from app.ocr_policy import resolve_model_policy, settings_for_policy
 from app.profiles import read_profile
-from app.schemas import JobCreateRequest, ManifestMetadata
+from app.schemas import JobCreateRequest, JobReprocessRequest, ManifestMetadata
 from app.settings import Settings, load_config, resolve_semantic_post_settings, settings as global_settings
 from app.store import (
-    PREVIEW_TILE_BYTES, PREVIEW_TILE_LIMIT, DispatchCapacityError, Store,
+    PREVIEW_TILE_BYTES, PREVIEW_TILE_LIMIT, DispatchCapacityError, PreparedCaptureSourceAdmission, Store,
     WEBHOOK_DELIVERY_SLOTS, WEBHOOK_REGISTRATIONS_PER_JOB, WebhookDelivery, build_store,
 )
 from app.queue import JobQueue
@@ -404,7 +404,7 @@ class JobManager:
         # manager shuts down and all admitted work drains.
         self._worker_writer_job_id = worker_writer_job_id
         self._submitting = 0
-        self._admission_tasks: set[asyncio.Task[JobSnapshot]] = set()
+        self._admission_tasks: set[asyncio.Task[Any]] = set()
         self._dispatch_tasks: dict[str, asyncio.Task[JobSnapshot]] = {}
         self._dispatch_wakeup = asyncio.Event()
         self._local_recovery_task: asyncio.Task[None] | None = None
@@ -760,6 +760,94 @@ class JobManager:
                 self._admission_tasks.discard(admission)
             self._submitting -= 1
 
+    async def reprocess_job(
+        self,
+        source_job_id: str,
+        request: JobReprocessRequest,
+        *,
+        owner: str | None = None,
+    ) -> dict[str, Any]:
+        """Admit new OCR work over a terminal job's original browser evidence."""
+        active_owner = current_owner()
+        if owner is not None and owner != active_owner:
+            raise KeyError(f"Run {source_job_id} not found")
+        if self._shutdown or self._occupied_jobs() >= self._admission_limit:
+            raise JobCapacityError("Capture queue unavailable, retry later")
+        self._submitting += 1
+        admission = asyncio.create_task(self._reprocess_job(source_job_id, request, owner=active_owner))
+        self._admission_tasks.add(admission)
+        try:
+            return await admission
+        finally:
+            self._admission_tasks.discard(admission)
+            self._submitting -= 1
+
+    async def _reprocess_job(
+        self, source_job_id: str, overrides: JobReprocessRequest, *, owner: str | None,
+    ) -> dict[str, Any]:
+        job_id = uuid4().hex
+
+        def prepare() -> tuple[JobCreateRequest, Settings, CaptureConfig, PreparedCaptureSourceAdmission]:
+            saved_identity = self.store.capture_source_identity(job_id=source_job_id, owner=owner)
+            source = self.store.fetch_run(source_job_id)
+            if source is None or source.owner_key != owner:
+                raise KeyError(f"Run {source_job_id} not found")
+            if source.status not in {"DONE", "FAILED", "CANCELLED"}:
+                raise ValueError("Only a finished capture can be reprocessed")
+            if saved_identity is None:
+                raise ValueError("Reprocessing requires a retained capture source checkpoint")
+            source_digest = self.store.capture_source_digest(job_id=source_job_id, owner=owner)
+            if source_digest is None:
+                raise ValueError("Saved capture source lost its durable checkpoint")
+            options = dict(saved_identity["request"])
+            options.update(overrides.model_dump(exclude_none=True))
+            options["reuse_cache"] = False
+            options["tags"] = list(source.tags or [])
+            request = JobCreateRequest.model_validate(options)
+            settings = settings_for_policy(global_settings, request.ocr_policy)
+            config = _build_reprocess_config(request, settings)
+            captured_profile = _saved_capture_profile(config=config, identity=saved_identity)
+            identity = _capture_source_identity(
+                config=config, settings=settings, request=request,
+                captured_profile=captured_profile, reprocess_source_sha256=source_digest,
+            )
+            config.cache_seed = identity["capture_cache_seed"]
+            config.cache_key = identity["capture_cache_key"]
+            capture = self.store.read_capture_source(
+                job_id=source_job_id, owner=owner, request_identity=saved_identity,
+            )
+            if capture is None:
+                raise ValueError("Saved capture source lost its durable checkpoint")
+            _validate_reprocess_tiles(capture=capture, config=config)
+            prepared = self.store.prepare_capture_source_admission(
+                job_id=job_id, source_job_id=source_job_id, owner=owner, request_identity=identity,
+                limit=self._admission_limit,
+            )
+            return request, settings, config, prepared
+
+        try:
+            request, settings, config, prepared = await _await_thread_write(prepare)
+        except DispatchCapacityError as exc:
+            raise JobCapacityError(str(exc)) from exc
+        assert config.cache_key is not None
+        snapshot = await self._dispatch_capture(
+            request, config, config.cache_key, settings, None,
+            job_id=job_id, prepared_source=prepared,
+        )
+        if self.dispatch_queue is None:
+            writer = await _try_capture_lease(self.store.db_path, job_id)
+            if writer is not None:
+                self._schedule_local_dispatch(
+                    job_id, owner, request.model_dump(mode="json"), config.cache_key, writer,
+                )
+        return {
+            "original_job_id": source_job_id,
+            "new_job_id": job_id,
+            "url": request.url,
+            "state": snapshot["state"],
+            "source_checkpoint_sha256": prepared.checkpoint.descriptor_sha256,
+        }
+
     async def _submit_job(
         self,
         request: JobCreateRequest,
@@ -774,10 +862,14 @@ class JobManager:
     ) -> JobSnapshot:
         def prepare() -> tuple[Settings, CaptureConfig, str, bool]:
             active_settings = settings_for_policy(global_settings, request.ocr_policy)
-            capture_config = _build_capture_config(request, active_settings)
             saved_identity = (
                 self.store.capture_source_identity(job_id=job_id, owner=owner)
                 if preallocated and job_id is not None else None
+            )
+            capture_config = (
+                _build_reprocess_config(request, active_settings)
+                if saved_identity is not None and saved_identity.get("reprocess_source_sha256") is not None
+                else _build_capture_config(request, active_settings)
             )
             captured_profile = (
                 _saved_capture_profile(config=capture_config, identity=saved_identity)
@@ -788,6 +880,9 @@ class JobManager:
             current_identity = _capture_source_identity(
                 config=capture_config, settings=active_settings, request=request,
                 captured_profile=captured_profile,
+                reprocess_source_sha256=(
+                    saved_identity.get("reprocess_source_sha256") if saved_identity is not None else None
+                ),
             )
             if saved_identity is not None and current_identity != saved_identity:
                 raise ValueError("Capture source checkpoint request identity changed")
@@ -814,6 +909,9 @@ class JobManager:
                         config=capture_config, settings=active_settings,
                         pipeline_version=previous, legacy_url_identity=legacy,
                         captured_profile=captured_profile,
+                        reprocess_source_sha256=(
+                            saved_identity.get("reprocess_source_sha256") if saved_identity is not None else None
+                        ),
                     )
                     old_key = _build_cache_key(
                         config=replace(capture_config, cache_seed=old_seed), settings=active_settings
@@ -1161,12 +1259,13 @@ class JobManager:
         job_id: str | None = None,
         backend: str | None = None,
         source_job_id: str | None = None,
+        prepared_source: PreparedCaptureSourceAdmission | None = None,
     ) -> JobSnapshot:
         job_id = job_id or uuid4().hex
         backend = backend or ("redis" if self.dispatch_queue is not None else "local")
         owner = current_owner()
         options = request.model_dump(mode="json")
-        if settings.ocr.backend == "focr":
+        if settings.ocr.backend == "focr" and prepared_source is None:
             options["ocr_policy"] = "focr"
             options["long_side_px"] = config.long_side_px
         options["tags"] = list(dict.fromkeys([*request.tags, *(tags or [])]))
@@ -1192,6 +1291,7 @@ class JobManager:
                 limit=self._admission_limit,
                 backend=backend,
                 source_job_id=source_job_id,
+                prepared_source=prepared_source,
             )
         except DispatchCapacityError as exc:
             raise JobCapacityError(str(exc)) from exc
@@ -1695,6 +1795,13 @@ class JobManager:
                         self._snapshots[job_id]["seam_marker_count"] = record.seam_marker_count
                         self._snapshots[job_id]["seam_hash_count"] = record.seam_hash_count
                         self._job_owners[job_id] = record.owner_key
+                        if self._is_terminal_value(record.status) and not (
+                            latest.get("manifest") or {}
+                        ).get("source_checkpoint_sha256"):
+                            # A frozen-source job can be cancelled while still
+                            # queued. Its writer never starts, but admission
+                            # already owns complete evidence for inspection.
+                            await self._restore_source_artifacts(job_id)
                     else:
                         # A marked local admission remains readable before its
                         # first allocation. Once allocated, missing metadata
@@ -2635,6 +2742,7 @@ class JobManager:
                 )
                 if capture is None:
                     return None
+                _apply_reprocess_identity(capture=capture, identity=identity)
                 capture.manifest.source_checkpoint_sha256 = self.store.capture_source_digest(
                     job_id=job_id, owner=owner,
                 )
@@ -3255,6 +3363,9 @@ async def execute_capture_job(
             _capture_source_identity,
             config=capture_config, settings=capture_settings, request=request,
             captured_profile=captured_profile,
+            reprocess_source_sha256=(
+                saved_identity.get("reprocess_source_sha256") if saved_identity is not None else None
+            ),
         )
         if saved_identity is not None and source_identity != saved_identity:
             raise ValueError("Capture source checkpoint request identity changed")
@@ -3293,6 +3404,9 @@ async def execute_capture_job(
             )
             if checkpoint_sha256 is None:
                 raise ValueError("Saved capture source lost its durable checkpoint")
+        if source_identity.get("reprocess_source_sha256") is not None:
+            _validate_reprocess_tiles(capture=capture_result, config=capture_config)
+            _apply_reprocess_identity(capture=capture_result, identity=source_identity)
         capture_result.manifest.source_checkpoint_sha256 = checkpoint_sha256
         source_artifacts = await _await_thread_write(
             _persist_capture_source_artifacts,
@@ -3339,6 +3453,7 @@ def _saved_capture_profile(
 def _capture_source_identity(
     *, config: CaptureConfig, settings: Settings, request: JobCreateRequest | None,
     captured_profile: tuple[str, str | None] | None = None,
+    reprocess_source_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Bind source pixels to their public request and original login revision."""
     if request is None:
@@ -3349,12 +3464,15 @@ def _capture_source_identity(
                 "semantic_post_max_chars",
             )
         })
-    seed = _build_cache_seed(config=config, settings=settings, captured_profile=captured_profile)
+    seed = _build_cache_seed(
+        config=config, settings=settings, captured_profile=captured_profile,
+        reprocess_source_sha256=reprocess_source_sha256,
+    )
     revision = (
         captured_profile[1] if captured_profile is not None
         else config.profile_snapshot.revision if config.profile_snapshot is not None else None
     )
-    return {
+    identity = {
         "schema_version": 1,
         "request": request.model_dump(mode="json"),
         "capture_cache_seed": seed,
@@ -3363,6 +3481,48 @@ def _capture_source_identity(
         ),
         "profile_state_sha256": revision,
     }
+    if reprocess_source_sha256 is not None:
+        identity["reprocess_source_sha256"] = reprocess_source_sha256
+    return identity
+
+
+def _validate_reprocess_tiles(*, capture: CaptureResult, config: CaptureConfig) -> None:
+    """Reject incompatible frozen pixels without resizing or recapturing them."""
+    assert config.long_side_px is not None
+    if any(max(tile.width, tile.height) > config.long_side_px for tile in capture.tiles):
+        raise ValueError(
+            f"Saved capture tiles exceed the selected OCR policy limit {config.long_side_px}; "
+            "choose a compatible policy or create a new capture"
+        )
+
+
+def _apply_reprocess_identity(*, capture: CaptureResult, identity: Mapping[str, Any]) -> None:
+    """Describe this OCR attempt without changing its immutable browser source."""
+    if identity.get("reprocess_source_sha256") is None:
+        return
+    capture.manifest.request_options = dict(identity["request"])
+    capture.manifest.cache_seed = identity["capture_cache_seed"]
+    capture.manifest.cache_key = identity["capture_cache_key"]
+    capture.manifest.requested_ocr_policy = identity["request"].get("ocr_policy")
+    capture.manifest.capture_reused = True
+    capture.manifest.cache_hit = False
+    # The immutable source describes the original browser capture. Only this
+    # hydrated attempt may claim the new OCR result and its actual backend.
+    for name in (
+        "backend_id", "backend_mode", "hardware_path", "backend_reevaluate_after_s",
+        "hardware_capabilities", "selected_ocr_policy", "selected_ocr_model", "ocr_model",
+        "served_ocr_model", "ocr_use_fp8", "ocr_prompt_template", "ocr_max_tiles_in_flight",
+        "ocr_global_max_concurrency", "ocr_ms", "stitch_ms", "ocr_quota", "ocr_local_service",
+        "ocr_autotune", "dom_assist_summary", "dedup_summary", "semantic_post_summary",
+        "semantic_post_ms", "embedding_model", "embedding_dim", "sections_embedded",
+        "embedding_requested_model", "embedding_status",
+    ):
+        setattr(capture.manifest, name, None)
+    for name in (
+        "backend_reason_codes", "fallback_chain", "served_ocr_models", "ocr_batches",
+        "ocr_failover_events", "dom_assists", "seam_marker_events", "dedup_events",
+    ):
+        setattr(capture.manifest, name, [])
 
 
 def _persist_capture_artifacts(
@@ -4002,6 +4162,38 @@ def _build_capture_config(request: JobCreateRequest, settings: Settings) -> Capt
     )
 
 
+def _build_reprocess_config(request: JobCreateRequest, settings: Settings) -> CaptureConfig:
+    """Select OCR for fixed pixels without applying browser tiling constraints."""
+    if settings.ocr.remote_provider:
+        from app.remote_ocr import remote_endpoint, remote_headers
+        from app.settings import resolve_ocr_backend_defaults
+
+        _, backend_mode, _, _, _ = resolve_ocr_backend_defaults(settings.ocr)
+        remote_endpoint(settings=settings.ocr, backend_mode=backend_mode)
+        remote_headers(settings=settings.ocr, backend_mode=backend_mode)
+    policy_name = "focr" if settings.ocr.backend == "focr" else request.ocr_policy
+    policy = resolve_model_policy(policy_name) if policy_name else None
+    # Saved render options describe the original capture. The selected model
+    # limit is checked against actual PNG dimensions; no tile is rescaled.
+    limit = policy.long_side_px if policy else settings.browser.long_side_px
+    return CaptureConfig(
+        url=request.url,
+        viewport_width=request.viewport_width or settings.browser.viewport_width,
+        viewport_height=request.viewport_height or settings.browser.viewport_height,
+        device_scale_factor=request.device_scale_factor or settings.browser.device_scale_factor,
+        color_scheme=request.color_scheme or settings.browser.color_scheme or "light",
+        reduced_motion=True,
+        profile_id=request.profile_id,
+        long_side_px=limit,
+        ocr_policy=policy_name or settings.ocr.model,
+        ocr_model=settings.ocr.model,
+        ocr_use_fp8=settings.ocr.use_fp8,
+        ocr_max_tiles_in_flight=settings.ocr.max_concurrency,
+        semantic_post_enabled=request.semantic_post_enabled,
+        semantic_post_max_chars=request.semantic_post_max_chars,
+    )
+
+
 
 _OCR_PROMPT_VERSION = "v8_plain_text_accepted"
 
@@ -4010,6 +4202,7 @@ def _build_cache_seed(
     *, config: CaptureConfig, settings: Settings, pipeline_version: str | None = None,
     legacy_url_identity: bool = False,
     captured_profile: tuple[str, str | None] | None = None,
+    reprocess_source_sha256: str | None = None,
 ) -> str:
     """Build the capture and requested OCR configuration identity."""
 
@@ -4056,6 +4249,8 @@ def _build_cache_seed(
     }
     if not legacy_url_identity:
         payload["url_identity_version"] = CAPTURE_URL_IDENTITY_VERSION
+    if reprocess_source_sha256 is not None:
+        payload["reprocess_source_sha256"] = reprocess_source_sha256
     if settings.embedders.default_model == "openai-compatible":
         # Credentials do not define a vector space. Model and endpoint changes
         # do, so they must not reuse a capture with the old semantic index.

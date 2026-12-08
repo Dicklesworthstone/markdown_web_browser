@@ -16,7 +16,8 @@ from sqlmodel import Session, SQLModel, create_engine, select
 import zstandard as zstd
 
 from app.store import (
-    CaptureDispatch, CaptureSourceCheckpoint, LinkRecord, RunRecord, StorageConfig, Store,
+    CaptureDispatch, CaptureSourceCheckpoint, DispatchCapacityError, LinkRecord, RunRecord,
+    StorageConfig, Store,
     _build_runtime_cache_key,
 )
 from app.tiler import TileSlice
@@ -813,6 +814,318 @@ async def test_capture_source_internal_files_do_not_enter_public_bundles(tmp_pat
         await store.aclose()
 
 
+def _reprocess_checkpoint_identity(identity, digest):
+    target = deepcopy(identity)
+    target["request"]["semantic_post_enabled"] = not target["request"]["semantic_post_enabled"]
+    target["request"]["reuse_cache"] = False
+    target["capture_cache_seed"] = "e" * 64
+    target["capture_cache_key"] = "f" * 64
+    target["reprocess_source_sha256"] = digest
+    return target
+
+
+def _reserve_prepared_source(store, prepared, *, backend="local", limit=10):
+    identity = prepared.checkpoint.request_identity
+    return store.reserve_dispatch(
+        job_id=prepared.run.id, owner=prepared.run.owner_key,
+        request=identity["request"], cache_key=identity["capture_cache_key"],
+        snapshot={"id": prepared.run.id, "url": prepared.run.url, "state": "QUEUED"},
+        limit=limit, backend=backend, prepared_source=prepared,
+    )
+
+
+@pytest.mark.parametrize(
+    ("source_status", "backend"), [("DONE", "local"), ("FAILED", "redis"), ("CANCELLED", "local")],
+)
+async def test_reprocess_source_copy_is_independent_and_survives_recovery_and_purge(
+    tmp_path, source_status, backend,
+):
+    store = _storage(tmp_path)
+    _, identity, capture = _capture_checkpoint_fixture(store, profile_id="expired-login")
+    capture.manifest.source_capture_job_id = "checkpoint"
+    digest = store.write_capture_source(
+        job_id="checkpoint", capture=capture, request_identity=identity,
+    )
+    store.update_status(job_id="checkpoint", status=source_status)
+    source = store.fetch_run("checkpoint")
+    assert source is not None
+    original_root = Path(source.cache_path)
+    original_output = original_root / "out.md"
+    original_output.write_text("Original OCR stays unchanged", encoding="utf-8")
+    target_identity = _reprocess_checkpoint_identity(identity, digest)
+    prepared = store.prepare_capture_source_admission(
+        job_id="reprocessed", source_job_id="checkpoint", owner="alice",
+        request_identity=target_identity,
+    )
+    target_root = Path(prepared.run.cache_path)
+    with store.session() as session:
+        checkpoint = session.get(CaptureSourceCheckpoint, "checkpoint")
+        assert checkpoint is not None
+        source_files = store.config.cache_root / checkpoint.artifact_root
+    target_files = store.config.cache_root / prepared.checkpoint.artifact_root
+    assert source_files != target_files
+    assert prepared.checkpoint.descriptor_sha256 == digest
+    assert prepared.checkpoint.request_identity == target_identity
+    assert store.fetch_run("reprocessed") is None
+    assert not store.has_dispatch("reprocessed")
+    assert store.read_job_events("reprocessed", owner="alice") == []
+    for path in source_files.rglob("*"):
+        if path.is_file():
+            copied = target_files / path.relative_to(source_files)
+            assert copied.read_bytes() == path.read_bytes()
+            assert (copied.stat().st_dev, copied.stat().st_ino) != (path.stat().st_dev, path.stat().st_ino)
+    assert _reserve_prepared_source(store, prepared, backend=backend)
+    assert not _reserve_prepared_source(store, prepared, backend=backend)
+    # The prepared object remains usable after its SQL counterparts commit.
+    assert prepared.run.id == "reprocessed" and prepared.checkpoint.descriptor_sha256 == digest
+    with store.session() as session:
+        dispatch = session.get(CaptureDispatch, "reprocessed")
+        assert dispatch is not None and dispatch.reprocess_source_sha256 == digest
+        assert dispatch.request == target_identity["request"]
+    assert len(store.read_job_events("reprocessed", owner="alice")) == 1
+    assert original_output.read_text(encoding="utf-8") == "Original OCR stays unchanged"
+    original_after = store.fetch_run("checkpoint")
+    assert original_after is not None and original_after.model_dump() == source.model_dump()
+    assert store.delete_run("checkpoint")
+    original_root.rename(original_root.with_name(original_root.name + "-retained"))
+    await store.aclose()
+    reopened = Store(store.config)
+    try:
+        assert reopened.capture_source_identity(job_id="reprocessed", owner="alice") == target_identity
+        assert reopened.claim_dispatch(
+            job_id="reprocessed", owner="alice", request=target_identity["request"],
+            recover_interrupted=False, expected_backend=backend,
+        )
+        assert reopened.claim_dispatch(
+            job_id="reprocessed", owner="alice", request=target_identity["request"],
+            recover_interrupted=True, expected_backend=backend,
+        )
+        current = reopened.fetch_run("reprocessed")
+        assert current is not None and Path(current.cache_path) != target_root
+        restored = reopened.read_capture_source(
+            job_id="reprocessed", owner="alice", request_identity=target_identity,
+        )
+        assert restored is not None and asdict(restored) == asdict(capture)
+        assert restored.manifest.source_capture_job_id == "checkpoint"
+        assert restored.manifest.request_options == identity["request"]
+        assert reopened.capture_source_digest(job_id="reprocessed", owner="alice") == digest
+    finally:
+        await reopened.aclose()
+
+
+async def test_reprocess_requires_owned_terminal_source_and_valid_public_identity(tmp_path):
+    store = _storage(tmp_path)
+    _, identity, capture = _capture_checkpoint_fixture(store, profile_id="browser-login")
+    try:
+        digest = store.write_capture_source(
+            job_id="checkpoint", capture=capture, request_identity=identity,
+        )
+        target = _reprocess_checkpoint_identity(identity, digest)
+        with pytest.raises(ValueError, match="terminal"):
+            store.prepare_capture_source_admission(
+                job_id="new", source_job_id="checkpoint", owner="alice", request_identity=target,
+            )
+        store.update_status(job_id="checkpoint", status="DONE")
+        for owner in (None, "bob"):
+            with pytest.raises(KeyError):
+                store.prepare_capture_source_admission(
+                    job_id="new", source_job_id="checkpoint", owner=owner, request_identity=target,
+                )
+        invalid = [
+            {key: value for key, value in target.items() if key != "reprocess_source_sha256"},
+            {**target, "reprocess_source_sha256": "unknown"},
+            {**target, "reprocess_source_sha256": "0" * 64},
+            {**target, "profile_state_sha256": "0" * 64},
+            {**target, "request": {**target["request"], "reuse_cache": True}},
+            {**target, "request": {**target["request"], "url": "https://other.example/page"}},
+            {**target, "request": {**target["request"], "profile_id": "other-profile"}},
+            {**target, "storage_state": {"cookies": [{"value": "secret-not-to-echo"}]}},
+        ]
+        for options in invalid:
+            with pytest.raises(ValueError) as failure:
+                store.prepare_capture_source_admission(
+                    job_id="new", source_job_id="checkpoint", owner="alice", request_identity=options,
+                )
+            assert "secret-not-to-echo" not in str(failure.value)
+        with pytest.raises(ValueError, match="new job ID"):
+            store.prepare_capture_source_admission(
+                job_id="checkpoint", source_job_id="checkpoint", owner="alice", request_identity=target,
+            )
+        assert store.fetch_run("new") is None and not store.has_dispatch("new")
+        _reserve_capture_dispatch(store, "no-source", backend="local")
+        store.update_status(job_id="no-source", status="FAILED")
+        with pytest.raises(ValueError, match="published capture source"):
+            store.prepare_capture_source_admission(
+                job_id="new", source_job_id="no-source", owner="alice", request_identity=target,
+            )
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.parametrize("race", ["purge", "owner", "receipt", "capacity", "event_failure"])
+async def test_reprocess_admission_revalidates_source_and_rolls_back_all_metadata(
+    tmp_path, monkeypatch, race,
+):
+    store = _storage(tmp_path)
+    _, identity, capture = _capture_checkpoint_fixture(store)
+    digest = store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
+    store.update_status(job_id="checkpoint", status="DONE")
+    prepared = store.prepare_capture_source_admission(
+        job_id="new", source_job_id="checkpoint", owner="alice",
+        request_identity=_reprocess_checkpoint_identity(identity, digest),
+    )
+    try:
+        if race == "purge":
+            assert store.delete_run("checkpoint")
+        elif race in {"owner", "receipt"}:
+            with store.session() as session:
+                if race == "owner":
+                    source = session.get(RunRecord, "checkpoint")
+                    assert source is not None
+                    source.owner_key = "bob"
+                    session.add(source)
+                else:
+                    checkpoint = session.get(CaptureSourceCheckpoint, "checkpoint")
+                    assert checkpoint is not None
+                    checkpoint.descriptor_sha256 = "0" * 64
+                    session.add(checkpoint)
+                session.commit()
+        elif race == "event_failure":
+            def interrupted_event(*args, **kwargs):
+                raise OSError("interrupted atomic admission")
+
+            monkeypatch.setattr(store, "_append_event_in_session", interrupted_event)
+        expected = (
+            DispatchCapacityError if race == "capacity" else OSError if race == "event_failure"
+            else ValueError
+        )
+        with pytest.raises(expected):
+            _reserve_prepared_source(store, prepared, limit=0 if race == "capacity" else 10)
+        assert store.fetch_run("new") is None and not store.has_dispatch("new")
+        assert store.read_job_events("new", owner="alice") == []
+        with store.session() as session:
+            assert session.get(CaptureSourceCheckpoint, "new") is None
+        assert (store.config.cache_root / prepared.checkpoint.artifact_root / "capture.json").exists()
+    finally:
+        await store.aclose()
+
+
+async def test_reprocess_copy_must_be_durable_before_any_job_is_admitted(tmp_path, monkeypatch):
+    store = _storage(tmp_path)
+    _, identity, capture = _capture_checkpoint_fixture(store)
+    digest = store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
+    store.update_status(job_id="checkpoint", status="DONE")
+
+    def interrupted_sync(path):
+        raise OSError("interrupted durable copy")
+
+    monkeypatch.setattr(store, "_sync_capture_source_directory", interrupted_sync)
+    try:
+        with pytest.raises(OSError, match="durable copy"):
+            store.prepare_capture_source_admission(
+                job_id="new", source_job_id="checkpoint", owner="alice",
+                request_identity=_reprocess_checkpoint_identity(identity, digest),
+            )
+        assert store.fetch_run("new") is None and not store.has_dispatch("new")
+        assert store.read_job_events("new", owner="alice") == []
+        restored = store.read_capture_source(job_id="checkpoint", owner="alice", request_identity=identity)
+        assert restored is not None and asdict(restored) == asdict(capture)
+    finally:
+        await store.aclose()
+
+
+async def test_reprocess_full_durable_queue_rejects_before_copying_source(tmp_path, monkeypatch):
+    store = _storage(tmp_path)
+    _, identity, capture = _capture_checkpoint_fixture(store)
+    digest = store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
+    store.update_status(job_id="checkpoint", status="DONE")
+    _reserve_capture_dispatch(store, "queued-elsewhere", backend="redis")
+
+    def forbidden_copy(**kwargs):
+        raise AssertionError("A full shared queue must reject before retaining another source copy")
+
+    monkeypatch.setattr(store, "_persist_capture_source_files", forbidden_copy)
+    try:
+        with pytest.raises(DispatchCapacityError):
+            store.prepare_capture_source_admission(
+                job_id="new", source_job_id="checkpoint", owner="alice",
+                request_identity=_reprocess_checkpoint_identity(identity, digest), limit=1,
+            )
+        assert store.fetch_run("new") is None and not store.has_dispatch("new")
+        assert store.read_job_events("new", owner="alice") == []
+    finally:
+        await store.aclose()
+
+
+async def test_reprocess_chain_preserves_the_original_frozen_evidence_digest(tmp_path):
+    store = _storage(tmp_path)
+    _, identity, capture = _capture_checkpoint_fixture(store)
+    capture.manifest.source_capture_job_id = "checkpoint"
+    digest = store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
+    store.update_status(job_id="checkpoint", status="DONE")
+    previous_job_id = "checkpoint"
+    try:
+        for job_id in ("first-reprocess", "second-reprocess"):
+            identity = _reprocess_checkpoint_identity(identity, digest)
+            prepared = store.prepare_capture_source_admission(
+                job_id=job_id, source_job_id=previous_job_id, owner="alice", request_identity=identity,
+            )
+            assert _reserve_prepared_source(store, prepared)
+            restored = store.read_capture_source(job_id=job_id, owner="alice", request_identity=identity)
+            assert restored is not None and asdict(restored) == asdict(capture)
+            assert store.capture_source_digest(job_id=job_id, owner="alice") == digest
+            store.update_status(job_id=job_id, status="DONE")
+            assert store.delete_run(previous_job_id)
+            previous_job_id = job_id
+        assert restored.manifest.source_capture_job_id == "checkpoint"
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.parametrize("corruption", ["missing", "digest", "identity", "marker"])
+async def test_reprocess_dispatch_never_falls_back_when_checkpoint_evidence_is_lost(
+    tmp_path, corruption,
+):
+    store = _storage(tmp_path)
+    _, identity, capture = _capture_checkpoint_fixture(store)
+    digest = store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
+    store.update_status(job_id="checkpoint", status="DONE")
+    target_identity = _reprocess_checkpoint_identity(identity, digest)
+    prepared = store.prepare_capture_source_admission(
+        job_id="new", source_job_id="checkpoint", owner="alice", request_identity=target_identity,
+    )
+    assert _reserve_prepared_source(store, prepared)
+    with store.session() as session:
+        checkpoint = session.get(CaptureSourceCheckpoint, "new")
+        assert checkpoint is not None
+        if corruption == "missing":
+            session.delete(checkpoint)
+        elif corruption == "digest":
+            checkpoint.descriptor_sha256 = "0" * 64
+            session.add(checkpoint)
+        elif corruption == "identity":
+            session.connection().exec_driver_sql(
+                "UPDATE capture_source_checkpoints SET request_identity = '[]' WHERE job_id = 'new'"
+            )
+        else:
+            dispatch = session.get(CaptureDispatch, "new")
+            assert dispatch is not None
+            dispatch.reprocess_source_sha256 = None
+            session.add(dispatch)
+        session.commit()
+    await store.aclose()
+    reopened = Store(store.config)
+    try:
+        with pytest.raises(ValueError):
+            reopened.has_capture_source(job_id="new", owner="alice")
+        with pytest.raises(ValueError):
+            reopened.capture_source_identity(job_id="new", owner="alice")
+        with pytest.raises(ValueError):
+            reopened.read_capture_source(job_id="new", owner="alice", request_identity=target_identity)
+    finally:
+        await reopened.aclose()
+
+
 def test_dispatch_backend_migrates_existing_table_and_preserves_legacy_rows(tmp_path):
     config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
     options = {"url": "https://example.com/legacy", "tags": ["legacy"], "reuse_cache": False}
@@ -849,6 +1162,7 @@ def test_dispatch_backend_migrates_existing_table_and_preserves_legacy_rows(tmp_
                 assert dispatch.request == options
                 assert dispatch.cache_key == "original-key"
                 assert dispatch.cancel_reason == "operator requested stop"
+                assert dispatch.reprocess_source_sha256 is None
                 columns = session.connection().exec_driver_sql(
                     "PRAGMA table_info(capture_dispatch)"
                 ).fetchall()

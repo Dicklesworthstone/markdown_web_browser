@@ -5492,6 +5492,74 @@ def jobs_tree(
         console.print(f"{indent}- [bold]{s.get('heading')}[/]  ({body_chars} chars)")
 
 
+@jobs_cli.command("reprocess")
+def jobs_reprocess(
+    job_id: str = typer.Argument(..., help="Job whose saved pixels and DOM should be reprocessed"),
+    ocr_policy: Optional[str] = typer.Option(
+        None, "--ocr-policy", help="Override the source job's OCR policy/model id",
+    ),
+    semantic_post: Optional[bool] = typer.Option(
+        None, "--semantic-post/--no-semantic-post",
+        help="Enable or disable semantic post-processing; omitted inherits the source job",
+    ),
+    semantic_post_max_chars: Optional[int] = typer.Option(
+        None, "--semantic-post-max-chars", min=1, max=200_000,
+        help="Override the semantic post-processing character limit",
+    ),
+    api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
+    watch: bool = typer.Option(True, "--watch/--no-watch", help="Wait for the new job's final outcome"),
+    json_output: bool = typer.Option(False, "--json"),
+    http2: bool = typer.Option(True, "--http2/--no-http2"),
+) -> None:
+    """Run OCR again on frozen capture evidence, producing a new job without navigation."""
+    api_settings = _resolve_settings(api_base)
+    api_root = api_settings.base_url
+    body: dict[str, Any] = {}
+    if ocr_policy is not None:
+        body["ocr_policy"] = ocr_policy
+    if semantic_post is not None:
+        body["semantic_post_enabled"] = semantic_post
+    if semantic_post_max_chars is not None:
+        body["semantic_post_max_chars"] = semantic_post_max_chars
+    try:
+        with _client(api_settings, http2=http2, timeout=30.0) as client:
+            response = client.post(
+                f"{api_root}/jobs/{quote(job_id, safe='')}/reprocess", json=body,
+            )
+            response.raise_for_status()
+            data = response.json()
+    except httpx.HTTPStatusError as exc:
+        detail = _extract_detail(exc.response) or f"HTTP {exc.response.status_code}"
+        if json_output:
+            typer.echo(json.dumps({
+                "status": "error", "detail": detail, "http_status": exc.response.status_code,
+            }))
+        else:
+            console.print(f"Reprocess failed: {detail}", style="red", markup=False)
+        raise typer.Exit(1) from exc
+    except httpx.RequestError as exc:
+        detail = "Could not confirm reprocess admission; inspect your jobs before submitting again."
+        if json_output:
+            typer.echo(json.dumps({"status": "error", "detail": detail}))
+        else:
+            console.print(f"Reprocess failed: {detail}", style="red", markup=False)
+        raise typer.Exit(1) from exc
+    if not json_output:
+        console.print(
+            f"Reprocess submitted: original={data['original_job_id']} new={data['new_job_id']}",
+            style="green", markup=False,
+        )
+    if watch:
+        data["completion"] = _complete_job_submissions(
+            [{"job_id": data.get("new_job_id"), "url": data.get("url")}], api_root,
+            quiet=json_output, http2=http2,
+        )
+    if json_output:
+        typer.echo(json.dumps(data, indent=2))
+    if watch and not data["completion"]["ok"]:
+        raise typer.Exit(1)
+
+
 @jobs_cli.command("retry")
 def jobs_retry(
     job_id: str = typer.Argument(..., help="Job to replay"),

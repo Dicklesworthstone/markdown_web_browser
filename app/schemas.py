@@ -1531,6 +1531,34 @@ class EmbedderStatsResponse(BaseModel):
     )
 
 
+class JobReprocessRequest(BaseModel):
+    """OCR-only overrides for a new job using an existing captured source."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    ocr_policy: OCRPolicyId | None = Field(
+        default=None, description="OCR policy override; omitted or null inherits the source request.",
+    )
+    semantic_post_enabled: bool | None = Field(
+        default=None,
+        description="Override semantic post-processing; false disables it, omitted or null inherits.",
+    )
+    semantic_post_max_chars: int | None = Field(
+        default=None, ge=1, le=200_000,
+        description="Semantic post-processing character limit; omitted or null inherits.",
+    )
+
+
+class JobReprocessResponse(BaseModel):
+    """Admission receipt for OCR processing of verified, frozen browser evidence."""
+
+    original_job_id: str
+    new_job_id: str
+    url: str
+    state: str
+    source_checkpoint_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class JobReplayRequest(BaseModel):
     """Request for POST /jobs/{id}/replay — re-emit as a fresh run."""
 
