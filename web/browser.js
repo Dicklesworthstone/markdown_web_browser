@@ -360,6 +360,7 @@ class BrowserState {
         this.currentUrl = null;
         this.captureActive = false;
         this.cancelRequested = false;
+        this.pendingCapture = null;
     }
 
     canGoBack() {
@@ -569,6 +570,7 @@ function clearCaptureDisplay() {
     state.currentJobId = null;
     state.currentMarkdown = null;
     state.currentPreview = null;
+    state.pendingCapture = null;
     clearExports();
     elements.renderedContent.textContent = '';
     elements.rawContent.textContent = '';
@@ -673,7 +675,12 @@ async function handleGo() {
 
 async function handleRetry() {
     if (state.currentUrl) {
-        await loadUrl(state.currentUrl, { skipHistory: true, reuseCache: false });
+        const pending = state.pendingCapture;
+        if (pending && !['FAILED', 'CANCELLED'].includes(pending.state) && pending.payload.url === state.currentUrl) {
+            await loadUrl(state.currentUrl, { skipHistory: true, resumeCapture: pending });
+        } else {
+            await loadUrl(state.currentUrl, { skipHistory: true, reuseCache: false });
+        }
     }
 }
 
@@ -739,13 +746,14 @@ function normalizeInput(input) {
 // ============================================================================
 
 async function loadUrl(url, options = {}) {
-    const { skipHistory = false, reuseCache = true } = options;
+    const { skipHistory = false, reuseCache = true, resumeCapture = null } = options;
     navigationController?.abort();
     resetCaptureControls();
     const controller = new AbortController();
     navigationController = controller;
     const signal = controller.signal;
     state.currentJobId = null;
+    state.pendingCapture = resumeCapture;
 
     state.currentMarkdown = null;
     state.currentPreview = null;
@@ -769,7 +777,7 @@ async function loadUrl(url, options = {}) {
     // Check cache first
     // Profile state may be refreshed by another tab or capture. Let the server
     // compare the current revision before reusing an authenticated result.
-    const cached = reuseCache && !elements.profileSelect?.value ? state.getCached(url) : null;
+    const cached = !resumeCapture && reuseCache && !elements.profileSelect?.value ? state.getCached(url) : null;
     if (cached) {
         state.currentJobId = cached.jobId;
         setStatus(`Loaded from cache: ${url}`);
@@ -783,9 +791,14 @@ async function loadUrl(url, options = {}) {
         setLoading(true, 'Submitting capture job...');
         setStatus(`Loading: ${url}`);
 
-        // Submit capture job
-        const jobId = await submitCaptureJob(url, reuseCache, signal);
+        // Retain the original options and operation key before the first POST.
+        // A lost response is uncertain admission, including an HTTP 5xx from a
+        // proxy. Retry must recover this operation without changing cache policy.
+        const operation = resumeCapture || newCaptureOperation(url, reuseCache);
+        state.pendingCapture = operation;
+        const jobId = operation.jobId || await submitCaptureJob(operation, signal);
         signal.throwIfAborted();
+        operation.jobId = jobId;
         state.currentJobId = jobId;
         state.captureActive = true;
         updateCaptureControls();
@@ -805,6 +818,7 @@ async function loadUrl(url, options = {}) {
 
         // Display
         displayMarkdown(markdown);
+        state.pendingCapture = null;
         resetCaptureControls();
         setStatus(`Successfully loaded: ${url}`);
         setLoading(false);
@@ -829,15 +843,23 @@ async function loadUrl(url, options = {}) {
 // API CALLS
 // ============================================================================
 
-async function submitCaptureJob(url, reuseCache, signal) {
+function newCaptureOperation(url, reuseCache) {
     const payload = { url, reuse_cache: reuseCache };
     if (elements.profileSelect?.value) payload.profile_id = elements.profileSelect.value;
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    const key = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+    return { key, payload, jobId: null, state: null };
+}
+
+async function submitCaptureJob(operation, signal) {
     const response = await fetch('/jobs', {
         method: 'POST',
         headers: authHeaders({
-            'Content-Type': 'application/json'
+            'Content-Type': 'application/json',
+            'Idempotency-Key': operation.key,
         }),
-        body: JSON.stringify(payload),
+        body: JSON.stringify(operation.payload),
         signal,
     });
 
@@ -847,8 +869,8 @@ async function submitCaptureJob(url, reuseCache, signal) {
     }
 
     const data = await response.json();
-    if (!data.id) {
-        throw new Error('No job ID in response');
+    if (typeof data?.id !== 'string' || !data.id.trim()) {
+        throw new Error('No valid job ID in response');
     }
 
     return data.id;
@@ -874,6 +896,7 @@ async function pollJobCompletion(jobId, signal) {
         const jobState = job.state?.toUpperCase();
         if (['DONE', 'FAILED', 'CANCELLED'].includes(jobState)) {
             state.captureActive = false;
+            if (state.pendingCapture?.jobId === jobId) state.pendingCapture.state = jobState;
             updateCaptureControls();
         }
 

@@ -101,6 +101,45 @@ and provider-call checkpointing govern execution separately. Requests without
 the header retain their existing behavior and can create a new job on every
 submission. Batch, crawl, and replay endpoints do not yet accept this contract.
 
+#### CLI and browser recovery
+
+`mdwb fetch`, `mdwb agent capture`, and `mdwb jobs reprocess` generate a key for
+each operation and accept `--idempotency-key` to recover a previous one. They
+make at most three attempts after transport failures, retaining the identical
+key and payload. HTTP refusals, including 409 and 410, are returned without an
+automatic retry. This requires a server implementing the admission contract
+above. Other mutation commands keep their existing retry behavior.
+
+```bash
+mdwb fetch https://example.com/invoice --idempotency-key invoice-001
+mdwb agent capture https://example.com/invoice --idempotency-key invoice-agent-001 --json
+mdwb jobs reprocess <job-id> --ocr-policy luna --idempotency-key invoice-ocr-001 --json
+```
+
+The CLI prints the key when it cannot confirm admission, including a malformed
+receipt. Agent JSON includes `data.idempotency_key` and a continuation command
+preserving the capture options. Once the job is acknowledged, continuation
+commands watch or read that job. Reprocess JSON includes `idempotency_key` with
+its receipt or admission error.
+Interrupting a reprocess watch retains the acknowledged receipt and key in JSON,
+marks observation as interrupted, and exits with code 130; it does not cancel the
+server's capture.
+
+`fetch --resume` derives a stable key from the resolved resume directory, the
+credential-free API address, and the complete validated capture request. Restart
+the same command with the same directory and options to recover a lost admission
+response. Existing completion markers still skip completed URLs. Failed or
+cancelled admissions are recovered under the same key; supply a fresh explicit
+key to intentionally start new work. Omit `--resume` when revisiting a URL whose
+completion marker already exists.
+
+The browser retains an in-progress operation's key and original capture options
+while the page remains open. **Try Again** recovers an uncertain admission, or
+resumes observing and downloading a known job without submitting another POST.
+**Refresh** starts a new capture. Retrying a job confirmed as failed or cancelled
+also starts a new capture. Account and saved-login changes clear the pending
+operation, and the pending key is not retained across a browser page reload.
+
 
 ### Reprocess saved capture evidence
 

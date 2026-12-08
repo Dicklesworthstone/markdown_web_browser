@@ -7,7 +7,7 @@ import csv
 import hashlib
 import io
 import json
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, urlunsplit
 import math
 import os
 import shutil
@@ -21,6 +21,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 from typing import (
     Any,
     Callable,
@@ -543,6 +544,63 @@ def _client_ctx_or_shared(
     if shared is not None:
         return nullcontext(shared)
     return _client_ctx(settings, http2=http2, timeout=timeout)
+
+
+def _admission_key(value: str | None) -> str:
+    """Keys are opaque operation identities, not authentication credentials."""
+    if value is None:
+        return "mdwb-" + uuid4().hex
+    if not isinstance(value, str) or re.fullmatch(r"[!-~]{1,200}", value) is None:
+        raise ValueError("Idempotency keys must contain 1–200 visible ASCII characters without spaces.")
+    return value
+
+
+def _resume_admission_key(root: Path, api_base: str, request: Mapping[str, Any]) -> str:
+    """Recover one logical resume operation without retaining credentials."""
+    endpoint = urlsplit(api_base)
+    if endpoint.scheme.lower() not in {"http", "https"} or not endpoint.hostname:
+        raise ValueError("API base must be an absolute HTTP or HTTPS URL.")
+    host = endpoint.hostname.encode("idna").decode("ascii").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    port = endpoint.port
+    scheme = endpoint.scheme.lower()
+    if port is not None and port != (443 if scheme == "https" else 80):
+        host += f":{port}"
+    # Userinfo, query tokens and fragments never enter a resume identity.
+    api = urlunsplit((scheme, host, endpoint.path.rstrip("/"), "", ""))
+    identity = {
+        "schema": "mdwb.cli-admission.v1", "operation": "POST /jobs",
+        "api_base": api, "resume_root": str(root.resolve()), "request": dict(request),
+    }
+    digest = hashlib.sha256(json.dumps(
+        identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode("utf-8")).hexdigest()
+    return "mdwb-resume-v1-" + digest
+
+
+def _post_job_admission(
+    client: httpx.Client, path: str, *, payload: Mapping[str, Any], idempotency_key: str,
+) -> httpx.Response:
+    """Retry only keyed admissions, at most three transport attempts.
+
+    This requires the server's durable Idempotency-Key contract. Other mutation
+    requests retain their existing behavior, and HTTP refusals are never retried.
+    """
+    headers = {"Idempotency-Key": idempotency_key}
+    for delay in (0.25, 0.5):
+        try:
+            return client.post(path, json=payload, headers=headers)
+        except httpx.TransportError:
+            time.sleep(delay)
+    return client.post(path, json=payload, headers=headers)
+
+
+def _uncertain_admission_message(idempotency_key: str) -> str:
+    return (
+        "Could not confirm job admission. Retry the same command with "
+        f"--idempotency-key {shlex.quote(idempotency_key)} to recover the same job."
+    )
 
 
 def _resume_hash(identifier: str) -> str:
@@ -1439,6 +1497,9 @@ def fetch(
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     profile: Optional[str] = typer.Option(None, "--profile", help="Browser profile identifier"),
     ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy", help="OCR policy/model id"),
+    idempotency_key: Optional[str] = typer.Option(
+        None, "--idempotency-key", help="Recover the same admission after a lost response; generated when omitted.",
+    ),
     watch: bool = typer.Option(
         False, "--watch/--no-watch", help="Stream job progress after submission"
     ),
@@ -1450,7 +1511,10 @@ def fetch(
     resume: bool = typer.Option(
         False,
         "--resume/--no-resume",
-        help="Skip submission when the URL already appears in done_flags/work_index (auto-enables --watch to record completion).",
+        help=(
+            "Skip completed URLs and recover the same keyed submission after restart (auto-enables --watch). "
+            "Failed/cancelled jobs are recovered too; use a fresh explicit --idempotency-key for new work."
+        ),
     ),
     resume_root: Path = typer.Option(
         Path("."),
@@ -1508,6 +1572,11 @@ def fetch(
 ) -> None:
     """Submit a new capture job and optionally stream progress."""
 
+    if idempotency_key is not None:
+        try:
+            idempotency_key = _admission_key(idempotency_key)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc), param_hint="--idempotency-key") from exc
     if webhook_event and not webhook_url:
         raise typer.BadParameter(
             "Use --webhook-event together with --webhook-url.", param_hint="--webhook-event"
@@ -1550,23 +1619,47 @@ def fetch(
                 "[dim]Resume requires watching job completion; enabling --watch automatically.[/]"
             )
 
+    from app.schemas import JobCreateRequest
+
+    payload: dict[str, Any] = {"url": url, "reuse_cache": cache}
+    if profile:
+        payload["profile_id"] = profile
+    if semantic_post:
+        payload["semantic_post_enabled"] = True
+    if semantic_post_max_chars:
+        payload["semantic_post_max_chars"] = semantic_post_max_chars
+    if ocr_policy:
+        payload["ocr_policy"] = ocr_policy
+    try:
+        validated = JobCreateRequest.model_validate(payload).model_dump(mode="json")
+        admission_key = idempotency_key or (
+            _resume_admission_key(resume_manager.root, settings.base_url, validated)
+            if resume_manager is not None else _admission_key(None)
+        )
+    except ValueError as exc:
+        raise typer.BadParameter("Invalid capture options or API base.") from exc
+
     shared_client: httpx.Client | None = _client(settings, http2=http2) if reuse_session else None
     try:
         with _client_ctx_or_shared(shared_client, settings, http2=http2) as client:
-            payload: dict[str, object] = {"url": url}
-            if profile:
-                payload["profile_id"] = profile
-            payload["reuse_cache"] = cache
-            if semantic_post:
-                payload["semantic_post_enabled"] = True
-            if semantic_post_max_chars:
-                payload["semantic_post_max_chars"] = semantic_post_max_chars
-            if ocr_policy:
-                payload["ocr_policy"] = ocr_policy
-
-            response = client.post("/jobs", json=payload)
-            response.raise_for_status()
-            job = response.json()
+            try:
+                response = _post_job_admission(
+                    client, "/jobs", payload=payload, idempotency_key=admission_key,
+                )
+                response.raise_for_status()
+                job = response.json()
+                if not isinstance(job, dict) or not isinstance(job.get("id"), str) or not job["id"].strip():
+                    raise ValueError("Invalid admission receipt")
+            except httpx.HTTPStatusError as exc:
+                typer.echo(
+                    f"Capture admission failed (HTTP {exc.response.status_code}). "
+                    f"Idempotency key: {admission_key}", err=True,
+                )
+                raise typer.Exit(1) from exc
+            except (httpx.RequestError, ValueError, KeyboardInterrupt) as exc:
+                typer.echo(_uncertain_admission_message(admission_key), err=True)
+                raise typer.Exit(1) from exc
+            typer.echo(f"Idempotency key: {admission_key}")
             console.print(f"[green]Created job {job.get('id')}[/]")
             _print_job(job)
 
@@ -2641,6 +2734,9 @@ def agent_capture(
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     profile: Optional[str] = typer.Option(None, "--profile"),
     ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy"),
+    idempotency_key: Optional[str] = typer.Option(
+        None, "--idempotency-key", help="Recover a prior admission; generated when omitted.",
+    ),
     reuse_cache: bool = typer.Option(True, "--cache/--no-cache"),
     follow: bool = typer.Option(True, "--wait/--no-wait"),
     timeout: float = typer.Option(300.0, min=0.01, help="Seconds to wait for the capture result."),
@@ -2659,14 +2755,41 @@ def agent_capture(
             request = JobCreateRequest(
                 url=url, profile_id=profile, ocr_policy=ocr_policy, reuse_cache=reuse_cache
             )
+            admission_key = _admission_key(idempotency_key)
         except ValueError as exc:
-            raise _AgentFailure("invalid_request", "Invalid capture URL, profile, or OCR policy.") from exc
+            raise _AgentFailure("invalid_request", "Invalid capture URL, profile, OCR policy, or idempotency key.") from exc
+        arguments = [
+            "capture", "--idempotency-key", admission_key,
+            "--cache" if reuse_cache else "--no-cache", "--wait" if follow else "--no-wait",
+            "--timeout", str(timeout), "--poll-interval", str(poll_interval),
+        ]
+        if profile is not None:
+            arguments.extend(["--profile", profile])
+        if ocr_policy is not None:
+            arguments.extend(["--ocr-policy", ocr_policy])
+        if read_chars is not None:
+            arguments.extend(["--read-chars", str(read_chars)])
+        arguments.extend(["--", url])
+        outcome["data"]["idempotency_key"] = admission_key
+        outcome["next_actions"] = [_agent_command(*arguments)]
         with _client_ctx(_resolve_settings(api_base), timeout=timeout) as client:
-            snapshot = _agent_snapshot(client.post("/jobs", json=request.model_dump(mode="json")))
-            _agent_capture_result(
-                client, outcome, snapshot, follow=follow, timeout=timeout,
-                poll_interval=poll_interval, read_chars=read_chars,
-            )
+            try:
+                snapshot = _agent_snapshot(_post_job_admission(
+                    client, "/jobs", payload=request.model_dump(mode="json"), idempotency_key=admission_key,
+                ))
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code < 500 and exc.response.status_code not in {408, 429}:
+                    outcome["next_actions"] = []
+                raise
+            except (httpx.RequestError, ValueError, TypeError, KeyError, KeyboardInterrupt) as exc:
+                raise _AgentFailure("admission_uncertain", _uncertain_admission_message(admission_key)) from exc
+            try:
+                _agent_capture_result(
+                    client, outcome, snapshot, follow=follow, timeout=timeout,
+                    poll_interval=poll_interval, read_chars=read_chars,
+                )
+            finally:
+                outcome["data"]["idempotency_key"] = admission_key
     _run_agent("capture", operation, json_output=json_output, api_base=api_base)
 
 
@@ -5588,6 +5711,9 @@ def jobs_tree(
 @jobs_cli.command("reprocess")
 def jobs_reprocess(
     job_id: str = typer.Argument(..., help="Job whose saved pixels and DOM should be reprocessed"),
+    idempotency_key: Optional[str] = typer.Option(
+        None, "--idempotency-key", help="Recover the same reprocess job; use a fresh key for intentional new OCR work.",
+    ),
     ocr_policy: Optional[str] = typer.Option(
         None, "--ocr-policy", help="Override the source job's OCR policy/model id",
     ),
@@ -5605,6 +5731,10 @@ def jobs_reprocess(
     http2: bool = typer.Option(True, "--http2/--no-http2"),
 ) -> None:
     """Run OCR again on frozen capture evidence, producing a new job without navigation."""
+    try:
+        admission_key = _admission_key(idempotency_key)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--idempotency-key") from exc
     api_settings = _resolve_settings(api_base)
     api_root = api_settings.base_url
     body: dict[str, Any] = {}
@@ -5616,24 +5746,36 @@ def jobs_reprocess(
         body["semantic_post_max_chars"] = semantic_post_max_chars
     try:
         with _client(api_settings, http2=http2, timeout=30.0) as client:
-            response = client.post(
-                f"{api_root}/jobs/{quote(job_id, safe='')}/reprocess", json=body,
+            response = _post_job_admission(
+                client, f"{api_root}/jobs/{quote(job_id, safe='')}/reprocess",
+                payload=body, idempotency_key=admission_key,
             )
             response.raise_for_status()
             data = response.json()
+            from app.schemas import JobReprocessResponse
+
+            receipt = JobReprocessResponse.model_validate(data)
+            if receipt.original_job_id != job_id:
+                raise ValueError("Reprocess receipt belongs to another source job")
+            data["idempotency_key"] = admission_key
     except httpx.HTTPStatusError as exc:
         detail = _extract_detail(exc.response) or f"HTTP {exc.response.status_code}"
         if json_output:
             typer.echo(json.dumps({
                 "status": "error", "detail": detail, "http_status": exc.response.status_code,
+                "idempotency_key": admission_key,
             }))
         else:
             console.print(f"Reprocess failed: {detail}", style="red", markup=False)
+            typer.echo(f"Idempotency key: {admission_key}", err=True)
         raise typer.Exit(1) from exc
-    except httpx.RequestError as exc:
-        detail = "Could not confirm reprocess admission; inspect your jobs before submitting again."
+    except (httpx.RequestError, ValueError, TypeError, KeyError, KeyboardInterrupt) as exc:
+        detail = _uncertain_admission_message(admission_key)
         if json_output:
-            typer.echo(json.dumps({"status": "error", "detail": detail}))
+            typer.echo(json.dumps({
+                "status": "error", "code": "admission_uncertain", "detail": detail,
+                "idempotency_key": admission_key,
+            }))
         else:
             console.print(f"Reprocess failed: {detail}", style="red", markup=False)
         raise typer.Exit(1) from exc
@@ -5642,13 +5784,33 @@ def jobs_reprocess(
             f"Reprocess submitted: original={data['original_job_id']} new={data['new_job_id']}",
             style="green", markup=False,
         )
+        typer.echo(f"Idempotency key: {admission_key}")
+    interrupted = False
     if watch:
-        data["completion"] = _complete_job_submissions(
-            [{"job_id": data.get("new_job_id"), "url": data.get("url")}], api_root,
-            quiet=json_output, http2=http2,
-        )
+        try:
+            data["completion"] = _complete_job_submissions(
+                [{"job_id": data.get("new_job_id"), "url": data.get("url")}], api_root,
+                quiet=json_output, http2=http2,
+            )
+        except KeyboardInterrupt:
+            interrupted = True
+            data["completion"] = {
+                "ok": False, "interrupted": True, "total": 1, "done": 0,
+                "failed": 0, "cancelled": 0, "unavailable": 1,
+                "items": [{
+                    "job_id": data["new_job_id"], "url": data["url"], "state": "UNAVAILABLE",
+                    "error": "Observation interrupted; the capture may still be running",
+                }],
+            }
+            if not json_output:
+                typer.echo(
+                    f"Observation interrupted. Inspect job {data['new_job_id']} or retry with "
+                    f"--idempotency-key {shlex.quote(admission_key)}.", err=True,
+                )
     if json_output:
         typer.echo(json.dumps(data, indent=2))
+    if interrupted:
+        raise typer.Exit(130)
     if watch and not data["completion"]["ok"]:
         raise typer.Exit(1)
 

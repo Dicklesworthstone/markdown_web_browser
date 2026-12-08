@@ -31,12 +31,14 @@ class StubClient:
         self._post = post or []
         self._delete = delete or []
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.post_headers: list[dict[str, str]] = []
 
     def get(self, url: str):  # noqa: ANN001
         return self._get.pop(0)
 
-    def post(self, url: str, json=None):  # noqa: ANN001
+    def post(self, url: str, json=None, headers=None):  # noqa: ANN001
         self.calls.append((url, json or {}))
+        self.post_headers.append(dict(headers or {}))
         return self._post.pop(0)
 
     def delete(self, url: str, json=None):  # noqa: ANN001
@@ -201,6 +203,8 @@ def test_fetch_registers_webhooks(monkeypatch):
     assert result.exit_code == 0
     webhook_calls = [call for call in client.calls if call[0].endswith("/webhooks")]
     assert len(webhook_calls) == 2
+    assert client.post_headers[0]["Idempotency-Key"]
+    assert client.post_headers[1:] == [{}, {}]
     assert "Registered 2 webhook(s)" in result.output
 
 

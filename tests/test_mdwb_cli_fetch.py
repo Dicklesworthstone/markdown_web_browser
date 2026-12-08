@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -94,7 +95,7 @@ def test_fetch_with_webhook_urls(monkeypatch):
         def __init__(self) -> None:
             self.calls = calls
 
-        def post(self, url: str, json=None):  # noqa: ANN001
+        def post(self, url: str, json=None, headers=None):  # noqa: ANN001
             payload = json or {}
             self.calls.append((url, payload))
             if url == "/jobs":
@@ -129,7 +130,7 @@ def test_fetch_handles_webhook_failure(monkeypatch):
     calls: list[tuple[str, dict]] = []
 
     class FakeClient:
-        def post(self, url: str, json=None):  # noqa: ANN001
+        def post(self, url: str, json=None, headers=None):  # noqa: ANN001
             payload = json or {}
             calls.append((url, payload))
             if url == "/jobs":
@@ -165,7 +166,7 @@ def test_fetch_cache_flag(monkeypatch):
     calls: list[dict] = []
 
     class FakeClient:
-        def post(self, url: str, json=None):  # noqa: ANN001
+        def post(self, url: str, json=None, headers=None):  # noqa: ANN001
             if url == "/jobs":
                 calls.append(json or {})
                 return DummyResponse(200, {"id": "job-555"})
@@ -260,7 +261,7 @@ def test_fetch_resume_submits_new_url(monkeypatch, tmp_path):
     calls: list[tuple[str, dict]] = []
 
     class FakeClient:
-        def post(self, url: str, json=None):  # noqa: ANN001
+        def post(self, url: str, json=None, headers=None):  # noqa: ANN001
             payload = json or {}
             calls.append((url, payload))
             if url == "/jobs":
@@ -302,7 +303,7 @@ def test_fetch_resume_marks_completion(monkeypatch, tmp_path):
     monkeypatch.setattr(mdwb_cli, "_resolve_settings", lambda base: _fake_settings())
 
     class FakeClient:
-        def post(self, url: str, json=None):  # noqa: ANN001
+        def post(self, url: str, json=None, headers=None):  # noqa: ANN001
             if url == "/jobs":
                 return DummyResponse(200, {"id": "job-999"})
             return DummyResponse(202)
@@ -365,7 +366,7 @@ def test_fetch_watch_passes_event_hooks(monkeypatch):
             self.closed = False
             self.calls: list[str] = []
 
-        def post(self, url: str, json=None):  # noqa: ANN001
+        def post(self, url: str, json=None, headers=None):  # noqa: ANN001
             self.calls.append(url)
             return DummyResponse(200, {"id": "job-abc"})
 
@@ -428,7 +429,7 @@ def test_fetch_reuse_session_reuses_http_client(monkeypatch):
             self.closed = False
             self.calls: list[str] = []
 
-        def post(self, url: str, json=None):  # noqa: ANN001
+        def post(self, url: str, json=None, headers=None):  # noqa: ANN001
             self.calls.append(url)
             return DummyResponse(200, {"id": "job-123"})
 
@@ -478,3 +479,253 @@ def test_resume_manager_list_entries_filters_completed(tmp_path):
     entries = manager.list_entries()
 
     assert entries == [done_url]
+
+
+@pytest.fixture
+def admission_http(monkeypatch):
+    """Exercise the actual client boundary without a capture server or provider."""
+    clients = []
+    sleeps = []
+
+    def install(handler):
+        def client_factory(settings, **kwargs):
+            client = httpx.Client(base_url=settings.base_url, transport=httpx.MockTransport(handler))
+            clients.append(client)
+            return client
+
+        monkeypatch.setattr(mdwb_cli, "_client", client_factory)
+        monkeypatch.setattr(mdwb_cli, "_resolve_settings", lambda base: mdwb_cli.APISettings(
+            base or "https://api.example", "configured-api-secret", Path("warnings"),
+        ))
+        monkeypatch.setattr(mdwb_cli, "time", SimpleNamespace(
+            monotonic=lambda: sum(sleeps), sleep=sleeps.append,
+        ))
+        return clients, sleeps
+
+    return install
+
+
+@pytest.mark.parametrize("explicit_key", [None, "!", "x" * 200, "retry;$(literal)"])
+def test_fetch_recovers_lost_acknowledgement_with_same_key_and_body(admission_http, explicit_key):
+    calls = []
+
+    def serve(request):
+        calls.append(request)
+        assert request.method == "POST" and request.url.path == "/jobs"
+        if len(calls) == 1:
+            raise httpx.ReadError("Lost the committed admission response", request=request)
+        return httpx.Response(202, json={"id": "already-admitted", "state": "QUEUED"})
+
+    clients, sleeps = admission_http(serve)
+    arguments = ["fetch", "https://example.org/article", "--no-cache", "--ocr-policy", "luna"]
+    if explicit_key is not None:
+        arguments.extend(["--idempotency-key", explicit_key])
+    result = runner.invoke(mdwb_cli.cli, arguments)
+
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert len(calls) == 2 and sleeps == [0.25]
+    key = calls[0].headers["Idempotency-Key"]
+    assert key == calls[1].headers["Idempotency-Key"]
+    assert key == explicit_key if explicit_key is not None else key.startswith("mdwb-")
+    assert calls[0].content == calls[1].content
+    assert json.loads(calls[0].content) == {
+        "url": "https://example.org/article", "reuse_cache": False, "ocr_policy": "luna",
+    }
+    assert f"Idempotency key: {key}" in result.output and "already-admitted" in result.output
+    assert all(client.is_closed for client in clients)
+
+
+def test_fetch_uncertain_admission_reports_key_after_bounded_retries(admission_http):
+    calls = []
+
+    def serve(request):
+        calls.append(request)
+        raise httpx.ReadTimeout("https://user:private-token@api.example", request=request)
+
+    clients, sleeps = admission_http(serve)
+    result = runner.invoke(mdwb_cli.cli, ["fetch", "https://example.org"])
+    assert result.exit_code == 1
+    assert len(calls) == 3 and sleeps == [0.25, 0.5]
+    key = calls[0].headers["Idempotency-Key"]
+    assert {request.headers["Idempotency-Key"] for request in calls} == {key}
+    assert f"--idempotency-key {key}" in result.stderr
+    assert "private-token" not in result.output and "configured-api-secret" not in result.output
+    assert all(client.is_closed for client in clients)
+
+
+@pytest.mark.parametrize("status", [409, 410, 503])
+def test_fetch_never_automatically_retries_http_admission_refusals(admission_http, status):
+    calls = []
+
+    def serve(request):
+        calls.append(request)
+        return httpx.Response(status, json={"detail": "Admission refused"})
+
+    clients, sleeps = admission_http(serve)
+    result = runner.invoke(mdwb_cli.cli, [
+        "fetch", "https://example.org", "--idempotency-key", "existing-admission",
+    ])
+    assert result.exit_code == 1 and len(calls) == 1 and not sleeps
+    assert str(status) in result.stderr and "existing-admission" in result.stderr
+    assert all(client.is_closed for client in clients)
+
+
+@pytest.mark.parametrize("command", [
+    ["fetch", "https://example.org"],
+    ["agent", "capture", "https://example.org"],
+    ["jobs", "reprocess", "source-job"],
+])
+@pytest.mark.parametrize("invalid_key", ["", "contains space", "line\nbreak", "clé", "x" * 201])
+def test_idempotency_key_is_rejected_before_client_creation(admission_http, command, invalid_key):
+    def serve(request):
+        pytest.fail("An invalid idempotency key must never reach the network")
+
+    clients, sleeps = admission_http(serve)
+    result = runner.invoke(mdwb_cli.cli, [*command, "--idempotency-key", invalid_key])
+    assert result.exit_code in {1, 2}
+    assert "idempotency" in result.output.lower()
+    assert not clients and not sleeps
+
+
+def test_fetch_only_keyed_admissions_retry_not_webhook_mutations(admission_http):
+    calls = []
+
+    def serve(request):
+        calls.append(request)
+        if request.url.path == "/jobs":
+            return httpx.Response(202, json={"id": "job", "state": "QUEUED"})
+        assert request.url.path == "/jobs/job/webhooks"
+        raise httpx.ReadError("Webhook acknowledgement lost", request=request)
+
+    clients, sleeps = admission_http(serve)
+    result = runner.invoke(mdwb_cli.cli, [
+        "fetch", "https://example.org", "--webhook-url", "https://hooks.example/notify",
+    ])
+    assert result.exit_code == 1 and isinstance(result.exception, httpx.ReadError)
+    assert len(calls) == 2 and not sleeps
+    assert "Idempotency-Key" in calls[0].headers and "Idempotency-Key" not in calls[1].headers
+    assert calls[0].headers["Idempotency-Key"] in result.stdout
+    assert all(client.is_closed for client in clients)
+
+
+def test_fetch_resume_recovers_lost_receipt_across_invocations_and_preserves_done_skip(
+    admission_http, monkeypatch, tmp_path,
+):
+    calls = []
+
+    def serve(request):
+        calls.append(request)
+        if len(calls) <= 3:
+            raise httpx.ReadError("Committed admission response lost", request=request)
+        return httpx.Response(202, json={"id": "retained-job", "state": "QUEUED"})
+
+    clients, sleeps = admission_http(serve)
+    watched = []
+
+    def watch(job_id, *args, on_terminal=None, **kwargs):
+        watched.append(job_id)
+        assert on_terminal is not None
+        on_terminal("DONE", {"id": job_id, "state": "DONE"})
+
+    monkeypatch.setattr(mdwb_cli, "_watch_events_with_fallback", watch)
+    arguments = [
+        "fetch", "https://example.org/article", "--resume", "--resume-root", str(tmp_path),
+        "--profile", "research", "--ocr-policy", "luna", "--no-cache",
+    ]
+    first = runner.invoke(mdwb_cli.cli, arguments)
+    assert first.exit_code == 1 and len(calls) == 3 and not watched
+    second = runner.invoke(mdwb_cli.cli, arguments)
+    assert second.exit_code == 0, (second.output, second.exception)
+    assert len(calls) == 4 and sleeps == [0.25, 0.5]
+    assert len({request.headers["Idempotency-Key"] for request in calls}) == 1
+    assert len({request.content for request in calls}) == 1
+    assert calls[0].headers["Idempotency-Key"].startswith("mdwb-resume-v1-")
+    assert watched == ["retained-job"]
+    third = runner.invoke(mdwb_cli.cli, arguments)
+    assert third.exit_code == 0 and "already marked complete" in third.output
+    assert len(calls) == 4 and watched == ["retained-job"]
+    assert all(client.is_closed for client in clients)
+
+
+@pytest.mark.parametrize("terminal", ["FAILED", "CANCELLED"])
+def test_fetch_resume_recovers_terminal_failure_until_explicit_new_key(
+    admission_http, monkeypatch, tmp_path, terminal,
+):
+    calls = []
+    admissions = {}
+
+    def serve(request):
+        calls.append(request)
+        key = request.headers["Idempotency-Key"]
+        job_id = admissions.setdefault(key, f"job-{len(admissions) + 1}")
+        return httpx.Response(202, json={"id": job_id, "state": terminal})
+
+    admission_http(serve)
+    watched = []
+
+    def watch(job_id, *args, on_terminal=None, **kwargs):
+        watched.append(job_id)
+        assert on_terminal is not None
+        on_terminal(terminal, {"id": job_id, "state": terminal})
+
+    monkeypatch.setattr(mdwb_cli, "_watch_events_with_fallback", watch)
+    arguments = ["fetch", "https://example.org", "--resume", "--resume-root", str(tmp_path)]
+    for extra in ([], [], ["--idempotency-key", "intentional-new-capture"]):
+        result = runner.invoke(mdwb_cli.cli, [*arguments, *extra])
+        assert result.exit_code == 0, (result.output, result.exception)
+    assert len(calls) == 3 and len(admissions) == 2
+    assert watched == ["job-1", "job-1", "job-2"]
+    assert not (tmp_path / "done_flags" / f"done_{mdwb_cli._resume_hash('https://example.org')}.flag").exists()
+
+
+@pytest.mark.parametrize("change", ["url", "profile", "ocr", "cache", "semantic", "limit", "root", "api"])
+def test_fetch_resume_partitions_changed_effective_request_or_workspace(
+    admission_http, monkeypatch, tmp_path, change,
+):
+    keys = []
+
+    def serve(request):
+        keys.append(request.headers["Idempotency-Key"])
+        return httpx.Response(202, json={"id": "job", "state": "QUEUED"})
+
+    admission_http(serve)
+    monkeypatch.setattr(mdwb_cli, "_watch_events_with_fallback", lambda *args, **kwargs: None)
+    first = ["fetch", "https://example.org", "--resume", "--resume-root", str(tmp_path / "one")]
+    second = list(first)
+    if change == "url":
+        second[1] = "https://example.org/other"
+    elif change == "root":
+        second[-1] = str(tmp_path / "two")
+    else:
+        second.extend({
+            "profile": ["--profile", "research"], "ocr": ["--ocr-policy", "luna"],
+            "cache": ["--no-cache"], "semantic": ["--semantic-post"],
+            "limit": ["--semantic-post-max-chars", "12345"],
+            "api": ["--api-base", "https://api.example/another-service"],
+        }[change])
+    for arguments in (first, second):
+        result = runner.invoke(mdwb_cli.cli, arguments)
+        assert result.exit_code == 0, (result.output, result.exception)
+    assert len(keys) == 2 and keys[0] != keys[1]
+
+
+def test_fetch_resume_normalizes_api_identity_without_credentials(admission_http, monkeypatch, tmp_path):
+    keys = []
+
+    def serve(request):
+        keys.append(request.headers["Idempotency-Key"])
+        return httpx.Response(202, json={"id": "job", "state": "QUEUED"})
+
+    admission_http(serve)
+    monkeypatch.setattr(mdwb_cli, "_watch_events_with_fallback", lambda *args, **kwargs: None)
+    for endpoint in (
+        "https://alice:old-secret@API.example:443/v1/?token=old-secret#first",
+        "https://bob:new-secret@api.example/v1?token=new-secret#second",
+    ):
+        result = runner.invoke(mdwb_cli.cli, [
+            "fetch", "https://example.org", "--resume", "--resume-root", str(tmp_path),
+            "--api-base", endpoint,
+        ])
+        assert result.exit_code == 0, (result.output, result.exception)
+        assert "old-secret" not in result.output and "new-secret" not in result.output
+    assert len(keys) == 2 and keys[0] == keys[1]

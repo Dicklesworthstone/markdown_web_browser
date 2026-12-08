@@ -203,9 +203,11 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     import shlex
 
     submitted = []
+    submitted_keys = []
 
-    async def submit_fixture(request):
+    async def submit_fixture(request, *, idempotency_key):
         submitted.append(request)
+        submitted_keys.append(idempotency_key)
         return {"id": job_id, "state": "QUEUED", "url": url}
 
     monkeypatch.setattr(main.JOB_MANAGER, "create_job", submit_fixture)
@@ -221,6 +223,8 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     )
     assert submitted_result["status"] == "partial"
     assert submitted_result["data"]["job_id"] == job_id
+    assert submitted_result["data"]["idempotency_key"] == submitted_keys[0]
+    assert isinstance(submitted_keys[0], str) and submitted_keys[0]
     assert submitted[0].ocr_policy == "focr" and submitted[0].reuse_cache is False
 
     watched = agent(["watch", job_id, "--once"])
@@ -1371,6 +1375,11 @@ async function loadModule(filename, sandbox, extraExports = '') {
 // Test 1: web/browser.js sanitizeUrl, parseMarkdownSafe, and handleRefresh (reuse_cache: false)
 const postedPayloads = [];
 let authenticationRequests = 0;
+let failAdmissionOnce = false;
+let failStatusOnce = false;
+let failResultOnce = false;
+let terminalState = 'DONE';
+let nextAdmissionId;
 const loggedErrors = [];
 const sandboxConsole = { ...console, error(...args) { loggedErrors.push(args); } };
 function makeEl() {
@@ -1391,6 +1400,7 @@ function makeEl() {
 (async () => {
 const browserElements = {};
 const browserSandbox = {
+  crypto: require('node:crypto').webcrypto,
   window: { location: {
     origin: 'http://localhost:8007',
     href: 'http://localhost:8007/browser?api_key=test-ui-key',
@@ -1426,12 +1436,29 @@ const browserSandbox = {
     }
     if (url === '/jobs' && opts.method === 'POST') {
       postedPayloads.push({ body: JSON.parse(opts.body), headers: opts.headers });
+      if (failAdmissionOnce) {
+        failAdmissionOnce = false;
+        throw new TypeError('Admission acknowledgement was lost');
+      }
+      if (nextAdmissionId !== undefined) {
+        const id = nextAdmissionId;
+        nextAdmissionId = undefined;
+        return { ok: true, status: 202, json: async () => ({ id }) };
+      }
       return { ok: true, status: 202, json: async () => ({ id: 'job-refresh-1' }) };
     }
     if (url.startsWith('/jobs/job-refresh-1') && !url.endsWith('/result.md')) {
-      return { ok: true, status: 200, json: async () => ({ id: 'job-refresh-1', state: 'DONE', progress: { done: 1, total: 1 } }) };
+      if (failStatusOnce) {
+        failStatusOnce = false;
+        throw new TypeError('Status connection was lost');
+      }
+      return { ok: true, status: 200, json: async () => ({ id: 'job-refresh-1', state: terminalState, progress: { done: 1, total: 1 } }) };
     }
     if (url.endsWith('/result.md')) {
+      if (failResultOnce) {
+        failResultOnce = false;
+        throw new TypeError('Result connection was lost');
+      }
       return {
         ok: true,
         status: 200,
@@ -1478,6 +1505,52 @@ assert(!rendered.includes('<!-- source:'), 'Provenance comment must be stripped 
   assert.strictEqual(postedPayloads.length, 2);
   assert.strictEqual(postedPayloads[1].body.reuse_cache, false);
   assert.strictEqual(postedPayloads[1].headers['X-API-Key'], 'test-ui-key');
+  assert.match(postedPayloads[0].headers['Idempotency-Key'], /^[a-f0-9]{32}$/);
+  assert.notStrictEqual(postedPayloads[0].headers['Idempotency-Key'], postedPayloads[1].headers['Idempotency-Key']);
+
+  failAdmissionOnce = true;
+  await api.loadUrl('https://example.com/lost-admission');
+  assert.strictEqual(api.state.currentJobId, null);
+  const lostAdmission = postedPayloads.at(-1);
+  await browserElements['retry-btn']._on_click();
+  assert.deepStrictEqual(postedPayloads.at(-1), lostAdmission, 'Lost receipt retry must keep key, options, and cache policy');
+  assert.strictEqual(api.state.currentJobId, 'job-refresh-1');
+  assert.strictEqual(api.state.pendingCapture, null, 'Successful result clears the pending operation');
+
+  failStatusOnce = true;
+  await api.loadUrl('https://example.com/lost-status');
+  const afterStatusFailure = postedPayloads.length;
+  await browserElements['retry-btn']._on_click();
+  assert.strictEqual(postedPayloads.length, afterStatusFailure, 'Retry of a known job must resume observation without POST');
+  assert.strictEqual(api.state.pendingCapture, null);
+
+  failResultOnce = true;
+  await api.loadUrl('https://example.com/lost-result');
+  const afterResultFailure = postedPayloads.length;
+  await browserElements['retry-btn']._on_click();
+  assert.strictEqual(postedPayloads.length, afterResultFailure, 'Lost download after DONE must recover the same result');
+  assert.strictEqual(api.state.pendingCapture, null);
+
+  terminalState = 'FAILED';
+  await api.loadUrl('https://example.com/failed-capture');
+  const failedKey = postedPayloads.at(-1).headers['Idempotency-Key'];
+  terminalState = 'DONE';
+  await browserElements['retry-btn']._on_click();
+  assert.notStrictEqual(postedPayloads.at(-1).headers['Idempotency-Key'], failedKey, 'Retry after confirmed failure is intentional new work');
+  assert.strictEqual(postedPayloads.at(-1).body.reuse_cache, false);
+  for (const invalidId of [42, {}, '   ']) {
+    nextAdmissionId = invalidId;
+    await api.loadUrl('https://example.com/malformed-receipt', { reuseCache: false });
+    const original = postedPayloads.at(-1);
+    assert.strictEqual(api.state.currentJobId, null);
+    assert.strictEqual(api.state.pendingCapture.jobId, null, 'Malformed acknowledgement must not become a known job');
+    assert.match(browserElements['error-message'].textContent, /No valid job ID/);
+    await browserElements['retry-btn']._on_click();
+    assert.deepStrictEqual(postedPayloads.at(-1), original, 'Malformed receipt must recover using the same operation key');
+    assert.strictEqual(api.state.currentJobId, 'job-refresh-1');
+  }
+  assert.strictEqual(loggedErrors.length, 7, 'Only the deliberate transport/job/receipt failures should be logged');
+  loggedErrors.splice(0);
 
   // Node has no native DOM. Exercise the real client fail-closed boundary instead
   // of replacing its sanitizer with a mock that would accept arbitrary HTML.
@@ -1692,6 +1765,7 @@ async function mount(kind, blockedCleanup = false) {
   }
   const sandbox = {
     window: { location, history, localStorage }, document, localStorage,
+    crypto: { getRandomValues: bytes => webcrypto.getRandomValues(bytes) },
     URL: BrowserURL, URLSearchParams, AbortController, TextEncoder, TextDecoder, Blob,
     console: { ...console, error(...args) { errors.push(args); } },
     setTimeout(callback, delay) { scheduled.push({ callback, delay }); return scheduled.length; },

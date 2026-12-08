@@ -225,13 +225,104 @@ def test_agent_reports_missing_capture_as_structured_error(monkeypatch):
 
 
 def test_agent_transport_error_does_not_echo_request_credentials(monkeypatch):
+    clock = deterministic_clock(monkeypatch)
+    calls = []
+
     def handler(request):
+        calls.append(request)
         raise httpx.ConnectError("https://user:private-token@api.example", request=request)
 
     result, payload = invoke_agent(monkeypatch, handler, ["capture", "https://example.org"])
     assert result.exit_code == 1
-    assert payload["diagnostics"]["error"]["code"] == "transport_error"
+    assert payload["diagnostics"]["error"]["code"] == "admission_uncertain"
+    assert len(calls) == 3 and clock[0] == pytest.approx(0.75)
+    assert {request.headers["Idempotency-Key"] for request in calls} == {payload["data"]["idempotency_key"]}
+    assert payload["next_actions"]
     assert "private-token" not in result.output
+
+
+def test_agent_capture_retry_action_recovers_exact_admission_without_credentials(monkeypatch):
+    clock = deterministic_clock(monkeypatch)
+    calls = []
+    key = "retry;$(literal)"
+
+    def handler(request):
+        calls.append(request)
+        assert request.method == "POST" and request.url.path == "/jobs"
+        if len(calls) <= 3:
+            raise httpx.ReadError("https://user:private-token@api.example", request=request)
+        return httpx.Response(202, json={
+            "id": "retained-job", "state": "QUEUED", "url": "https://example.org/article",
+        })
+
+    result, uncertain = invoke_agent(monkeypatch, handler, [
+        "capture", "https://example.org/article", "--idempotency-key", key,
+        "--profile", "research", "--ocr-policy", "luna", "--no-cache", "--no-wait",
+        "--read-chars", "31", "--timeout", "7.5", "--poll-interval", "0.25",
+        "--api-base", "https://user:private-token@api.example/v1?token=hidden-token#fragment",
+    ])
+    assert result.exit_code == 1 and len(calls) == 3 and clock[0] == pytest.approx(0.75)
+    assert uncertain["data"]["idempotency_key"] == key
+    retry, = uncertain["next_actions"]
+    assert "private-token" not in result.output and "hidden-token" not in result.output
+    command = shlex.split(retry)
+    assert command[:5] == ["mdwb", "agent", "capture", "--api-base", "https://api.example/v1"]
+    assert command[command.index("--idempotency-key") + 1] == key
+    assert command[command.index("--timeout") + 1] == "7.5"
+    assert command[command.index("--poll-interval") + 1] == "0.25"
+    assert "--no-wait" in command
+
+    retried, acknowledged = invoke_agent(monkeypatch, handler, command[2:])
+    assert retried.exit_code == 2 and acknowledged["status"] == "partial"
+    assert acknowledged["data"]["job_id"] == "retained-job"
+    assert acknowledged["data"]["idempotency_key"] == key
+    assert len(calls) == 4 and {request.headers["Idempotency-Key"] for request in calls} == {key}
+    assert len({request.content for request in calls}) == 1
+    request = JobCreateRequest.model_validate_json(calls[0].content)
+    assert request.profile_id == "research" and request.ocr_policy == "luna"
+    assert request.reuse_cache is False
+    watch, = acknowledged["next_actions"]
+    watch_arguments = shlex.split(watch)
+    assert watch_arguments[2] == "watch" and watch_arguments[-1] == "retained-job"
+    assert watch_arguments[watch_arguments.index("--read-chars") + 1] == "31"
+
+
+@pytest.mark.parametrize("status", [404, 409, 410, 422])
+def test_agent_capture_permanent_refusal_is_not_retried_or_offered_as_continuation(monkeypatch, status):
+    clock = deterministic_clock(monkeypatch)
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(status, json={"detail": "Admission refused"})
+
+    result, payload = invoke_agent(monkeypatch, handler, [
+        "capture", "https://example.org", "--idempotency-key", "existing-operation",
+    ])
+    assert result.exit_code == 1 and len(calls) == 1 and clock[0] == 0
+    assert payload["diagnostics"]["error"]["http_status"] == status
+    assert payload["data"]["idempotency_key"] == "existing-operation"
+    assert payload["next_actions"] == []
+
+
+@pytest.mark.parametrize("body", ["not JSON", "{}", '{"id":"job","state":"QUEUED"}'])
+def test_agent_capture_invalid_receipt_keeps_recovery_action_and_key(monkeypatch, body):
+    clock = deterministic_clock(monkeypatch)
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(202, content=body)
+
+    result, payload = invoke_agent(monkeypatch, handler, [
+        "capture", "https://example.org", "--idempotency-key", "retained-key",
+    ])
+    assert result.exit_code == 1 and len(calls) == 1 and clock[0] == 0
+    assert payload["diagnostics"]["error"]["code"] == "admission_uncertain"
+    assert payload["data"]["idempotency_key"] == "retained-key"
+    action, = payload["next_actions"]
+    arguments = shlex.split(action)
+    assert arguments[2] == "capture" and arguments[arguments.index("--idempotency-key") + 1] == "retained-key"
 
 
 @pytest.mark.parametrize("option", [["--timeout", "nan"], ["--timeout", "inf"], ["--poll-interval", "nan"]])

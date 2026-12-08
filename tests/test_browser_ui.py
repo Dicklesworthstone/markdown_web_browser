@@ -61,6 +61,8 @@ PAYLOAD = """# Safe content
 
 class UIState(TypedDict):
     requests: list[dict]
+    idempotency_keys: list[str | None]
+    admissions: dict[tuple[str | None, str], tuple[dict, str]]
     jobs: dict[str, str]
     markdown: str
     fail_next: bool
@@ -78,6 +80,8 @@ class UIState(TypedDict):
 def ui_server():
     state: UIState = {
         "requests": [],
+        "idempotency_keys": [],
+        "admissions": {},
         "jobs": {},
         "markdown": PAYLOAD,
         "fail_next": False,
@@ -111,8 +115,20 @@ def ui_server():
                 return
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
             state["requests"].append(body)
-            job_id = str(len(state["requests"]))
-            state["jobs"][job_id] = body["url"]
+            key = self.headers.get("Idempotency-Key")
+            state["idempotency_keys"].append(key)
+            scope = (state["profile_owner"], key) if key else None
+            previous = state["admissions"].get(scope) if scope is not None else None
+            if previous is not None:
+                if previous[0] != body:
+                    self.send('{"detail":"Idempotency conflict"}', status=409)
+                    return
+                job_id = previous[1]
+            else:
+                job_id = str(len(state["jobs"]) + 1)
+                state["jobs"][job_id] = body["url"]
+                if scope is not None:
+                    state["admissions"][scope] = (body, job_id)
             if state["fail_next"]:
                 state["fail_next"] = False
                 self.send('{"detail":"fixture failure"}', status=503)
@@ -327,9 +343,13 @@ async def test_navigation_cache_refresh_retry_and_keyboard(browser_page, ui_serv
     assert await page.locator("#error-message").inner_text() == '{"detail":"fixture failure"}'
     await page.locator("#retry-btn").click()
     await page.wait_for_function(
-        "document.querySelector('#rendered-content').textContent.includes('Job: 6')"
+        "document.querySelector('#rendered-content').textContent.includes('Job: 5')"
     )
-    assert state["requests"][-1]["reuse_cache"] is False
+    assert state["requests"][-1] == state["requests"][-2]
+    assert state["idempotency_keys"][-1] == state["idempotency_keys"][-2]
+    assert len(state["jobs"]) == 5
+    assert len(set(state["idempotency_keys"][:4])) == 4
+    assert all(state["idempotency_keys"])
     assert await page.locator("#loading-spinner").is_hidden()
     assert errors == []
 

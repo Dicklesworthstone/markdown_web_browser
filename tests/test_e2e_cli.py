@@ -95,9 +95,9 @@ def test_e2e_fetch_resume_with_webhooks_rich_logging(monkeypatch, tmp_path: Path
     call_log: list[dict[str, Any]] = []
 
     class FakeClient:
-        def post(self, path: str, json=None):  # noqa: ANN001
+        def post(self, path: str, json=None, headers=None):  # noqa: ANN001
             payload = json or {}
-            call_log.append({"path": path, "payload": payload})
+            call_log.append({"path": path, "payload": payload, "headers": headers or {}})
             if path == "/jobs":
                 return DummyResponse(
                     200, {"id": "job-rich", "manifest_path": "/jobs/job-rich/manifest.json"}
@@ -173,6 +173,8 @@ def test_e2e_fetch_resume_with_webhooks_rich_logging(monkeypatch, tmp_path: Path
     assert result.exit_code == 0
     webhook_calls = [entry for entry in call_log if entry["path"].endswith("/webhooks")]
     assert len(webhook_calls) == 2
+    assert call_log[0]["headers"]["Idempotency-Key"].startswith("mdwb-resume-v1-")
+    assert all("Idempotency-Key" not in entry["headers"] for entry in webhook_calls)
     assert watch_calls, "watch events should run when --watch is enabled"
 
     logger.step(
