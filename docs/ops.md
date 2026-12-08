@@ -124,6 +124,26 @@ Publish the summary in Monday’s ops update and attach the most recent
   then notify the hosted OCR contact listed in `docs/olmocr_cli.md`.
 - **Seam debugging**: viewport sweeps include hashed watermark lines at the top/bottom edges; the resulting `seam_hash` in Markdown/CLI output should match for adjacent tiles. Mismatches usually indicate capture scroll glitches.
 
+## Captured-source recovery
+
+Completed browser capture saves an immutable checkpoint of its PNG tiles, abandoned
+tiles, DOM snapshot, overlays, coordinate transforms, and browser metadata before OCR
+starts. The ordinary manifest and screenshot artifacts remain inspectable if OCR fails.
+An interrupted local or Redis worker resumes the same source under the same job ID even
+when its new attempt has a different output directory. A manifest records the checkpoint
+digest in `source_checkpoint_sha256`, its original job in `source_capture_job_id`, and
+`capture_reused: true` when a worker continues without another browser navigation.
+
+Automatic recovery requires the exact admitted request, owner, and effective
+configuration. It validates the captured login revision from a nonsecret receipt, so a
+profile refreshed by the browser, replaced, or removed after capture does not require
+another login or navigation. Other configuration changes do not authorize reuse. A
+published checkpoint with missing files, invalid geometry, or changed hashes fails
+explicitly; only a job that never published a checkpoint captures the page again. An OCR
+error or accepted cancellation remains terminal; this recovery path applies to
+interrupted durable work. Internal checkpoint files are excluded from downloadable
+bundles to avoid duplicating screenshots or including them in a bundle without tiles.
+
 ## OCR concurrency autotune
 - The OCR client now adjusts concurrency dynamically inside each job. It starts at `OCR_MIN_CONCURRENCY`, scales up when back-to-back batches stay under ~3.5 s with no retries, and throttles immediately on 408/429/5xx responses, retries, or >7 s latency.
 - Manifest `ocr_autotune` blocks capture the initial/peak/final limits plus a short list of adjustments (also streamed via the Events tab / `mdwb watch` as `ocr_telemetry`). Use these breadcrumbs to explain sudden throughput drops or remote throttling.

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import hashlib
@@ -13,7 +15,10 @@ import pytest
 from sqlmodel import Session, SQLModel, create_engine, select
 import zstandard as zstd
 
-from app.store import CaptureDispatch, LinkRecord, RunRecord, StorageConfig, Store, _build_runtime_cache_key
+from app.store import (
+    CaptureDispatch, CaptureSourceCheckpoint, LinkRecord, RunRecord, StorageConfig, Store,
+    _build_runtime_cache_key,
+)
 from app.tiler import TileSlice
 from app.schemas import (
     ConcurrencyWindow,
@@ -525,6 +530,287 @@ def _reserve_capture_dispatch(store: Store, job_id: str, *, backend: str = "redi
         backend=backend,
     )
     return request
+
+
+def _capture_checkpoint_fixture(store: Store, *, backend: str = "local", profile_id=None):
+    import pyvips
+
+    from app.capture import CaptureManifest, CaptureResult, ScrollPolicy, SweepStats
+    from app.capture_warnings import CaptureWarningEntry
+    from app.tiler import _slice_sync
+
+    request = JobCreateRequest(
+        url="https://example.com/article#original", profile_id=profile_id, reuse_cache=False,
+    ).model_dump(mode="json")
+    identity = {
+        "schema_version": 1, "request": request,
+        "capture_cache_seed": "b" * 64, "capture_cache_key": "c" * 64,
+        "profile_state_sha256": "a" * 64 if profile_id else None,
+    }
+    store.reserve_dispatch(
+        job_id="checkpoint", owner="alice", request=request, cache_key="c" * 64,
+        snapshot={"id": "checkpoint", "url": request["url"], "state": "QUEUED"},
+        limit=10, backend=backend,
+    )
+    assert store.claim_dispatch(
+        job_id="checkpoint", owner="alice", request=request,
+        recover_interrupted=False, expected_backend=backend,
+    )
+    image = (pyvips.Image.black(160, 250, bands=3) + [17, 34, 51]).cast("uchar")
+    tiles = _slice_sync(image.pngsave_buffer(), 32, 0, 0, 160, 1)
+    manifest = CaptureManifest(
+        url=request["url"], cft_label="controlled-fixture", cft_version="chrome-130.0.6723.69",
+        playwright_channel="chromium", playwright_version="1.51.0", browser_transport="cdp",
+        screenshot_style_hash="d" * 64, viewport_width=160, viewport_height=250,
+        device_scale_factor=1, long_side_px=160, capture_ms=12, tiles_total=len(tiles),
+        scroll_policy=ScrollPolicy(0, 10, 32, 218),
+        sweep_stats=SweepStats(1, 250, 0, 0, 1, 1.0), user_agent="controlled-fixture",
+        shrink_retry_limit=2, blocklist_version="test", blocklist_hits={},
+        warnings=[CaptureWarningEntry("retained", "Source warning", 1, 1)],
+        overlap_match_ratio=1.0, validation_failures=[], profile_id=profile_id,
+        profile_state_sha256=identity["profile_state_sha256"], request_options=request,
+        source_metadata={"title": "Original article"},
+    )
+    capture = CaptureResult(
+        tiles=tiles, manifest=manifest, abandoned_tiles=[replace(tiles[0], index=5)],
+        dom_snapshot=b"<html><a href='/source'>Original article</a></html>",
+        dom_overlay=[{"href": "/source", "text": "Original article", "y": 21.5}],
+        document_url="https://example.com/final/article#original",
+    )
+    return request, identity, capture
+
+
+@pytest.mark.parametrize("backend", ["local", "redis"])
+async def test_capture_source_survives_reopen_and_fresh_attempt_paths(tmp_path, backend):
+    store = _storage(tmp_path)
+    request, identity, capture = _capture_checkpoint_fixture(store, backend=backend)
+    original = store.fetch_run("checkpoint")
+    assert original is not None
+    original_root = Path(original.cache_path)
+    digest = store.write_capture_source(
+        job_id="checkpoint", capture=capture, request_identity=identity,
+    )
+    assert len(digest) == 64
+    await store.aclose()
+    reopened = Store(store.config)
+    try:
+        assert reopened.claim_dispatch(
+            job_id="checkpoint", owner="alice", request=request,
+            recover_interrupted=True, expected_backend=backend,
+        )
+        current = reopened.fetch_run("checkpoint")
+        assert current is not None and Path(current.cache_path) != original_root
+        assert reopened.has_capture_source(job_id="checkpoint", owner="alice")
+        assert reopened.capture_source_digest(job_id="checkpoint", owner="alice") == digest
+        restored = reopened.read_capture_source(
+            job_id="checkpoint", request_identity=identity, owner="alice",
+        )
+        assert restored is not None and asdict(restored) == asdict(capture)
+        assert list(original_root.glob("capture-source/*/capture.json"))
+        assert not list(Path(current.cache_path).glob("capture-source/*/capture.json"))
+        # Downstream OCR changes never alter the published source revision.
+        restored.manifest.warnings[0].message = "changed by OCR"
+        restored.dom_overlay[0]["text"] = "changed by DOM assist"
+        again = reopened.read_capture_source(
+            job_id="checkpoint", request_identity=identity, owner="alice",
+        )
+        assert again is not None and asdict(again) == asdict(capture)
+    finally:
+        await reopened.aclose()
+
+
+async def test_capture_source_rejects_changed_request_owner_url_and_profile(tmp_path):
+    store = _storage(tmp_path)
+    request, identity, capture = _capture_checkpoint_fixture(store, profile_id="browser-login")
+    try:
+        assert store.read_capture_source(
+            job_id="checkpoint", request_identity=identity, owner="alice",
+        ) is None
+        mismatched_revision = deepcopy(identity)
+        mismatched_revision["profile_state_sha256"] = "e" * 64
+        with pytest.raises(ValueError, match="profile revision"):
+            store.write_capture_source(
+                job_id="checkpoint", capture=capture, request_identity=mismatched_revision,
+            )
+        store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
+        for owner in ("other-owner", None):
+            with pytest.raises(KeyError):
+                store.read_capture_source(job_id="checkpoint", request_identity=identity, owner=owner)
+            with pytest.raises(KeyError):
+                store.capture_source_identity(job_id="checkpoint", owner=owner)
+        changed = deepcopy(identity)
+        changed["request"]["viewport_height"] = 123
+        with pytest.raises(ValueError, match="identity changed"):
+            store.read_capture_source(job_id="checkpoint", request_identity=changed, owner="alice")
+        for field, value in (("url", "https://example.com/changed"), ("profile_id", "changed")):
+            with store.session() as session:
+                run = session.get(RunRecord, "checkpoint")
+                assert run is not None
+                setattr(run, field, value)
+                session.add(run)
+                session.commit()
+            with pytest.raises(ValueError, match="admitted run"):
+                store.read_capture_source(job_id="checkpoint", request_identity=identity, owner="alice")
+            with store.session() as session:
+                run = session.get(RunRecord, "checkpoint")
+                assert run is not None
+                setattr(run, field, request[field])
+                session.add(run)
+                session.commit()
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.parametrize("corruption", ["png", "missing", "symlink", "escape", "descriptor"])
+async def test_published_capture_source_corruption_never_becomes_a_cache_miss(tmp_path, corruption):
+    store = _storage(tmp_path)
+    _, identity, capture = _capture_checkpoint_fixture(store)
+    try:
+        store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
+        with store.session() as session:
+            checkpoint = session.get(CaptureSourceCheckpoint, "checkpoint")
+            assert checkpoint is not None
+            root = store.config.cache_root / checkpoint.artifact_root
+            if corruption == "escape":
+                checkpoint.artifact_root = "../outside"
+                session.add(checkpoint)
+                session.commit()
+        png = root / "tiles" / "000000.png"
+        if corruption == "png":
+            png.write_bytes(png.read_bytes() + b"changed")
+        elif corruption == "missing":
+            png.rename(root / "retained-original.png")
+        elif corruption == "symlink":
+            retained = root / "retained-original.png"
+            png.rename(retained)
+            png.symlink_to(retained)
+        elif corruption == "descriptor":
+            (root / "capture.json").write_text("{}", encoding="utf-8")
+        assert store.has_capture_source(job_id="checkpoint", owner="alice")
+        with pytest.raises(ValueError, match="published capture source"):
+            store.read_capture_source(job_id="checkpoint", request_identity=identity, owner="alice")
+    finally:
+        await store.aclose()
+
+
+async def test_capture_source_publication_is_atomic_and_immutable(tmp_path, monkeypatch):
+    store = _storage(tmp_path)
+    _, identity, capture = _capture_checkpoint_fixture(store)
+    run = store.fetch_run("checkpoint")
+    assert run is not None
+    source_parent = Path(run.cache_path) / "capture-source"
+    original_sync = store._sync_capture_source_directory
+
+    def interrupted_sync(path):
+        raise OSError("interrupted before durable publication")
+
+    try:
+        monkeypatch.setattr(store, "_sync_capture_source_directory", interrupted_sync)
+        with pytest.raises(OSError, match="interrupted"):
+            store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
+        unpublished = list(source_parent.glob("*/capture.json"))
+        assert len(unpublished) == 1
+        assert not store.has_capture_source(job_id="checkpoint", owner="alice")
+        assert store.read_capture_source(
+            job_id="checkpoint", request_identity=identity, owner="alice",
+        ) is None
+        monkeypatch.setattr(store, "_sync_capture_source_directory", original_sync)
+        digest = store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
+        assert store.write_capture_source(
+            job_id="checkpoint", capture=capture, request_identity=identity,
+        ) == digest
+        assert len(list(source_parent.glob("*/capture.json"))) == 2
+        changed = deepcopy(capture)
+        changed.dom_snapshot = b"Changed live page must not replace captured evidence"
+        with pytest.raises(ValueError, match="cannot be replaced"):
+            store.write_capture_source(job_id="checkpoint", capture=changed, request_identity=identity)
+        assert unpublished[0].exists()
+        restored = store.read_capture_source(
+            job_id="checkpoint", request_identity=identity, owner="alice",
+        )
+        assert restored is not None and asdict(restored) == asdict(capture)
+    finally:
+        await store.aclose()
+
+
+async def test_capture_source_identity_excludes_credentials_and_verifies_original_receipt(tmp_path):
+    store = _storage(tmp_path)
+    _, identity, capture = _capture_checkpoint_fixture(store, profile_id="browser-login")
+    try:
+        for private in ("profile_snapshot", "storage_state"):
+            bad = deepcopy(identity)
+            bad["request"][private] = {"cookies": [{"value": "secret-not-to-echo"}]}
+            with pytest.raises(ValueError) as failure:
+                store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=bad)
+            assert "secret-not-to-echo" not in str(failure.value)
+            assert not store.has_capture_source(job_id="checkpoint", owner="alice")
+        store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
+        receipt = store.capture_source_identity(job_id="checkpoint", owner="alice")
+        assert receipt == identity
+        assert receipt is not None
+        receipt["request"]["tags"].append("mutation of reader copy")
+        assert store.capture_source_identity(job_id="checkpoint", owner="alice") == identity
+        with store.session() as session:
+            row = session.get(CaptureSourceCheckpoint, "checkpoint")
+            assert row is not None
+            modified = deepcopy(row.request_identity)
+            modified["profile_state_sha256"] = "f" * 64
+            row.request_identity = modified
+            session.add(row)
+            session.commit()
+        with pytest.raises(ValueError, match="receipt changed"):
+            store.capture_source_identity(job_id="checkpoint", owner="alice")
+        with pytest.raises(ValueError, match="receipt changed"):
+            store.read_capture_source(job_id="checkpoint", request_identity=identity, owner="alice")
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.parametrize("mismatch", ["request", "cache_key"])
+async def test_capture_source_publication_requires_the_durable_admission(tmp_path, mismatch):
+    store = _storage(tmp_path)
+    _, identity, capture = _capture_checkpoint_fixture(store)
+    if mismatch == "request":
+        identity["request"] = {**identity["request"], "viewport_width": 161}
+    else:
+        identity["capture_cache_key"] = "f" * 64
+    try:
+        with pytest.raises(ValueError, match="conflicts with its admission"):
+            store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
+        assert not store.has_capture_source(job_id="checkpoint", owner="alice")
+        assert store.read_capture_source(
+            job_id="checkpoint", request_identity=identity, owner="alice",
+        ) is None
+    finally:
+        await store.aclose()
+
+
+async def test_capture_source_internal_files_do_not_enter_public_bundles(tmp_path):
+    store = _storage(tmp_path)
+    _, identity, capture = _capture_checkpoint_fixture(store)
+    try:
+        run = store.fetch_run("checkpoint")
+        assert run is not None
+        root = Path(run.cache_path)
+        before = store._bundle_source_fingerprint(root, include_tiles=False)
+        before_full = store._bundle_source_fingerprint(root, include_tiles=True)
+        store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
+        assert store._bundle_source_fingerprint(root, include_tiles=False) == before
+        assert store._bundle_source_fingerprint(root, include_tiles=True) == before_full
+        store.write_tiles(job_id="checkpoint", tiles=capture.tiles)
+        store.write_dom_snapshot(job_id="checkpoint", html=capture.dom_snapshot)
+        for include_tiles in (False, True):
+            archive = store.build_bundle(job_id="checkpoint", include_tiles=include_tiles)
+            members = _tar_members(archive)
+            assert not any("/capture-source" in member for member in members)
+            assert any(member.endswith("/dom.html") for member in members)
+            assert any(member.endswith("/tiles/tile_0000.png") for member in members) == include_tiles
+        assert store.delete_run("checkpoint")
+        with store.session() as session:
+            assert session.get(CaptureSourceCheckpoint, "checkpoint") is None
+        assert list(root.glob("capture-source/*/capture.json"))
+    finally:
+        await store.aclose()
 
 
 def test_dispatch_backend_migrates_existing_table_and_preserves_legacy_rows(tmp_path):

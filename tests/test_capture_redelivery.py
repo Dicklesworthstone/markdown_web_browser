@@ -130,6 +130,161 @@ async def test_redelivery_after_worker_kill_uses_fresh_artifacts(redis_queue, tm
             await store.aclose()
 
 
+_CHECKPOINT_OWNER = "owner:source-checkpoint"
+_CHECKPOINT_URL = "https://example.com/captured-revision"
+_CHECKPOINT_DOM = b"<html><body><a href='/original'>Original captured revision</a></body></html>"
+
+
+async def _checkpoint_worker(port: int, root: Path, mode: str, job_id: str):
+    """Exercise real dispatch and persistence; control only browser/OCR adapters."""
+    from datetime import datetime, timezone
+
+    from app import jobs, store as storage
+    from app.auth import current_owner
+    from tests.test_job_manager import _fake_runner
+
+    assert mode in {"capture", "recover"}
+    store = Store(StorageConfig(root / "cache", root / "runs.db"))
+    source = None
+    if mode == "capture":
+        fixture = Store(StorageConfig(root / "input", root / "input.db"))
+        try:
+            fixture.allocate_run(
+                job_id="input", url=_CHECKPOINT_URL, started_at=datetime.now(timezone.utc),
+            )
+            source, _ = await _fake_runner(job_id="input", url=_CHECKPOINT_URL, store=fixture)
+            source.dom_snapshot = _CHECKPOINT_DOM
+            source.document_url = _CHECKPOINT_URL
+            source.dom_overlay = [{"href": "/original", "text": "Original captured revision"}]
+        finally:
+            await fixture.aclose()
+
+    async def capture(config):
+        assert mode == "capture", "A recovered source must never navigate the live page"
+        assert current_owner() == _CHECKPOINT_OWNER and config.url == _CHECKPOINT_URL
+        with (root / "source-browser-calls.jsonl").open("a", encoding="utf-8") as calls:
+            calls.write(json.dumps({"job_id": job_id, "owner": current_owner()}) + "\n")
+        assert source is not None
+        return source
+
+    async def ocr(**kwargs):
+        result = kwargs["capture_result"]
+        assert current_owner() == _CHECKPOINT_OWNER
+        assert result.dom_snapshot == _CHECKPOINT_DOM
+        assert result.dom_overlay == [{"href": "/original", "text": "Original captured revision"}]
+        assert result.manifest.source_capture_job_id == job_id
+        assert result.manifest.source_checkpoint_sha256
+        record = store.fetch_run(job_id)
+        assert record is not None
+        receipt = {
+            "job_id": job_id,
+            "root": record.cache_path,
+            "checkpoint": result.manifest.source_checkpoint_sha256,
+            "tile_sha256": hashlib.sha256(result.tiles[0].png_bytes).hexdigest(),
+        }
+        if mode == "capture":
+            assert not result.manifest.capture_reused
+            (root / "source-ocr-entered.json").write_text(json.dumps(receipt), encoding="utf-8")
+            await asyncio.Event().wait()
+        assert result.manifest.capture_reused
+        original = json.loads((root / "source-ocr-entered.json").read_text(encoding="utf-8"))
+        assert receipt["checkpoint"] == original["checkpoint"]
+        assert receipt["tile_sha256"] == original["tile_sha256"]
+        assert receipt["root"] != original["root"]
+        return "# Recovered source\n\nOriginal captured revision survives worker death.", 1, 1, []
+
+    worker = create_arq_worker(
+        QueueConfig(redis_host="127.0.0.1", redis_port=port, max_jobs=1),
+        burst=True, handle_signals=False, poll_delay=0.02,
+        capacity_db_path=store.db_path,
+    )
+    with (
+        patch.object(storage, "build_store", return_value=store),
+        patch.object(jobs, "capture_tiles", capture),
+        patch.object(jobs, "_run_ocr_pipeline", ocr),
+        patch.object(jobs, "append_warning_log", lambda **kwargs: None),
+    ):
+        try:
+            await worker.async_run()
+        finally:
+            await worker.close()
+
+
+@pytest.mark.parametrize("lose_delivery", [False, True], ids=["redis-intact", "redis-lost"])
+async def test_completed_source_survives_worker_kill_and_redelivery(
+    redis_queue, tmp_path, lose_delivery,
+):
+    """SIGKILL after capture cannot replace pixels with a recapture on restart."""
+    config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store = Store(config)
+    api = JobManager(store=store, dispatch_queue=redis_queue)
+    first = replacement = cold = None
+    try:
+        with queued_owner(_CHECKPOINT_OWNER):
+            job_id = (await api.create_job(JobCreateRequest(url=_CHECKPOINT_URL)))["id"]
+        port = redis_queue.config.redis_port
+        first = await _child(
+            "tests.test_capture_redelivery", "_checkpoint_worker", port, tmp_path, "capture", job_id,
+        )
+        ready = tmp_path / "source-ocr-entered.json"
+        async with asyncio.timeout(45):
+            while not ready.exists():
+                assert first.returncode is None, "worker exited before durable source publication"
+                await asyncio.sleep(0.03)
+        original = json.loads(ready.read_text(encoding="utf-8"))
+        with queued_owner(_CHECKPOINT_OWNER):
+            identity = store.capture_source_identity(job_id=job_id, owner=_CHECKPOINT_OWNER)
+            assert identity is not None
+            captured = store.read_capture_source(
+                job_id=job_id, request_identity=identity, owner=_CHECKPOINT_OWNER,
+            )
+            assert captured is not None and captured.dom_snapshot == _CHECKPOINT_DOM
+            original_png = captured.tiles[0].png_bytes
+            assert hashlib.sha256(original_png).hexdigest() == original["tile_sha256"]
+        first.kill()
+        assert await asyncio.wait_for(first.wait(), 5) != 0
+        pool = await redis_queue.get_pool()
+        if lose_delivery:
+            await pool.flushdb()
+        cold_store = Store(config)
+        cold = JobManager(store=cold_store, dispatch_queue=redis_queue)
+        await cold.recover_dispatches()
+        await cold.recover_dispatches()
+        assert await pool.zcard("queue:normal") == 1
+        replacement = await _child(
+            "tests.test_capture_redelivery", "_checkpoint_worker", port, tmp_path, "recover", job_id,
+        )
+        assert await asyncio.wait_for(replacement.wait(), 45) == 0
+        with queued_owner(_CHECKPOINT_OWNER):
+            run = cold_store.fetch_run(job_id)
+            assert run is not None and run.status == "DONE" and run.owner_key == _CHECKPOINT_OWNER
+            assert run.cache_path != original["root"]
+            assert Path(original["root"]).is_dir()
+            manifest = cold_store.read_manifest(job_id)
+            assert manifest["capture_reused"] is True
+            assert manifest["source_checkpoint_sha256"] == original["checkpoint"]
+            assert "Original captured revision" in cold_store.read_markdown(job_id)
+            artifact = cold_store.read_artifacts(job_id)[0]
+            assert (Path(run.cache_path) / artifact["path"]).read_bytes() == original_png
+            events = cold_store.read_job_events(job_id, owner=_CHECKPOINT_OWNER)
+            assert sum(event.get("snapshot", {}).get("state") == "DONE" for event in events) == 1
+        assert [json.loads(line) for line in (tmp_path / "source-browser-calls.jsonl").read_text().splitlines()] == [
+            {"job_id": job_id, "owner": _CHECKPOINT_OWNER},
+        ]
+        receipt = await redis_queue.get_job_result(job_id)
+        assert receipt["job_id"] == job_id and receipt["status"] == "success"
+    finally:
+        for process in (first, replacement):
+            if process is not None and process.returncode is None:
+                process.kill()
+                await process.wait()
+        if cold is not None:
+            await cold.shutdown()
+            await cold.store.aclose()
+        await api.shutdown()
+        await store.aclose()
+
+
 async def test_pre_execution_rejection_releases_durable_capacity(redis_queue, tmp_path):
     from arq.constants import retry_key_prefix
     from app import store as storage

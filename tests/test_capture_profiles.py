@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 from dataclasses import asdict, replace
 import json
 from pathlib import Path
@@ -381,7 +382,10 @@ async def test_final_cache_seed_keeps_input_revision_and_observed_browser_build(
     settings = replace(jobs.global_settings, storage=replace(jobs.global_settings.storage, profiles_root=root))
     monkeypatch.setattr(jobs, "global_settings", settings)
     storage = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
-    storage.allocate_run(job_id="capture", url="https://example.com", started_at=jobs.datetime.now())
+    storage.allocate_run(
+        job_id="capture", url="https://example.com", profile_id="work",
+        started_at=jobs.datetime.now(),
+    )
     first = import_profile(root, "work", _state("input-secret"), expected_revision=None)
     config = CaptureConfig(url="https://example.com", profile_id="work")
     bind_profile_snapshot(config, root)
@@ -414,3 +418,125 @@ async def test_final_cache_seed_keeps_input_revision_and_observed_browser_build(
         assert "input-secret" not in serialized and "rotated-secret" not in serialized
     finally:
         await storage.aclose()
+
+
+@pytest.mark.parametrize("changed", ["self_refresh", "replacement", "missing", "settings"])
+async def test_saved_authenticated_capture_recovers_without_current_credentials(tmp_path, monkeypatch, changed):
+    from tests.test_job_manager import _checkpoint_fixture
+
+    url = "https://example.com/private-capture"
+    source = await _checkpoint_fixture(tmp_path, url)
+    root = tmp_path / "profiles"
+    settings = replace(jobs.global_settings, storage=replace(jobs.global_settings.storage, profiles_root=root))
+    monkeypatch.setattr(jobs, "global_settings", settings)
+    storage_config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    storage = Store(storage_config)
+    manager = jobs.JobManager(store=storage)
+    entered = asyncio.Event()
+    captures, ocr_revisions = [], []
+    resumed_store = resumed = None
+
+    async def captured(bound):
+        assert bound.profile_snapshot.revision == first.revision
+        captures.append(bound.profile_snapshot.revision)
+        if changed == "self_refresh":
+            assert publish_profile(root, bound.profile_snapshot, _state("browser-refresh-secret"))
+        result = copy.deepcopy(source)
+        result.manifest.profile_id = "work"
+        result.manifest.profile_state_sha256 = bound.profile_snapshot.revision
+        return result
+
+    async def ocr(**kwargs):
+        result = kwargs["capture_result"]
+        ocr_revisions.append(result.manifest.profile_state_sha256)
+        if len(ocr_revisions) == 1:
+            entered.set()
+            await asyncio.Event().wait()
+        assert kwargs["config"].profile_snapshot is None
+        assert result.manifest.capture_reused is True
+        assert result.dom_snapshot == source.dom_snapshot
+        return "# Original private document\nInvoice 7319.", 1, 1, []
+
+    monkeypatch.setattr(jobs, "capture_tiles", captured)
+    monkeypatch.setattr(jobs, "_run_ocr_pipeline", ocr)
+    monkeypatch.setattr(jobs, "append_warning_log", lambda **kwargs: None)
+    with queued_owner("owner:alice"):
+        try:
+            first = import_profile(root, "work", _state("original-secret"), expected_revision=None)
+            request = JobCreateRequest(url=url, profile_id="work")
+            created = await manager.create_job(request)
+            job_id = created["id"]
+            await asyncio.wait_for(entered.wait(), 5)
+            original = storage.fetch_run(job_id)
+            assert original is not None
+            original_root = Path(original.cache_path)
+            digest = storage.capture_source_digest(job_id=job_id, owner="owner:alice")
+            saved_identity = storage.capture_source_identity(job_id=job_id, owner="owner:alice")
+            assert saved_identity is not None and saved_identity["profile_state_sha256"] == first.revision
+            await manager.shutdown()
+            interrupted = storage.fetch_run(job_id)
+            assert interrupted is not None and interrupted.status == "CAPTURING"
+            await storage.aclose()
+
+            if changed == "replacement":
+                newer = import_profile(root, "work", _state("replacement-secret"), expected_revision=first.revision)
+                assert newer.revision != first.revision
+            elif changed == "missing":
+                path = profile_state_path(root, "work")
+                path.rename(path.with_name("retained-original-state.json"))
+                assert not path.exists()
+            elif changed == "settings":
+                monkeypatch.setattr(jobs, "global_settings", replace(
+                    settings, browser=replace(settings.browser, tile_overlap_px=settings.browser.tile_overlap_px + 1),
+                ))
+            else:
+                assert profile_metadata(root, "work").revision != first.revision
+
+            def refuse_new_capture_or_credentials(*args, **kwargs):
+                raise AssertionError("Saved evidence must not reopen the browser or current credentials")
+
+            monkeypatch.setattr(jobs, "capture_tiles", refuse_new_capture_or_credentials)
+            monkeypatch.setattr(jobs, "bind_profile_snapshot", refuse_new_capture_or_credentials)
+            monkeypatch.setattr(jobs, "read_profile", refuse_new_capture_or_credentials)
+            resumed_store = Store(storage_config)
+            resumed = jobs.JobManager(store=resumed_store)
+            monkeypatch.setattr(resumed, "_find_reusable_cache", refuse_new_capture_or_credentials)
+            recovery = resumed.run_queued_capture(
+                job_id, request, retry=True, cache_key=original.cache_key,
+                recover_interrupted=True, expected_backend="local",
+            )
+            if changed == "settings":
+                with pytest.raises(ValueError, match="checkpoint request identity changed"):
+                    await asyncio.wait_for(recovery, 5)
+                snapshot = resumed.get_snapshot(job_id)
+                assert snapshot is not None and snapshot["state"] == "FAILED"
+                assert snapshot["manifest"]["source_checkpoint_sha256"] == digest
+                assert snapshot["artifacts"]
+                assert ocr_revisions == [first.revision]
+            else:
+                snapshot = await asyncio.wait_for(recovery, 5)
+                assert snapshot["state"] == "DONE"
+                assert snapshot["manifest"]["capture_reused"] is True
+                assert "Invoice 7319." in resumed_store.read_markdown(job_id)
+                assert ocr_revisions == [first.revision, first.revision]
+            record = resumed_store.fetch_run(job_id)
+            assert record is not None and Path(record.cache_path) != original_root
+            manifest = resumed_store.read_manifest(job_id)
+            assert manifest["source_checkpoint_sha256"] == digest
+            assert manifest["source_capture_job_id"] == job_id
+            assert manifest["profile_state_sha256"] == first.revision
+            assert manifest["source_metadata"]["document_url"] == source.document_url
+            assert resumed_store.dom_snapshot_path(job_id=job_id).read_bytes() == source.dom_snapshot
+            assert resumed_store.read_dom_overlay(job_id) == source.dom_overlay
+            assert captures == [first.revision]
+            serialized = json.dumps(manifest) + json.dumps(saved_identity)
+            assert all(secret not in serialized for secret in (
+                "original-secret", "replacement-secret", "browser-refresh-secret",
+            ))
+        finally:
+            await manager.shutdown()
+            if resumed is not None:
+                await resumed.shutdown()
+            await storage.aclose()
+            if resumed_store is not None:
+                await resumed_store.aclose()

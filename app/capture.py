@@ -11,7 +11,8 @@ import os
 import re
 import sys
 import time
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field, fields
 from html import escape
 from importlib import metadata
 from pathlib import Path
@@ -20,6 +21,7 @@ from typing import Any, Callable, List, Optional, Sequence
 from playwright.async_api import (
     Browser, BrowserContext, CDPSession, ElementHandle, Error as PlaywrightError, Page, Request, async_playwright,
 )
+from pydantic import TypeAdapter
 
 from app.auth import current_owner
 from app.blocklist import BlocklistConfig, apply_blocklist, cached_blocklist
@@ -167,6 +169,9 @@ class CaptureManifest:
     cache_seed: str | None = None
     cache_key: str | None = None
     cache_hit: bool = False
+    source_checkpoint_sha256: str | None = None
+    source_capture_job_id: str | None = None
+    capture_reused: bool = False
     backend_id: str | None = None
     backend_mode: str | None = None
     hardware_path: str | None = None
@@ -252,6 +257,183 @@ class CaptureResult:
     abandoned_tiles: List[TileSlice] = field(default_factory=list)
     dom_overlay: list[dict[str, object]] = field(default_factory=list)
     document_url: str | None = None
+
+
+_SOURCE_MANIFEST_ADAPTER = TypeAdapter(CaptureManifest)
+_SOURCE_TILE_ADAPTER = TypeAdapter(TileSlice)
+_SOURCE_OVERLAY_ADAPTER = TypeAdapter(list[dict[str, object]])
+
+
+def serialize_capture_source(
+    capture: CaptureResult,
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """Describe captured pixels independently of mutable OCR output.
+
+    Only the public capture result is serialized. In particular, CaptureConfig
+    and its private browser profile snapshot never enter this representation.
+    The Store publishes the descriptor only after every artifact is durable.
+    """
+    artifacts: dict[str, bytes] = {}
+
+    def describe_tiles(tiles: Sequence[TileSlice], directory: str) -> list[dict[str, Any]]:
+        result = []
+        for ordinal, tile in enumerate(tiles):
+            path = f"{directory}/{ordinal:06d}.png"
+            artifacts[path] = tile.png_bytes
+            entry = {
+                item.name: getattr(tile, item.name)
+                for item in fields(TileSlice) if item.name != "png_bytes"
+            }
+            entry["png_path"] = path
+            result.append(entry)
+        return result
+
+    metadata: dict[str, Any] = {
+        "schema_version": 1,
+        "manifest": asdict(capture.manifest),
+        "tiles": describe_tiles(capture.tiles, "tiles"),
+        "abandoned_tiles": describe_tiles(capture.abandoned_tiles, "abandoned"),
+        "dom_snapshot_path": "dom.html" if capture.dom_snapshot is not None else None,
+        "dom_overlay": capture.dom_overlay,
+        "document_url": capture.document_url,
+    }
+    if capture.dom_snapshot is not None:
+        artifacts["dom.html"] = capture.dom_snapshot
+    # Independent JSON values reject non-finite numbers and unsupported objects
+    # before a checkpoint can become visible to a worker.
+    metadata = json.loads(json.dumps(metadata, allow_nan=False))
+    hydrate_capture_source(metadata, artifacts)
+    return metadata, artifacts
+
+
+def _hydrate_source_tile(
+    raw: Any, artifacts: Mapping[str, bytes], *, path: str,
+) -> TileSlice:
+    expected = {item.name for item in fields(TileSlice)} - {"png_bytes"}
+    if not isinstance(raw, dict) or set(raw) != expected | {"png_path"}:
+        raise ValueError("Capture source tile has invalid metadata fields")
+    if raw["png_path"] != path:
+        raise ValueError("Capture source tile has an invalid artifact path")
+    png = artifacts.get(path)
+    if not isinstance(png, bytes) or not png.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("Capture source tile is not a PNG artifact")
+    # Check these before TileSlice.__post_init__ can replace an invalid saved
+    # value with a construction-time geometry default.
+    for name in (
+        "width", "height", "source_crop_width", "source_crop_height",
+        "source_width", "source_height", "css_height",
+    ):
+        if type(raw[name]) is not int or raw[name] <= 0:
+            raise ValueError(f"Capture source tile has invalid {name}")
+    for name in (
+        "index", "source_crop_x", "source_crop_y", "css_y_offset", "overlap_px",
+        "top_overlap_px", "bottom_overlap_px",
+    ):
+        if type(raw[name]) is not int or raw[name] < 0:
+            raise ValueError(f"Capture source tile has invalid {name}")
+    for name in ("scale", "scale_x", "scale_y", "device_scale_factor"):
+        value = raw[name]
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"Capture source tile has invalid {name}")
+    for name in ("source_y_offset", "viewport_y_offset"):
+        value = raw[name]
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"Capture source tile has invalid {name}")
+    rectangle = raw["source_rect"]
+    if (
+        not isinstance(rectangle, (list, tuple)) or len(rectangle) != 4
+        or any(type(value) not in (int, float) or not math.isfinite(value)
+               for value in rectangle)
+        or any(value < 0 for value in rectangle[:2])
+        or any(value <= 0 for value in rectangle[2:])
+    ):
+        raise ValueError("Capture source tile has an invalid source rectangle")
+    if (
+        raw["source_crop_x"] + raw["source_crop_width"] > raw["source_width"]
+        or raw["source_crop_y"] + raw["source_crop_height"] > raw["source_height"]
+        or rectangle[0] + rectangle[2] > raw["source_width"] + 1
+        or rectangle[1] + rectangle[3] > raw["source_height"] + 1
+        or abs(rectangle[2] * raw["scale_x"] - raw["width"]) > 1
+        or abs(rectangle[3] * raw["scale_y"] - raw["height"]) > 1
+        or any(raw[name] > raw["height"] for name in (
+            "overlap_px", "top_overlap_px", "bottom_overlap_px",
+        ))
+    ):
+        raise ValueError("Capture source tile geometry is out of bounds")
+    data = {name: raw[name] for name in expected}
+    # Strict JSON validation restores tuples and primitive types without
+    # coercing malformed strings to coordinates. PNG bytes stay binary.
+    data["png_bytes"] = ""
+    tile = _SOURCE_TILE_ADAPTER.validate_json(json.dumps(data, allow_nan=False), strict=True)
+    tile.png_bytes = png
+    # Construction defaults interpret zero overlap as "not yet calculated".
+    # For a saved last tile, zero is the measured lower overlap and must survive.
+    tile.top_overlap_px = raw["top_overlap_px"]
+    tile.bottom_overlap_px = raw["bottom_overlap_px"]
+    tile.css_y_offset = raw["css_y_offset"]
+    return tile
+
+
+def hydrate_capture_source(
+    metadata: Mapping[str, Any], artifacts: Mapping[str, bytes],
+) -> CaptureResult:
+    """Validate and restore a complete source without navigation or OCR."""
+    if set(metadata) != {
+        "schema_version", "manifest", "tiles", "abandoned_tiles",
+        "dom_snapshot_path", "dom_overlay", "document_url",
+    } or type(metadata["schema_version"]) is not int or metadata["schema_version"] != 1:
+        raise ValueError("Capture source has an unsupported descriptor")
+    raw_manifest = metadata["manifest"]
+    if not isinstance(raw_manifest, dict) or set(raw_manifest) - {
+        item.name for item in fields(CaptureManifest)
+    }:
+        raise ValueError("Capture source has invalid manifest fields")
+    manifest = _SOURCE_MANIFEST_ADAPTER.validate_json(
+        json.dumps(raw_manifest, allow_nan=False), strict=True,
+    )
+    if (
+        manifest.viewport_width <= 0 or manifest.viewport_height <= 0
+        or manifest.device_scale_factor <= 0 or manifest.long_side_px <= 0
+        or manifest.capture_ms < 0 or manifest.tiles_total < 1
+    ):
+        raise ValueError("Capture source has invalid manifest geometry")
+    all_paths: set[str] = set()
+
+    def restore_tiles(key: str, directory: str) -> list[TileSlice]:
+        entries = metadata[key]
+        if not isinstance(entries, list):
+            raise ValueError("Capture source tile collection is invalid")
+        result = []
+        for ordinal, raw in enumerate(entries):
+            path = f"{directory}/{ordinal:06d}.png"
+            result.append(_hydrate_source_tile(raw, artifacts, path=path))
+            all_paths.add(path)
+        return result
+
+    tiles = restore_tiles("tiles", "tiles")
+    abandoned_tiles = restore_tiles("abandoned_tiles", "abandoned")
+    if len(tiles) != manifest.tiles_total or [tile.index for tile in tiles] != list(range(len(tiles))):
+        raise ValueError("Capture source tile count or index sequence is invalid")
+    dom_path = metadata["dom_snapshot_path"]
+    dom_snapshot = None
+    if dom_path is not None:
+        if dom_path != "dom.html" or not isinstance(artifacts.get(dom_path), bytes):
+            raise ValueError("Capture source DOM artifact is invalid")
+        dom_snapshot = artifacts[dom_path]
+        all_paths.add(dom_path)
+    if set(artifacts) != all_paths:
+        raise ValueError("Capture source has unexpected or missing artifacts")
+    document_url = metadata["document_url"]
+    if document_url is not None and not isinstance(document_url, str):
+        raise ValueError("Capture source document URL is invalid")
+    overlay = _SOURCE_OVERLAY_ADAPTER.validate_json(
+        json.dumps(metadata["dom_overlay"], allow_nan=False), strict=True,
+    )
+    validate_tiles([*tiles, *abandoned_tiles])
+    return CaptureResult(
+        tiles=tiles, manifest=manifest, dom_snapshot=dom_snapshot,
+        abandoned_tiles=abandoned_tiles, dom_overlay=overlay, document_url=document_url,
+    )
 
 
 def resolve_browser_transport(transport: str) -> str:

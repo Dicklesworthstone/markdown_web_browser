@@ -15,7 +15,7 @@ import os
 import re
 import stat
 from enum import Enum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import tempfile
 from uuid import UUID, uuid4, uuid5
 import tarfile
@@ -36,6 +36,7 @@ from app.cache import normalize_capture_url
 from app.tiler import TileSlice
 
 if TYPE_CHECKING:
+    from app.capture import CaptureResult
     from app.citations import _SourceEvidence
 
 LOGGER = logging.getLogger(__name__)
@@ -166,6 +167,22 @@ class RunRecord(SQLModel, table=True):
     embedding_model: str | None = None
     embedding_dim: int | None = None
     purge_at: datetime | None = None
+
+
+class CaptureSourceCheckpoint(SQLModel, table=True):
+    """Immutable browser evidence retained independently of an attempt's outputs."""
+
+    __tablename__ = "capture_source_checkpoints"
+    job_id: str = Field(primary_key=True, foreign_key="runs.id")
+    owner_key: str | None = None
+    url: str
+    profile_id: str | None = None
+    request_identity: dict[str, Any] = Field(sa_column=Column(SQLITE_JSON, nullable=False))
+    request_sha256: str
+    artifact_root: str
+    descriptor_sha256: str
+    descriptor_size: int
+    created_at: datetime
 
 
 class LinkRecord(SQLModel, table=True):
@@ -679,6 +696,298 @@ class Store:
             purge_at=effective_purge_at,
         )
         return record, paths
+
+    @staticmethod
+    def _capture_source_json(value: Mapping[str, Any]) -> bytes:
+        return json.dumps(
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        ).encode("utf-8")
+
+    @classmethod
+    def _validate_capture_source_identity(cls, identity: Mapping[str, Any]) -> dict[str, Any]:
+        """Retain public request inputs and revision hashes, never login state."""
+        from app.schemas import JobCreateRequest
+
+        if not isinstance(identity, Mapping) or set(identity) != {
+            "schema_version", "request", "capture_cache_seed", "capture_cache_key",
+            "profile_state_sha256",
+        } or type(identity["schema_version"]) is not int or identity["schema_version"] != 1:
+            raise ValueError("Invalid capture source request identity")
+        request = identity["request"]
+        if not isinstance(request, dict) or set(request) - set(JobCreateRequest.model_fields):
+            raise ValueError("Capture source identity must contain only public request fields")
+        try:
+            JobCreateRequest.model_validate(request, strict=True)
+        except ValueError:
+            raise ValueError("Invalid capture source public request") from None
+        for name in ("capture_cache_seed", "capture_cache_key"):
+            value = identity[name]
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+                raise ValueError("Invalid capture source requested fingerprint")
+        revision = identity["profile_state_sha256"]
+        if revision is not None and (
+            not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision)
+            or request.get("profile_id") is None
+        ):
+            raise ValueError("Invalid capture source profile revision")
+        try:
+            return json.loads(cls._capture_source_json(identity))
+        except (TypeError, ValueError):
+            raise ValueError("Capture source request identity must contain finite JSON values") from None
+
+    @staticmethod
+    def _capture_source_file(root: Path, relative: str) -> Path:
+        """Confine checkpoint reads to regular files without following symlinks."""
+        if not isinstance(relative, str) or not relative or "\\" in relative:
+            raise ValueError("Invalid capture source artifact path")
+        suffix = PurePosixPath(relative)
+        if (
+            not suffix.parts or suffix.is_absolute() or suffix.as_posix() != relative
+            or any(part in {".", ".."} or ":" in part for part in suffix.parts)
+        ):
+            raise ValueError("Capture source artifact escapes its checkpoint")
+        path = root
+        for part in suffix.parts:
+            path = path / part
+            if path.is_symlink():
+                raise ValueError("Capture source artifacts must not be symbolic links")
+        if not path.resolve().is_relative_to(root.resolve()):
+            raise ValueError("Capture source artifact escapes its checkpoint")
+        return path
+
+    @staticmethod
+    def _sync_capture_source_directory(path: Path) -> None:
+        if os.name == "nt":  # pragma: no cover - Windows cannot open directory descriptors
+            return
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+    @staticmethod
+    def _read_capture_source_file(path: Path, *, size: int, sha256: str) -> bytes:
+        if (
+            type(size) is not int or size < 0 or not isinstance(sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", sha256)
+        ):
+            raise ValueError("Invalid capture source artifact receipt")
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(descriptor, "rb") as stream:
+            metadata = os.fstat(stream.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != size:
+                raise ValueError("Capture source artifact size changed")
+            payload = stream.read(size + 1)
+        if len(payload) != size or hashlib.sha256(payload).hexdigest() != sha256:
+            raise ValueError("Capture source artifact digest changed")
+        return payload
+
+    def _capture_source_checkpoint(
+        self, *, job_id: str, owner: str | None,
+    ) -> CaptureSourceCheckpoint | None:
+        scope = current_owner()
+        if scope is not None and scope != owner:
+            raise KeyError(f"Run {job_id} not found")
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN")
+            run = session.get(RunRecord, job_id)
+            if run is None or run.owner_key != owner:
+                raise KeyError(f"Run {job_id} not found")
+            checkpoint = session.get(CaptureSourceCheckpoint, job_id)
+            if checkpoint is not None and (
+                checkpoint.owner_key != owner or checkpoint.url != run.url
+                or checkpoint.profile_id != run.profile_id
+            ):
+                raise ValueError("Capture source checkpoint conflicts with its admitted run")
+            return checkpoint
+
+    def has_capture_source(self, *, job_id: str, owner: str | None) -> bool:
+        """Presence prevents a later cache result from replacing the captured page."""
+        return self._capture_source_checkpoint(job_id=job_id, owner=owner) is not None
+
+    def capture_source_digest(self, *, job_id: str, owner: str | None) -> str | None:
+        checkpoint = self._capture_source_checkpoint(job_id=job_id, owner=owner)
+        return checkpoint.descriptor_sha256 if checkpoint is not None else None
+
+    def capture_source_identity(self, *, job_id: str, owner: str | None) -> dict[str, Any] | None:
+        """Verify original inputs without reopening a mutable browser profile."""
+        checkpoint = self._capture_source_checkpoint(job_id=job_id, owner=owner)
+        return self._capture_source_identity_from_checkpoint(checkpoint) if checkpoint else None
+
+    @classmethod
+    def _capture_source_identity_from_checkpoint(
+        cls, checkpoint: CaptureSourceCheckpoint,
+    ) -> dict[str, Any]:
+        identity = cls._validate_capture_source_identity(checkpoint.request_identity)
+        if hashlib.sha256(cls._capture_source_json(identity)).hexdigest() != checkpoint.request_sha256:
+            raise ValueError("Capture source request identity receipt changed")
+        request = identity["request"]
+        if (
+            normalize_capture_url(request["url"]) != normalize_capture_url(checkpoint.url)
+            or request.get("profile_id") != checkpoint.profile_id
+        ):
+            raise ValueError("Capture source request receipt conflicts with its admitted run")
+        return identity
+
+    def write_capture_source(
+        self, *, job_id: str, capture: CaptureResult, request_identity: Mapping[str, Any],
+    ) -> str:
+        """Durably publish complete source evidence before any OCR provider IO.
+
+        The SQL pointer is independent of the current attempt's cache_path.
+        Files from an interrupted publication remain retained but unpublished;
+        recovery reads only a fully committed descriptor and matching receipts.
+        """
+        from app.capture import serialize_capture_source
+
+        identity = self._validate_capture_source_identity(request_identity)
+        run = self.fetch_run(job_id)
+        if run is None:
+            raise KeyError(f"Run {job_id} not found")
+        if (
+            normalize_capture_url(capture.manifest.url) != normalize_capture_url(run.url)
+            or normalize_capture_url(identity["request"]["url"]) != normalize_capture_url(run.url)
+            or capture.manifest.profile_id != run.profile_id
+            or identity["request"].get("profile_id") != run.profile_id
+            or capture.manifest.profile_state_sha256 != identity["profile_state_sha256"]
+        ):
+            raise ValueError("Capture source does not match its admitted URL or profile revision")
+        metadata, artifacts = serialize_capture_source(capture)
+        request_sha256 = hashlib.sha256(self._capture_source_json(identity)).hexdigest()
+        receipts = [
+            {"path": relative, "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+            for relative, payload in sorted(artifacts.items())
+        ]
+        descriptor = self._capture_source_json({
+            "schema_version": 1, "capture": metadata, "artifacts": receipts,
+        })
+        digest = hashlib.sha256(descriptor).hexdigest()
+        existing = self._capture_source_checkpoint(job_id=job_id, owner=run.owner_key)
+        if existing is not None:
+            if existing.request_sha256 != request_sha256 or existing.descriptor_sha256 != digest:
+                raise ValueError("A published capture source checkpoint cannot be replaced")
+            self.read_capture_source(job_id=job_id, owner=run.owner_key, request_identity=identity)
+            return digest
+
+        paths = self._paths_for_record(run)
+        checkpoint_parent = self._capture_source_file(paths.root.resolve(), "capture-source")
+        checkpoint_parent.mkdir(mode=0o700, exist_ok=True)
+        root = checkpoint_parent / uuid4().hex
+        root.mkdir(mode=0o700)
+        directories = {root, checkpoint_parent, paths.root.resolve()}
+        for relative, payload in sorted(artifacts.items()):
+            if relative == "capture.json" or not isinstance(payload, bytes):
+                raise ValueError("Invalid capture source artifact")
+            path = self._capture_source_file(root, relative)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            parent = path.parent
+            while parent != root:
+                directories.add(parent)
+                parent = parent.parent
+            with path.open("xb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+        with (root / "capture.json").open("xb") as stream:
+            stream.write(descriptor)
+            stream.flush()
+            os.fsync(stream.fileno())
+        cache_root = self.config.cache_root.resolve()
+        parent = root.parent
+        while parent.is_relative_to(cache_root):
+            directories.add(parent)
+            if parent == cache_root:
+                break
+            parent = parent.parent
+        for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
+            self._sync_capture_source_directory(directory)
+
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            current = session.get(RunRecord, job_id)
+            if current is None or (
+                current.owner_key != run.owner_key or current.url != run.url
+                or current.profile_id != run.profile_id or current.cache_path != run.cache_path
+                or current.status in {"DONE", "FAILED", "CANCELLED"}
+            ):
+                raise ValueError("Capture source publication lost its active run")
+            dispatch = session.get(CaptureDispatch, job_id)
+            if dispatch is not None and (
+                dispatch.request != identity["request"]
+                or dispatch.cache_key != identity["capture_cache_key"]
+            ):
+                raise ValueError("Capture source request identity conflicts with its admission")
+            existing = session.get(CaptureSourceCheckpoint, job_id)
+            if existing is not None:
+                if (
+                    existing.owner_key != run.owner_key or existing.url != run.url
+                    or existing.profile_id != run.profile_id
+                    or existing.request_sha256 != request_sha256
+                    or existing.descriptor_sha256 != digest
+                ):
+                    raise ValueError("A published capture source checkpoint cannot be replaced")
+                return digest
+            session.add(CaptureSourceCheckpoint(
+                job_id=job_id, owner_key=run.owner_key, url=run.url, profile_id=run.profile_id,
+                request_identity=identity, request_sha256=request_sha256,
+                artifact_root=root.relative_to(cache_root).as_posix(),
+                descriptor_sha256=digest, descriptor_size=len(descriptor),
+                created_at=datetime.now(timezone.utc),
+            ))
+            session.commit()
+        return digest
+
+    def read_capture_source(
+        self, *, job_id: str, request_identity: Mapping[str, Any], owner: str | None,
+    ) -> CaptureResult | None:
+        """Restore exact browser evidence; published corruption never becomes a cache miss."""
+        from app.capture import hydrate_capture_source
+
+        checkpoint = self._capture_source_checkpoint(job_id=job_id, owner=owner)
+        if checkpoint is None:
+            return None
+        identity = self._capture_source_identity_from_checkpoint(checkpoint)
+        if self._validate_capture_source_identity(request_identity) != identity:
+            raise ValueError("Capture source checkpoint request identity changed")
+        try:
+            cache_root = self.config.cache_root.resolve()
+            root = self._capture_source_file(cache_root, checkpoint.artifact_root)
+            if not root.is_dir():
+                raise ValueError("Capture source checkpoint directory is missing")
+            payload = self._read_capture_source_file(
+                self._capture_source_file(root, "capture.json"),
+                size=checkpoint.descriptor_size, sha256=checkpoint.descriptor_sha256,
+            )
+            descriptor = json.loads(payload)
+            if (
+                not isinstance(descriptor, dict)
+                or set(descriptor) != {"schema_version", "capture", "artifacts"}
+                or type(descriptor["schema_version"]) is not int or descriptor["schema_version"] != 1
+                or not isinstance(descriptor["capture"], dict)
+                or not isinstance(descriptor["artifacts"], list)
+            ):
+                raise ValueError("Invalid capture source checkpoint descriptor")
+            artifacts: dict[str, bytes] = {}
+            for receipt in descriptor["artifacts"]:
+                if not isinstance(receipt, dict) or set(receipt) != {"path", "size", "sha256"}:
+                    raise ValueError("Invalid capture source artifact receipt")
+                relative = receipt["path"]
+                if not isinstance(relative, str) or relative in artifacts or relative == "capture.json":
+                    raise ValueError("Invalid or duplicate capture source artifact")
+                artifacts[relative] = self._read_capture_source_file(
+                    self._capture_source_file(root, relative),
+                    size=receipt["size"], sha256=receipt["sha256"],
+                )
+            capture = hydrate_capture_source(descriptor["capture"], artifacts)
+            if (
+                normalize_capture_url(capture.manifest.url) != normalize_capture_url(checkpoint.url)
+                or capture.manifest.profile_id != checkpoint.profile_id
+                or capture.manifest.profile_state_sha256 != identity["profile_state_sha256"]
+            ):
+                raise ValueError("Capture source does not match its admitted URL or profile revision")
+            return capture
+        except (OSError, TypeError, KeyError, ValueError) as exc:
+            raise ValueError(f"Invalid published capture source checkpoint: {exc}") from exc
 
     def reserve_dispatch(
         self,
@@ -2811,6 +3120,7 @@ class Store:
             )
             session.exec(_delete(WebhookRecord).where(col(WebhookRecord.job_id) == job_id))
             session.exec(_delete(CaptureDispatch).where(col(CaptureDispatch.job_id) == job_id))
+            session.exec(_delete(CaptureSourceCheckpoint).where(col(CaptureSourceCheckpoint.job_id) == job_id))
             session.exec(
                 _delete(ResourceOwner).where(col(ResourceOwner.resource) == f"job:{job_id}")
             )
@@ -2856,6 +3166,7 @@ class Store:
     def _bundle_includes(relative_path: Path, *, include_tiles: bool) -> bool:
         return (
             relative_path.name not in {"bundle.tar.zst", "bundle-no-tiles.tar.zst"}
+            and relative_path.parts[:1] != ("capture-source",)
             and (include_tiles or relative_path.parts[:2] != ("artifact", "tiles"))
         )
 

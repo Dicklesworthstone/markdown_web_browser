@@ -772,14 +772,27 @@ class JobManager:
         stable_dispatch_id: str | None = None,
         local_dispatch: bool = False,
     ) -> JobSnapshot:
-        def prepare() -> tuple[Settings, CaptureConfig, str]:
+        def prepare() -> tuple[Settings, CaptureConfig, str, bool]:
             active_settings = settings_for_policy(global_settings, request.ocr_policy)
             capture_config = _build_capture_config(request, active_settings)
-            bind_profile_snapshot(capture_config, active_settings.storage.profiles_root)
-            capture_config.cache_seed = _build_cache_seed(
-                config=capture_config, settings=active_settings
+            saved_identity = (
+                self.store.capture_source_identity(job_id=job_id, owner=owner)
+                if preallocated and job_id is not None else None
             )
-            cache_key = _build_cache_key(config=capture_config, settings=active_settings)
+            captured_profile = (
+                _saved_capture_profile(config=capture_config, identity=saved_identity)
+                if saved_identity is not None else None
+            )
+            if saved_identity is None:
+                bind_profile_snapshot(capture_config, active_settings.storage.profiles_root)
+            current_identity = _capture_source_identity(
+                config=capture_config, settings=active_settings, request=request,
+                captured_profile=captured_profile,
+            )
+            if saved_identity is not None and current_identity != saved_identity:
+                raise ValueError("Capture source checkpoint request identity changed")
+            capture_config.cache_seed = current_identity["capture_cache_seed"]
+            cache_key = current_identity["capture_cache_key"]
             if expected_cache_key is not None and expected_cache_key != cache_key:
                 # Upgrade only claimed requests whose entire old fingerprint
                 # still matches. Legacy URL identity is never used for lookup:
@@ -800,6 +813,7 @@ class JobManager:
                     old_seed = _build_cache_seed(
                         config=capture_config, settings=active_settings,
                         pipeline_version=previous, legacy_url_identity=legacy,
+                        captured_profile=captured_profile,
                     )
                     old_key = _build_cache_key(
                         config=replace(capture_config, cache_seed=old_seed), settings=active_settings
@@ -808,11 +822,11 @@ class JobManager:
                         break
                 else:
                     raise ValueError("Capture cache key disagrees with the request configuration")
-            return active_settings, capture_config, cache_key
+            return active_settings, capture_config, cache_key, saved_identity is not None
 
         # Profile hashing, policy files and cache manifests are blocking IO too.
         # Keep admission reserved until these workers finish even if callers cancel.
-        active_settings, capture_config, cache_key = await _await_thread_write(prepare)
+        active_settings, capture_config, cache_key, has_source = await _await_thread_write(prepare)
         if expected_cache_key is not None and expected_cache_key != cache_key:
             assert job_id is not None
             await _await_thread_write(
@@ -821,7 +835,9 @@ class JobManager:
             )
         capture_config.cache_key = cache_key
         # The CLI cannot attest to the loaded weights and tokenizer.
-        reuse_cache = request.reuse_cache and active_settings.ocr.backend != "focr"
+        # An interrupted job must finish the exact page it already captured.
+        # A later cache entry or in-flight peer could contain a changed page.
+        reuse_cache = request.reuse_cache and active_settings.ocr.backend != "focr" and not has_source
         is_remote = self.dispatch_queue is not None and job_id is None
         cache_record = None
         # A matching capture may have completed between queue admission and
@@ -1482,6 +1498,10 @@ class JobManager:
             )
         except Exception as exc:
             if preallocated:
+                # Claim recovery may have allocated a fresh output directory
+                # before settings validation refused execution. Keep the saved
+                # evidence inspectable without authorizing OCR or navigation.
+                await self._restore_source_artifacts(job_id)
                 await _await_thread_write(
                     self.store.fail_dispatch_setup, job_id=job_id, owner=owner, error=str(exc)
                 )
@@ -1592,6 +1612,7 @@ class JobManager:
             }
             try:
                 snapshot["manifest"] = self.store.read_manifest(job_id)
+                snapshot["artifacts"] = self.store.read_artifacts(job_id)
             except FileNotFoundError:
                 pass
             self._snapshots[job_id] = snapshot
@@ -2544,6 +2565,7 @@ class JobManager:
             self._set_state(job_id, JobState.DONE)
         except asyncio.TimeoutError:
             timeout_msg = f"Job timeout after {self._job_timeout_seconds}s"
+            await self._restore_source_artifacts(job_id)
             self._set_error(job_id, timeout_msg)
             terminal = JobState.FAILED
             if allocated:
@@ -2551,6 +2573,7 @@ class JobManager:
             self._set_state(job_id, terminal)
         except asyncio.CancelledError:
             async def finalize_cancellation() -> None:
+                await self._restore_source_artifacts(job_id)
                 reason = await asyncio.to_thread(cancel_reason, job_id)
                 timed_out = job_id in self._timed_out_jobs
                 if durable_dispatch and reason is None and not timed_out:
@@ -2574,6 +2597,7 @@ class JobManager:
             await _await_admitted_task(asyncio.create_task(finalize_cancellation()))
             raise
         except Exception as exc:  # pragma: no cover - surfaced to API callers
+            await self._restore_source_artifacts(job_id)
             terminal = JobState.FAILED
             if allocated:
                 terminal = await self._persist_terminal_state(job_id, terminal)
@@ -2588,6 +2612,53 @@ class JobManager:
                 self._capture_started.pop(job_id, None)
                 self._capture_slots.release()
             await self.flush_events()
+
+    async def _restore_source_artifacts(self, job_id: str) -> None:
+        """Expose completed browser evidence even when later work cannot run."""
+        def read() -> tuple[str, dict[str, Any], list[dict[str, Any]]] | None:
+            owner = current_owner()
+            identity = self.store.capture_source_identity(job_id=job_id, owner=owner)
+            if identity is None:
+                return None
+            record = self.store.fetch_run(job_id)
+            if record is None:
+                return None
+            try:
+                manifest = self.store.read_manifest(job_id)
+            except (FileNotFoundError, ValueError):
+                manifest = {}
+            if not manifest.get("source_checkpoint_sha256"):
+                # Cancellation can arrive after the immutable checkpoint is
+                # published but before ordinary inspection files are written.
+                capture = self.store.read_capture_source(
+                    job_id=job_id, owner=owner, request_identity=identity,
+                )
+                if capture is None:
+                    return None
+                capture.manifest.source_checkpoint_sha256 = self.store.capture_source_digest(
+                    job_id=job_id, owner=owner,
+                )
+                _persist_capture_source_artifacts(
+                    storage=self.store, job_id=job_id, capture_result=capture,
+                )
+                manifest = self.store.read_manifest(job_id)
+            return record.manifest_path, manifest, self.store.read_artifacts(job_id)
+
+        try:
+            saved = await _await_thread_write(read)
+        except (OSError, ValueError, KeyError) as exc:
+            # Retain the original failure and allow terminal-state publication.
+            LOGGER.warning("Source inspection failed for %s: error=%s", job_id, type(exc).__name__)
+            return
+        if saved is not None and (snapshot := self._snapshots.get(job_id)) is not None:
+            path, manifest, artifacts = saved
+            snapshot["manifest_path"] = path
+            snapshot["manifest"] = manifest
+            snapshot["artifacts"] = artifacts
+            snapshot["progress"] = {
+                "done": (snapshot.get("progress") or {}).get("done", 0),
+                "total": int(manifest.get("tiles_total") or 0),
+            }
 
     async def _persist_terminal_state(self, job_id: str, state: JobState) -> JobState:
         await self._publish_committed_job_events(job_id)
@@ -3167,26 +3238,66 @@ async def execute_capture_job(
         capture_settings = settings_for_policy(
             global_settings, request.ocr_policy if request else None
         )
-        await _await_thread_write(
-            bind_profile_snapshot, config=capture_config,
-            profiles_root=capture_settings.storage.profiles_root,
+        owner = capture_config.owner if capture_config.owner is not None else current_owner()
+        saved_identity = await _await_thread_write(
+            storage.capture_source_identity, job_id=job_id, owner=owner,
         )
-        capture_result = await capture_tiles(capture_config)
-        # Native channel fallbacks carry their observed build into identity.
-        # They cannot alias artifacts captured under an unexercised CfT pin.
-        observed_settings = replace(
-            capture_settings,
-            browser=replace(
-                capture_settings.browser,
-                cft_version=capture_result.manifest.cft_version,
-                browser_transport=capture_result.manifest.browser_transport,
-            ),
+        captured_profile = (
+            _saved_capture_profile(config=capture_config, identity=saved_identity)
+            if saved_identity is not None else None
         )
-        capture_result.manifest.cache_seed = _build_cache_seed(
-            config=capture_config, settings=observed_settings
+        if saved_identity is None:
+            await _await_thread_write(
+                bind_profile_snapshot, config=capture_config,
+                profiles_root=capture_settings.storage.profiles_root,
+            )
+        source_identity = await _await_thread_write(
+            _capture_source_identity,
+            config=capture_config, settings=capture_settings, request=request,
+            captured_profile=captured_profile,
         )
-        if request:
-            capture_result.manifest.request_options = request.model_dump(mode="json")
+        if saved_identity is not None and source_identity != saved_identity:
+            raise ValueError("Capture source checkpoint request identity changed")
+        capture_result = await _await_thread_write(
+            storage.read_capture_source,
+            job_id=job_id, request_identity=source_identity, owner=owner,
+        )
+        if saved_identity is not None and capture_result is None:
+            raise ValueError("Saved capture source lost its durable checkpoint")
+        if capture_result is None:
+            capture_result = await capture_tiles(capture_config)
+            # Observed browser builds still define final result-cache identity.
+            # Recovery independently checks the requested identity above.
+            observed_settings = replace(
+                capture_settings,
+                browser=replace(
+                    capture_settings.browser,
+                    cft_version=capture_result.manifest.cft_version,
+                    browser_transport=capture_result.manifest.browser_transport,
+                ),
+            )
+            capture_result.manifest.cache_seed = await _await_thread_write(
+                _build_cache_seed, config=capture_config, settings=observed_settings,
+            )
+            capture_result.manifest.request_options = source_identity["request"]
+            capture_result.manifest.source_capture_job_id = job_id
+            capture_result.manifest.capture_reused = False
+            checkpoint_sha256 = await _await_thread_write(
+                storage.write_capture_source, job_id=job_id, capture=capture_result,
+                request_identity=source_identity,
+            )
+        else:
+            capture_result.manifest.capture_reused = True
+            checkpoint_sha256 = await _await_thread_write(
+                storage.capture_source_digest, job_id=job_id, owner=owner,
+            )
+            if checkpoint_sha256 is None:
+                raise ValueError("Saved capture source lost its durable checkpoint")
+        capture_result.manifest.source_checkpoint_sha256 = checkpoint_sha256
+        source_artifacts = await _await_thread_write(
+            _persist_capture_source_artifacts,
+            storage=storage, job_id=job_id, capture_result=capture_result,
+        )
         capture_config.report_stage("OCR_SUBMITTING", 0, len(capture_result.tiles))
         markdown, ocr_ms, stitch_ms, ocr_links = await _run_ocr_pipeline(
             job_id=job_id,
@@ -3207,12 +3318,51 @@ async def execute_capture_job(
             capture_result=capture_result,
             markdown=markdown,
             ocr_links=ocr_links,
+            source_artifacts=source_artifacts,
         )
         metrics.observe_manifest_metrics(capture_result.manifest)
     except Exception:
         raise
 
     return capture_result, tile_artifacts
+
+
+def _saved_capture_profile(
+    *, config: CaptureConfig, identity: Mapping[str, Any],
+) -> tuple[str, str | None] | None:
+    """Use a verified captured revision without reconstructing credentials."""
+    if identity["request"].get("profile_id") != config.profile_id:
+        raise ValueError("Capture source checkpoint profile changed")
+    return (config.profile_id, identity["profile_state_sha256"]) if config.profile_id else None
+
+
+def _capture_source_identity(
+    *, config: CaptureConfig, settings: Settings, request: JobCreateRequest | None,
+    captured_profile: tuple[str, str | None] | None = None,
+) -> dict[str, Any]:
+    """Bind source pixels to their public request and original login revision."""
+    if request is None:
+        request = JobCreateRequest(**{
+            name: getattr(config, name) for name in (
+                "url", "profile_id", "viewport_width", "viewport_height", "device_scale_factor",
+                "color_scheme", "long_side_px", "ocr_policy", "semantic_post_enabled",
+                "semantic_post_max_chars",
+            )
+        })
+    seed = _build_cache_seed(config=config, settings=settings, captured_profile=captured_profile)
+    revision = (
+        captured_profile[1] if captured_profile is not None
+        else config.profile_snapshot.revision if config.profile_snapshot is not None else None
+    )
+    return {
+        "schema_version": 1,
+        "request": request.model_dump(mode="json"),
+        "capture_cache_seed": seed,
+        "capture_cache_key": _build_cache_key(
+            config=replace(config, cache_seed=seed), settings=settings,
+        ),
+        "profile_state_sha256": revision,
+    }
 
 
 def _persist_capture_artifacts(
@@ -3223,8 +3373,14 @@ def _persist_capture_artifacts(
     capture_result: CaptureResult,
     markdown: str,
     ocr_links: Sequence[LinkRecord],
+    source_artifacts: list[dict[str, object]] | None = None,
 ) -> list[dict[str, object]]:
     """Write one capture's artifacts in order outside the API event loop."""
+    tile_artifacts = source_artifacts if source_artifacts is not None else (
+        _persist_capture_source_artifacts(
+            storage=storage, job_id=job_id, capture_result=capture_result,
+        )
+    )
     dom_snapshot = getattr(capture_result, "dom_snapshot", None)
     dom_path = None
     dom_links: Sequence[LinkRecord] = []
@@ -3237,14 +3393,8 @@ def _persist_capture_artifacts(
         navigation["document_url"] = capture_result.document_url
     capture_result.manifest.source_metadata = source_identity(url, {"navigation": navigation})
     if dom_snapshot:
-        dom_path = storage.write_dom_snapshot(job_id=job_id, html=dom_snapshot)
+        dom_path = storage.dom_snapshot_path(job_id=job_id)
     dom_overlay = getattr(capture_result, "dom_overlay", None)
-    write_dom_overlay = getattr(storage, "write_dom_overlay", None)
-    if dom_overlay is not None and callable(write_dom_overlay):
-        try:
-            write_dom_overlay(job_id=job_id, overlay=dom_overlay)
-        except Exception as exc:  # pragma: no cover - defensive logging
-            LOGGER.warning("Failed to write dom_overlay.json for %s: %s", job_id, exc)
     dom_source: Any = dom_path if dom_path is not None else dom_snapshot
     if dom_source is not None:
         try:
@@ -3276,18 +3426,6 @@ def _persist_capture_artifacts(
         blended_links = list(blend_dom_with_ocr(dom_links=dom_links, ocr_links=ocr_links))
     if markdown and blended_links:
         markdown = append_links_appendix(markdown, blended_links)
-    abandoned_tiles = getattr(capture_result, "abandoned_tiles", None)
-    if abandoned_tiles:
-        try:
-            tile_artifacts = storage.write_tiles(
-                job_id=job_id,
-                tiles=capture_result.tiles,
-                abandoned_tiles=abandoned_tiles,
-            )
-        except TypeError:
-            tile_artifacts = storage.write_tiles(job_id=job_id, tiles=capture_result.tiles)
-    else:
-        tile_artifacts = storage.write_tiles(job_id=job_id, tiles=capture_result.tiles)
     manifest = capture_result.manifest
     manifest.embedding_requested_model = global_settings.embedders.default_model
     manifest.embedding_model = None
@@ -3336,6 +3474,37 @@ def _persist_capture_artifacts(
         manifest.artifact_sha256 = storage.capture_file_hashes(job_id)
     storage.write_manifest(job_id=job_id, manifest=manifest)
     return tile_artifacts
+
+
+def _persist_capture_source_artifacts(
+    *, storage: Store, job_id: str, capture_result: CaptureResult,
+) -> list[dict[str, object]]:
+    """Publish the captured-source inspection view without requiring Markdown."""
+    manifest = capture_result.manifest
+    navigation = dict(manifest.navigation)
+    if capture_result.document_url:
+        navigation["document_url"] = capture_result.document_url
+    manifest.source_metadata = source_identity(manifest.url, {"navigation": navigation})
+    if capture_result.dom_snapshot is not None:
+        path = storage.write_dom_snapshot(job_id=job_id, html=capture_result.dom_snapshot)
+        if path is not None:
+            retained = path.read_bytes()
+            manifest.source_metadata = retained_source_metadata(
+                parse_dom_snapshot(retained), retained, manifest.source_metadata,
+            )
+    storage.write_dom_overlay(job_id=job_id, overlay=capture_result.dom_overlay)
+    if capture_result.abandoned_tiles:
+        artifacts = storage.write_tiles(
+            job_id=job_id, tiles=capture_result.tiles,
+            abandoned_tiles=capture_result.abandoned_tiles,
+        )
+    else:
+        artifacts = storage.write_tiles(job_id=job_id, tiles=capture_result.tiles)
+    # A completed publication receipt also requires out.md and links.json.
+    # Those hashes belong to final persistence, not this source-only view.
+    manifest.artifact_sha256 = {}
+    storage.write_manifest(job_id=job_id, manifest=manifest)
+    return artifacts
 
 
 async def _default_webhook_sender(url: str, payload: dict[str, Any]) -> None:
@@ -3840,6 +4009,7 @@ _OCR_PROMPT_VERSION = "v8_plain_text_accepted"
 def _build_cache_seed(
     *, config: CaptureConfig, settings: Settings, pipeline_version: str | None = None,
     legacy_url_identity: bool = False,
+    captured_profile: tuple[str, str | None] | None = None,
 ) -> str:
     """Build the capture and requested OCR configuration identity."""
 
@@ -3928,13 +4098,18 @@ def _build_cache_seed(
         # Admission and capture bind one immutable authentication revision.
         # Finalization adds the observed browser build without rereading state
         # refreshed by this capture, another worker, or a concurrent import.
-        snapshot = (
-            bind_profile_snapshot(config, settings.storage.profiles_root)
-            if config.profile_snapshot is not None
-            else read_profile(settings.storage.profiles_root, config.profile_id, owner=owner)
-        )
-        assert snapshot is not None
-        payload["profile_state_sha256"] = snapshot.revision
+        if captured_profile is not None:
+            if captured_profile[0] != config.profile_id:
+                raise ValueError("Captured profile does not match the request")
+            payload["profile_state_sha256"] = captured_profile[1]
+        else:
+            snapshot = (
+                bind_profile_snapshot(config, settings.storage.profiles_root)
+                if config.profile_snapshot is not None
+                else read_profile(settings.storage.profiles_root, config.profile_id, owner=owner)
+            )
+            assert snapshot is not None
+            payload["profile_state_sha256"] = snapshot.revision
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 

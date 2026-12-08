@@ -526,6 +526,15 @@ class ManifestMetadata(BaseModel):
         default=None,
         description="True when artifacts were reused from cache instead of running a new capture",
     )
+    source_checkpoint_sha256: str | None = Field(
+        default=None, description="Digest of immutable screenshots and DOM saved before OCR",
+    )
+    source_capture_job_id: str | None = Field(
+        default=None, description="Job that originally captured the saved browser source",
+    )
+    capture_reused: bool = Field(
+        default=False, description="True when OCR resumed from saved screenshots without navigation",
+    )
     cache_seed: str | None = Field(
         default=None,
         description="Backend-agnostic cache fingerprint seed derived from capture/OCR inputs",

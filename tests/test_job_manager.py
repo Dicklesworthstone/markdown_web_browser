@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import sys
 import types
@@ -34,6 +35,14 @@ from app.schemas import JobCreateRequest  # noqa: E402
 from app.store import StorageConfig, Store  # noqa: E402
 from app.ocr_client import OCRBatchTelemetry, OCRQuotaStatus, SubmitTilesResult  # noqa: E402
 from app.tiler import TileSlice  # noqa: E402
+
+
+_FIXTURE_TILE_PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d4948445200000064000000640802000000ff800203"
+    "0000000970485973000003e8000003e801b57b526b0000003449444154789cedc1"
+    "010d000000c2a0f74f6d0e37a000000000000000000000000000000000000000"
+    "00000000000000000000000000ba31759400017b98d2ac0000000049454e44ae426082"
+)
 
 
 async def _fake_runner(
@@ -117,6 +126,8 @@ async def _fake_runner(
             {"tile_index": 1, "position": "bottom", "hash": "bbb222"},
         ],
         profile_id=getattr(config, "profile_id", None),
+        profile_state_sha256=(config.profile_snapshot.revision
+                              if config is not None and config.profile_snapshot else None),
         cache_seed=getattr(config, "cache_seed", None),
         cache_key=getattr(config, "cache_key", None),
         backend_id="olmocr-remote-openai",
@@ -135,8 +146,8 @@ async def _fake_runner(
     tiles = [
         TileSlice(
             index=0,
-            png_bytes=b"tile",
-            sha256=hashlib.sha256(b"tile").hexdigest(),
+            png_bytes=_FIXTURE_TILE_PNG,
+            sha256=hashlib.sha256(_FIXTURE_TILE_PNG).hexdigest(),
             width=100,
             height=100,
             scale=1.0,
@@ -152,6 +163,252 @@ async def _fake_runner(
     artifacts = store.write_tiles(job_id=job_id, tiles=tiles)
     store.write_manifest(job_id=job_id, manifest=manifest)
     return CaptureResult(tiles=tiles, manifest=manifest), artifacts
+
+
+async def _checkpoint_fixture(tmp_path: Path, url: str) -> CaptureResult:
+    fixture = Store(StorageConfig(tmp_path / "fixture-cache", tmp_path / "fixture.db"))
+    fixture.allocate_run(job_id="fixture", url=url, started_at=datetime.now())
+    try:
+        result, _ = await _fake_runner(job_id="fixture", url=url, store=fixture)
+        result.dom_snapshot = b"<!doctype html><title>Invoice</title><p>Invoice 7319.</p>"
+        result.dom_overlay = [{"text": "Invoice 7319.", "x": 0, "y": 0, "width": 100, "height": 20}]
+        result.document_url = "https://example.com/retained-document"
+        result.abandoned_tiles = [replace(result.tiles[0], index=4)]
+        return result
+    finally:
+        await fixture.aclose()
+
+
+async def test_capture_source_survives_ocr_failure_and_remains_inspectable(tmp_path, monkeypatch):
+    url = "https://example.com/source-failure"
+    source = await _checkpoint_fixture(tmp_path, url)
+    config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    storage = Store(config)
+    manager = JobManager(store=storage)
+
+    async def capture(bound):
+        return copy.deepcopy(source)
+
+    async def ocr(**kwargs):
+        raise RuntimeError("controlled OCR failure")
+
+    monkeypatch.setattr(jobs_module, "capture_tiles", capture)
+    monkeypatch.setattr(jobs_module, "_run_ocr_pipeline", ocr)
+    cold = None
+    try:
+        created = await manager.create_job(JobCreateRequest(url=url, reuse_cache=False))
+        job_id = created["id"]
+        with pytest.raises(RuntimeError, match="controlled OCR failure"):
+            await manager._tasks[job_id]
+        checkpoint = storage.capture_source_digest(job_id=job_id, owner=None)
+        assert checkpoint is not None and len(checkpoint) == 64
+        for snapshot in (manager.get_snapshot(job_id), JobManager(store=storage).get_snapshot(job_id)):
+            assert snapshot is not None and snapshot["state"] == "FAILED"
+            assert snapshot["artifacts"][0]["sha256"] == hashlib.sha256(_FIXTURE_TILE_PNG).hexdigest()
+            assert snapshot["manifest"]["source_checkpoint_sha256"] == checkpoint
+        await storage.aclose()
+        cold = Store(config)
+        restored = JobManager(store=cold).get_snapshot(job_id)
+        assert restored is not None and restored["manifest"]["source_checkpoint_sha256"] == checkpoint
+        record = cold.fetch_run(job_id)
+        assert record is not None
+        relative_path = restored["artifacts"][0]["path"]
+        assert isinstance(relative_path, str)
+        artifact = Path(record.cache_path) / relative_path
+        assert artifact.read_bytes() == _FIXTURE_TILE_PNG
+        assert cold.dom_snapshot_path(job_id=job_id).read_bytes() == source.dom_snapshot
+        assert cold.read_dom_overlay(job_id) == source.dom_overlay
+        source_metadata = restored["manifest"]["source_metadata"]
+        assert isinstance(source_metadata, dict)
+        assert source_metadata["document_url"] == source.document_url
+        assert restored["manifest"]["artifact_sha256"] == {}
+    finally:
+        await manager.shutdown()
+        await storage.aclose()
+        if cold is not None:
+            await cold.aclose()
+
+
+async def test_interrupted_capture_resumes_saved_pixels_in_a_fresh_attempt(tmp_path, monkeypatch):
+    url = "https://example.com/source-recovery"
+    source = await _checkpoint_fixture(tmp_path, url)
+    config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    storage = Store(config)
+    manager = JobManager(store=storage)
+    first_ocr, second_ocr, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    captures, requests = [], []
+
+    async def capture(bound):
+        captures.append(bound.url)
+        return copy.deepcopy(source)
+
+    async def ocr(**kwargs):
+        result = kwargs["capture_result"]
+        requests.append(result)
+        assert result.tiles[0].png_bytes == _FIXTURE_TILE_PNG
+        assert result.dom_snapshot == source.dom_snapshot
+        assert result.dom_overlay == source.dom_overlay
+        assert result.abandoned_tiles[0].png_bytes == _FIXTURE_TILE_PNG
+        if len(requests) == 1:
+            first_ocr.set()
+            await asyncio.Event().wait()
+        assert result.manifest.capture_reused is True
+        second_ocr.set()
+        await release.wait()
+        return "# Original revision\nInvoice 7319.", 1, 1, []
+
+    monkeypatch.setattr(jobs_module, "capture_tiles", capture)
+    monkeypatch.setattr(jobs_module, "_run_ocr_pipeline", ocr)
+    monkeypatch.setattr(jobs_module, "append_warning_log", lambda **kwargs: None)
+    resumed_store = resumed = None
+    try:
+        created = await manager.create_job(JobCreateRequest(url=url))
+        job_id = created["id"]
+        await asyncio.wait_for(first_ocr.wait(), 3)
+        original = storage.fetch_run(job_id)
+        assert original is not None
+        original_root = Path(original.cache_path)
+        digest = storage.capture_source_digest(job_id=job_id, owner=None)
+        await manager.shutdown()
+        interrupted = storage.fetch_run(job_id)
+        assert interrupted is not None and interrupted.status == "CAPTURING"
+        assert storage.dispatch_cancel_reason(job_id) is None
+        await storage.aclose()
+        resumed_store = Store(config)
+        resumed = JobManager(store=resumed_store)
+
+        def refuse_browser_or_cache(*args, **kwargs):
+            raise AssertionError("Recovery must use the original captured source")
+
+        monkeypatch.setattr(jobs_module, "capture_tiles", refuse_browser_or_cache)
+        monkeypatch.setattr(resumed, "_find_reusable_cache", refuse_browser_or_cache)
+        await resumed.recover_dispatches()
+        await asyncio.wait_for(second_ocr.wait(), 3)
+        active = resumed_store.fetch_run(job_id)
+        assert active is not None and Path(active.cache_path) != original_root
+        wrapper = resumed._dispatch_tasks[job_id]
+        release.set()
+        await asyncio.wait_for(wrapper, 3)
+        snapshot = resumed.get_snapshot(job_id)
+        assert snapshot is not None and snapshot["state"] == "DONE"
+        assert captures == [url]
+        assert resumed_store.capture_source_digest(job_id=job_id, owner=None) == digest
+        assert resumed_store.read_manifest(job_id)["source_checkpoint_sha256"] == digest
+        assert "Invoice 7319." in resumed_store.read_markdown(job_id)
+        assert (original_root / "artifact" / "tiles" / "tile_0000.png").read_bytes() == _FIXTURE_TILE_PNG
+    finally:
+        release.set()
+        await manager.shutdown()
+        if resumed is not None:
+            await resumed.shutdown()
+        await storage.aclose()
+        if resumed_store is not None:
+            await resumed_store.aclose()
+
+
+@pytest.mark.parametrize("changed", ["source", "request", "settings"])
+async def test_capture_source_corruption_and_identity_changes_never_recapture(tmp_path, monkeypatch, changed):
+    from app.store import CaptureSourceCheckpoint
+    from sqlmodel import Session
+
+    url = "https://example.com/source-refusal"
+    source = await _checkpoint_fixture(tmp_path, url)
+    storage = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    request = JobCreateRequest(url=url, reuse_cache=False)
+    storage.allocate_run(job_id="refused", url=url, started_at=datetime.now())
+    config = jobs_module._build_capture_config(request, jobs_module.global_settings)
+
+    async def capture(bound):
+        return copy.deepcopy(source)
+
+    async def ocr(**kwargs):
+        raise RuntimeError("controlled provider refusal")
+
+    monkeypatch.setattr(jobs_module, "capture_tiles", capture)
+    monkeypatch.setattr(jobs_module, "_run_ocr_pipeline", ocr)
+    try:
+        with pytest.raises(RuntimeError, match="controlled provider refusal"):
+            await jobs_module.execute_capture_job(
+                job_id="refused", url=url, store=storage, config=config, request=request,
+            )
+        if changed == "source":
+            with Session(storage.engine) as session:
+                checkpoint = session.get(CaptureSourceCheckpoint, "refused")
+                assert checkpoint is not None
+                root = storage.config.cache_root / checkpoint.artifact_root
+            png = next(root.rglob("*.png"))
+            png.write_bytes(png.read_bytes() + b"corrupt")
+        elif changed == "request":
+            request = request.model_copy(update={"semantic_post_enabled": True})
+            config = jobs_module._build_capture_config(request, jobs_module.global_settings)
+        else:
+            monkeypatch.setattr(jobs_module, "global_settings", replace(
+                jobs_module.global_settings,
+                browser=replace(jobs_module.global_settings.browser, tile_overlap_px=121),
+            ))
+
+        def refuse_work(*args, **kwargs):
+            raise AssertionError("Rejected evidence must not reach browser or OCR")
+
+        monkeypatch.setattr(jobs_module, "capture_tiles", refuse_work)
+        monkeypatch.setattr(jobs_module, "_run_ocr_pipeline", refuse_work)
+        with pytest.raises(ValueError, match="checkpoint|identity"):
+            await jobs_module.execute_capture_job(
+                job_id="refused", url=url, store=storage, config=config, request=request,
+            )
+    finally:
+        await storage.aclose()
+
+
+async def test_cancellation_drains_source_checkpoint_and_exposes_evidence_before_ocr(tmp_path, monkeypatch):
+    url = "https://example.com/source-cancellation"
+    source = await _checkpoint_fixture(tmp_path, url)
+    entered, release = Event(), Event()
+
+    class GatedStore(Store):
+        def write_capture_source(self, **kwargs):
+            digest = super().write_capture_source(**kwargs)
+            entered.set()
+            assert release.wait(5), "checkpoint publication barrier was not released"
+            return digest
+
+    storage = GatedStore(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=storage)
+
+    async def capture(bound):
+        return copy.deepcopy(source)
+
+    async def refuse_ocr(**kwargs):
+        raise AssertionError("Cancelled source must not enter OCR")
+
+    monkeypatch.setattr(jobs_module, "capture_tiles", capture)
+    monkeypatch.setattr(jobs_module, "_run_ocr_pipeline", refuse_ocr)
+    task = None
+    try:
+        created = await manager.create_job(JobCreateRequest(url=url, reuse_cache=False))
+        job_id = created["id"]
+        task = manager._tasks[job_id]
+        assert await asyncio.to_thread(entered.wait, 3)
+        assert storage.capture_source_digest(job_id=job_id, owner=None)
+        assert await manager.cancel_job(job_id)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+        snapshot = manager.get_snapshot(job_id)
+        assert snapshot is not None and snapshot["state"] == "CANCELLED"
+        assert snapshot["manifest"]["source_checkpoint_sha256"]
+        assert snapshot["artifacts"][0]["sha256"] == hashlib.sha256(_FIXTURE_TILE_PNG).hexdigest()
+        assert storage.dom_snapshot_path(job_id=job_id).read_bytes() == source.dom_snapshot
+        assert all(entry.get("snapshot", {}).get("state") != "DONE" for entry in manager.get_events(job_id))
+    finally:
+        release.set()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        await manager.shutdown()
+        await storage.aclose()
 
 
 @pytest.mark.parametrize("backend", ["hash-bucket-v1", "openai-compatible", "sentence-transformers"])
@@ -338,8 +595,11 @@ async def test_failed_capture_indexing_preserves_markdown_and_reports_committed_
     try:
         result, _ = await _fake_runner(job_id=job_id, url=url, store=storage)
         storage.write_markdown(job_id=job_id, content="# Obsolete\nOld searchable content.\n")
-        storage.update_status(job_id=job_id, status="DONE", finished_at=datetime.now())
-        assert manager._cache_record_reusable(storage.fetch_run(job_id))
+        previous = storage.fetch_run(job_id)
+        assert previous is not None
+        assert manager._cache_record_reusable(previous.model_copy(update={
+            "status": "DONE", "finished_at": datetime.now(),
+        }))
         monkeypatch.setattr(jobs_module, "global_settings", replace(
             jobs_module.global_settings,
             embedders=replace(jobs_module.global_settings.embedders, default_model="openai-compatible"),
@@ -363,6 +623,7 @@ async def test_failed_capture_indexing_preserves_markdown_and_reports_committed_
             storage.read_markdown(job_id),
         )))
         completed, artifacts = await jobs_module.execute_capture_job(job_id=job_id, url=url, store=storage)
+        storage.update_status(job_id=job_id, status="DONE", finished_at=datetime.now())
         assert completed is result and artifacts
         assert storage.read_markdown(job_id) == markdown
         manifest = storage.read_manifest(job_id)
@@ -3400,7 +3661,7 @@ async def test_ocr_postprocessing_keeps_health_and_stream_live_and_drains_capaci
             assert "## Invoice" in markdown
             assert "Invoice 7319: 42." in markdown
             assert "[Guide](https://example.com/guide)" in markdown
-            assert "<!-- source: tile_0000," in markdown and f"sha256={hashlib.sha256(b'tile').hexdigest()}" in markdown
+            assert "<!-- source: tile_0000," in markdown and f"sha256={hashlib.sha256(_FIXTURE_TILE_PNG).hexdigest()}" in markdown
             manifest = store.read_manifest(job_id)
             assert manifest["tiles_total"] == 1 and manifest["sections_embedded"] >= 1
             assert manifest["stitch_ms"] >= 0
@@ -3546,13 +3807,13 @@ async def test_capture_artifact_write_keeps_api_responsive_and_drains_before_can
     entered, release, finished = Event(), Event(), Event()
 
     class GatedStore(Store):
-        def write_tiles(self, *, job_id, tiles):
+        def write_tiles(self, *, job_id, tiles, abandoned_tiles=None):
             entered.set()
             try:
                 assert release.wait(3), "artifact barrier was not released"
                 if write_fails:
                     raise OSError("controlled artifact write failure")
-                return super().write_tiles(job_id=job_id, tiles=tiles)
+                return super().write_tiles(job_id=job_id, tiles=tiles, abandoned_tiles=abandoned_tiles)
             finally:
                 finished.set()
 
@@ -3578,7 +3839,7 @@ async def test_capture_artifact_write_keeps_api_responsive_and_drains_before_can
         # Exercise the actual API handler while the real filesystem/DB writer
         # is waiting. An inline persistence mutant finishes/fails before here.
         response = await asyncio.wait_for(main.fetch_job(job_id), 0.2)
-        assert response.state == "PERSISTING"
+        assert response.state == "CAPTURING"
         if cancel:
             assert await manager.cancel_job(job_id)
             await asyncio.sleep(0)
@@ -3589,7 +3850,7 @@ async def test_capture_artifact_write_keeps_api_responsive_and_drains_before_can
             assert not task.done() and not finished.is_set()
             # Acceptance is durable, but a native artifact write is still
             # admitted. Terminal state must wait for that writer to drain.
-            assert (await main.fetch_job(job_id)).state == "PERSISTING"
+            assert (await main.fetch_job(job_id)).state == "CAPTURING"
     finally:
         release.set()
     try:
