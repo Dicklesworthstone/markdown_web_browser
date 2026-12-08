@@ -124,6 +124,38 @@ def test_watch_once_distinguishes_pending_failed_and_cancelled(monkeypatch, stat
         assert payload["status"] == "partial" and payload["ok"] and payload["warnings"]
 
 
+def test_capture_carries_read_budget_through_watch_and_page_continuations(monkeypatch):
+    requested = []
+    digest = "a" * 64
+    def handler(request):
+        requested.append((request.method, request.url.path))
+        if request.url.path == "/jobs":
+            return httpx.Response(202, json={"id": "job", "state": "QUEUED", "url": "https://example.org"})
+        if request.url.path == "/jobs/job":
+            return httpx.Response(200, json={"id": "job", "state": "DONE", "url": "https://example.org"})
+        assert request.url.path == "/jobs/job/read" and request.method == "POST"
+        assert json.loads(request.content) == {"start_char": 0, "max_chars": 4}
+        assert request.extensions["timeout"]["read"] > 0
+        return httpx.Response(200, json={
+            "job_id": "job", "url": "https://example.org", "markdown_sha256": digest, "source_chars": 20,
+            "start_char": 0, "max_chars": 4, "spans": [{"quote": "Read", "start_char": 0, "end_char": 4,
+                                                          "source_line": 1, "tile_index": None}],
+            "next_start_char": 4, "partial": False, "warnings": [],
+        })
+
+    result, pending = invoke_agent(monkeypatch, handler, [
+        "capture", "https://example.org", "--no-wait", "--read-chars", "4",
+    ])
+    assert result.exit_code == 2
+    watch, = pending["next_actions"]
+    result, complete = invoke_agent(monkeypatch, handler, shlex.split(watch)[2:])
+    assert result.exit_code == 0, result.output
+    assert complete["data"]["reading_page"]["spans"][0]["quote"] == "Read"
+    read, = [cmd for cmd in complete["next_actions"] if shlex.split(cmd)[2] == "read"]
+    assert shlex.split(read)[3:] == ["--markdown-sha256", digest, "--start-char", "4", "--max-chars", "4", "--", "job"]
+    assert requested == [("POST", "/jobs"), ("GET", "/jobs/job"), ("POST", "/jobs/job/read")]
+
+
 def test_watch_budget_returns_resumable_partial_without_cancelling(monkeypatch):
     clock = deterministic_clock(monkeypatch)
     calls = []

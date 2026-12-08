@@ -42,7 +42,7 @@ class AgentEnvelope(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     schema_name: Literal["mdwb.agent.v1"] = Field(default="mdwb.agent.v1", alias="schema")
-    verb: Literal["capture", "watch", "search", "find", "summarize", "todos", "extract", "cite"]
+    verb: Literal["capture", "watch", "search", "find", "read", "summarize", "todos", "extract", "cite"]
     ok: bool
     status: Literal["complete", "partial", "error"]
     started_at: datetime
@@ -1316,6 +1316,52 @@ class ExtractedSourceSpan(BaseModel):
     def matching_span_length(self) -> ExtractedSourceSpan:
         if self.end_char - self.start_char != len(self.quote):
             raise ValueError("Source offsets must cover the exact quotation")
+        return self
+
+
+class ArticleReadRequest(BaseModel):
+    """Page through the visible text of one Markdown revision, in source order."""
+
+    model_config = ConfigDict(extra="forbid")
+    start_char: int = Field(default=0, ge=0, strict=True)
+    max_chars: int = Field(default=4096, ge=1, le=8192, strict=True)
+    markdown_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
+
+
+class ArticleReadSpan(ExtractedSourceSpan):
+    tile_index: int | None = Field(default=None, ge=0, description="Source marker hint; /cite verifies the PNG")
+
+
+ARTICLE_READ_MAX_SPANS = 64
+
+
+class ArticleReadPage(BaseModel):
+    job_id: str
+    url: str
+    markdown_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    source_chars: int = Field(ge=0, description="Length of the complete stored Markdown in Unicode characters")
+    start_char: int = Field(ge=0, strict=True)
+    max_chars: int = Field(ge=1, le=8192, strict=True)
+    spans: list[ArticleReadSpan] = Field(default_factory=list, max_length=ARTICLE_READ_MAX_SPANS)
+    next_start_char: int | None = Field(default=None, ge=0, strict=True)
+    partial: bool = False
+    warnings: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_page_bounds(self) -> ArticleReadPage:
+        end = self.start_char
+        returned = 0
+        for span in self.spans:
+            if span.start_char < end or span.end_char > self.source_chars:
+                raise ValueError("Read spans must follow source order within the Markdown revision")
+            end = span.end_char
+            returned += len(span.quote)
+        if returned > self.max_chars:
+            raise ValueError("Read spans exceed the requested character budget")
+        if self.next_start_char is not None and (
+            not self.spans or not end <= self.next_start_char < self.source_chars
+        ):
+            raise ValueError("Reading continuation must advance within this Markdown revision")
         return self
 
 

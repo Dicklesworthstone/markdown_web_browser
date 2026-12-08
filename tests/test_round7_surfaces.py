@@ -696,6 +696,10 @@ def test_find_pages_distinguish_captured_occurrences_and_verify_their_tiles(secu
                      "--context-chars", "20", "--api-base", base])
     single, = search["data"]["matches"]
     digest = single["markdown_sha256"]
+    read, = [args for cmd in search["next_actions"] if (args := shlex.split(cmd))[2] == "read"]
+    article = invoke(read[1:])["data"]
+    assert article["markdown_sha256"] == digest and article["start_char"] == single["match_start"]
+    assert "South" in "".join(span["quote"] for span in article["spans"])
     action, = [args for cmd in search["next_actions"] if (args := shlex.split(cmd))[2] == "find"]
     assert action[-1] == "rate" and digest in action and base in action
     first = invoke(action[1:])
@@ -709,6 +713,11 @@ def test_find_pages_distinguish_captured_occurrences_and_verify_their_tiles(secu
         assert markdown[begin:begin + len(hit["context"])] == hit["context"]
         assert amount in hit["context"] and "https://" not in hit["context"]
         assert hit["source_line"] == markdown[:hit["start_char"]].count("\n") + 1
+        reading, = [args for cmd in payload["next_actions"] if (args := shlex.split(cmd))[2] == "read"]
+        page = invoke(reading[1:])["data"]
+        assert page["start_char"] == hit["start_char"] and page["markdown_sha256"] == digest
+        first_span = page["spans"][0]
+        assert first_span["tile_index"] == i and first_span["quote"].startswith(hit["quote"])
         cited = invoke(shlex.split(payload["next_actions"][-1])[1:], code=2)["data"]
         assert cited["tile_index"] == i and cited["tile_sha256"] == tiles[i].sha256
         assert cited["start_char"] == hit["start_char"] and cited["support"] == "tile"
@@ -771,3 +780,77 @@ def test_find_distinguishes_literal_markers_from_retained_tiles_in_code():
         assert hit.tile_index == tile and hit.start_char == markdown.index(query)
         if tile is not None:
             assert _locate_span(markdown, query, start_char=hit.start_char, known_sources=sources)[1] == tile
+
+
+def test_agent_reads_complete_revision_in_bounded_pages_over_http(secured_cli_api):
+    import hashlib
+
+    base, key, _, store = secured_cli_api
+    job = "cli-fixture"
+    prefix = "# Pricing report\r\n東京 😀\r\n"
+    labels = [f"[item {index}]" for index in range(90)]
+    links = "".join(f"{label}(https://example.org/private/{i}) " for i, label in enumerate(labels))
+    paragraphs = "".join(f"\r\nLine {i} describes prices, units, and availability." for i in range(160))
+    literal = "\r\n```html\r\n<!-- visible example -->\r\n```\r\n"
+    markdown = prefix + links + "<!-- internal -->" + paragraphs + literal
+    markdown += "## Links Appendix\r\n<!-- links-appendix: 1 -->\r\nGenerated-only content."
+    visible = prefix + "".join(label + " " for label in labels) + paragraphs + literal
+    digest = hashlib.sha256(markdown.encode()).hexdigest()
+    store.write_markdown(job_id=job, content=markdown, index_sections=False)
+
+    runner = CliRunner()
+    def invoke(args, exit_code=0):
+        result = runner.invoke(mdwb_cli.cli, args)
+        assert result.exit_code == exit_code, result.output
+        return json.loads(result.stdout)
+
+    watched = invoke(["agent", "watch", job, "--once", "--read-chars", "4000", "--api-base", base])
+    assert "markdown" not in watched["data"] and watched["data"]["markdown_sha256"] == digest
+    page = watched["data"]["reading_page"]
+    assert len(page["spans"]) == 64
+    pages = [page]
+    read, = [args for cmd in watched["next_actions"] if (args := shlex.split(cmd))[2] == "read"]
+    while read:
+        assert base in read and digest in read
+        result = invoke(read[1:])
+        assert result["data"]["start_char"] == pages[-1]["next_start_char"]
+        pages.append(result["data"])
+        actions = result["next_actions"]
+        read = shlex.split(actions[0]) if actions else []
+        assert len(pages) <= 10
+    assert len(pages) >= 3 and pages[-1]["next_start_char"] is None
+    for page in pages:
+        assert page["markdown_sha256"] == digest and page["source_chars"] == len(markdown)
+        assert sum(len(span["quote"]) for span in page["spans"]) <= 4000
+        for span in page["spans"]:
+            assert markdown[span["start_char"]:span["end_char"]] == span["quote"]
+            assert span["source_line"] == 1 + markdown.count("\n", 0, span["start_char"])
+            assert span["tile_index"] is None
+    assert "".join(span["quote"] for page in pages for span in page["spans"]) == visible
+
+    with store.session() as session:
+        peer_key, _ = create_api_key(session, "reader-peer", owner="other")
+    endpoint = f"/jobs/{job}/read"
+    with httpx.Client(base_url=base, headers={"X-CLI-Test-Key": key}) as client:
+        mid = markdown.index("private/0")
+        page = client.post(endpoint, json={"start_char": mid, "max_chars": 2}).json()
+        assert page["spans"][0]["start_char"] == markdown.index(") ", mid) + 1
+        assert client.post(endpoint, json={"start_char": len(markdown)}).json()["spans"] == []
+        assert client.post(endpoint, json={"start_char": markdown.index("Generated-only")}).json()["spans"] == []
+        assert client.post(endpoint, json={"max_chars": 8193}).status_code == 422
+        assert client.post(endpoint, json={}, headers={"X-CLI-Test-Key": peer_key}).status_code == 404
+        store.write_manifest(job_id=job, manifest={"sweep_stats": {"truncated_by_max_steps": True}})
+        incomplete = invoke(["agent", "read", job, "--api-base", base], exit_code=2)
+        assert incomplete["data"]["partial"] and incomplete["warnings"]
+        store.write_markdown(job_id=job, content=markdown + "\nRevision two.", index_sections=False)
+        stale = invoke(["agent", "read", job, "--markdown-sha256", digest, "--api-base", base], exit_code=1)
+        assert stale["diagnostics"]["error"]["code"] == "stale_capture"
+        pending = "reader-pending"
+        token = AUTH_CONTEXT.set(authenticate(key, store, main_mod.settings))
+        try:
+            claim_resource(store, f"job:{pending}")
+            store.allocate_run(job_id=pending, url="https://example.org/pending", started_at=datetime.now(timezone.utc))
+        finally:
+            AUTH_CONTEXT.reset(token)
+        response = client.post(f"/jobs/{pending}/read", json={})
+        assert response.status_code == 409 and response.json()["detail"]["code"] == "capture_incomplete"

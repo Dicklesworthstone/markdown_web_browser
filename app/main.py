@@ -72,6 +72,8 @@ from app.schemas import (
     BatchJobRequest,
     BatchJobResponse,
     CitationRequest,
+    ArticleReadPage,
+    ArticleReadRequest,
     FindRequest,
     FindResponse,
     CrawlListResponse,
@@ -148,7 +150,7 @@ from app.schemas import (
 from app import bundled_path
 from app.settings import settings
 from app.store import BundleNotReadyError, RunPaths, build_store
-from app.retrieval import RetrievalRequest, RetrievalResponse, find_occurrences, retrieve
+from app.retrieval import RetrievalRequest, RetrievalResponse, find_occurrences, read_article_page, retrieve
 from app.warning_log import summarize_dom_assists
 
 WEB_ROOT = bundled_path("web")
@@ -2782,7 +2784,7 @@ async def _article_extraction_input(job_id: str) -> tuple[Any, str, str, dict[st
     return active_store, record.url, markdown, manifest if isinstance(manifest, dict) else {}
 
 
-def _article_capture_warnings(result: TextExtraction | FindResponse, manifest: dict[str, Any]) -> None:
+def _article_capture_warnings(result: TextExtraction | FindResponse | ArticleReadPage, manifest: dict[str, Any]) -> None:
     sweeps = manifest.get("sweep_stats")
     if isinstance(sweeps, dict) and sweeps.get("truncated_by_max_steps"):
         result.partial = True
@@ -2790,6 +2792,21 @@ def _article_capture_warnings(result: TextExtraction | FindResponse, manifest: d
     if manifest.get("validation_failures"):
         result.partial = True
         result.warnings.append("Capture completed with validation failures; inspect its manifest.")
+
+
+@app.post("/jobs/{job_id}/read", response_model=ArticleReadPage)
+async def read_in_capture(job_id: str, request: ArticleReadRequest) -> ArticleReadPage:
+    """Read one bounded page of visible article text with exact source offsets."""
+    active_store, url, markdown, manifest = await _article_extraction_input(job_id)
+    sources = artifact_source_identities(await active_store.aread_artifacts(job_id))
+    try:
+        page = await asyncio.to_thread(
+            read_article_page, markdown, job_id=job_id, url=url, request=request, known_sources=sources,
+        )
+    except CitationError as exc:
+        raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": str(exc)}) from exc
+    _article_capture_warnings(page, manifest)
+    return page
 
 
 @app.post("/jobs/{job_id}/find", response_model=FindResponse)

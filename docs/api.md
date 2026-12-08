@@ -128,6 +128,17 @@ other filters. A semantic-to-lexical continuation explicitly retains the default
 `DONE` state filter. These are suggested commands; the requested search mode is
 never changed automatically.
 
+### Reading a captured article
+
+`POST /jobs/{id}/read` accepts a JSON body with optional `start_char` (default 0), `max_chars` (default 4096, range 1–8192), and `markdown_sha256`. The response returns up to 64 ordered `spans`. Joining their `quote` fields in order reconstructs the visible Markdown for this page. The character budget covers those quotations. The original Markdown can contain gaps between spans for link destinations, comments, or tile markers. A generated links appendix is excluded. Literal code examples remain readable.
+
+Each span gives inclusive `start_char`, exclusive `end_char`, one-based `source_line`, and an optional `tile_index`. Offsets count Unicode characters in the original Markdown, whose length is `source_chars`. Submit `next_start_char` and the returned SHA-256 to continue. A null cursor means the article is exhausted. The API returns `409 stale_capture` for a changed revision and `409 capture_incomplete` for an unfinished capture. Use a span and revision with `/cite` for screenshot verification.
+
+```bash
+mdwb agent read <job-id> --max-chars 2000
+mdwb agent watch <job-id> --once --read-chars 2000
+```
+
 ### Find every occurrence in one capture
 
 `POST /jobs/{id}/find` searches the visible Markdown of a completed capture in document order.

@@ -2519,6 +2519,33 @@ def _agent_validate_wait_options(timeout: float, poll_interval: float) -> None:
         raise _AgentFailure("invalid_request", "Timeout and poll interval must be finite and positive.")
 
 
+def _agent_read_command(job_id: str, digest: str, start_char: int, max_chars: int = 4096) -> str:
+    return _agent_command(
+        "read", "--markdown-sha256", digest, "--start-char", str(start_char),
+        "--max-chars", str(max_chars), "--", job_id,
+    )
+
+
+def _agent_read_page(
+    client: httpx.Client, job_id: str, *, start_char: int, max_chars: int,
+    markdown_sha256: str | None = None, timeout: float | None = None,
+) -> dict[str, Any]:
+    from app.schemas import ArticleReadPage, ArticleReadRequest
+
+    try:
+        request = ArticleReadRequest(start_char=start_char, max_chars=max_chars, markdown_sha256=markdown_sha256)
+    except ValueError as exc:
+        raise _AgentFailure("invalid_request", "Invalid article offset, page size, or Markdown revision.") from exc
+    data = _agent_json(client.post(
+        f"/jobs/{quote(job_id, safe='')}/read", json=request.model_dump(exclude_none=True),
+        **({"timeout": timeout} if timeout is not None else {}),
+    ), ArticleReadPage)
+    if (data["job_id"] != job_id or data["start_char"] != start_char or data["max_chars"] != max_chars
+            or (markdown_sha256 and data["markdown_sha256"] != markdown_sha256.lower())):
+        raise ValueError("Read response identity changed")
+    return data
+
+
 def _agent_capture_result(
     client: httpx.Client,
     outcome: dict[str, Any],
@@ -2527,12 +2554,13 @@ def _agent_capture_result(
     follow: bool,
     timeout: float,
     poll_interval: float,
+    read_chars: int | None,
 ) -> None:
     _agent_validate_wait_options(timeout, poll_interval)
     job_id = snapshot["id"]
     path = f"/jobs/{quote(job_id, safe='')}"
     outcome["data"] = {"job_id": job_id, "snapshot": snapshot}
-    outcome["next_actions"] = [_agent_command("watch", job_id)]
+    outcome["next_actions"] = [_agent_command("watch", *(["--read-chars", str(read_chars)] if read_chars else []), job_id)]
     deadline = time.monotonic() + timeout
     while snapshot["state"] not in {"DONE", "FAILED", "CANCELLED"}:
         remaining = deadline - time.monotonic()
@@ -2557,12 +2585,24 @@ def _agent_capture_result(
         outcome["status"] = "partial"
         outcome["warnings"].append("Capture finished; the wait budget expired before reading its artifact.")
         return
-    response = client.get(f"{path}/result.md", timeout=remaining)
-    response.raise_for_status()
-    markdown = response.text
-    outcome["data"].update(
-        markdown=markdown, markdown_sha256=hashlib.sha256(markdown.encode("utf-8")).hexdigest()
-    )
+    if read_chars is None:
+        response = client.get(f"{path}/result.md", timeout=remaining)
+        response.raise_for_status()
+        markdown = response.text
+        digest = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+        outcome["data"]["markdown"] = markdown
+        read_actions = [_agent_read_command(job_id, digest, 0)]
+    else:
+        page = _agent_read_page(client, job_id, start_char=0, max_chars=read_chars, timeout=remaining)
+        digest = page["markdown_sha256"]
+        outcome["data"]["reading_page"] = page
+        if page["partial"]:
+            outcome["status"] = "partial"
+        outcome["warnings"].extend(page["warnings"])
+        read_actions = [] if page["next_start_char"] is None else [
+            _agent_read_command(job_id, digest, page["next_start_char"], read_chars),
+        ]
+    outcome["data"]["markdown_sha256"] = digest
     from app.dom_links import source_identity
 
     manifest = snapshot.get("manifest")
@@ -2573,8 +2613,10 @@ def _agent_capture_result(
         _agent_command("extract", job_id),
         _agent_command("summarize", job_id),
         _agent_command("todos", job_id),
+        *read_actions,
     ]
     _agent_capture_warnings(outcome, snapshot)
+    outcome["warnings"] = list(dict.fromkeys(outcome["warnings"]))
 
 
 @agent_cli.command("capture")
@@ -2587,6 +2629,9 @@ def agent_capture(
     follow: bool = typer.Option(True, "--wait/--no-wait"),
     timeout: float = typer.Option(300.0, min=0.01, help="Seconds to wait for the capture result."),
     poll_interval: float = typer.Option(1.0, "--poll-interval", min=0.01),
+    read_chars: Optional[int] = typer.Option(
+        None, "--read-chars", min=1, max=8192, help="Return a bounded first reading page when the capture completes.",
+    ),
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
     """Capture a page and return Markdown, a source digest, and continuation commands."""
@@ -2603,7 +2648,8 @@ def agent_capture(
         with _client_ctx(_resolve_settings(api_base), timeout=timeout) as client:
             snapshot = _agent_snapshot(client.post("/jobs", json=request.model_dump(mode="json")))
             _agent_capture_result(
-                client, outcome, snapshot, follow=follow, timeout=timeout, poll_interval=poll_interval
+                client, outcome, snapshot, follow=follow, timeout=timeout,
+                poll_interval=poll_interval, read_chars=read_chars,
             )
     _run_agent("capture", operation, json_output=json_output, api_base=api_base)
 
@@ -2615,17 +2661,21 @@ def agent_watch(
     follow: bool = typer.Option(True, "--follow/--once"),
     timeout: float = typer.Option(300.0, min=0.01),
     poll_interval: float = typer.Option(1.0, "--poll-interval", min=0.01),
+    read_chars: Optional[int] = typer.Option(
+        None, "--read-chars", min=1, max=8192, help="Return a bounded first reading page when the capture completes.",
+    ),
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
     """Wait for a capture or inspect it once; stdout contains one final envelope."""
     def operation(outcome: dict[str, Any]) -> None:
         _agent_validate_wait_options(timeout, poll_interval)
         outcome["data"] = {"job_id": job_id}
-        outcome["next_actions"] = [_agent_command("watch", job_id)]
+        outcome["next_actions"] = [_agent_command("watch", *(["--read-chars", str(read_chars)] if read_chars else []), job_id)]
         with _client_ctx(_resolve_settings(api_base), timeout=timeout) as client:
             snapshot = _agent_snapshot(client.get(f"/jobs/{quote(job_id, safe='')}"), job_id)
             _agent_capture_result(
-                client, outcome, snapshot, follow=follow, timeout=timeout, poll_interval=poll_interval
+                client, outcome, snapshot, follow=follow, timeout=timeout,
+                poll_interval=poll_interval, read_chars=read_chars,
             )
     _run_agent("watch", operation, json_output=json_output, api_base=api_base)
 
@@ -2690,6 +2740,7 @@ def agent_search(
             outcome["warnings"].append("Some captures have absent or unreadable Markdown; see data.unreadable.")
         outcome["warnings"].extend(data.get("warnings") or [])
         find_actions = []
+        read_actions = []
         phrase = re.fullmatch(r'"([^"]+)"', request.query)
         literal = phrase[1] if phrase else request.query
         for match in data["matches"][:5]:
@@ -2704,6 +2755,8 @@ def agent_search(
                         "--start-char", str(position), "--", match["job_id"], span,
                     )
                 )
+                if match.get("state") == "DONE":
+                    read_actions.append(_agent_read_command(match["job_id"], digest, position))
                 if match.get("state") == "DONE" and re.search(re.escape(literal), span, re.IGNORECASE):
                     command = _agent_command(
                         "find", "--markdown-sha256", digest, "--context-chars", str(request.context_chars),
@@ -2712,6 +2765,7 @@ def agent_search(
                     if command not in find_actions:
                         find_actions.append(command)
         outcome["next_actions"].extend(find_actions)
+        outcome["next_actions"].extend(dict.fromkeys(read_actions))
         if outcome["status"] == "partial":
             outcome["next_actions"].append(retry)
             if request.mode != "lexical":
@@ -2749,6 +2803,32 @@ def _agent_article_extraction(
         )
         for source in data["sources"] for span in source["spans"]
     ]
+
+
+@agent_cli.command("read")
+def agent_read(
+    job_id: str = typer.Argument(..., help="Completed capture to read"),
+    start_char: int = typer.Option(0, "--start-char", min=0, help="Unicode offset in the stored Markdown"),
+    max_chars: int = typer.Option(4096, "--max-chars", min=1, max=8192),
+    markdown_sha256: Optional[str] = typer.Option(None, "--markdown-sha256", help="Require this Markdown revision"),
+    api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
+    json_output: bool = typer.Option(True, "--json/--text"),
+) -> None:
+    """Read the next page of visible Markdown with exact source spans."""
+    def operation(outcome: dict[str, Any]) -> None:
+        with _client_ctx(_resolve_settings(api_base)) as client:
+            page = _agent_read_page(
+                client, job_id, start_char=start_char, max_chars=max_chars, markdown_sha256=markdown_sha256,
+            )
+        outcome["data"] = page
+        outcome["warnings"].extend(page["warnings"])
+        if page["partial"]:
+            outcome["status"] = "partial"
+        if page["next_start_char"] is not None:
+            outcome["next_actions"].append(
+                _agent_read_command(job_id, page["markdown_sha256"], page["next_start_char"], max_chars),
+            )
+    _run_agent("read", operation, json_output=json_output, api_base=api_base)
 
 
 @agent_cli.command("find")
@@ -2793,6 +2873,9 @@ def agent_find(
                 "find", "--markdown-sha256", digest, "--start-char", str(data["next_start_char"]),
                 "--limit", str(limit), "--context-chars", str(context_chars), *options, "--", job_id, query,
             ))
+        outcome["next_actions"].extend(
+            _agent_read_command(job_id, digest, hit["start_char"]) for hit in data["matches"][:5]
+        )
         for hit in data["matches"]:
             if hit.get("tile_index") is not None:
                 outcome["next_actions"].append(_agent_command(

@@ -19,13 +19,15 @@ from typing import Any, Literal, Sequence
 from pydantic import BaseModel, Field, field_validator
 from sqlmodel import col
 
-from app.citations import CitationError, _source_evidence, _source_identity
+from app.citations import CitationError, _SourceEvidence, _source_evidence, _source_identity
 from app.embeddings import (
     DEFAULT_EMBEDDING_MODEL,
     _validate_finite_nonzero,
     iter_retrieval_embeddings,
 )
-from app.schemas import FindMatch, FindRequest, FindResponse
+from app.schemas import (
+    ARTICLE_READ_MAX_SPANS, ArticleReadPage, ArticleReadRequest, ArticleReadSpan, FindMatch, FindRequest, FindResponse,
+)
 from app.store import RunRecord, Store, _HitGroup, _SearchWindow, _extract_sections_for_embedding
 
 MAX_MARKDOWN_BYTES = 4 * 1024 * 1024
@@ -125,6 +127,52 @@ def read_index_source(store: Store, job_id: str) -> tuple[str, list[dict[str, An
     )
 
 
+def _tile_hint(evidence: _SourceEvidence, position: int, known_sources: set[tuple[int, str]] | None) -> int | None:
+    if not known_sources:
+        return None
+    index = bisect.bisect_right(evidence.regions, position, key=lambda region: region[0]) - 1
+    identity = _source_identity(evidence.regions[index][2])
+    return identity[0] if identity and identity in known_sources else None
+
+
+def read_article_page(
+    markdown: str, *, job_id: str, url: str, request: ArticleReadRequest,
+    known_sources: set[tuple[int, str]],
+) -> ArticleReadPage:
+    digest = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+    if request.markdown_sha256 is not None and request.markdown_sha256.lower() != digest:
+        raise CitationError(409, "stale_capture", "Captured Markdown changed; restart the reading operation")
+    page = ArticleReadPage(
+        job_id=job_id, url=url, start_char=request.start_char, max_chars=request.max_chars,
+        source_chars=len(markdown), markdown_sha256=digest,
+    )
+    if request.start_char >= len(markdown):
+        return page
+    evidence = _source_evidence(markdown, known_sources=known_sources)
+    first = bisect.bisect_right(evidence.visible, request.start_char, key=lambda interval: interval[1])
+    remaining = request.max_chars
+    counted_until = request.start_char
+    line_number = markdown.count("\n", 0, counted_until) + 1
+    for index in range(first, len(evidence.visible)):
+        left, right = evidence.visible[index]
+        start = max(left, request.start_char)
+        if remaining == 0 or len(page.spans) == ARTICLE_READ_MAX_SPANS:
+            page.next_start_char = start
+            break
+        end = min(right, start + remaining)
+        line_number += markdown.count("\n", counted_until, start)
+        page.spans.append(ArticleReadSpan(
+            quote=markdown[start:end], start_char=start, end_char=end, source_line=line_number,
+            tile_index=_tile_hint(evidence, start, known_sources),
+        ))
+        counted_until = start
+        remaining -= end - start
+        if end < right:
+            page.next_start_char = end
+            break
+    return page
+
+
 def find_occurrences(
     markdown: str, *, job_id: str, url: str, request: FindRequest,
     known_sources: set[tuple[int, str]] | None = None,
@@ -151,17 +199,13 @@ def find_occurrences(
             if len(result.matches) == request.limit:
                 result.next_start_char = start
                 return result
-            source_index = bisect.bisect_right(evidence.regions, start, key=lambda r: r[0]) - 1
-            marker = evidence.regions[source_index][2]
-            identity = _source_identity(marker)
-            tile_index = identity[0] if identity and known_sources and identity in known_sources else None
             context_start = max(left, start - request.context_chars)
             line_number += markdown.count("\n", counted_until, start)
             counted_until = start
             result.matches.append(FindMatch(
                 quote=match[0], start_char=start, end_char=end, source_line=line_number,
                 context=markdown[context_start:min(right, end + request.context_chars)],
-                context_start=context_start, tile_index=tile_index,
+                context_start=context_start, tile_index=_tile_hint(evidence, start, known_sources),
             ))
     return result
 
