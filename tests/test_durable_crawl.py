@@ -53,6 +53,74 @@ def crawl_config(**overrides):
     )
 
 
+@pytest.mark.parametrize(("seed", "domains", "allowed", "outside"), [
+    (
+        "https://[2001:db8::1]/", ["[2001:0DB8:0:0:0:0:0:1]:443"],
+        "https://[2001:db8::1]:8443/article", "https://[2001:db8::2]/outside",
+    ),
+    (
+        "https://xn--bcher-kva.example/", ["BÜCHER.example."],
+        "https://docs.xn--bcher-kva.example/article",
+        "https://xn--bcher-kva.example.attacker.test/outside",
+    ),
+])
+async def test_recovery_applies_canonical_domain_scope_to_the_saved_frontier(
+    tmp_path, seed, domains, allowed, outside,
+):
+    """Use real persisted page admission; the capture runner is an explicit fixture."""
+    storage = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    original_store = Store(storage)
+    journal = CrawlStore(original_store)
+    config = CrawlConfig(
+        seed_url=seed, domain_allowlist=domains, max_pages=5, max_depth=1,
+        respect_robots_txt=False, crawl_delay_ms=0,
+    )
+    persisted = asdict(config)
+    # Existing frontiers retain their original spelling across an upgrade.
+    persisted["domain_allowlist"] = domains
+    try:
+        journal.create(
+            crawl_id="domain-scope-recovery", owner=None, config=persisted,
+            options={"reuse_cache": False}, limit=1,
+        )
+        page = journal.activate_page("domain-scope-recovery", seed, owner=None)
+        assert page is not None
+        journal.complete_page(
+            "domain-scope-recovery", page, owner=None, status="success", discovered_links=2,
+            frontier=[allowed, outside],
+        )
+    finally:
+        await original_store.aclose()
+
+    calls = []
+
+    async def runner(**kwargs):
+        calls.append(kwargs["url"])
+        return await _fake_runner(**kwargs)
+
+    reopened_store = Store(storage)
+    manager = JobManager(store=reopened_store, runner=runner)
+    crawler = CrawlOrchestrator(job_manager=manager)
+    try:
+        await crawler.recover_pending()
+        result = await wait_status(crawler, "domain-scope-recovery", timeout=10)
+        assert calls == [allowed]
+        assert result["completed"] == 2 and result["failed"] == result["pending"] == 0
+        with reopened_store.engine.connect() as connection:
+            refused = connection.exec_driver_sql(
+                "SELECT status,job_id FROM crawl_pages WHERE crawl_id=? AND url=?",
+                ("domain-scope-recovery", outside),
+            ).one()
+        assert tuple(refused) == ("skipped", None)
+        child = next(row for row in result["results"] if row["url"] == allowed)
+        assert child["status"] == "success"
+        assert reopened_store.fetch_run(child["job_id"]).status == "DONE"
+    finally:
+        await crawler.shutdown()
+        await manager.shutdown()
+        await reopened_store.aclose()
+
+
 @pytest.mark.parametrize("status", [404, 503])
 async def test_http_error_page_keeps_artifacts_and_cannot_expand_the_frontier(tmp_path, status):
     from app.crawler import submit_and_wait_for_job

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 from dataclasses import asdict, dataclass, field
 from contextvars import Context
@@ -17,7 +18,7 @@ import json
 from pathlib import Path
 import httpcore
 import httpx
-from pydantic import ValidationError
+from pydantic import AnyHttpUrl, ValidationError
 
 from app.auth import current_owner, queued_owner
 from app.crawl_store import (
@@ -80,6 +81,69 @@ def _crawl_child_outcome(snapshot: Any) -> tuple[str, str | None]:
     return state, str(error) if error else None
 
 
+def _crawl_hostname(url: str) -> str:
+    """Use capture admission's URL parser without granting network access."""
+    validate_network_url(url)
+    if "\\" in urlparse(url).netloc:
+        raise ValueError("Ambiguous crawl URL authority")
+    parsed = AnyHttpUrl(url)
+    host = (parsed.host or "").removesuffix(".")
+    if not host or "*" in host or any(not label for label in host.split(".")):
+        raise ValueError("Invalid crawl hostname")
+    return host
+
+
+def normalize_crawl_domains(domains: list[str]) -> list[str]:
+    """Canonicalize domain scopes; IP literals match exactly and ports do not scope.
+
+    Accept hostnames and IP addresses with an optional port, never URLs or
+    credentials. Persist the canonical hosts so API, local and recovered
+    crawls share the same IDNA, IPv6 and terminal-dot interpretation.
+    """
+    if not isinstance(domains, list):
+        raise ValueError("Crawl domain allowlist must be a list of hostnames or IP addresses")
+    normalized: list[str] = []
+    for raw in domains:
+        if not isinstance(raw, str):
+            raise ValueError("Crawl domain allowlist entries must be hostnames or IP addresses")
+        authority = raw.strip()
+        try:
+            if (
+                not authority or any(char in authority for char in "/?#@\\%*")
+                or any(ord(char) <= 32 or ord(char) == 127 for char in authority)
+            ):
+                raise ValueError("Invalid crawl domain authority")
+            try:
+                address = ipaddress.ip_address(authority)
+            except ValueError:
+                if authority.endswith(":"):
+                    raise ValueError("An explicit crawl domain port must not be empty") from None
+            else:
+                if address.version == 6:
+                    authority = f"[{address}]"
+            host = _crawl_hostname(f"http://{authority}")
+        except (ValueError, EgressDenied) as exc:
+            raise ValueError(
+                "Crawl domain allowlist entries must be hostnames or IP addresses, "
+                "optionally with a valid port"
+            ) from exc
+        if host not in normalized:
+            normalized.append(host)
+    return normalized
+
+
+def _matches_crawl_domain(host: str, allowed: str) -> bool:
+    if host == allowed:
+        return True
+    if not host.endswith(f".{allowed}"):
+        return False
+    try:
+        ipaddress.ip_address(allowed.strip("[]"))
+    except ValueError:
+        return True
+    return False
+
+
 @dataclass
 class CrawlConfig:
     """Configuration for a crawl job."""
@@ -98,6 +162,7 @@ class CrawlConfig:
             raise ValueError("Crawl max_concurrency must be an integer between 1 and 16")
         if self.max_pages < 1 or self.max_depth < 0 or self.crawl_delay_ms < 0:
             raise ValueError("Invalid crawl limits")
+        self.domain_allowlist = normalize_crawl_domains(self.domain_allowlist)
 
 
 @dataclass
@@ -666,31 +731,13 @@ class CrawlOrchestrator:
         if current_depth > config.max_depth:
             return False
         try:
-            parsed = urlparse(url)
-            if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.port == 0:
-                return False
-        except ValueError:
+            host = _crawl_hostname(url)
+        except (ValueError, EgressDenied):
             return False
 
-        # Check domain allowlist
-        if config.domain_allowlist:
-            domain = parsed.netloc.lower()
-            if ":" in domain:
-                domain = domain.split(":", 1)[0]
-
-            allowed = False
-            for raw_allowed in config.domain_allowlist:
-                allowed_domain = raw_allowed.lower().strip()
-                if ":" in allowed_domain:
-                    allowed_domain = allowed_domain.split(":", 1)[0]
-                if domain == allowed_domain or domain.endswith(f".{allowed_domain}"):
-                    allowed = True
-                    break
-
-            if not allowed:
-                return False
-
-        return True
+        return not config.domain_allowlist or any(
+            _matches_crawl_domain(host, allowed) for allowed in config.domain_allowlist
+        )
 
     async def _extract_links(
         self, *, job_id: str, store: Any | None = None, base_url: str | None = None,

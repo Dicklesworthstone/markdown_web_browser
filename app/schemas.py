@@ -890,7 +890,10 @@ class CrawlRequest(BaseModel):
     )
     domain_allowlist: list[str] = Field(
         default_factory=list,
-        description="Restrict expansion to these domains (and subdomains). Empty = follow any link.",
+        description=(
+            "Restrict expansion to these hostnames (and subdomains) or exact IP addresses. "
+            "Optional ports do not restrict the port. Empty = follow any link."
+        ),
     )
     respect_robots_txt: bool = Field(default=True, description="Honor robots.txt Disallow rules")
     crawl_delay_ms: int = Field(
@@ -903,6 +906,13 @@ class CrawlRequest(BaseModel):
     ocr_policy: OCRPolicyId | None = Field(
         default=None, description="OCR policy key for each child"
     )
+
+    @field_validator("domain_allowlist")
+    @classmethod
+    def _validate_crawl_domains(cls, value: list[str]) -> list[str]:
+        from app.crawler import normalize_crawl_domains
+
+        return normalize_crawl_domains(value)
 
 
 class CrawlResponse(BaseModel):

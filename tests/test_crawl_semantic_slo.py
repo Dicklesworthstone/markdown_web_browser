@@ -50,6 +50,85 @@ def test_crawl_request_schema_round_trip() -> None:
     assert CrawlRequest(url="https://example.com").max_concurrency == 1
 
 
+def test_crawl_domain_scopes_have_one_canonical_api_and_recovery_contract():
+    from dataclasses import asdict
+
+    from app.crawler import CrawlConfig
+    from app.schemas import CrawlRequest
+
+    domains = [
+        " EXAMPLE.com.:443 ", "example.com", "BÜCHER.de.", "xn--bcher-kva.de:8443",
+        "[2001:0DB8:0:0:0:0:0:1]:8080", "2001:db8::1", "127.1:80",
+    ]
+    expected = ["example.com", "xn--bcher-kva.de", "[2001:db8::1]", "127.0.0.1"]
+    request = CrawlRequest(url="https://example.com", domain_allowlist=domains)
+    config = CrawlConfig(seed_url=str(request.url), domain_allowlist=domains)
+    restored = CrawlConfig(**asdict(config))
+    assert request.domain_allowlist == config.domain_allowlist == restored.domain_allowlist == expected
+    assert domains[0] == " EXAMPLE.com.:443 "  # Do not mutate the caller's list.
+
+
+@pytest.mark.parametrize(("domains", "url", "allowed"), [
+    (["example.com:443"], "https://docs.EXAMPLE.com.:8443/article", True),
+    (["example.com"], "https://example.com.attacker.test/article", False),
+    (["example.com"], "https://not-example.com/article", False),
+    (["BÜCHER.de."], "https://docs.xn--bcher-kva.de/article", True),
+    (["xn--bcher-kva.de"], "https://BÜCHER.de.:8443/article", True),
+    (["[2001:db8::1]:443"], "https://[2001:0DB8:0:0:0:0:0:1]:8443/article", True),
+    (["2001:db8::1"], "https://[2001:db8::2]/article", False),
+    (["[2001:db8::1]"], "https://[2001:dead::1]/article", False),
+    (["127.0.0.1"], "http://127.1:8080/article", True),
+    (["127.0.0.1"], "http://127.0.0.2/article", False),
+    (["example.com"], "https://example.com:password@attacker.test/article", False),
+    (["example.com"], "https://user@example.com/article", False),
+    (["example.com"], "https://example.com\\attacker.test/article", False),
+    ([], "https://any.example/article", True),
+    ([], "https://user:password@any.example/article", False),
+    ([], "https://example.com:0/article", False),
+    ([], "https://example.com:bad/article", False),
+    ([], "https://example..com/article", False),
+    ([], "file:///tmp/article", False),
+])
+def test_crawl_scope_uses_the_actual_canonical_host(domains, url, allowed):
+    from app.crawler import CrawlConfig, CrawlOrchestrator
+
+    config = CrawlConfig(seed_url="https://example.com", domain_allowlist=domains)
+    crawler = CrawlOrchestrator()
+    assert crawler._should_crawl(url, config, 1) is allowed
+    assert not crawler._should_crawl(url, config, 2)
+
+
+@pytest.mark.parametrize("domain", [
+    "", " ", "https://example.com", "example.com/path", "example.com?query",
+    "example.com#fragment", "user@example.com", "example.com:password@attacker.test",
+    "example.com:0", "example.com:65536", "example.com:bad", "example.com:",
+    "[2001:db8::1]:bad", "[2001:db8::1", "[fe80::1%eth0]", "example.com\\other.test",
+    ".example.com", "example..com", "example.com..", "*.example.com", "exam\nple.com",
+])
+def test_crawl_rejects_invalid_domain_scope_before_admission(monkeypatch, client, domain):
+    from app.crawler import CrawlConfig
+
+    class NeverAdmit:
+        async def start_crawl(self, *args, **kwargs):
+            raise AssertionError("An invalid domain scope reached admission")
+
+    monkeypatch.setattr("app.main._crawler", NeverAdmit())
+    response = client.post(
+        "/jobs/crawl", json={"url": "https://example.com", "domain_allowlist": [domain]},
+    )
+    assert response.status_code == 422
+    with pytest.raises(ValueError, match="domain allowlist"):
+        CrawlConfig(seed_url="https://example.com", domain_allowlist=[domain])
+
+
+@pytest.mark.parametrize("domains", ["example.com", None, [None], [123]])
+def test_recovered_crawl_rejects_malformed_domain_scope_container(domains):
+    from app.crawler import CrawlConfig
+
+    with pytest.raises(ValueError, match="domain allowlist"):
+        CrawlConfig(seed_url="https://example.com", domain_allowlist=domains)
+
+
 @pytest.mark.parametrize("limit", [0, 17, True, 1.5, "2"])
 def test_crawl_rejects_invalid_concurrency_before_admission(monkeypatch, client, limit):
     class NeverAdmit:
