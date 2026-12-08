@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import html
 import json
 import logging
@@ -10,6 +12,7 @@ import re
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, AsyncIterator, Mapping, cast
 
@@ -130,6 +133,9 @@ from app.schemas import (
     JobTagResponse,
     EmbeddingStoreRequest,
     EmbeddingStoreResponse,
+    EmbeddingRebuildRequest,
+    EmbeddingRebuildItem,
+    EmbeddingRebuildResponse,
     BatchStatusItem,
     BatchStatusRequest,
     BatchStatusResponse,
@@ -859,6 +865,7 @@ async def schema_discovery() -> dict[str, Any]:
                 "POST /jobs/search": "Lexical, vector, or hybrid retrieval with exact source quotes; optional crawl_id scopes completed captures from one owned crawl.",
                 "POST /jobs/search/text": "Lexical retrieval with optional crawl_id and job_id filters.",
                 "POST /jobs/{id}/embeddings/search": "Search sqlite-vec section embeddings. Body: {vector: [..], top_k: 5}.",
+                "POST /embeddings/rebuild": "Rebuild a bounded page of completed captures selected by job_id, crawl_id, or all=true; resume with next_cursor.",
             },
             "control": {
                 "POST /crawl/{id}/cancel": "Persist cancellation intent and stop admitting pages; poll until active child captures have drained.",
@@ -883,6 +890,7 @@ async def schema_discovery() -> dict[str, Any]:
             "mdwb crawls cancel <crawl_id> [--json]": "Request cancellation; inspect the returned state to see whether active children have drained.",
             "mdwb search <query> [--crawl-id] [--mode lexical|vector|hybrid]": "Search completed captures in an owned crawl or the matching owned corpus.",
             "mdwb agent search <query> [--crawl-id] [--mode lexical|vector|hybrid]": "Grounded search with revision-bound citation commands and scoped continuations.",
+            "mdwb agent reindex (--job-id ID | --crawl-id ID | --all) [--limit 1..5] [--cursor TOKEN]": "Rebuild one page of owned search indexes without recapturing pages; report per-capture failures and resumable actions.",
             "mdwb show <job_id> [--ocr-metrics]": "Dump latest snapshot (table or JSON).",
             "mdwb stream <job_id>": "Tail SSE feed.",
             "mdwb events <job_id>": "Tail NDJSON event log.",
@@ -1994,10 +2002,11 @@ async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> Embed
     """Re-compute and persist section embeddings (any model in /embedders)."""
     from app.embedders import list_embedders
 
-    if request.model not in list_embedders():
+    model = request.model or settings.embedders.default_model
+    if model not in list_embedders():
         raise HTTPException(
             status_code=400,
-            detail=f"Unknown embedder {request.model!r}; known: {list_embedders()}",
+            detail=f"Unknown embedder {model!r}; known: {list_embedders()}",
         )
     active_store = _active_store()
     section_specs: list[dict[str, Any]] = []
@@ -2032,11 +2041,11 @@ async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> Embed
 
     try:
         dim, vectors, space = await _embed_texts(
-            request.model, [spec["text"] for spec in section_specs]
+            model, [spec["text"] for spec in section_specs]
         )
     except Exception as exc:
         raise HTTPException(
-            status_code=503, detail=f"embedder {request.model} failed: {exc}"
+            status_code=503, detail=f"embedder {model} failed: {exc}"
         ) from exc
 
     if not section_specs:
@@ -2046,7 +2055,7 @@ async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> Embed
             await active_store.adelete_section_embeddings(job_id=job_id) if request.replace else 0
         )
         return EmbeddingStoreResponse(
-            job_id=job_id, model=request.model, stored=0, replaced=replaced, dim=dim
+            job_id=job_id, model=model, stored=0, replaced=replaced, dim=dim
         )
     section_objs = [
         SectionEmbedding(
@@ -2054,7 +2063,7 @@ async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> Embed
             tile_start=spec["tile_start"],
             tile_end=spec["tile_end"],
             vector=vector,
-            model=request.model,
+            model=model,
             dim=len(vector),
             source=EmbeddingSource(
                 markdown_sha256=document_sha256,
@@ -2073,7 +2082,7 @@ async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> Embed
             await active_store.aupsert_embeddings(
                 run_id=job_id,
                 sections=section_objs,
-                model=request.model,
+                model=model,
                 replace_run=request.replace,
             )
         else:
@@ -2081,7 +2090,7 @@ async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> Embed
                 active_store.upsert_embeddings,
                 run_id=job_id,
                 sections=section_objs,
-                model=request.model,
+                model=model,
                 replace_run=request.replace,
             )
     except ValueError as exc:
@@ -2091,11 +2100,126 @@ async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> Embed
 
     return EmbeddingStoreResponse(
         job_id=job_id,
-        model=request.model,
+        model=model,
         stored=len(section_objs),
         replaced=len(section_objs) if request.replace else 0,
         dim=dim,
     )
+
+
+def _rebuild_continuation(
+    request: EmbeddingRebuildRequest, owner: str | None,
+) -> tuple[str, datetime, tuple[datetime, str] | None, dict[str, Any]]:
+    """Validate continuation as untrusted input; every page separately authorizes its scope."""
+    scope = request.model_dump(include={"job_id", "crawl_id", "all"})
+    owner_binding = hashlib.sha256(json.dumps(owner).encode("utf-8")).hexdigest()
+    now = datetime.now(timezone.utc)
+    if request.cursor is None:
+        model = request.model or settings.embedders.default_model
+        return model, now, None, {
+            "version": 1, "scope": scope, "owner": owner_binding,
+            "model": model, "cutoff": now.isoformat(),
+        }
+    try:
+        encoded = request.cursor + "=" * (-len(request.cursor) % 4)
+        saved = json.loads(base64.b64decode(encoded, altchars=b"-_", validate=True))
+        if (
+            not isinstance(saved, dict)
+            or set(saved) != {"version", "scope", "owner", "model", "cutoff", "after"}
+            or type(saved["version"]) is not int or saved["version"] != 1
+            or saved["scope"] != scope or saved["owner"] != owner_binding
+            or not isinstance(saved["model"], str) or not 1 <= len(saved["model"]) <= 128
+            or request.model is not None and saved["model"] != request.model
+            or not isinstance(saved["after"], list) or len(saved["after"]) != 2
+            or not isinstance(saved["after"][1], str) or not 1 <= len(saved["after"][1]) <= 128
+        ):
+            raise ValueError("Invalid continuation identity")
+        cutoff = datetime.fromisoformat(saved["cutoff"])
+        after = datetime.fromisoformat(saved["after"][0])
+        if cutoff.tzinfo is None or after.tzinfo is None or cutoff > now or after > cutoff:
+            raise ValueError("Invalid continuation timestamps")
+        return saved["model"], cutoff, (after, saved["after"][1]), saved
+    except (ValueError, TypeError, KeyError, UnicodeError) as exc:
+        raise HTTPException(
+            400, detail={"code": "invalid_cursor", "message": "Rebuild cursor is invalid for this owner, scope or model"},
+        ) from exc
+
+
+@app.post("/embeddings/rebuild", response_model=EmbeddingRebuildResponse)
+async def rebuild_embeddings(request: EmbeddingRebuildRequest) -> EmbeddingRebuildResponse:
+    """Repair existing captures' search indexes without changing their capture artifacts."""
+    from app.embedders import list_embedders
+    from app.retrieval import (
+        IndexRebuildError, build_rebuild_embeddings, read_rebuild_source,
+    )
+
+    owner = current_owner()
+    model, cutoff, after, continuation = _rebuild_continuation(request, owner)
+    if model not in list_embedders():
+        raise HTTPException(400, detail={"code": "unknown_embedder", "message": "Unknown embedding backend"})
+    active_store = _active_store()
+    try:
+        records, has_more = await active_store._run_file_io(partial(
+            active_store.index_rebuild_page, owner=owner, cutoff=cutoff, after=after,
+            limit=request.limit, job_id=request.job_id, crawl_id=request.crawl_id,
+        ))
+    except CrawlNotFoundError as exc:
+        raise HTTPException(404, detail="Crawl not found") from exc
+    except IndexRebuildError as exc:
+        raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
+    if request.job_id is not None and not records and request.cursor is None:
+        raise HTTPException(404, detail={"code": "capture_not_found", "message": "Capture not found"})
+
+    result = EmbeddingRebuildResponse(model=model)
+    for record in records:
+        item = EmbeddingRebuildItem(job_id=record.id, url=record.url, model=model, status="failed")
+        try:
+            source = await active_store._run_file_io(partial(
+                read_rebuild_source, active_store, job_id=record.id, owner=owner,
+                crawl_id=request.crawl_id,
+            ))
+            item.markdown_sha256 = source.markdown_sha256
+        except IndexRebuildError as exc:
+            item.error_code, item.error = exc.code, exc.message
+            result.items.append(item)
+            continue
+        try:
+            if source.sections:
+                _dim, vectors, space = await _embed_texts(model, [spec["text"] for spec in source.sections])
+                sections = await active_store._run_file_io(partial(
+                    build_rebuild_embeddings, source, model=model, vectors=vectors, embedding_space=space,
+                ))
+            else:
+                sections = []
+        except Exception:
+            item.error_code = "embedding_failed"
+            item.error = "Embedding generation failed; the previous index was preserved"
+            result.items.append(item)
+            continue
+        try:
+            replaced = await active_store._run_file_io(partial(
+                active_store.replace_rebuilt_embeddings, job_id=record.id, owner=owner,
+                markdown_sha256=source.markdown_sha256, sections=sections, model=model,
+                crawl_id=request.crawl_id,
+            ))
+        except IndexRebuildError as exc:
+            item.error_code, item.error = exc.code, exc.message
+        except Exception:
+            item.error_code = "persistence_failed"
+            item.error = "Index publication failed; retry this capture"
+        else:
+            item.status, item.stored, item.replaced = "rebuilt", len(sections), replaced
+        result.items.append(item)
+    if has_more and records:
+        last = records[-1]
+        started = last.started_at
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        continuation["after"] = [started.isoformat(), last.id]
+        result.next_cursor = base64.urlsafe_b64encode(
+            json.dumps(continuation, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).decode("ascii").rstrip("=")
+    return result
 
 
 @app.get("/jobs/{job_id}/raw")

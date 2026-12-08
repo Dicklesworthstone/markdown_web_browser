@@ -22,16 +22,44 @@ from sqlmodel import col
 from app.citations import CitationError, _SourceEvidence, _source_evidence, _source_identity
 from app.embeddings import (
     DEFAULT_EMBEDDING_MODEL,
+    EmbeddingSource,
+    SectionEmbedding,
     _validate_finite_nonzero,
     iter_retrieval_embeddings,
 )
 from app.schemas import (
     ARTICLE_READ_MAX_SPANS, ArticleReadPage, ArticleReadRequest, ArticleReadSpan, FindMatch, FindRequest, FindResponse,
 )
-from app.store import RunRecord, Store, _HitGroup, _SearchWindow, _extract_sections_for_embedding
+from app.store import (
+    EmbeddingSectionLimitError, RunRecord, Store, _HitGroup, _SearchWindow,
+    _extract_sections_for_embedding,
+)
 
 MAX_MARKDOWN_BYTES = 4 * 1024 * 1024
+MAX_INDEX_REBUILD_SECTIONS = 1024
 RRF_OFFSET = 60
+
+
+class IndexRebuildError(RuntimeError):
+    """A safe, actionable failure for one canonical index rebuild."""
+
+    def __init__(self, code: str, message: str, status_code: int) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+
+
+@dataclass(frozen=True)
+class IndexRebuildSource:
+    job_id: str
+    url: str
+    markdown_sha256: str
+    sections: list[dict[str, Any]]
+
+
+class _MarkdownTooLargeError(ValueError):
+    """The bounded canonical reader exceeded its byte budget."""
 
 
 class RetrievalRequest(BaseModel):
@@ -114,7 +142,7 @@ def _read_markdown(store: Store, job_id: str, *, record: RunRecord | None = None
     with path.open("rb") as source:
         content = source.read(MAX_MARKDOWN_BYTES + 1)
     if len(content) > MAX_MARKDOWN_BYTES:
-        raise ValueError(f"Markdown exceeds the {MAX_MARKDOWN_BYTES}-byte retrieval limit")
+        raise _MarkdownTooLargeError(f"Markdown exceeds the {MAX_MARKDOWN_BYTES}-byte retrieval limit")
     return content.decode("utf-8")
 
 
@@ -125,6 +153,73 @@ def read_index_source(store: Store, job_id: str) -> tuple[str, list[dict[str, An
         hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
         _extract_sections_for_embedding(markdown, job_id=job_id),
     )
+
+
+def _read_rebuild_markdown(store: Store, record: RunRecord) -> str:
+    try:
+        return _read_markdown(store, record.id, record=record)
+    except _MarkdownTooLargeError as exc:
+        raise IndexRebuildError(
+            "source_too_large", "Canonical Markdown exceeds the 4 MiB rebuild limit", 413
+        ) from exc
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise IndexRebuildError(
+            "source_unavailable", "Canonical Markdown is unavailable or is not valid UTF-8", 422
+        ) from exc
+
+
+def _rebuild_sections(markdown: str, *, job_id: str) -> list[dict[str, Any]]:
+    try:
+        return _extract_sections_for_embedding(
+            markdown, job_id=job_id, max_sections=MAX_INDEX_REBUILD_SECTIONS,
+        )
+    except EmbeddingSectionLimitError as exc:
+        raise IndexRebuildError(
+            "source_too_large", f"Canonical Markdown exceeds the {MAX_INDEX_REBUILD_SECTIONS}-passage rebuild limit", 413,
+        ) from exc
+
+
+def read_rebuild_source(
+    store: Store, *, job_id: str, owner: str | None, crawl_id: str | None = None,
+) -> IndexRebuildSource:
+    """Authorize a completed capture before exposing bounded canonical provider input."""
+    with store.session() as session:
+        session.connection().exec_driver_sql("BEGIN")
+        record = store._index_rebuild_record(
+            session, job_id=job_id, owner=owner, crawl_id=crawl_id,
+        )
+        markdown = _read_rebuild_markdown(store, record)
+        return IndexRebuildSource(
+            job_id=record.id,
+            url=record.url,
+            markdown_sha256=hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+            sections=_rebuild_sections(markdown, job_id=record.id),
+        )
+
+
+def build_rebuild_embeddings(
+    source: IndexRebuildSource,
+    *,
+    model: str,
+    vectors: Sequence[Sequence[float]],
+    embedding_space: str,
+) -> list[SectionEmbedding]:
+    """Bind every provider result to the exact canonical passage supplied to it."""
+    if len(vectors) != len(source.sections):
+        raise ValueError("Embedding provider returned an unexpected number of vectors")
+    return [
+        SectionEmbedding(
+            section_id=spec["section_id"], tile_start=spec["tile_start"], tile_end=spec["tile_end"],
+            vector=vector, model=model, dim=len(vector),
+            source=EmbeddingSource(
+                markdown_sha256=source.markdown_sha256,
+                start_char=spec["start_char"], end_char=spec["end_char"],
+                text_sha256=hashlib.sha256(spec["text"].encode("utf-8")).hexdigest(),
+                embedding_space=embedding_space,
+            ),
+        )
+        for spec, vector in zip(source.sections, vectors, strict=True)
+    ]
 
 
 def _tile_hint(evidence: _SourceEvidence, position: int, known_sources: set[tuple[int, str]] | None) -> int | None:

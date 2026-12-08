@@ -42,7 +42,7 @@ class AgentEnvelope(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     schema_name: Literal["mdwb.agent.v1"] = Field(default="mdwb.agent.v1", alias="schema")
-    verb: Literal["capture", "watch", "search", "find", "read", "summarize", "todos", "extract", "cite"]
+    verb: Literal["capture", "watch", "search", "reindex", "find", "read", "summarize", "todos", "extract", "cite"]
     ok: bool
     status: Literal["complete", "partial", "error"]
     started_at: datetime
@@ -1268,9 +1268,9 @@ class JobSharePublicResponse(BaseModel):
 class EmbeddingStoreRequest(BaseModel):
     """Request for POST /jobs/{id}/embeddings/store."""
 
-    model: str = Field(
-        default="hash-bucket-v1",
-        description="Embedder to use (hash-bucket-v1 | openai-compatible | sentence-transformers)",
+    model: str | None = Field(
+        default=None, min_length=1, max_length=128,
+        description="Embedding backend; omitted uses the configured capture/search backend",
     )
     sections: list[str] | None = Field(
         default=None,
@@ -1293,6 +1293,62 @@ class EmbeddingStoreResponse(BaseModel):
     stored: int
     replaced: int
     dim: int
+
+
+class EmbeddingRebuildRequest(BaseModel):
+    """Rebuild one bounded page of an explicitly selected owned capture collection."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str | None = Field(default=None, min_length=1, max_length=128)
+    crawl_id: str | None = Field(default=None, min_length=1, max_length=128)
+    all: bool = Field(default=False, strict=True, description="Select this owner's completed captures")
+    model: str | None = Field(default=None, min_length=1, max_length=128)
+    limit: int = Field(default=1, ge=1, le=5, strict=True)
+    cursor: str | None = Field(default=None, min_length=1, max_length=4096)
+
+    @field_validator("job_id", "crawl_id", "model", "cursor")
+    @classmethod
+    def _nonblank(cls, value: str | None) -> str | None:
+        if value is not None:
+            value = value.strip()
+            if not value:
+                raise ValueError("Rebuild identifiers and cursor must not be blank")
+        return value
+
+    @model_validator(mode="after")
+    def _one_scope(self) -> EmbeddingRebuildRequest:
+        if sum((self.job_id is not None, self.crawl_id is not None, self.all)) != 1:
+            raise ValueError("Select exactly one job_id, crawl_id, or all=true")
+        return self
+
+
+class EmbeddingRebuildItem(BaseModel):
+    job_id: str = Field(min_length=1)
+    url: str
+    model: str = Field(min_length=1)
+    status: Literal["rebuilt", "failed"]
+    markdown_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    stored: int = Field(default=0, ge=0)
+    replaced: int = Field(default=0, ge=0)
+    error_code: str | None = None
+    error: str | None = None
+
+    @model_validator(mode="after")
+    def _rebuilt_source(self) -> EmbeddingRebuildItem:
+        if self.status == "rebuilt" and (
+            self.markdown_sha256 is None or self.error_code is not None or self.error is not None
+        ):
+            raise ValueError("A rebuilt index requires its source revision and no failure")
+        return self
+
+
+class EmbeddingRebuildResponse(BaseModel):
+    """Per-capture outcomes; continuation never automatically runs another page."""
+
+    model: str = Field(min_length=1)
+    items: list[EmbeddingRebuildItem] = Field(default_factory=list, max_length=5)
+    next_cursor: str | None = None
 
 
 class JobTocResponse(BaseModel):

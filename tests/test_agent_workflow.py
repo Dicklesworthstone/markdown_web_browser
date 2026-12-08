@@ -14,7 +14,7 @@ import pytest
 from pydantic import ValidationError
 from typer.testing import CliRunner
 
-from app.schemas import AgentEnvelope, JobCreateRequest, JobSearchRequest
+from app.schemas import AgentEnvelope, EmbeddingRebuildRequest, JobCreateRequest, JobSearchRequest
 from scripts import mdwb_cli
 
 
@@ -455,6 +455,215 @@ def test_partial_search_continuations_keep_crawl_scope_and_effective_state(
     continued, lexical = invoke_agent(monkeypatch, handler, shlex.split(fallback)[2:])
     assert continued.exit_code == 0 and lexical["status"] == "complete"
     assert submitted[2] == {**submitted[0], "mode": "lexical", "state": "DONE"}
+
+
+def rebuild_item(job_id="capture", model="sentence-transformers"):
+    return {
+        "job_id": job_id, "url": "https://example.org/article", "model": model,
+        "status": "rebuilt", "markdown_sha256": "b" * 64, "stored": 3, "replaced": 1,
+    }
+
+
+@pytest.mark.parametrize("scope", [["--job-id", "capture"], ["--crawl-id", "research-crawl"], ["--all"]])
+@pytest.mark.parametrize("model", [None, "hash-bucket-v1", "sentence-transformers"])
+def test_agent_reindex_one_page_uses_configured_or_explicit_model(monkeypatch, scope, model):
+    submitted = []
+    selected_model = model or "sentence-transformers"
+    response = {"model": selected_model, "items": [rebuild_item(model=selected_model)], "next_cursor": None}
+
+    def handler(request):
+        assert request.method == "POST" and request.url.path == "/embeddings/rebuild"
+        EmbeddingRebuildRequest.model_validate_json(request.content)
+        submitted.append(json.loads(request.content))
+        return httpx.Response(200, json=response)
+
+    result, payload = invoke_agent(monkeypatch, handler, [
+        "reindex", *scope, *(["--model", model] if model is not None else []),
+    ])
+    assert result.exit_code == 0 and payload["status"] == "complete", result.output
+    assert payload["data"] == response and payload["next_actions"] == []
+    assert len(submitted) == 1 and submitted[0]["limit"] == 1
+    assert submitted[0].get("model") == model
+    assert ("model" in submitted[0]) is (model is not None)
+    assert sum(bool(submitted[0].get(name)) for name in ("job_id", "crawl_id", "all")) == 1
+
+
+@pytest.mark.parametrize("options", [
+    [], ["--job-id", "capture", "--all"], ["--crawl-id", "crawl", "--all"],
+    ["--job-id", "capture", "--crawl-id", "crawl"], ["--job-id", ""],
+    ["--all", "--limit", "0"], ["--all", "--limit", "6"],
+    ["--all", "--cursor", ""], ["--all", "--model", " "],
+    ["--all", "--timeout", "0"], ["--all", "--timeout", "-1"],
+    ["--all", "--timeout", "nan"], ["--all", "--timeout", "inf"],
+])
+def test_agent_reindex_rejects_invalid_scope_or_page_before_http(monkeypatch, options):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(500)
+
+    result, payload = invoke_agent(monkeypatch, handler, ["reindex", *options])
+    assert result.exit_code == 1 and payload["status"] == "error"
+    assert payload["diagnostics"]["error"]["code"] == "invalid_request"
+    assert calls == [] and payload["next_actions"] == []
+
+
+@pytest.mark.parametrize("scope", [["--all"], ["--crawl-id", "research-crawl"]])
+def test_agent_reindex_continuation_pins_model_and_preserves_page_endpoint_and_timeout(monkeypatch, scope):
+    submitted = []
+    read_timeouts = []
+    endpoint = "https://api.example/custom/v1"
+    cursor = 'opaque $5; $(echo unsafe) "two"'
+
+    def handler(request):
+        assert request.url.path == "/custom/v1/embeddings/rebuild"
+        submitted.append(json.loads(request.content))
+        read_timeouts.append(request.extensions["timeout"]["read"])
+        return httpx.Response(200, json={
+            "model": "sentence-transformers",
+            "items": [rebuild_item()] if len(submitted) == 1 else [],
+            "next_cursor": cursor if len(submitted) == 1 else None,
+        })
+
+    def client_context(settings, **kwargs):
+        return httpx.Client(
+            base_url=settings.base_url, timeout=kwargs["timeout"], transport=httpx.MockTransport(handler),
+        )
+
+    monkeypatch.setattr(mdwb_cli, "_client_ctx", client_context)
+    runner = CliRunner()
+    result = runner.invoke(mdwb_cli.cli, [
+        "agent", "reindex", *scope, "--limit", "5", "--timeout", "17.5", "--api-base", endpoint,
+    ])
+    payload = AgentEnvelope.model_validate_json(result.stdout)
+    assert result.exit_code == 0 and payload.status == "complete", result.output
+    assert len(submitted) == 1  # --all selects a corpus; it never drains all pages automatically.
+    continuation, = payload.next_actions
+    command = shlex.split(continuation)
+    assert command[:5] == ["mdwb", "agent", "reindex", "--api-base", endpoint]
+    resumed = runner.invoke(mdwb_cli.cli, command[1:])
+    assert resumed.exit_code == 0, resumed.output
+    completed = AgentEnvelope.model_validate_json(resumed.stdout)
+    assert completed.data["items"] == [] and completed.next_actions == []
+    assert submitted[1] == {**submitted[0], "model": "sentence-transformers", "cursor": cursor}
+    assert read_timeouts == [17.5, 17.5]
+
+
+def test_agent_reindex_partial_page_keeps_results_and_offers_individual_failure_retry(monkeypatch):
+    submitted = []
+    failed = {
+        **rebuild_item("failed-capture"), "status": "failed", "stored": 0, "replaced": 0,
+        "error_code": "embedding-unavailable", "error": "Embedding provider unavailable.",
+    }
+    response = {
+        "model": "sentence-transformers", "items": [rebuild_item(), failed], "next_cursor": "next-page",
+    }
+
+    def handler(request):
+        submitted.append(json.loads(request.content))
+        return httpx.Response(200, json=response if len(submitted) == 1 else {
+            "model": "sentence-transformers", "items": [rebuild_item("failed-capture")], "next_cursor": None,
+        })
+
+    result, payload = invoke_agent(monkeypatch, handler, ["reindex", "--crawl-id", "research-crawl", "--limit", "2"])
+    assert result.exit_code == 2 and payload["ok"] and payload["status"] == "partial"
+    assert payload["data"] == response and payload["warnings"]
+    assert len(submitted) == 1
+    continuation, retry = payload["next_actions"]
+    assert shlex.split(continuation) == [
+        "mdwb", "agent", "reindex", "--crawl-id", "research-crawl", "--model", "sentence-transformers",
+        "--limit", "2", "--cursor", "next-page",
+    ]
+    retried, completed = invoke_agent(monkeypatch, handler, shlex.split(retry)[2:])
+    assert retried.exit_code == 0 and completed["status"] == "complete"
+    assert submitted[1] == {"job_id": "failed-capture", "all": False, "model": "sentence-transformers", "limit": 1}
+
+
+@pytest.mark.parametrize("failure", ["connection", "timeout", "interrupted", 408, 429, 503])
+def test_agent_reindex_transient_failure_preserves_same_page_retry(monkeypatch, failure):
+    submitted = []
+
+    def handler(request):
+        submitted.append(json.loads(request.content))
+        if len(submitted) == 1:
+            if failure == "connection":
+                raise httpx.ConnectError("https://user:private-token@api.example", request=request)
+            if failure == "timeout":
+                raise httpx.ReadTimeout("https://user:private-token@api.example", request=request)
+            if failure == "interrupted":
+                raise KeyboardInterrupt
+            return httpx.Response(failure, json={"detail": "temporarily unavailable"})
+        return httpx.Response(200, json={"model": "hash-bucket-v1", "items": [], "next_cursor": None})
+
+    result, payload = invoke_agent(monkeypatch, handler, [
+        "reindex", "--job-id", "capture", "--model", "hash-bucket-v1", "--limit", "5",
+        "--cursor", "original-token", "--timeout", "7.25",
+    ])
+    assert result.exit_code == 1 and payload["status"] == "error"
+    assert len(submitted) == 1 and payload["data"] == {}
+    assert "private-token" not in result.output and "agent watch" not in result.output
+    retry, = payload["next_actions"]
+    arguments = shlex.split(retry)[2:]
+    assert arguments[-2:] == ["--timeout", "7.25"]
+    resumed, completed = invoke_agent(monkeypatch, handler, arguments)
+    assert resumed.exit_code == 0 and completed["status"] == "complete"
+    assert submitted[0] == submitted[1]
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404])
+def test_agent_reindex_permanent_http_errors_do_not_broaden_or_retry(monkeypatch, status):
+    result, payload = invoke_agent(
+        monkeypatch, lambda request: httpx.Response(status, json={"detail": "Cannot rebuild this scope"}),
+        ["reindex", "--crawl-id", "unknown-or-foreign"],
+    )
+    assert result.exit_code == 1 and payload["status"] == "error"
+    assert payload["diagnostics"]["error"]["http_status"] == status
+    assert payload["data"] == {} and payload["next_actions"] == []
+
+
+@pytest.mark.parametrize("invalid", ["job", "item_model", "requested_model", "duplicate", "limit", "negative", "status"])
+def test_agent_reindex_rejects_invalid_response_before_publishing_actions(monkeypatch, invalid):
+    response = {"model": "sentence-transformers", "items": [rebuild_item()], "next_cursor": "unsafe-resume"}
+    options = ["--job-id", "capture", "--limit", "2"]
+    if invalid == "job":
+        response["items"][0]["job_id"] = "different-capture"
+    elif invalid == "item_model":
+        response["items"][0]["model"] = "hash-bucket-v1"
+    elif invalid == "requested_model":
+        options.extend(["--model", "hash-bucket-v1"])
+    elif invalid == "duplicate":
+        response["items"].append(rebuild_item())
+    elif invalid == "limit":
+        options = ["--all", "--limit", "1"]
+        response["items"].append(rebuild_item("second-capture"))
+    elif invalid == "negative":
+        response["items"][0]["stored"] = -1
+    else:
+        response["items"][0]["status"] = "unexpected"
+    result, payload = invoke_agent(monkeypatch, lambda request: httpx.Response(200, json=response), ["reindex", *options])
+    assert result.exit_code == 1 and payload["diagnostics"]["error"]["code"] == "invalid_response"
+    assert payload["data"] == {} and payload["next_actions"] == []
+
+
+@pytest.mark.parametrize("model", [None, "hash-bucket-v1", "sentence-transformers"])
+def test_store_embeddings_cli_omits_unspecified_model_and_preserves_explicit_override(monkeypatch, model):
+    submitted = []
+
+    def handler(request):
+        assert request.url.path == "/jobs/capture/embeddings/store"
+        submitted.append(json.loads(request.content))
+        return httpx.Response(200, json={"model": model or "sentence-transformers", "stored": 3, "replaced": 1, "dim": 384})
+
+    with httpx.Client(base_url="https://api.example", transport=httpx.MockTransport(handler)) as client:
+        monkeypatch.setattr(mdwb_cli, "_client", lambda *a, **kw: nullcontext(client))
+        result = CliRunner().invoke(mdwb_cli.cli, [
+            "store-embeddings", "capture", "--replace", "--json", "--api-base", "https://api.example",
+            *(["--model", model] if model is not None else []),
+        ])
+    assert result.exit_code == 0, result.output
+    assert submitted == [{"replace": True, **({"model": model} if model is not None else {})}]
+    assert json.loads(result.stdout)["model"] == (model or "sentence-transformers")
 
 
 def article_response(verb, *, partial=False):

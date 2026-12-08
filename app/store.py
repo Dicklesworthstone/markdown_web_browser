@@ -38,6 +38,7 @@ from app.tiler import TileSlice
 if TYPE_CHECKING:
     from app.capture import CaptureResult
     from app.citations import _SourceEvidence
+    from app.embeddings import SectionEmbedding
 
 LOGGER = logging.getLogger(__name__)
 
@@ -110,6 +111,10 @@ class _SearchWindow[T]:
 
 class BundleNotReadyError(RuntimeError):
     """The capture can still change the files that would be archived."""
+
+
+class EmbeddingSectionLimitError(ValueError):
+    """Canonical extraction exceeded an explicitly requested passage budget."""
 
 
 class RunRecord(SQLModel, table=True):
@@ -1682,6 +1687,104 @@ class Store:
             connection = session.connection()
             connection.exec_driver_sql("BEGIN")
             CrawlStore.validate_search_scope(connection, crawl_id, owner=scoped_owner)
+
+    def _index_rebuild_record(
+        self,
+        session: Session,
+        *,
+        job_id: str,
+        owner: str | None,
+        crawl_id: str | None = None,
+    ) -> RunRecord:
+        """Authorize the current completed source in the caller's transaction."""
+        from app.crawl_store import CrawlNotFoundError, CrawlStore
+        from app.retrieval import IndexRebuildError
+
+        scoped_owner = current_owner()
+        if scoped_owner is None:
+            scoped_owner = owner
+        record = session.get(RunRecord, job_id)
+        grant = session.get(ResourceOwner, f"job:{job_id}")
+        if (
+            record is None or record.owner_key != scoped_owner
+            or (grant is None and scoped_owner is not None)
+            or (grant is not None and grant.owner_key != scoped_owner)
+        ):
+            raise IndexRebuildError("capture_not_found", "Capture not found", 404)
+        if crawl_id is not None:
+            connection = session.connection()
+            try:
+                CrawlStore.validate_search_scope(connection, crawl_id, owner=scoped_owner)
+            except CrawlNotFoundError as exc:
+                raise IndexRebuildError("capture_not_found", "Capture not found in this crawl", 404) from exc
+            if connection.exec_driver_sql(
+                "SELECT 1 FROM crawl_pages WHERE crawl_id = ? AND job_id = ? LIMIT 1",
+                (crawl_id, job_id),
+            ).first() is None:
+                raise IndexRebuildError("capture_not_found", "Capture not found in this crawl", 404)
+        if record.status != "DONE":
+            raise IndexRebuildError("capture_not_ready", "Capture is not completed", 409)
+        return record
+
+    def index_rebuild_page(
+        self,
+        *,
+        owner: str | None,
+        cutoff: datetime,
+        after: tuple[datetime, str] | None = None,
+        limit: int = 1,
+        job_id: str | None = None,
+        crawl_id: str | None = None,
+    ) -> tuple[list[RunRecord], bool]:
+        """Select a stable, bounded page independently of mutable index state."""
+        from app.crawl_store import CrawlStore
+
+        if type(limit) is not int or not 1 <= limit <= 5:
+            raise ValueError("Rebuild page limit must be an integer between 1 and 5")
+        if not isinstance(cutoff, datetime):
+            raise ValueError("Rebuild cutoff must be a datetime")
+        if after is not None and (
+            not isinstance(after, tuple) or len(after) != 2
+            or not isinstance(after[0], datetime) or not isinstance(after[1], str)
+        ):
+            raise ValueError("Rebuild cursor must contain a timestamp and capture ID")
+
+        def sqlite_timestamp(value: datetime) -> datetime:
+            return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo is not None else value
+
+        scoped_owner = current_owner()
+        if scoped_owner is None:
+            scoped_owner = owner
+        with self.session() as session:
+            connection = session.connection()
+            connection.exec_driver_sql("BEGIN")
+            if crawl_id is not None:
+                CrawlStore.validate_search_scope(connection, crawl_id, owner=scoped_owner)
+            if job_id is not None:
+                self._index_rebuild_record(session, job_id=job_id, owner=scoped_owner, crawl_id=crawl_id)
+            statement = self._search_run_statement(
+                session, owner=scoped_owner, job_id=job_id, crawl_id=crawl_id,
+                state="DONE", url_contains=None, tag=None,
+            ).where(
+                func.coalesce(col(RunRecord.finished_at), col(RunRecord.started_at)) <= sqlite_timestamp(cutoff),
+            )
+            grants = select(ResourceOwner.resource).where(
+                col(ResourceOwner.resource) == "job:" + col(RunRecord.id),
+            )
+            if scoped_owner is None:
+                statement = statement.where(~grants.where(col(ResourceOwner.owner_key).is_not(None)).exists())
+            else:
+                statement = statement.where(grants.where(col(ResourceOwner.owner_key) == scoped_owner).exists())
+            if after is not None:
+                stamp, last_id = sqlite_timestamp(after[0]), after[1]
+                statement = statement.where(or_(
+                    col(RunRecord.started_at) > stamp,
+                    (col(RunRecord.started_at) == stamp) & (col(RunRecord.id) > last_id),
+                ))
+            rows = list(session.exec(
+                statement.order_by(col(RunRecord.started_at), col(RunRecord.id)).limit(limit + 1),
+            ))
+            return rows[:limit], len(rows) > limit
 
     def _search_run_statement(
         self,
@@ -3588,6 +3691,81 @@ class Store:
                 session.add(run)
             session.commit()
 
+    def replace_rebuilt_embeddings(
+        self,
+        *,
+        job_id: str,
+        owner: str | None,
+        markdown_sha256: str,
+        sections: Sequence[SectionEmbedding],
+        model: str,
+        crawl_id: str | None = None,
+    ) -> int:
+        """Replace one canonical index only while its source and ownership still match."""
+        from app.embeddings import SectionEmbedding, upsert_embeddings as _upsert
+        from app.retrieval import IndexRebuildError, _read_rebuild_markdown, _rebuild_sections
+
+        section_list = list(sections)
+        with self.session() as session:
+            connection = session.connection()
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            record = self._index_rebuild_record(
+                session, job_id=job_id, owner=owner, crawl_id=crawl_id,
+            )
+            markdown = _read_rebuild_markdown(self, record)
+            current_digest = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+            if current_digest != markdown_sha256:
+                raise IndexRebuildError(
+                    "source_changed", "Canonical Markdown changed while rebuilding; retry this capture", 409,
+                )
+            expected = {
+                spec["section_id"]: spec
+                for spec in _rebuild_sections(markdown, job_id=job_id)
+            }
+            if not isinstance(model, str) or not model.strip():
+                raise ValueError("A rebuild requires a nonempty embedding model")
+            if len(section_list) != len(expected):
+                raise ValueError("Rebuild embeddings must cover every canonical passage exactly once")
+            seen: set[str] = set()
+            for section in section_list:
+                if not isinstance(section, SectionEmbedding):
+                    raise ValueError("Rebuild requires source-bound section embeddings")
+                spec = expected.get(section.section_id)
+                source = section.source
+                if (
+                    spec is None or section.section_id in seen or source is None
+                    or section.model != model
+                    or source.markdown_sha256 != current_digest
+                    or source.start_char != spec["start_char"] or source.end_char != spec["end_char"]
+                    or source.text_sha256 != hashlib.sha256(spec["text"].encode("utf-8")).hexdigest()
+                    or section.tile_start != spec["tile_start"] or section.tile_end != spec["tile_end"]
+                ):
+                    raise ValueError("Rebuild embeddings do not match the canonical source")
+                seen.add(section.section_id)
+
+            removed = int(connection.exec_driver_sql(
+                "SELECT count(*) FROM section_embeddings WHERE run_id = ?", (job_id,),
+            ).scalar_one())
+            if section_list:
+                # The shared writer validates every vector and its space before
+                # deleting any previous row, and joins this transaction.
+                metadata = _upsert(
+                    session=session, run_id=job_id, sections=section_list,
+                    model=model, replace_run=True, commit=False,
+                )
+                assert metadata is not None
+                record.embedding_model, record.embedding_dim = metadata
+            else:
+                # Empty canonical input is authoritative, including stale
+                # metadata that survives without any vector rows.
+                for table in ("section_embeddings", "section_embedding_meta", "section_embedding_sources"):
+                    connection.exec_driver_sql(f"DELETE FROM {table} WHERE run_id = ?", (job_id,))
+                record.embedding_model = None
+                record.embedding_dim = None
+            session.add(record)
+            session.commit()
+            return removed
+
     def delete_section_embeddings(
         self,
         *,
@@ -4304,6 +4482,7 @@ def _extract_sections_for_embedding(
     job_id: str,
     tiles_total: int | None = None,
     evidence: _SourceEvidence | None = None,
+    max_sections: int | None = None,
 ) -> list[dict[str, Any]]:
     """Embed bounded visible passages with original spans and tile provenance.
 
@@ -4313,6 +4492,8 @@ def _extract_sections_for_embedding(
     text; oversized sections are partitioned using their exact visible source.
     Retrieval can reuse its parse so each document is parsed once.
     """
+    if max_sections is not None and (type(max_sections) is not int or max_sections < 1):
+        raise ValueError("Embedding passage limit must be a positive integer")
     if not markdown or not markdown.strip():
         return []
 
@@ -4328,6 +4509,8 @@ def _extract_sections_for_embedding(
 
     offset = region_index = 0
     for raw_line in markdown.splitlines(keepends=True):
+        if max_sections is not None and len(raw_sections) > max_sections:
+            raise EmbeddingSectionLimitError("Canonical Markdown exceeds the embedding passage limit")
         line_start = offset
         offset += len(raw_line)
         while region_index < len(evidence.visible) and evidence.visible[region_index][1] <= line_start:
@@ -4414,6 +4597,8 @@ def _extract_sections_for_embedding(
             }
         )
 
+    if max_sections is not None and len(raw_sections) > max_sections:
+        raise EmbeddingSectionLimitError("Canonical Markdown exceeds the embedding passage limit")
     out: list[dict[str, Any]] = []
     # Reserve every natural slug first. A repeated "Topic" must never take
     # the ID of a literal "Topic-2" elsewhere in the same document.
@@ -4455,6 +4640,8 @@ def _extract_sections_for_embedding(
                     "tile_start": tile_start,
                     "tile_end": tile_end,
                 })
+                if max_sections is not None and len(out) > max_sections:
+                    raise EmbeddingSectionLimitError("Canonical Markdown exceeds the embedding passage limit")
             continue
 
         tiles = sec.get("tiles") or []
@@ -4476,6 +4663,8 @@ def _extract_sections_for_embedding(
                 "tile_end": max(tile_start, tile_end),
             }
         )
+        if max_sections is not None and len(out) > max_sections:
+            raise EmbeddingSectionLimitError("Canonical Markdown exceeds the embedding passage limit")
 
     return out
 

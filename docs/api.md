@@ -162,7 +162,7 @@ The default `hash-bucket-v1` embedder is a deterministic local projection with c
 
 Capture indexing now binds each vector to the full Markdown revision, original section offsets, and embedding input. Changed files, incompatible embedding spaces, and historical unbound indexes are excluded from vector ranking and reported by `stale`, `incompatible`, and `unindexed`. Hybrid search can retain exact lexical matches from those captures while reporting `partial: true`. Reads are limited to 4 MiB per capture; `oversized` and `unreadable` report skipped sources. These are SQLite-backed search results; tile evidence is still verified separately by `/cite`.
 
-Reindex an existing capture with `POST /jobs/{id}/embeddings/store` and `{"model":"hash-bucket-v1","replace":true}` to add current source bindings. Omitting `sections` uses canonical Markdown. Supplying arbitrary `sections` produces unbound vectors and cannot assert captured-source provenance.
+Reindex an existing capture with `POST /jobs/{id}/embeddings/store` and `{"replace":true}` to add current source bindings. Its omitted `model` uses the configured capture backend, as does `mdwb store-embeddings <job-id> --replace`; an explicit model still selects that backend. Omitting `sections` uses canonical Markdown. Supplying arbitrary `sections` produces unbound vectors and cannot assert captured-source provenance. Use the bounded rebuild endpoint below to repair a crawl or corpus over resumable pages.
 
 Canonical indexing excludes hidden link destinations, titles, reference definitions, comments, and the generated Links Appendix. Literal code remains searchable, including example headings and source comments, without changing the enclosing section's tile provenance. Existing vectors whose inputs included excluded metadata are reported as stale until reindexed. Replacing an empty or metadata-only document clears its prior vectors and source bindings; `replace:false` preserves them. A document with no visible sections and no remaining stale vectors returns a complete empty search result.
 
@@ -182,6 +182,89 @@ sources. Suggested retry and lexical-search commands preserve the crawl and
 other filters. A semantic-to-lexical continuation explicitly retains the default
 `DONE` state filter. These are suggested commands; the requested search mode is
 never changed automatically.
+
+### Rebuild captured search indexes
+
+`POST /embeddings/rebuild` rebuilds current, source-bound passage indexes without
+recapturing pages. Select exactly one scope: `job_id`, `crawl_id`, or `all: true`.
+Collection scopes include only the caller's completed captures; a crawl scope
+also requires access to that crawl. A request processes one page with `limit`
+from 1 to 5, defaulting to 1. Each capture is limited to 4 MiB of Markdown and
+1,024 canonical passages; a source exceeding either rebuild limit reports an
+item failure and retains its previous index.
+
+```json
+{
+  "crawl_id": "crawl_example",
+  "limit": 2
+}
+```
+
+Omit `model` to select the server's configured `EMBEDDING_MODEL`, or supply it to
+select a specific backend. The response reports the effective model even for an
+empty page. A continuation pins that model and the original selection cutoff;
+captures completed after the first request do not enter the remaining pages.
+The opaque cursor belongs to the original owner and scope. Submit the returned
+`next_cursor` with the same scope and model to continue. A null cursor means the
+selected collection has been exhausted. Replacing indexes does not move captures
+between pages.
+
+```json
+{
+  "model": "hash-bucket-v1",
+  "items": [
+    {
+      "job_id": "capture_one",
+      "url": "https://example.org/article",
+      "model": "hash-bucket-v1",
+      "status": "rebuilt",
+      "markdown_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "stored": 3,
+      "replaced": 1
+    },
+    {
+      "job_id": "capture_two",
+      "url": "https://example.org/another-article",
+      "model": "hash-bucket-v1",
+      "status": "failed",
+      "stored": 0,
+      "replaced": 0,
+      "error_code": "embedding_failed",
+      "error": "Embedding generation failed; the previous index was preserved"
+    }
+  ],
+  "next_cursor": "opaque-continuation-token"
+}
+```
+
+Each item reports `rebuilt` or `failed`, the capture identity, the selected model,
+and the numbers of vectors stored and replaced. Successful items include the
+SHA-256 of the indexed Markdown. Failed items can include that digest when the
+source was readable, plus a safe error code and message. A provider or source
+failure leaves the previous complete index intact. Successful replacement commits
+vectors, source bindings, and index metadata together; empty visible Markdown
+clears the prior index. Rebuilding does not rewrite the captured Markdown or its
+publication evidence.
+
+```bash
+mdwb agent reindex --job-id capture_one
+mdwb agent reindex --crawl-id crawl_example --limit 2
+mdwb agent reindex --all --model sentence-transformers --limit 5
+```
+
+`--all` selects the owned corpus; every invocation still processes only one page.
+The JSON agent envelope preserves every item and provides `next_actions` for the
+next page and for individual failed captures. Continuations retain the scope,
+effective model, page size, API endpoint, and any custom timeout. Failure retries
+select one capture without carrying the collection cursor. These commands are
+suggestions and are never executed automatically.
+
+A successful page returns `complete` and exit code 0, including when more pages
+remain. Any failed item returns `partial` and exit code 2. Request failures return
+`error` and exit code 1; temporary HTTP or transport failures include a retry of
+the same page because a lost response does not establish which writes completed.
+The CLI read timeout defaults to 300 seconds and can be changed with `--timeout`.
+Use `--text` for a readable result instead of the default JSON envelope.
 
 ### Reading a captured article
 

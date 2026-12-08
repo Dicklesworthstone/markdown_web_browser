@@ -2484,6 +2484,22 @@ def _agent_search_command(request: Mapping[str, Any], *, mode: str | None = None
     return _agent_command(*arguments)
 
 
+def _agent_reindex_command(request: Mapping[str, Any], *, timeout: float = 300.0) -> str:
+    """Resume one bounded rebuild page without broadening its capture scope."""
+    arguments = ["reindex"]
+    for name in ("job_id", "crawl_id"):
+        if request.get(name) is not None:
+            arguments.extend(["--" + name.replace("_", "-"), str(request[name])])
+    if request.get("all"):
+        arguments.append("--all")
+    for name in ("model", "limit", "cursor"):
+        if request.get(name) is not None:
+            arguments.extend(["--" + name, str(request[name])])
+    if timeout != 300.0:
+        arguments.extend(["--timeout", str(timeout)])
+    return _agent_command(*arguments)
+
+
 def _agent_observed_diagnostics(snapshot: dict[str, Any]) -> dict[str, Any]:
     manifest = snapshot.get("manifest")
     if not isinstance(manifest, dict):
@@ -2771,6 +2787,78 @@ def agent_search(
             if request.mode != "lexical":
                 outcome["next_actions"].append(_agent_search_command(body, mode="lexical"))
     _run_agent("search", operation, json_output=json_output, api_base=api_base)
+
+
+@agent_cli.command("reindex")
+def agent_reindex(
+    job_id: Optional[str] = typer.Option(None, "--job-id", help="Rebuild one owned capture's search index"),
+    crawl_id: Optional[str] = typer.Option(None, "--crawl-id", help="Select completed captures from one owned crawl"),
+    all_captures: bool = typer.Option(False, "--all", help="Select all owned completed captures; process one page only"),
+    model: Optional[str] = typer.Option(None, "--model", help="Embedding backend; defaults to the server's capture backend"),
+    limit: int = typer.Option(1, "--limit", help="Captures to rebuild in this page (1–5)"),
+    cursor: Optional[str] = typer.Option(None, "--cursor", help="Opaque continuation from a previous rebuild page"),
+    timeout: float = typer.Option(300.0, "--timeout", help="Maximum seconds to wait for the rebuild response"),
+    api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
+    json_output: bool = typer.Option(True, "--json/--text"),
+) -> None:
+    """Rebuild one bounded page of captured search indexes and return resume commands."""
+    def operation(outcome: dict[str, Any]) -> None:
+        from app.schemas import EmbeddingRebuildRequest, EmbeddingRebuildResponse
+
+        try:
+            request = EmbeddingRebuildRequest.model_validate({
+                "job_id": job_id, "crawl_id": crawl_id, "all": all_captures,
+                "model": model, "limit": limit, "cursor": cursor,
+            })
+            if not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError("Rebuild timeout must be finite and positive")
+        except ValueError as exc:
+            raise _AgentFailure("invalid_request", "Choose exactly one rebuild scope and valid page options.") from exc
+        body = request.model_dump(mode="json", exclude_none=True)
+        retry = _agent_reindex_command(body, timeout=timeout)
+        try:
+            with _client_ctx(
+                _resolve_settings(api_base),
+                timeout=httpx.Timeout(connect=10.0, read=timeout, write=30.0, pool=10.0),
+            ) as client:
+                data = _agent_json(client.post("/embeddings/rebuild", json=body), EmbeddingRebuildResponse)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in {408, 429} or exc.response.status_code >= 500:
+                outcome["next_actions"] = [retry]
+            raise
+        except httpx.RequestError:
+            outcome["next_actions"] = [retry]
+            raise
+        except KeyboardInterrupt as exc:
+            outcome["next_actions"] = [retry]
+            raise _AgentFailure("interrupted", "Index rebuild interrupted before a response was received.") from exc
+
+        items = data["items"]
+        if len(items) > request.limit or len({item["job_id"] for item in items}) != len(items):
+            raise ValueError("Rebuild result exceeds the page or repeats a capture")
+        if request.model is not None and data["model"] != request.model:
+            raise ValueError("Rebuild result changed the requested embedding backend")
+        if any(
+            item["model"] != data["model"] or (request.job_id is not None and item["job_id"] != request.job_id)
+            for item in items
+        ):
+            raise ValueError("Rebuild result changed the capture or embedding backend")
+        outcome["data"] = data
+        if data.get("next_cursor"):
+            outcome["next_actions"].append(_agent_reindex_command(
+                {**body, "model": data["model"], "cursor": data["next_cursor"]}, timeout=timeout,
+            ))
+        failed = [item for item in items if item["status"] == "failed"]
+        if failed:
+            outcome["status"] = "partial"
+            outcome["warnings"].append("Some capture indexes could not be rebuilt; see data.items for each failure.")
+            outcome["next_actions"].extend(
+                _agent_reindex_command(
+                    {"job_id": item["job_id"], "model": data["model"], "limit": 1}, timeout=timeout,
+                )
+                for item in failed
+            )
+    _run_agent("reindex", operation, json_output=json_output, api_base=api_base)
 
 
 def _agent_article_extraction(
@@ -3383,18 +3471,23 @@ def share(
 @cli.command(name="store-embeddings")
 def store_embeddings_cmd(
     job_id: str = typer.Argument(..., help="Job identifier"),
-    model: str = typer.Option("hash-bucket-v1", "--model"),
+    model: Optional[str] = typer.Option(
+        None, "--model", help="Embedding backend; defaults to the server's capture backend"
+    ),
     replace: bool = typer.Option(False, "--replace/--no-replace"),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     json_output: bool = typer.Option(False, "--json"),
     http2: bool = typer.Option(True, "--http2/--no-http2"),
 ) -> None:
-    """Re-compute and persist section embeddings (POST /jobs/{id}/embeddings/store)."""
+    """Re-compute and persist passage embeddings (POST /jobs/{id}/embeddings/store)."""
     api_root = _resolve_settings(api_base).base_url
+    body: dict[str, Any] = {"replace": replace}
+    if model is not None:
+        body["model"] = model
     with _client(_resolve_settings(api_root), http2=http2, timeout=60.0) as client:
         response = client.post(
             f"{api_root}/jobs/{job_id}/embeddings/store",
-            json={"model": model, "replace": replace},
+            json=body,
         )
         response.raise_for_status()
         data = response.json()

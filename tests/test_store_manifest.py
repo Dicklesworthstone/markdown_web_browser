@@ -3139,7 +3139,7 @@ async def test_crawl_catalog_keeps_owner_status_and_stable_pagination(tmp_path, 
         assert journal.request_cancel("older", owner="alice")
         now += timedelta(days=1)
         _create_catalog_parent(journal, "new-b", owner="alice")
-        journal.fail("new-b", owner="alice", error="capture admission failed")
+        journal.request_failure("new-b", owner="alice", error="capture admission failed")
         _create_catalog_parent(journal, "new-a", owner="alice")
         _create_catalog_parent(journal, "bob", owner="bob")
         _create_catalog_parent(journal, "anonymous")
@@ -3310,7 +3310,7 @@ async def test_crawl_catalog_counts_and_page_aggregates_share_a_read_snapshot(tm
         updated = True
         _create_catalog_parent(writer, "newest", owner="alice")
         writer.skip_page("selected", parent.config["seed_url"], owner="alice")
-        writer.fail("selected", owner="alice", error="peer failure")
+        writer.request_failure("selected", owner="alice", error="peer failure")
 
     event.listen(store.engine, "after_cursor_execute", change_after_count)
     try:

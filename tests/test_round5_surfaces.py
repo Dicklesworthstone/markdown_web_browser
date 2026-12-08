@@ -359,10 +359,10 @@ def test_raw_events_returns_single_json_array(
         {"sequence": 2, "event": "cache_hit", "data": {}},
     ]
 
-    def _events(job_id, since=None, min_sequence=0):
+    async def _events(job_id, min_sequence=None):
         return list(events)
 
-    monkeypatch.setattr(main_mod.JOB_MANAGER, "get_events", _events)
+    monkeypatch.setattr(main_mod.JOB_MANAGER, "replay_job_events", _events)
     r = client.get("/jobs/abc/raw")
     assert r.status_code == 200
     body = r.json()

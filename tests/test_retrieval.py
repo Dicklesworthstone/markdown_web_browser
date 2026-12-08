@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import math
 from pathlib import Path
@@ -86,6 +86,44 @@ def _bind(store: Store, job_id: str, vector: list[float]) -> list[SectionEmbeddi
     ]
     store.upsert_embeddings(run_id=job_id, sections=sections)
     return sections
+
+
+def _ready_for_rebuild(
+    store: Store, job_ids: list[str], *, started_at: datetime | None = None,
+    finished_at: datetime | None = None,
+) -> None:
+    """Complete fixture timestamps and the same grants admitted jobs receive."""
+    from app.auth import ResourceOwner
+
+    with store.session() as session:
+        for job_id in job_ids:
+            run = session.get(RunRecord, job_id)
+            assert run is not None
+            if started_at is not None:
+                run.started_at = started_at
+            if run.status == "DONE":
+                run.finished_at = finished_at or datetime.now(timezone.utc)
+            session.add(run)
+            if run.owner_key is not None:
+                grant = session.get(ResourceOwner, f"job:{job_id}")
+                if grant is None:
+                    grant = ResourceOwner(resource=f"job:{job_id}", owner_key=run.owner_key)
+                grant.owner_key = run.owner_key
+                session.add(grant)
+        session.commit()
+
+
+def _saved_index(store: Store, job_id: str) -> tuple:
+    with store.session() as session:
+        tables = tuple(
+            tuple(tuple(row) for row in session.connection().exec_driver_sql(
+                f"SELECT * FROM {table} WHERE run_id = ? ORDER BY section_id", (job_id,),
+            ).all())
+            for table in ("section_embeddings", "section_embedding_meta", "section_embedding_sources")
+        )
+        run = session.get(RunRecord, job_id)
+        assert run is not None
+        return (*tables, (run.embedding_model, run.embedding_dim))
 
 
 async def _search(
@@ -710,11 +748,13 @@ def test_passage_ids_cannot_collide_with_numbered_duplicate_or_literal_passage_h
     assert all(section_id.startswith("topic::p") for section_id in ids[:-3])
 
 
+@pytest.mark.parametrize("bounded", [False, True], ids=["legacy-endpoint", "bounded-rebuild"])
 def test_old_oversized_section_binding_is_stale_until_public_passage_rebuild(
-    store: Store, monkeypatch: pytest.MonkeyPatch,
+    store: Store, monkeypatch: pytest.MonkeyPatch, bounded: bool,
 ) -> None:
     markdown = "# Topic\n" + "Read this complete source paragraph.\n\n" * 1000
     _capture(store, "legacy-large", markdown)
+    _ready_for_rebuild(store, ["legacy-large"])
     old_text = "Topic\n" + markdown.removeprefix("# Topic\n").strip()
     store.upsert_embeddings(run_id="legacy-large", sections=[SectionEmbedding(
         section_id="topic", tile_start=0, tile_end=0, vector=_vector(1),
@@ -729,12 +769,23 @@ def test_old_oversized_section_binding_is_stale_until_public_passage_rebuild(
     before = client.post("/jobs/search", json=query).json()
     assert before["partial"] and before["stale"] == before["unindexed"] == 1
     assert before["matches"] == []
-    rebuilt = client.post("/jobs/legacy-large/embeddings/store", json={"replace": True})
+    rebuilt = client.post(
+        "/embeddings/rebuild" if bounded else "/jobs/legacy-large/embeddings/store",
+        json={"job_id": "legacy-large"} if bounded else {"replace": True},
+    )
     assert rebuilt.status_code == 200, rebuilt.text
-    assert rebuilt.json()["stored"] > 1
+    item = rebuilt.json()["items"][0] if bounded else rebuilt.json()
+    assert item["stored"] > 1
+    if bounded:
+        assert item["status"] == "rebuilt" and item["replaced"] == 1
+        assert item["markdown_sha256"] == hashlib.sha256(markdown.encode()).hexdigest()
+        assert rebuilt.json()["next_cursor"] is None
     after = client.post("/jobs/search", json=query).json()
     assert not after["partial"] and after["matches"]
     assert all(hit["section_id"].startswith("topic::p") for hit in after["matches"])
+    for hit in after["matches"]:
+        assert hit["quote"] == markdown[hit["match_start"]:hit["match_end"]]
+        assert hit["markdown_sha256"] == hashlib.sha256(markdown.encode()).hexdigest()
 
 
 @pytest.mark.asyncio
@@ -1286,7 +1337,9 @@ async def test_crawl_scope_keeps_completed_captures_after_parent_pause_and_reope
         journal.complete_page("crawl-docs", paused, owner=None, status="cancelled")
         assert journal.finish_if_idle("crawl-docs", owner=None)
     elif parent_state == "failed":
-        journal.fail("crawl-docs", owner=None, error="parent interrupted")
+        journal.request_failure("crawl-docs", owner=None, error="parent interrupted")
+        journal.complete_page("crawl-docs", paused, owner=None, status="success")
+        assert journal.finish_if_idle("crawl-docs", owner=None)
     elif parent_state == "completed":
         journal.complete_page("crawl-docs", paused, owner=None, status="success")
         journal.skip_page("crawl-docs", "https://example.com/docs/queued", owner=None)
@@ -1448,3 +1501,325 @@ def test_public_crawl_search_hides_missing_and_foreign_scopes_before_embedding(
             "query": "needle", "crawl_id": crawl_id,
         }, headers={main.settings.API_KEY_HEADER: alice})
         assert response.status_code == 422, response.text
+
+
+@pytest.mark.parametrize("payload", [
+    {}, {"all": False}, {"job_id": "one", "all": True},
+    {"job_id": "one", "crawl_id": "crawl"}, {"all": True, "limit": 0},
+    {"all": True, "limit": 6}, {"job_id": ""},
+])
+def test_bounded_rebuild_rejects_invalid_scope_and_batch_size_before_provider(
+    store: Store, monkeypatch: pytest.MonkeyPatch, payload: dict,
+) -> None:
+    import app.main as main
+
+    client = _search_client(store, monkeypatch)
+    calls = []
+
+    async def forbidden_provider(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("Invalid rebuild request reached an embedding provider")
+
+    monkeypatch.setattr(main, "_embed_texts", forbidden_provider)
+    response = client.post("/embeddings/rebuild", json=payload)
+    assert response.status_code == 422, response.text
+    assert calls == []
+
+
+def test_bounded_rebuild_authorizes_capture_crawl_and_grant_before_provider(
+    store: Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.main as main
+    from app.auth import ResourceOwner, create_api_key
+
+    _, pages = _crawl_collection(store, owner="owner:alice")
+    member_ids = [page.job_id for page in pages.values() if page.job_id is not None]
+    _ready_for_rebuild(store, member_ids)
+    for job_id, owner in (("outside", "owner:alice"), ("foreign", "owner:bob"), ("anonymous", None)):
+        _capture(store, job_id, f"# {job_id}\nSource belonging to {job_id}.\n", owner=owner)
+        _ready_for_rebuild(store, [job_id])
+    revoked_id = pages["other-tag"].job_id
+    assert revoked_id is not None
+    with store.session() as session:
+        alice, _ = create_api_key(session, "Alice", owner="alice", rate_limit=1000)
+        bob, _ = create_api_key(session, "Bob", owner="bob", rate_limit=1000)
+        grant = session.get(ResourceOwner, f"job:{revoked_id}")
+        assert grant is not None
+        grant.owner_key = "owner:bob"
+        session.add(grant)
+        session.commit()
+    client = _search_client(store, monkeypatch, require_key=True)
+    calls = []
+
+    async def provider(model, texts):
+        calls.append((model, list(texts)))
+        return EMBEDDING_DIM, [_vector(1) for _ in texts], _space()
+
+    monkeypatch.setattr(main, "_embed_texts", provider)
+    headers = {main.settings.API_KEY_HEADER: alice}
+    assert client.post("/embeddings/rebuild", json={"all": True}).status_code == 401
+    for key, payload, expected in (
+        (bob, {"crawl_id": "crawl-docs"}, 404),
+        (alice, {"crawl_id": "missing"}, 404),
+        (alice, {"job_id": "foreign"}, 404),
+        (alice, {"job_id": "missing"}, 404),
+        (alice, {"job_id": revoked_id}, 404),
+        (alice, {"job_id": pages["failed"].job_id}, 409),
+    ):
+        response = client.post(
+            "/embeddings/rebuild", json=payload,
+            headers={main.settings.API_KEY_HEADER: key},
+        )
+        assert response.status_code == expected, response.text
+    assert calls == []
+
+    response = client.post("/embeddings/rebuild", json={"crawl_id": "crawl-docs", "limit": 5}, headers=headers)
+    assert response.status_code == 200, response.text
+    expected = {pages[name].job_id for name in ("seed", "article", "paused")}
+    assert {item["job_id"] for item in response.json()["items"]} == expected
+    assert all(item["status"] == "rebuilt" for item in response.json()["items"])
+    assert response.json()["next_cursor"] is None
+    assert len(calls) == len(expected)
+
+    corpus = client.post("/embeddings/rebuild", json={"all": True, "limit": 5}, headers=headers)
+    assert corpus.status_code == 200, corpus.text
+    assert {item["job_id"] for item in corpus.json()["items"]} == expected | {"outside"}
+    foreign = client.post(
+        "/embeddings/rebuild", json={"all": True, "limit": 5},
+        headers={main.settings.API_KEY_HEADER: bob},
+    )
+    assert foreign.status_code == 200, foreign.text
+    assert [item["job_id"] for item in foreign.json()["items"]] == ["foreign"]
+    monkeypatch.setattr(main, "settings", replace(main.settings, REQUIRE_API_KEY=False))
+    anonymous = client.post("/embeddings/rebuild", json={"all": True, "limit": 5})
+    assert anonymous.status_code == 200, anonymous.text
+    assert [item["job_id"] for item in anonymous.json()["items"]] == ["anonymous"]
+
+
+def test_bounded_rebuild_cursor_pins_completion_cutoff_keyset_and_default_model(
+    store: Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.main as main
+
+    base = datetime.now(timezone.utc) - timedelta(minutes=1)
+    for job_id in ("first", "second", "third"):
+        _capture(store, job_id, f"# {job_id}\nCanonical source {job_id}.\n")
+        _ready_for_rebuild(store, [job_id], started_at=base, finished_at=base + timedelta(seconds=1))
+    _capture(store, "late", "# Late\nStill capturing when enumeration starts.\n", state="CAPTURING")
+    _ready_for_rebuild(store, ["late"], started_at=base)
+    client = _search_client(store, monkeypatch)
+    monkeypatch.setattr(main, "settings", replace(
+        main.settings, embedders=replace(main.settings.embedders, default_model="hash-bucket-v1"),
+    ))
+    calls = []
+
+    async def provider(model, texts):
+        calls.append((model, list(texts)))
+        return EMBEDDING_DIM, [_vector(1) for _ in texts], _space()
+
+    monkeypatch.setattr(main, "_embed_texts", provider)
+    first = client.post("/embeddings/rebuild", json={"all": True})
+    assert first.status_code == 200, first.text
+    first_page = first.json()
+    assert first_page["model"] == "hash-bucket-v1"
+    assert [item["job_id"] for item in first_page["items"]] == ["first"]
+    cursor = first_page["next_cursor"]
+    assert cursor
+    # Both an old admission completing now and a brand-new run must remain
+    # outside this traversal. Updating index metadata must not reorder it.
+    with store.session() as session:
+        late = session.get(RunRecord, "late")
+        assert late is not None
+        late.status = "DONE"
+        late.finished_at = datetime.now(timezone.utc)
+        session.add(late)
+        session.commit()
+    _capture(store, "new", "# New\nCaptured after the first rebuild batch.\n")
+    _ready_for_rebuild(store, ["new"])
+    monkeypatch.setattr(main, "settings", replace(
+        main.settings, embedders=replace(main.settings.embedders, default_model="openai-compatible"),
+    ))
+    changed_model = client.post("/embeddings/rebuild", json={
+        "all": True, "cursor": cursor, "model": "openai-compatible",
+    })
+    assert changed_model.status_code == 400, changed_model.text
+    assert len(calls) == 1
+    selected = ["first"]
+    while cursor is not None:
+        response = client.post("/embeddings/rebuild", json={"all": True, "cursor": cursor})
+        assert response.status_code == 200, response.text
+        batch = response.json()
+        assert batch["model"] == "hash-bucket-v1" and len(batch["items"]) == 1
+        assert all(item["model"] == "hash-bucket-v1" and item["status"] == "rebuilt" for item in batch["items"])
+        selected.extend(item["job_id"] for item in batch["items"])
+        cursor = batch["next_cursor"]
+    assert selected == ["first", "second", "third"]
+    assert len(calls) == 3 and all(model == "hash-bucket-v1" for model, _ in calls)
+
+
+@pytest.mark.parametrize(("failure", "error_code"), [
+    ("provider", "embedding_failed"), ("cardinality", "embedding_failed"),
+    ("source-change", "source_changed"), ("publication", "persistence_failed"),
+])
+def test_bounded_rebuild_failure_keeps_prior_vectors_bindings_and_metadata(
+    store: Store, monkeypatch: pytest.MonkeyPatch, failure: str, error_code: str,
+) -> None:
+    import app.main as main
+    from uuid import uuid4
+
+    _capture(store, "atomic-rebuild", "# Guide\nAn existing searchable fact.\n")
+    _ready_for_rebuild(store, ["atomic-rebuild"])
+    _bind(store, "atomic-rebuild", _vector(1))
+    before = _saved_index(store, "atomic-rebuild")
+    private_detail = uuid4().hex
+    client = _search_client(store, monkeypatch)
+
+    async def provider(model, texts):
+        if failure == "provider":
+            raise RuntimeError(private_detail)
+        if failure == "source-change":
+            store._paths_for_job("atomic-rebuild").markdown_path.write_text(
+                "# Guide\nA newer source revision published during embedding.\n", encoding="utf-8",
+            )
+        vectors = [] if failure == "cardinality" else [_vector(0, 1) for _ in texts]
+        return EMBEDDING_DIM, vectors, _space()
+
+    def fail_publication(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("INSERT INTO section_embeddings "):
+            raise RuntimeError(private_detail)
+
+    monkeypatch.setattr(main, "_embed_texts", provider)
+    if failure == "publication":
+        event.listen(store.engine, "before_cursor_execute", fail_publication)
+    try:
+        response = client.post("/embeddings/rebuild", json={"job_id": "atomic-rebuild"})
+    finally:
+        if failure == "publication":
+            event.remove(store.engine, "before_cursor_execute", fail_publication)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert len(result["items"]) == 1 and result["next_cursor"] is None
+    item = result["items"][0]
+    assert item["job_id"] == "atomic-rebuild" and item["status"] == "failed"
+    assert item["stored"] == item["replaced"] == 0
+    assert item["error_code"] == error_code and item["error"]
+    assert private_detail not in response.text
+    assert _saved_index(store, "atomic-rebuild") == before
+
+
+def test_bounded_rebuild_empty_canonical_source_clears_without_loading_provider(
+    store: Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.main as main
+
+    _capture(store, "empty-rebuild", "# Guide\nPreviously searchable instructions.\n")
+    _ready_for_rebuild(store, ["empty-rebuild"])
+    _bind(store, "empty-rebuild", _vector(1))
+    empty = "<!-- metadata only -->\n## Links Appendix\n<!-- links-appendix: generated -->\nhidden\n"
+    store._paths_for_job("empty-rebuild").markdown_path.write_text(empty, encoding="utf-8")
+    client = _search_client(store, monkeypatch)
+    calls = []
+
+    async def forbidden_provider(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("An empty canonical replacement needs no embedding provider")
+
+    monkeypatch.setattr(main, "_embed_texts", forbidden_provider)
+    response = client.post("/embeddings/rebuild", json={"job_id": "empty-rebuild"})
+    assert response.status_code == 200, response.text
+    item = response.json()["items"][0]
+    assert item["status"] == "rebuilt" and item["stored"] == 0 and item["replaced"] == 1
+    assert item["markdown_sha256"] == hashlib.sha256(empty.encode()).hexdigest()
+    assert calls == []
+    assert _saved_index(store, "empty-rebuild") == ((), (), (), (None, None))
+
+
+@pytest.mark.parametrize(("source", "error_code"), [
+    ("passage-limit", "source_too_large"), ("byte-limit", "source_too_large"),
+    ("invalid-utf8", "source_unavailable"),
+])
+def test_bounded_rebuild_refuses_unsafe_source_before_provider_without_losing_index(
+    store: Store, monkeypatch: pytest.MonkeyPatch, source: str, error_code: str,
+) -> None:
+    import app.main as main
+
+    _capture(store, "source-limit", "# Guide\nAn existing indexed source.\n")
+    _ready_for_rebuild(store, ["source-limit"])
+    _bind(store, "source-limit", _vector(1))
+    before = _saved_index(store, "source-limit")
+    data = (
+        "".join(f"# Section {index}\nVisible fact.\n" for index in range(1025)).encode()
+        if source == "passage-limit" else b"x" * (4 * 1024 * 1024 + 1)
+        if source == "byte-limit" else b"\xff"
+    )
+    store._paths_for_job("source-limit").markdown_path.write_bytes(data)
+    client = _search_client(store, monkeypatch)
+    calls = []
+
+    async def forbidden_provider(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("Invalid canonical source reached an embedding provider")
+
+    monkeypatch.setattr(main, "_embed_texts", forbidden_provider)
+    response = client.post("/embeddings/rebuild", json={"job_id": "source-limit"})
+    assert response.status_code == 200, response.text
+    item = response.json()["items"][0]
+    assert item["status"] == "failed" and item["error_code"] == error_code
+    assert item["stored"] == item["replaced"] == 0
+    assert calls == [] and _saved_index(store, "source-limit") == before
+
+
+@pytest.mark.asyncio
+async def test_bounded_rebuild_cancelled_request_drains_atomic_write_and_retains_io_slot(
+    store: Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    import app.main as main
+
+    _capture(store, "cancel-rebuild", "# Guide\nA source whose replacement is admitted.\n")
+    _ready_for_rebuild(store, ["cancel-rebuild"])
+    _bind(store, "cancel-rebuild", _vector(0, 1))
+    before = _saved_index(store, "cancel-rebuild")
+    entered, release, finished, second_started = (threading.Event() for _ in range(4))
+    replace_index = store.replace_rebuilt_embeddings
+
+    def blocked_write(**kwargs):
+        entered.set()
+        assert release.wait(5)
+        result = replace_index(**kwargs)
+        finished.set()
+        return result
+
+    async def provider(model, texts):
+        return EMBEDDING_DIM, [_vector(1) for _ in texts], _space()
+
+    store._io_semaphore = asyncio.Semaphore(1)
+    monkeypatch.setattr(main, "store", store)
+    monkeypatch.setattr(main, "settings", replace(main.settings, REQUIRE_API_KEY=False))
+    monkeypatch.setattr(main, "_embed_texts", provider)
+    monkeypatch.setattr(store, "replace_rebuilt_embeddings", blocked_write)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+        request = asyncio.create_task(client.post("/embeddings/rebuild", json={"job_id": "cancel-rebuild"}))
+        second = None
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            request.cancel()
+            await asyncio.sleep(0)
+            request.cancel()
+            second = asyncio.create_task(store._run_file_io(second_started.set))
+            await asyncio.sleep(0.03)
+            assert not request.done() and not finished.is_set()
+            assert store._io_semaphore.locked() and not second_started.is_set()
+            assert _saved_index(store, "cancel-rebuild") == before
+        finally:
+            release.set()
+            await asyncio.gather(request, return_exceptions=True)
+            if second is not None:
+                await second
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    assert finished.is_set() and second_started.is_set()
+    assert not store._io_semaphore.locked()
+    assert _saved_index(store, "cancel-rebuild") != before
+    total, matches = store.search_section_embeddings(job_id="cancel-rebuild", vector=_vector(1), top_k=1)
+    assert total == 1 and matches[0].similarity == 1
