@@ -77,6 +77,7 @@ from app.schemas import (
     BatchJobItem,
     BatchJobRequest,
     BatchJobResponse,
+    BatchListResponse,
     CitationRequest,
     ArticleReadPage,
     ArticleReadRequest,
@@ -433,6 +434,8 @@ async def access_control(request: Request, call_next):
                 resource = f"job:{match.group(1)}"
             if path.startswith("/crawl/"):
                 resource = f"crawl:{path.split('/')[2]}"
+            if path.startswith("/batches/"):
+                resource = f"batch:{path.split('/')[2]}"
             # A keyed reprocess retry authorizes its independently owned target
             # receipt even if the original source has since been pruned. New
             # admission checks the source grant before copying and at commit.
@@ -876,7 +879,10 @@ async def schema_discovery() -> dict[str, Any]:
         "endpoints": {
             "capture": {
                 "POST /jobs": "Submit a single URL. Returns 202 + JobSnapshot.",
-                "POST /jobs/batch": "Submit up to 200 URLs in one request. Returns 202 + BatchJobResponse with per-URL cache_hit and job_id.",
+                "POST /jobs/batch": "Submit up to 200 ordered URL positions. Include Idempotency-Key for a durable parent that recovers pending work under queue pressure and returns the same child IDs on retry.",
+                "GET /batches": "List this owner's durable batches with bounded limit/offset pagination.",
+                "GET /batches/{id}": "Observe every ordered batch slot, including pending admissions and current child outcomes.",
+                "POST /batches/{id}/cancel": "Persist cancellation for pending slots and active children; cancel_requested acknowledges intent while writers drain.",
                 "POST /jobs/crawl": "Start a durable breadth-first crawl with max_depth 0-2 and max_concurrency 1-16.",
                 "POST /jobs/{id}/reprocess": "Create a new OCR job from verified saved pixels and DOM. Optional OCR/semantic overrides; no browser navigation. Returns 202 + JobReprocessResponse.",
                 "POST /replay": "Replay a stored manifest by enqueueing a new capture.",
@@ -957,7 +963,7 @@ async def schema_discovery() -> dict[str, Any]:
         },
         "agent_tips": [
             "Always pass reuse_cache=true on retry; the cache_key is content-addressed and stable.",
-            "Prefer POST /jobs/batch for >2 URLs to amortize connection overhead.",
+            "For bulk captures use POST /jobs/batch with a retained Idempotency-Key, then observe /batches/{id}; pending slots do not yet have an accessible individual job.",
             "Prefer GET /jobs/{id}/result.json over /result.md when you need a TOC or outbound link list.",
             "GET /schema gives a 5-KB intent map; GET /openapi.json gives the full type schema (~50 KB).",
             "Webhooks (DONE/FAILED) beat polling for long captures.",
@@ -1128,6 +1134,14 @@ async def batch_create_jobs(request: BatchJobRequest, http_request: Request) -> 
     pay N×RTT overhead. The response is a list of per-URL outcomes mirroring
     the single-URL POST /jobs contract (id, state, cache_hit, etc.).
     """
+    key = _request_idempotency_key(http_request)
+    if key is not None:
+        try:
+            return BatchJobResponse(**await JOB_MANAGER.create_batch(request, idempotency_key=key))
+        except CaptureAdmissionConflict:
+            raise
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     owner = get_request_owner(http_request)
     items: list[BatchJobItem] = []
     cache_hits = 0
@@ -1165,6 +1179,38 @@ async def batch_create_jobs(request: BatchJobRequest, http_request: Request) -> 
         failed=failed,
         items=items,
     )
+
+
+@app.get("/batches", response_model=BatchListResponse)
+async def list_batches(limit: int = 50, offset: int = 0) -> BatchListResponse:
+    if not 1 <= limit <= 100 or offset < 0:
+        raise HTTPException(status_code=422, detail="Invalid batch catalog bounds")
+    items, total = await _await_thread_write(
+        JOB_MANAGER.store.list_batches, owner=current_owner(), limit=limit, offset=offset,
+    )
+    return BatchListResponse(
+        items=[BatchJobResponse(**item) for item in items], total=total,
+        filtered=len(items), limit=limit, offset=offset,
+    )
+
+
+@app.get("/batches/{batch_id}", response_model=BatchJobResponse)
+async def batch_status(batch_id: str) -> BatchJobResponse:
+    snapshot = await JOB_MANAGER.get_batch(batch_id)
+    if snapshot is None:
+        raise HTTPException(status_code=404, detail="Batch not found")
+    return BatchJobResponse(**snapshot)
+
+
+@app.post("/batches/{batch_id}/cancel", response_model=BatchJobResponse)
+async def cancel_batch(batch_id: str) -> BatchJobResponse:
+    try:
+        snapshot = await JOB_MANAGER.cancel_batch(batch_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Batch not found") from None
+    if snapshot is None:
+        raise HTTPException(status_code=404, detail="Batch not found")
+    return BatchJobResponse(**snapshot)
 
 
 @app.post("/jobs/crawl", response_model=CrawlResponse, status_code=status.HTTP_202_ACCEPTED)

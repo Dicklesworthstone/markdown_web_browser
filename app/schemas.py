@@ -799,6 +799,8 @@ class BatchJobItem(BaseModel):
     state: str | None = None
     cache_hit: bool = False
     error: str | None = None
+    index: int | None = Field(default=None, ge=0)
+    admission_status: Literal["pending", "admitted", "failed", "cancelled", "unavailable"] | None = None
 
 
 class BatchJobResponse(BaseModel):
@@ -809,6 +811,26 @@ class BatchJobResponse(BaseModel):
     queued: int
     failed: int
     items: list[BatchJobItem]
+    batch_id: str | None = None
+    state: Literal["running", "completed", "failed", "cancelled"] | None = None
+    pending: int = Field(default=0, ge=0)
+    admitted: int = Field(default=0, ge=0)
+    active: int = Field(default=0, ge=0)
+    completed: int = Field(default=0, ge=0)
+    cancelled: int = Field(default=0, ge=0)
+    unavailable: int = Field(default=0, ge=0)
+    cancel_requested: bool = False
+    created_at: str | None = None
+
+
+class BatchListResponse(BaseModel):
+    """Owner-scoped durable batches, including work awaiting capture capacity."""
+
+    items: list[BatchJobResponse]
+    total: int = Field(ge=0)
+    filtered: int = Field(ge=0)
+    limit: int = Field(ge=1, le=100)
+    offset: int = Field(ge=0)
 
 
 class JobListItem(BaseModel):

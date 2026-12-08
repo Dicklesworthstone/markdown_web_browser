@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
@@ -13,8 +14,8 @@ import pytest
 from app import jobs, main
 from app.auth import ResourceOwner, claim_resource, create_api_key, queued_owner
 from app.jobs import JobManager
-from app.schemas import JobCreateRequest
-from app.store import StorageConfig, Store
+from app.schemas import BatchJobRequest, JobCreateRequest
+from app.store import DispatchCapacityError, StorageConfig, Store
 from tests.test_job_manager import _fake_runner
 
 
@@ -418,6 +419,82 @@ async def test_keyed_cache_hit_keeps_a_durable_dispatch_and_reusable_receipt(cap
     assert _counts(cold.store) == {"runs": 2, "dispatches": 2, "receipts": 1}
 
 
+async def test_cold_cache_snapshot_uses_committed_identity_before_completion_publication(
+    capture_api, monkeypatch,
+):
+    api = capture_api
+    api.release.set()
+    body = {**_BODY, "reuse_cache": True}
+    source = await api.client.post("/jobs", json=body)
+    assert source.status_code == 202, source.text
+    source_id = source.json()["id"]
+    await _state(api.manager, source_id, "DONE")
+    await api.manager.wait_for_job_cleanup(source_id)
+    entered, release = Event(), Event()
+    update_status = api.store.update_status
+
+    def hold_after_terminal_commit(**kwargs):
+        result = update_status(**kwargs)
+        status = getattr(kwargs["status"], "value", kwargs["status"])
+        if kwargs["job_id"] != source_id and status == "DONE":
+            entered.set()
+            assert release.wait(5), "the cached completion publisher must be released"
+        return result
+
+    monkeypatch.setattr(api.store, "update_status", hold_after_terminal_commit)
+    try:
+        admitted = await api.client.post(
+            "/jobs", headers={"Idempotency-Key": "cached-terminal-publication-window"}, json=body,
+        )
+        assert admitted.status_code == 202, admitted.text
+        target = admitted.json()["id"]
+        assert target != source_id
+        assert await asyncio.to_thread(entered.wait, 3)
+        cold = api.reopen()
+        record = cold.store.fetch_run(target)
+        assert record is not None and record.status == "DONE" and record.cache_hit
+
+        # A fresh process can see the committed run before its live publisher
+        # has populated cache metadata or appended its terminal snapshot.
+        snapshot = await asyncio.to_thread(cold.get_snapshot, target)
+        assert snapshot is not None and snapshot["state"] == "DONE"
+        assert snapshot["cache_hit"] is True and snapshot["cache_source_job_id"] == source_id
+        await cold.restore_job_history(target)
+        snapshots = cold.store.read_job_events(target, owner=None)
+        recovered = snapshots[-1]
+        assert recovered["data"]["reason"] == "terminal-record-recovery"
+        assert recovered["snapshot"]["state"] == "DONE"
+        assert recovered["snapshot"]["cache_hit"] is True
+        assert recovered["snapshot"]["cache_source_job_id"] == source_id
+
+        # An older reader may already have journaled DONE with the original
+        # admission's false cache fields. Restoring it must still use the run.
+        await asyncio.to_thread(
+            cold.store.append_job_event, job_id=target, owner=None,
+            entry={
+                "event": "snapshot", "timestamp": recovered["timestamp"],
+                "snapshot": {
+                    **recovered["snapshot"], "cache_hit": False, "cache_source_job_id": None,
+                },
+            },
+        )
+        another = api.reopen()
+        await another.restore_job_history(target)
+        restored = await asyncio.to_thread(another.get_snapshot, target)
+        assert restored is not None and restored["state"] == "DONE"
+        assert restored["cache_hit"] is True and restored["cache_source_job_id"] == source_id
+        assert another.store.read_job_events(target, owner=None)[-1]["snapshot"]["cache_hit"] is False
+        assert not release.is_set() and api.calls == [source_id]
+        release.set()
+        await api.manager.wait_for_job_cleanup(target)
+        terminal = await _state(api.manager, target, "DONE")
+        assert terminal["cache_hit"] is True and terminal["cache_source_job_id"] == source_id
+        assert api.calls == [source_id]
+        assert _counts(api.store) == {"runs": 2, "dispatches": 2, "receipts": 1}
+    finally:
+        release.set()
+
+
 @pytest.mark.parametrize("retired", ["deleted", "revoked"])
 async def test_retired_admission_never_allocates_a_replacement(capture_api, monkeypatch, retired):
     api = capture_api
@@ -716,3 +793,690 @@ async def test_lost_redis_acknowledgement_replays_saved_backend_and_delivery(cap
     assert cold.store.dispatch_backend(job_id) == "redis" and api.calls == []
     assert _counts(cold.store) == {"runs": 1, "dispatches": 1, "receipts": 1}
     _assert_one_admission(cold.store, job_id)
+
+
+_BATCH_BODY: dict[str, Any] = {
+    "urls": ["https://example.com/batch-first", "https://example.com/batch-second"],
+    "reuse_cache": False,
+    "tags": ["dataset:durable-batch"],
+}
+
+
+async def _batch_state(client, batch_id, expected, *, headers=None):
+    async with asyncio.timeout(8):
+        while True:
+            response = await client.get(f"/batches/{batch_id}", headers=headers)
+            assert response.status_code == 200, response.text
+            result = response.json()
+            if result["state"] == expected:
+                return result
+            await asyncio.sleep(0.02)
+
+
+def _batch_item_ids(result, urls):
+    assert isinstance(result["batch_id"], str) and result["batch_id"]
+    assert result["submitted"] == len(urls)
+    assert [item["index"] for item in result["items"]] == list(range(len(urls)))
+    assert [item["url"] for item in result["items"]] == urls
+    identities = [item["job_id"] for item in result["items"]]
+    assert all(isinstance(job_id, str) and job_id for job_id in identities)
+    assert len(set(identities)) == len(urls)
+    return identities
+
+
+def _assert_batch_children_once(store, identities, *, owner=None):
+    with store.engine.connect() as connection:
+        assert connection.exec_driver_sql("SELECT count(*) FROM batch_runs").scalar_one() == 1
+        assert connection.exec_driver_sql("SELECT count(*) FROM batch_members").scalar_one() == len(identities)
+        for job_id in identities:
+            assert connection.exec_driver_sql(
+                "SELECT count(*) FROM capture_dispatch WHERE job_id=?", (job_id,),
+            ).scalar_one() == 1
+            assert connection.exec_driver_sql(
+                "SELECT count(*) FROM runs WHERE id=?", (job_id,),
+            ).scalar_one() == 1
+    for job_id in identities:
+        events = store.read_job_events(job_id, owner=owner)
+        assert sum(event.get("snapshot", {}).get("state") == "QUEUED" for event in events) == 1
+
+
+async def test_keyed_batch_drains_beyond_capture_capacity_and_preserves_duplicate_slots(
+    capture_api, monkeypatch,
+):
+    api = capture_api
+    bounded = api.reopen(active=1, waiting=0)
+    monkeypatch.setattr(main, "store", bounded.store)
+    monkeypatch.setattr(main, "JOB_MANAGER", bounded)
+    urls = [*_BATCH_BODY["urls"], _BATCH_BODY["urls"][0], "https://example.com/batch-last"]
+    body = {**_BATCH_BODY, "urls": urls}
+    headers = {"Idempotency-Key": "larger-than-the-worker-queue"}
+    admitted = await api.client.post("/jobs/batch", headers=headers, json=body)
+    assert admitted.status_code == 202, admitted.text
+    initial = admitted.json()
+    identities = _batch_item_ids(initial, urls)
+    await asyncio.wait_for(api.entered.wait(), 3)
+    running = await api.client.get(f"/batches/{initial['batch_id']}")
+    assert running.status_code == 200, running.text
+    snapshot = running.json()
+    assert snapshot["state"] == "running" and snapshot["pending"] == len(urls) - 1
+    assert snapshot["failed"] == snapshot["completed"] == 0
+    assert sum(item["admission_status"] == "admitted" for item in snapshot["items"]) == 1
+    assert len(api.calls) == 1 and _counts(bounded.store)["runs"] == 1
+    assert _batch_item_ids(snapshot, urls) == identities
+
+    api.release.set()
+    completed = await _batch_state(api.client, initial["batch_id"], "completed")
+    assert completed["completed"] == len(urls)
+    assert completed["pending"] == completed["failed"] == completed["cancelled"] == 0
+    assert all(item["state"] == "DONE" for item in completed["items"])
+    assert _batch_item_ids(completed, urls) == identities
+    assert set(api.calls) == set(identities) and len(api.calls) == len(identities)
+    _assert_batch_children_once(bounded.store, identities)
+    assert _counts(bounded.store) == {"runs": len(urls), "dispatches": len(urls), "receipts": 1}
+    replay = await api.client.post("/jobs/batch", headers=headers, json=body)
+    assert replay.status_code == 202 and replay.json()["state"] == "completed", replay.text
+    assert _batch_item_ids(replay.json(), urls) == identities
+
+
+async def test_independent_managers_replay_one_batch_and_one_set_of_children(capture_api):
+    api = capture_api
+    peer = api.reopen()
+    request = BatchJobRequest.model_validate(_BATCH_BODY)
+    with queued_owner("owner:alice"):
+        results = await asyncio.gather(*(
+            manager.create_batch(request, idempotency_key="concurrent-batch")
+            for manager in (api.manager, peer, api.manager, peer)
+        ))
+    assert len({result["batch_id"] for result in results}) == 1
+    identities = _batch_item_ids(results[0], _BATCH_BODY["urls"])
+    assert all(_batch_item_ids(result, _BATCH_BODY["urls"]) == identities for result in results)
+    api.release.set()
+    for job_id in identities:
+        await _state(peer, job_id, "DONE", owner="owner:alice")
+    assert set(api.calls) == set(identities) and len(api.calls) == len(identities)
+    _assert_batch_children_once(peer.store, identities, owner="owner:alice")
+    assert _counts(peer.store) == {"runs": len(identities), "dispatches": len(identities), "receipts": 1}
+    with peer.store.session() as session:
+        grant = session.get(ResourceOwner, f"batch:{results[0]['batch_id']}")
+        assert grant is not None and grant.owner_key == "owner:alice"
+
+
+async def test_keyed_batch_fingerprints_full_ordered_request_and_operation(capture_api):
+    api = capture_api
+    headers = {"Idempotency-Key": "batch-payload-contract"}
+    initial = await api.client.post("/jobs/batch", headers=headers, json=_BATCH_BODY)
+    assert initial.status_code == 202, initial.text
+    for changes in (
+        {"urls": list(reversed(_BATCH_BODY["urls"]))},
+        {"urls": _BATCH_BODY["urls"][:1]},
+        {"urls": [*_BATCH_BODY["urls"], _BATCH_BODY["urls"][0]]},
+        {"reuse_cache": True},
+        {"profile_id": "another-login"},
+        {"tags": ["dataset:different"]},
+    ):
+        response = await api.client.post("/jobs/batch", headers=headers, json={**_BATCH_BODY, **changes})
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"]["code"] == "idempotency-key-conflict"
+    capture = await api.client.post("/jobs", headers=headers, json=_BODY)
+    assert capture.status_code == 409, capture.text
+    assert capture.json()["detail"]["code"] == "idempotency-key-conflict"
+    await asyncio.wait_for(api.entered.wait(), 3)
+    child_id = api.calls[0]
+    reprocess = await api.client.post(f"/jobs/{child_id}/reprocess", headers=headers, json={})
+    assert reprocess.status_code == 409, reprocess.text
+    assert reprocess.json()["detail"]["code"] == "idempotency-key-conflict"
+    assert _counts(api.store)["receipts"] == 1
+
+
+async def test_capture_key_cannot_be_reused_as_a_batch_key(capture_api):
+    api = capture_api
+    headers = {"Idempotency-Key": "capture-before-batch"}
+    capture = await api.client.post("/jobs", headers=headers, json=_BODY)
+    assert capture.status_code == 202, capture.text
+    batch = await api.client.post("/jobs/batch", headers=headers, json=_BATCH_BODY)
+    assert batch.status_code == 409, batch.text
+    assert batch.json()["detail"]["code"] == "idempotency-key-conflict"
+    assert _counts(api.store) == {"runs": 1, "dispatches": 1, "receipts": 1}
+
+
+@pytest.mark.parametrize("values", [
+    [b""], [b" "], [b"two words"], [b"x" * 201], [b"tab\tkey"], [b"non-ascii-\xff"],
+    [b"first", b"second"],
+])
+async def test_batch_invalid_or_duplicate_header_cannot_admit_children(capture_api, values):
+    api = capture_api
+    response = await api.client.post(
+        "/jobs/batch", headers=[(b"Idempotency-Key", value) for value in values], json=_BATCH_BODY,
+    )
+    assert response.status_code == 400, response.text
+    assert _counts(api.store) == {"runs": 0, "dispatches": 0, "receipts": 0}
+    assert api.calls == []
+
+
+async def test_lost_batch_http_receipt_reopens_the_same_ordered_children(capture_api, monkeypatch):
+    api = capture_api
+    receipts = []
+
+    class DropBatchReceipt(httpx.ASGITransport):
+        async def handle_async_request(self, request):
+            response = await super().handle_async_request(request)
+            await response.aread()
+            assert response.status_code == 202, response.text
+            receipts.append(response.json())
+            await response.aclose()
+            raise httpx.ReadError("The admitted batch response was lost", request=request)
+
+    headers = {"Idempotency-Key": "lost-batch-receipt"}
+    async with httpx.AsyncClient(transport=DropBatchReceipt(app=main.app), base_url="http://test") as lost:
+        with pytest.raises(httpx.ReadError, match="batch response was lost"):
+            await lost.post("/jobs/batch", headers=headers, json=_BATCH_BODY)
+    assert len(receipts) == 1
+    identities = _batch_item_ids(receipts[0], _BATCH_BODY["urls"])
+    cold = api.reopen()
+    monkeypatch.setattr(main, "store", cold.store)
+    monkeypatch.setattr(main, "JOB_MANAGER", cold)
+    replay = await api.client.post("/jobs/batch", headers=headers, json=_BATCH_BODY)
+    assert replay.status_code == 202, replay.text
+    assert replay.json()["batch_id"] == receipts[0]["batch_id"]
+    assert _batch_item_ids(replay.json(), _BATCH_BODY["urls"]) == identities
+    api.release.set()
+    await _batch_state(api.client, receipts[0]["batch_id"], "completed")
+    assert set(api.calls) == set(identities) and len(api.calls) == len(identities)
+    _assert_batch_children_once(cold.store, identities)
+
+
+async def test_batch_parent_survives_restart_before_any_child_admission(capture_api, monkeypatch):
+    api = capture_api
+    attempted = Event()
+
+    def temporary_capacity(**kwargs):
+        attempted.set()
+        raise DispatchCapacityError("Capture capacity is temporarily exhausted")
+
+    monkeypatch.setattr(api.store, "reserve_dispatch", temporary_capacity)
+    accepted = await api.client.post(
+        "/jobs/batch", headers={"Idempotency-Key": "parent-before-any-child"}, json=_BATCH_BODY,
+    )
+    assert accepted.status_code == 202, accepted.text
+    initial = accepted.json()
+    identities = _batch_item_ids(initial, _BATCH_BODY["urls"])
+    assert await asyncio.to_thread(attempted.wait, 3)
+    assert _counts(api.store) == {"runs": 0, "dispatches": 0, "receipts": 1}
+    await api.manager.shutdown()
+
+    cold = api.reopen()
+    monkeypatch.setattr(main, "store", cold.store)
+    monkeypatch.setattr(main, "JOB_MANAGER", cold)
+    cold.start_batch_dispatcher()
+    api.release.set()
+    # Recovery must not require another POST or even a parent status request.
+    await asyncio.wait_for(api.entered.wait(), 3)
+    completed = await _batch_state(api.client, initial["batch_id"], "completed")
+    assert _batch_item_ids(completed, _BATCH_BODY["urls"]) == identities
+    assert set(api.calls) == set(identities) and len(api.calls) == len(identities)
+    _assert_batch_children_once(cold.store, identities)
+
+
+async def test_batch_restart_after_committed_child_keeps_its_reserved_identity(capture_api, monkeypatch):
+    api = capture_api
+    entered, release, drained = Event(), Event(), Event()
+    reserve = api.store.reserve_dispatch
+    committed = []
+
+    def delay_committed_child(**kwargs):
+        result = reserve(**kwargs)
+        if not entered.is_set():
+            committed.append(kwargs["job_id"])
+            entered.set()
+            try:
+                assert release.wait(5), "the committed batch child must be released"
+            finally:
+                drained.set()
+        return result
+
+    monkeypatch.setattr(api.store, "reserve_dispatch", delay_committed_child)
+    closing = None
+    try:
+        admitted = await api.client.post(
+            "/jobs/batch", headers={"Idempotency-Key": "restart-after-child-commit"}, json=_BATCH_BODY,
+        )
+        assert admitted.status_code == 202, admitted.text
+        initial = admitted.json()
+        identities = _batch_item_ids(initial, _BATCH_BODY["urls"])
+        assert await asyncio.to_thread(entered.wait, 3)
+        assert committed[0] in identities and _counts(api.store)["runs"] == 1
+        closing = asyncio.create_task(api.manager.shutdown())
+        await asyncio.sleep(0.03)
+        assert not closing.done() and not drained.is_set()
+        release.set()
+        await asyncio.wait_for(closing, 3)
+        assert drained.is_set()
+
+        cold = api.reopen()
+        monkeypatch.setattr(main, "store", cold.store)
+        monkeypatch.setattr(main, "JOB_MANAGER", cold)
+        cold.start_batch_dispatcher()
+        api.release.set()
+        completed = await _batch_state(api.client, initial["batch_id"], "completed")
+        assert _batch_item_ids(completed, _BATCH_BODY["urls"]) == identities
+        _assert_batch_children_once(cold.store, identities)
+        assert _counts(cold.store) == {"runs": len(identities), "dispatches": len(identities), "receipts": 1}
+    finally:
+        release.set()
+        if closing is not None:
+            await asyncio.gather(closing, return_exceptions=True)
+
+
+async def test_batch_cancel_wins_before_delayed_child_reservation(capture_api, monkeypatch):
+    api = capture_api
+    entered, release, drained = Event(), Event(), Event()
+    reserve = api.store.reserve_dispatch
+
+    def delay_uncommitted_child(**kwargs):
+        entered.set()
+        try:
+            assert release.wait(5), "the pending batch reservation must be released"
+            return reserve(**kwargs)
+        finally:
+            drained.set()
+
+    monkeypatch.setattr(api.store, "reserve_dispatch", delay_uncommitted_child)
+    try:
+        admitted = await api.client.post(
+            "/jobs/batch", headers={"Idempotency-Key": "cancel-before-child-commit"}, json=_BATCH_BODY,
+        )
+        assert admitted.status_code == 202, admitted.text
+        initial = admitted.json()
+        identities = _batch_item_ids(initial, _BATCH_BODY["urls"])
+        assert await asyncio.to_thread(entered.wait, 3)
+        cancelled = await api.client.post(f"/batches/{initial['batch_id']}/cancel")
+        assert cancelled.status_code == 200, cancelled.text
+        assert cancelled.json()["cancel_requested"] is True
+        release.set()
+        assert await asyncio.to_thread(drained.wait, 3)
+        terminal = await _batch_state(api.client, initial["batch_id"], "cancelled")
+        assert terminal["cancelled"] == len(identities) and terminal["pending"] == 0
+        assert all(item["admission_status"] == "cancelled" for item in terminal["items"])
+        assert api.calls == []
+        assert _counts(api.store) == {"runs": 0, "dispatches": 0, "receipts": 1}
+        replay = await api.client.post(
+            "/jobs/batch", headers={"Idempotency-Key": "cancel-before-child-commit"}, json=_BATCH_BODY,
+        )
+        assert replay.status_code == 202 and replay.json()["state"] == "cancelled", replay.text
+        assert _batch_item_ids(replay.json(), _BATCH_BODY["urls"]) == identities
+    finally:
+        release.set()
+
+
+async def test_batch_cancel_stops_active_child_and_never_admits_waiting_slots(capture_api, monkeypatch):
+    api = capture_api
+    bounded = api.reopen(active=1, waiting=0)
+    monkeypatch.setattr(main, "store", bounded.store)
+    monkeypatch.setattr(main, "JOB_MANAGER", bounded)
+    admitted = await api.client.post(
+        "/jobs/batch", headers={"Idempotency-Key": "cancel-active-batch"}, json=_BATCH_BODY,
+    )
+    assert admitted.status_code == 202, admitted.text
+    initial = admitted.json()
+    await asyncio.wait_for(api.entered.wait(), 3)
+    assert len(api.calls) == 1
+    cancelled = await api.client.post(f"/batches/{initial['batch_id']}/cancel")
+    assert cancelled.status_code == 200, cancelled.text
+    terminal = await _batch_state(api.client, initial["batch_id"], "cancelled")
+    assert terminal["cancel_requested"] is True
+    assert terminal["cancelled"] == len(_BATCH_BODY["urls"])
+    assert terminal["pending"] == terminal["completed"] == 0
+    await _state(bounded, api.calls[0], "CANCELLED")
+    await bounded.wait_for_job_cleanup(api.calls[0])
+    assert len(api.calls) == 1
+    assert _counts(bounded.store) == {"runs": 1, "dispatches": 1, "receipts": 1}
+
+
+async def test_batch_parent_catalog_and_receipts_are_owner_scoped(capture_api, monkeypatch):
+    api = capture_api
+    monkeypatch.setenv("REQUIRE_API_KEY", "true")
+    monkeypatch.setattr(main, "settings", replace(main.settings, REQUIRE_API_KEY=True))
+    with api.store.session() as session:
+        alice, _ = create_api_key(session, "Alice", owner="alice", rate_limit=1000)
+        rotated, _ = create_api_key(session, "Alice rotated", owner="alice", rate_limit=1000)
+        bob, _ = create_api_key(session, "Bob", owner="bob", rate_limit=1000)
+
+    def headers(key):
+        return {main.settings.API_KEY_HEADER: key, "Idempotency-Key": "shared-batch-key"}
+
+    denied = await api.client.post("/jobs/batch", headers={"Idempotency-Key": "shared-batch-key"}, json=_BATCH_BODY)
+    assert denied.status_code == 401
+    first = await api.client.post("/jobs/batch", headers=headers(alice), json=_BATCH_BODY)
+    other = await api.client.post("/jobs/batch", headers=headers(bob), json=_BATCH_BODY)
+    replay = await api.client.post("/jobs/batch", headers=headers(rotated), json=_BATCH_BODY)
+    assert first.status_code == other.status_code == replay.status_code == 202
+    alice_id, bob_id = first.json()["batch_id"], other.json()["batch_id"]
+    assert alice_id != bob_id and replay.json()["batch_id"] == alice_id
+    for path, method in ((f"/batches/{alice_id}", "GET"), (f"/batches/{alice_id}/cancel", "POST")):
+        response = await api.client.request(method, path, headers=headers(bob))
+        assert response.status_code == 404, response.text
+    for key, expected_id in ((alice, alice_id), (rotated, alice_id), (bob, bob_id)):
+        catalog = await api.client.get("/batches", headers=headers(key))
+        assert catalog.status_code == 200, catalog.text
+        assert [entry["batch_id"] for entry in catalog.json()["items"]] == [expected_id]
+        assert catalog.json()["total"] == 1
+    assert (await api.client.get("/batches")).status_code == 401
+
+    # A revoked parent grant makes its consumed receipt unavailable; it never
+    # turns that receipt into permission to create a replacement batch.
+    api.release.set()
+    await _batch_state(api.client, alice_id, "completed", headers=headers(alice))
+    await _batch_state(api.client, bob_id, "completed", headers=headers(bob))
+    with api.store.session() as session:
+        grant = session.get(ResourceOwner, f"batch:{alice_id}")
+        assert grant is not None
+        grant.owner_key = "owner:revoked"
+        session.add(grant)
+        session.commit()
+    unavailable = await api.client.post("/jobs/batch", headers=headers(alice), json=_BATCH_BODY)
+    assert unavailable.status_code == 410, unavailable.text
+    assert unavailable.json()["detail"]["code"] == "idempotency-result-unavailable"
+    assert (await api.client.get(f"/batches/{alice_id}", headers=headers(alice))).status_code == 404
+    catalog = await api.client.get("/batches", headers=headers(alice))
+    assert catalog.status_code == 200 and catalog.json()["items"] == []
+    assert _counts(api.store) == {"runs": 4, "dispatches": 4, "receipts": 2}
+
+
+@pytest.mark.parametrize("retirement", ["deleted", "revoked"])
+async def test_retired_batch_child_remains_unavailable_and_is_never_recaptured(
+    capture_api, monkeypatch, retirement,
+):
+    api = capture_api
+    monkeypatch.setenv("REQUIRE_API_KEY", "true")
+    monkeypatch.setattr(main, "settings", replace(main.settings, REQUIRE_API_KEY=True))
+    with api.store.session() as session:
+        key, _ = create_api_key(session, "Owner", owner="alice", rate_limit=1000)
+    headers = {main.settings.API_KEY_HEADER: key, "Idempotency-Key": "retired-batch-child"}
+    api.release.set()
+    admitted = await api.client.post("/jobs/batch", headers=headers, json=_BATCH_BODY)
+    assert admitted.status_code == 202, admitted.text
+    initial = admitted.json()
+    identities = _batch_item_ids(initial, _BATCH_BODY["urls"])
+    await _batch_state(api.client, initial["batch_id"], "completed", headers=headers)
+    await api.manager.shutdown()
+    retired_id = identities[0]
+    with queued_owner("owner:alice"):
+        if retirement == "deleted":
+            assert api.store.delete_run(retired_id)  # Metadata only; artifact files remain.
+        else:
+            with api.store.session() as session:
+                grant = session.get(ResourceOwner, f"job:{retired_id}")
+                assert grant is not None
+                grant.owner_key = "owner:revoked"
+                session.add(grant)
+                session.commit()
+    cold = api.reopen()
+    monkeypatch.setattr(main, "store", cold.store)
+    monkeypatch.setattr(main, "JOB_MANAGER", cold)
+    cold.start_batch_dispatcher()
+    replay = await api.client.post("/jobs/batch", headers=headers, json=_BATCH_BODY)
+    assert replay.status_code == 202, replay.text
+    assert replay.json()["batch_id"] == initial["batch_id"]
+    terminal = await _batch_state(api.client, initial["batch_id"], "failed", headers=headers)
+    assert terminal["completed"] == 1 and terminal["failed"] == 1 and terminal["pending"] == 0
+    assert terminal["items"][0]["admission_status"] == "unavailable"
+    assert terminal["items"][0]["state"] == "UNAVAILABLE" and terminal["items"][0]["error"]
+    assert terminal["items"][1]["job_id"] == identities[1]
+    assert terminal["items"][1]["state"] == "DONE"
+    assert set(api.calls) == set(identities) and len(api.calls) == len(identities)
+    assert _counts(cold.store)["runs"] == (1 if retirement == "deleted" else 2)
+    assert _counts(cold.store)["receipts"] == 1
+
+
+async def test_batch_receipt_replays_at_full_capacity_without_new_configuration(capture_api, monkeypatch):
+    api = capture_api
+    bounded = api.reopen(active=1, waiting=0)
+    monkeypatch.setattr(main, "store", bounded.store)
+    monkeypatch.setattr(main, "JOB_MANAGER", bounded)
+    body = {**_BATCH_BODY, "urls": _BATCH_BODY["urls"][:1]}
+    headers = {"Idempotency-Key": "batch-replay-full-capacity"}
+    admitted = await api.client.post("/jobs/batch", headers=headers, json=body)
+    assert admitted.status_code == 202, admitted.text
+    initial = admitted.json()
+    identities = _batch_item_ids(initial, body["urls"])
+    await asyncio.wait_for(api.entered.wait(), 3)
+    cold = api.reopen(active=1, waiting=0)
+    monkeypatch.setattr(main, "store", cold.store)
+    monkeypatch.setattr(main, "JOB_MANAGER", cold)
+    overflow = await api.client.post(
+        "/jobs", headers={"Idempotency-Key": "no-new-capture-slot"}, json=_BODY,
+    )
+    assert overflow.status_code == 503, overflow.text
+
+    def no_new_capture_configuration(*args, **kwargs):
+        raise AssertionError("Batch receipt replay must not rebuild an admitted child's configuration")
+
+    monkeypatch.setattr(jobs, "_build_capture_config", no_new_capture_configuration)
+    monkeypatch.setattr(jobs, "bind_profile_snapshot", no_new_capture_configuration)
+    monkeypatch.setattr(cold, "_find_reusable_cache", no_new_capture_configuration)
+    replay = await api.client.post("/jobs/batch", headers=headers, json=body)
+    assert replay.status_code == 202, replay.text
+    assert replay.json()["batch_id"] == initial["batch_id"]
+    assert _batch_item_ids(replay.json(), body["urls"]) == identities
+    assert api.calls == identities
+    assert _counts(cold.store) == {"runs": 1, "dispatches": 1, "receipts": 1}
+
+
+async def test_batch_persists_invalid_url_outcome_and_still_completes_valid_siblings(capture_api):
+    api = capture_api
+    body = {**_BATCH_BODY, "urls": [_BATCH_BODY["urls"][0], "not a capture URL", _BATCH_BODY["urls"][1]]}
+    headers = {"Idempotency-Key": "invalid-url-does-not-lose-siblings"}
+    admitted = await api.client.post("/jobs/batch", headers=headers, json=body)
+    assert admitted.status_code == 202, admitted.text
+    initial = admitted.json()
+    assert [item["index"] for item in initial["items"]] == [0, 1, 2]
+    assert [item["url"] for item in initial["items"]] == body["urls"]
+    assert initial["items"][1]["job_id"] is None
+    assert initial["items"][1]["admission_status"] == "failed"
+    assert initial["items"][1]["error"]
+    api.release.set()
+    terminal = await _batch_state(api.client, initial["batch_id"], "failed")
+    assert terminal["completed"] == 2 and terminal["failed"] == 1 and terminal["pending"] == 0
+    assert [item["state"] for item in terminal["items"]] == ["DONE", "FAILED", "DONE"]
+    assert set(api.calls) == {terminal["items"][0]["job_id"], terminal["items"][2]["job_id"]}
+    assert len(api.calls) == 2
+    replay = await api.client.post("/jobs/batch", headers=headers, json=body)
+    assert replay.status_code == 202 and replay.json()["batch_id"] == initial["batch_id"], replay.text
+    assert replay.json()["items"][1] == terminal["items"][1]
+    assert _counts(api.store) == {"runs": 2, "dispatches": 2, "receipts": 1}
+
+
+async def test_keyed_batch_cache_hits_keep_distinct_durable_children_and_receipt(capture_api, monkeypatch):
+    api = capture_api
+    api.release.set()
+    source_body = {"url": "https://example.com/cached-batch-page", "reuse_cache": True}
+    source = await api.client.post("/jobs", json=source_body)
+    assert source.status_code == 202, source.text
+    source_id = source.json()["id"]
+    await _state(api.manager, source_id, "DONE")
+    await api.manager.wait_for_job_cleanup(source_id)
+    body = {"urls": [source_body["url"], source_body["url"]], "reuse_cache": True}
+    headers = {"Idempotency-Key": "two-durable-cache-hits"}
+    admitted = await api.client.post("/jobs/batch", headers=headers, json=body)
+    assert admitted.status_code == 202, admitted.text
+    initial = admitted.json()
+    identities = _batch_item_ids(initial, body["urls"])
+    assert source_id not in identities
+    terminal = await _batch_state(api.client, initial["batch_id"], "completed")
+    assert terminal["completed"] == terminal["cache_hits"] == 2
+    assert all(item["cache_hit"] is True and item["state"] == "DONE" for item in terminal["items"])
+    assert _batch_item_ids(terminal, body["urls"]) == identities
+    assert api.calls == [source_id]
+    _assert_batch_children_once(api.store, identities)
+    cold = api.reopen()
+    monkeypatch.setattr(main, "store", cold.store)
+    monkeypatch.setattr(main, "JOB_MANAGER", cold)
+    replay = await api.client.post("/jobs/batch", headers=headers, json=body)
+    assert replay.status_code == 202 and replay.json()["state"] == "completed", replay.text
+    assert _batch_item_ids(replay.json(), body["urls"]) == identities
+    assert replay.json()["cache_hits"] == 2 and api.calls == [source_id]
+    assert _counts(cold.store) == {"runs": 3, "dispatches": 3, "receipts": 1}
+
+
+async def test_batch_transient_profile_outage_keeps_slots_and_cannot_starve_healthy_batch(
+    capture_api, monkeypatch,
+):
+    from app.profiles import ProfileError
+
+    api = capture_api
+    attempted, recovered = Event(), Event()
+    bind_profile = jobs.bind_profile_snapshot
+
+    def temporarily_unavailable_profile(config, profiles_root):
+        if config.profile_id == "offline-profile" and not recovered.is_set():
+            attempted.set()
+            raise ProfileError("unavailable", "Profile storage is temporarily unavailable")
+        return bind_profile(config, profiles_root)
+
+    monkeypatch.setattr(jobs, "bind_profile_snapshot", temporarily_unavailable_profile)
+    # Journal both parents before service startup; the restarted service has
+    # only one capture slot and therefore scans just one candidate at a time.
+    monkeypatch.setattr(api.manager, "start_batch_dispatcher", lambda: None)
+    unavailable_body = {**_BATCH_BODY, "profile_id": "offline-profile"}
+    healthy_body = {"urls": ["https://example.com/healthy-later-batch"], "reuse_cache": False}
+    first = await api.client.post(
+        "/jobs/batch", headers={"Idempotency-Key": "profile-outage-batch"}, json=unavailable_body,
+    )
+    second = await api.client.post(
+        "/jobs/batch", headers={"Idempotency-Key": "healthy-later-batch"}, json=healthy_body,
+    )
+    assert first.status_code == second.status_code == 202, (first.text, second.text)
+    first_ids = _batch_item_ids(first.json(), unavailable_body["urls"])
+    healthy_ids = _batch_item_ids(second.json(), healthy_body["urls"])
+    assert _counts(api.store) == {"runs": 0, "dispatches": 0, "receipts": 2}
+    await api.manager.shutdown()
+
+    cold = api.reopen(active=1, waiting=0)
+    monkeypatch.setattr(main, "store", cold.store)
+    monkeypatch.setattr(main, "JOB_MANAGER", cold)
+    api.release.set()
+    cold.start_batch_dispatcher()
+    assert await asyncio.to_thread(attempted.wait, 3)
+    healthy = await _batch_state(api.client, second.json()["batch_id"], "completed")
+    assert _batch_item_ids(healthy, healthy_body["urls"]) == healthy_ids
+    waiting = await api.client.get(f"/batches/{first.json()['batch_id']}")
+    assert waiting.status_code == 200, waiting.text
+    assert waiting.json()["state"] == "running" and waiting.json()["pending"] == len(first_ids)
+    assert waiting.json()["failed"] == 0
+    assert _batch_item_ids(waiting.json(), unavailable_body["urls"]) == first_ids
+    assert api.calls == healthy_ids
+
+    recovered.set()
+    completed = await _batch_state(api.client, first.json()["batch_id"], "completed")
+    assert _batch_item_ids(completed, unavailable_body["urls"]) == first_ids
+    assert completed["completed"] == len(first_ids) and completed["failed"] == 0
+    assert set(api.calls) == set(first_ids + healthy_ids) and len(api.calls) == 3
+    assert _counts(cold.store) == {"runs": 3, "dispatches": 3, "receipts": 2}
+
+
+async def _orphaned_redis_batch(capture_api, monkeypatch):
+    from unittest.mock import create_autospec
+
+    from app.queue import JobQueue
+
+    api = capture_api
+    queue = create_autospec(JobQueue, instance=True)
+    deliveries = []
+
+    async def enqueue(name, **kwargs):
+        deliveries.append((name, kwargs))
+        return kwargs["job_id"]
+
+    queue.enqueue.side_effect = enqueue
+    queue.needs_redelivery.return_value = False
+    front = api.reopen(dispatch_queue=queue)
+    monkeypatch.setattr(main, "store", front.store)
+    monkeypatch.setattr(main, "JOB_MANAGER", front)
+    admitted = await api.client.post(
+        "/jobs/batch", headers={"Idempotency-Key": "orphaned-redis-batch"}, json=_BATCH_BODY,
+    )
+    assert admitted.status_code == 202, admitted.text
+    initial = admitted.json()
+    identities = _batch_item_ids(initial, _BATCH_BODY["urls"])
+    async with asyncio.timeout(5):
+        while True:
+            response = await api.client.get(f"/batches/{initial['batch_id']}")
+            assert response.status_code == 200, response.text
+            if response.json()["pending"] == 0 and len(deliveries) == len(identities):
+                break
+            await asyncio.sleep(0.02)
+    await front.shutdown()
+    # This represents a worker that claimed its durable request and died:
+    # CAPTURING survives, while no process retains its OS writer fence.
+    saved = front.store.fetch_dispatch(identities[0], owner=None)
+    assert saved is not None
+    assert front.store.claim_dispatch(
+        job_id=identities[0], owner=None, request=saved[0],
+        recover_interrupted=False, expected_backend="redis",
+    )
+    assert front.store.fetch_run(identities[0]).status == "CAPTURING"
+    assert api.calls == [] and len(deliveries) == len(identities)
+    cold = api.reopen()
+    monkeypatch.setattr(main, "store", cold.store)
+    monkeypatch.setattr(main, "JOB_MANAGER", cold)
+    return cold, initial, identities, deliveries
+
+
+async def test_cold_local_replica_cancels_orphaned_redis_batch_without_redis(
+    capture_api, monkeypatch,
+):
+    api = capture_api
+    cold, initial, identities, deliveries = await _orphaned_redis_batch(api, monkeypatch)
+    assert cold.dispatch_queue is None
+    response = await api.client.post(f"/batches/{initial['batch_id']}/cancel")
+    assert response.status_code == 200, response.text
+    terminal = await _batch_state(api.client, initial["batch_id"], "cancelled")
+    assert terminal["cancel_requested"] is True
+    assert terminal["cancelled"] == len(identities) and terminal["pending"] == terminal["active"] == 0
+    assert _batch_item_ids(terminal, _BATCH_BODY["urls"]) == identities
+    assert all(item["state"] == "CANCELLED" for item in terminal["items"])
+    assert all(cold.store.dispatch_backend(job_id) == "redis" for job_id in identities)
+    assert api.calls == [] and len(deliveries) == len(identities)
+    _assert_batch_children_once(cold.store, identities)
+
+
+async def test_startup_finishes_batch_cancellation_interrupted_after_intent_commit(
+    capture_api, monkeypatch,
+):
+    api = capture_api
+    cold, initial, identities, deliveries = await _orphaned_redis_batch(api, monkeypatch)
+    entered, release = Event(), Event()
+    cancel = cold.store.cancel_batch
+
+    def committed_intent_with_lost_acknowledgement(**kwargs):
+        result = cancel(**kwargs)
+        entered.set()
+        assert release.wait(5), "the committed cancellation intent must be released"
+        return result
+
+    monkeypatch.setattr(cold.store, "cancel_batch", committed_intent_with_lost_acknowledgement)
+    cancelling = asyncio.create_task(cold.cancel_batch(initial["batch_id"]))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        assert cold.store.dispatch_cancel_reason(identities[0]) == "cancelled with batch"
+        assert cold.store.fetch_run(identities[0]).status == "CAPTURING"
+        cancelling.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(cancelling, 3)
+        await cold.shutdown()
+        recovered = api.reopen()
+        monkeypatch.setattr(main, "store", recovered.store)
+        monkeypatch.setattr(main, "JOB_MANAGER", recovered)
+        recovered.start_batch_dispatcher()
+        # No repeated cancellation or submission is needed after restart.
+        terminal = await _batch_state(api.client, initial["batch_id"], "cancelled")
+        assert terminal["cancel_requested"] is True and terminal["cancelled"] == len(identities)
+        assert terminal["pending"] == terminal["active"] == 0
+        assert _batch_item_ids(terminal, _BATCH_BODY["urls"]) == identities
+        assert all(item["state"] == "CANCELLED" for item in terminal["items"])
+        assert api.calls == [] and len(deliveries) == len(identities)
+        _assert_batch_children_once(recovered.store, identities)
+    finally:
+        release.set()
+        await asyncio.gather(cancelling, return_exceptions=True)

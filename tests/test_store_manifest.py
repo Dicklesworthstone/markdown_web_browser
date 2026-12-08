@@ -4099,3 +4099,573 @@ async def test_crawl_catalog_rejects_invalid_filters_at_storage_and_public_wrapp
         }
     finally:
         await store.aclose()
+
+
+def _batch_submission_fixture(urls=None):
+    targets = urls if urls is not None else ["https://example.com/one", "https://example.com/two"]
+    request = {
+        "urls": list(targets), "profile_id": None, "ocr_policy": None,
+        "reuse_cache": False, "tags": ["batch"],
+    }
+    items = []
+    for url in targets:
+        try:
+            child = JobCreateRequest(
+                url=url, profile_id=None, ocr_policy=None, reuse_cache=False, tags=["batch"],
+            ).model_dump(mode="json")
+        except ValueError:
+            items.append({"url": url, "request": None, "error": "Do not retain unsafe validation input"})
+        else:
+            items.append({"url": url, "request": child, "error": None})
+    return request, items
+
+
+def _batch_admission_identity(request, *, key="bulk-request"):
+    return replace(
+        _capture_admission_identity(key=key), operation="batch",
+        request_sha256=hashlib.sha256(json.dumps(
+            {"operation": "batch", "source_job_id": None, "request": request},
+            sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        ).encode()).hexdigest(),
+    )
+
+
+def _reserve_test_batch(store, *, owner="alice", urls=None, key="bulk-request", limit=1000):
+    request, items = _batch_submission_fixture(urls)
+    admission = _batch_admission_identity(request, key=key)
+    batch_id = store.reserve_batch(
+        owner=owner, admission=admission, request=request, items=items, limit=limit,
+    )
+    return batch_id, admission, request, items
+
+
+def _admit_test_batch_member(store, batch_id, index=0, *, owner="alice", backend="local", request_override=None):
+    from app.store import BatchMemberRecord
+
+    with store.session() as session:
+        member = session.get(BatchMemberRecord, (batch_id, index))
+        assert member is not None and member.job_id is not None and member.request is not None
+        job_id, original = member.job_id, deepcopy(member.request)
+    effective = original if request_override is None else request_override
+    admitted = store.reserve_dispatch(
+        job_id=job_id, owner=owner, request=effective, cache_key=f"batch-key-{job_id}",
+        snapshot={"id": job_id, "url": effective["url"], "state": "QUEUED"},
+        limit=1000, backend=backend, batch_member=(batch_id, index), batch_request=original,
+    )
+    return job_id, admitted
+
+
+@pytest.mark.parametrize("owner", [None, "alice"])
+def test_batch_frontier_and_duplicate_occurrences_survive_restart(tmp_path, owner):
+    from app.store import BatchMemberRecord, BatchRunRecord
+
+    store = _storage(tmp_path)
+    batch_id, admission, request, _ = _reserve_test_batch(
+        store, owner=owner, urls=["https://example.com/same", "bad", "https://example.com/same"],
+    )
+    before = store.fetch_batch(batch_id=batch_id, owner=owner)
+    assert before is not None
+    assert before["state"] == "running" and before["pending"] == 2 and before["failed"] == 1
+    assert [item["index"] for item in before["items"]] == [0, 1, 2]
+    assert before["items"][0]["job_id"] != before["items"][2]["job_id"]
+    assert before["items"][1]["job_id"] is None
+    assert before["items"][1]["error"] == "Invalid capture URL or options"
+    with store.session() as session:
+        assert len(session.exec(select(BatchRunRecord)).all()) == 1
+        assert len(session.exec(select(BatchMemberRecord)).all()) == 3
+        assert session.exec(select(RunRecord)).all() == []
+        assert session.exec(select(CaptureDispatch)).all() == []
+        assert session.get(RunRecord, batch_id) is None
+    store.engine.dispose()
+    reopened = Store(store.config)
+    try:
+        assert reopened.fetch_batch(batch_id=batch_id, owner=owner) == before
+        receipt = reopened.fetch_capture_admission(owner=owner, admission=admission)
+        assert receipt is not None and receipt.job_id == batch_id and receipt.result == {"batch_id": batch_id}
+        assert reopened.reserve_batch(
+            owner=owner, admission=admission, request=request, items=[], limit=0,
+        ) == batch_id
+        pending = reopened.pending_batch_members(limit=10)
+        assert [item["ordinal"] for item in pending] == [0, 2]
+        assert [item["job_id"] for item in pending] == [before["items"][i]["job_id"] for i in (0, 2)]
+        assert reopened.pending_batch_members(limit=1, offset=1) == pending[1:]
+        invalid_offsets: tuple[Any, ...] = (-1, True, 0.5, "1")
+        for invalid_offset in invalid_offsets:
+            with pytest.raises(ValueError):
+                reopened.pending_batch_members(offset=invalid_offset)
+    finally:
+        reopened.engine.dispose()
+
+
+@pytest.mark.parametrize("first_operation", ["batch", "capture"])
+def test_batch_and_capture_share_the_consumed_key_namespace(tmp_path, first_operation):
+    store = _storage(tmp_path)
+    request, items = _batch_submission_fixture()
+    batch_identity = _batch_admission_identity(request, key="same-operation-key")
+    capture_identity = _capture_admission_identity(key="same-operation-key")
+
+    def batch():
+        return store.reserve_batch(
+            owner="alice", admission=batch_identity, request=request, items=items, limit=10,
+        )
+
+    def capture():
+        return _reserve_capture_admission(store, admission=capture_identity)
+
+    try:
+        first, second = (batch, capture) if first_operation == "batch" else (capture, batch)
+        first()
+        with pytest.raises(CaptureAdmissionConflict):
+            second()
+        with store.session() as session:
+            assert len(session.exec(select(CaptureAdmissionRecord)).all()) == 1
+        if first_operation == "batch":
+            changed = {**request, "urls": list(reversed(request["urls"]))}
+            with pytest.raises(CaptureAdmissionConflict):
+                store.reserve_batch(
+                    owner="alice", admission=_batch_admission_identity(changed, key="same-operation-key"),
+                    request=changed, items=list(reversed(items)), limit=10,
+                )
+    finally:
+        store.engine.dispose()
+
+
+def test_batch_parent_reservation_serializes_across_store_instances(tmp_path):
+    from threading import Barrier
+    from app.store import BatchMemberRecord, BatchRunRecord
+
+    first = _storage(tmp_path)
+    second = Store(first.config)
+    ready = Barrier(2)
+
+    def reserve(store):
+        ready.wait(timeout=10)
+        return _reserve_test_batch(store, limit=1)[0]
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            batch_ids = list(workers.map(reserve, [first, second]))
+        assert batch_ids[0] == batch_ids[1]
+        with first.session() as session:
+            assert len(session.exec(select(BatchRunRecord)).all()) == 1
+            assert len(session.exec(select(BatchMemberRecord)).all()) == 2
+            assert len(session.exec(select(CaptureAdmissionRecord)).all()) == 1
+    finally:
+        first.engine.dispose()
+        second.engine.dispose()
+
+
+def test_batch_admission_and_initial_event_commit_or_rollback_together(tmp_path, monkeypatch):
+    from app.auth import ResourceOwner
+    from app.store import BatchMemberRecord
+
+    store = _storage(tmp_path)
+    batch_id, _, _, _ = _reserve_test_batch(store)
+    original = store._append_event_in_session
+    pending = store.pending_batch_members(limit=1)[0]
+    job_id = pending["job_id"]
+
+    def fail_event(session, *, job_id, owner, payload):
+        original(session, job_id=job_id, owner=owner, payload=payload)
+        member = session.get(BatchMemberRecord, (batch_id, 0))
+        assert member is not None and member.admission_status == "admitted"
+        assert session.get(RunRecord, job_id) is not None
+        assert session.get(CaptureDispatch, job_id) is not None
+        assert session.get(ResourceOwner, f"job:{job_id}") is not None
+        raise RuntimeError("injected event commit failure")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_append_event_in_session", fail_event)
+            with pytest.raises(RuntimeError, match="injected"):
+                _admit_test_batch_member(store, batch_id)
+        with store.session() as session:
+            member = session.get(BatchMemberRecord, (batch_id, 0))
+            assert member is not None and member.admission_status == "pending"
+            assert session.get(RunRecord, job_id) is None
+            assert session.get(CaptureDispatch, job_id) is None
+            assert session.get(ResourceOwner, f"job:{job_id}") is None
+        assert store.read_job_events(job_id, owner="alice") == []
+        assert _admit_test_batch_member(store, batch_id) == (job_id, True)
+        assert _admit_test_batch_member(store, batch_id) == (job_id, False)
+        assert len(store.read_job_events(job_id, owner="alice")) == 1
+    finally:
+        store.engine.dispose()
+
+
+def test_batch_parent_receipt_failure_rolls_back_frontier_and_grant(tmp_path):
+    from sqlalchemy import event
+    from app.auth import ResourceOwner
+    from app.store import BatchMemberRecord, BatchRunRecord
+
+    store = _storage(tmp_path)
+
+    def fail_receipt(connection, cursor, statement, parameters, context, executemany):
+        if statement.startswith("INSERT INTO capture_admission_receipts"):
+            raise RuntimeError("injected receipt failure")
+
+    event.listen(store.engine, "before_cursor_execute", fail_receipt)
+    try:
+        with pytest.raises(RuntimeError, match="injected"):
+            _reserve_test_batch(store)
+    finally:
+        event.remove(store.engine, "before_cursor_execute", fail_receipt)
+    try:
+        with store.session() as session:
+            assert session.exec(select(BatchRunRecord)).all() == []
+            assert session.exec(select(BatchMemberRecord)).all() == []
+            assert session.exec(select(CaptureAdmissionRecord)).all() == []
+            assert session.exec(select(ResourceOwner)).all() == []
+        _reserve_test_batch(store)
+    finally:
+        store.engine.dispose()
+
+
+def test_batch_parent_capacity_releases_after_admission_and_ignores_revoked_parents(tmp_path):
+    from app.auth import ResourceOwner
+
+    store = _storage(tmp_path)
+    first, _, _, _ = _reserve_test_batch(store, limit=1)
+    blocked_request, blocked_items = _batch_submission_fixture()
+    blocked = _batch_admission_identity(blocked_request, key="second")
+    try:
+        with pytest.raises(DispatchCapacityError):
+            store.reserve_batch(owner="alice", admission=blocked, request=blocked_request, items=blocked_items, limit=1)
+        assert store.fetch_capture_admission(owner="alice", admission=blocked) is None
+        _admit_test_batch_member(store, first, 0)
+        _admit_test_batch_member(store, first, 1)
+        second = store.reserve_batch(owner="alice", admission=blocked, request=blocked_request, items=blocked_items, limit=1)
+        with store.session() as session:
+            grant = session.get(ResourceOwner, f"batch:{second}")
+            assert grant is not None
+            session.delete(grant)
+            session.commit()
+        third, _, _, _ = _reserve_test_batch(store, key="third", limit=1)
+        assert third != second
+        assert {item["batch_id"] for item in store.pending_batch_members(limit=10)} == {third}
+    finally:
+        store.engine.dispose()
+
+
+def test_batch_owner_scope_applies_to_parent_lists_candidates_and_admission(tmp_path):
+    from app.auth import queued_owner
+
+    store = _storage(tmp_path)
+    ids = {owner: _reserve_test_batch(store, owner=owner)[0] for owner in (None, "alice", "bob")}
+    try:
+        for owner, batch_id in ids.items():
+            listing, total = store.list_batches(owner=owner)
+            assert total == 1 and [item["batch_id"] for item in listing] == [batch_id]
+            assert store.fetch_batch(batch_id=batch_id, owner="unrelated") is None
+        with queued_owner("alice"):
+            assert store.fetch_batch(batch_id=ids["bob"], owner="bob") is None
+            assert store.list_batches(owner="bob") == ([], 0)
+            assert {item["owner"] for item in store.pending_batch_members(limit=10)} == {"alice"}
+            with pytest.raises(CaptureAdmissionGone):
+                _admit_test_batch_member(store, ids["bob"], owner="bob")
+        assert len(store.pending_batch_members(limit=10)) == 6
+    finally:
+        store.engine.dispose()
+
+
+@pytest.mark.parametrize("child_state", ["QUEUED", "CAPTURING"])
+def test_batch_cancellation_is_durable_and_fences_late_member_admission(tmp_path, child_state):
+    store = _storage(tmp_path)
+    batch_id, _, _, _ = _reserve_test_batch(store)
+    job_id, _ = _admit_test_batch_member(store, batch_id)
+    if child_state != "QUEUED":
+        with store.session() as session:
+            run = session.get(RunRecord, job_id)
+            assert run is not None
+            run.status = child_state
+            session.add(run)
+            session.commit()
+    try:
+        assert store.cancel_batch(batch_id=batch_id, owner="alice") == [job_id]
+        assert store.dispatch_cancel_reason(job_id) == "cancelled with batch"
+        snapshot = store.fetch_batch(batch_id=batch_id, owner="alice")
+        assert snapshot is not None and snapshot["cancel_requested"]
+        assert snapshot["pending"] == 0 and snapshot["items"][1]["admission_status"] == "cancelled"
+        assert snapshot["state"] == ("cancelled" if child_state == "QUEUED" else "running")
+        with pytest.raises(ValueError, match="cancelled"):
+            _admit_test_batch_member(store, batch_id, 1)
+        with store.session() as session:
+            assert len(session.exec(select(RunRecord)).all()) == 1
+            assert len(session.exec(select(CaptureDispatch)).all()) == 1
+        events = store.read_job_events(job_id, owner="alice")
+        if child_state == "CAPTURING":
+            assert [entry["event"] for entry in events].count("cancellation_requested") == 1
+            store.cancel_batch(batch_id=batch_id, owner="alice")
+            assert store.read_job_events(job_id, owner="alice") == events
+            with store.session() as session:
+                run = session.get(RunRecord, job_id)
+                assert run is not None
+                run.status = "CANCELLED"
+                session.add(run)
+                session.commit()
+        final = store.fetch_batch(batch_id=batch_id, owner="alice")
+        assert final is not None and final["state"] == "cancelled" and final["cancelled"] == 2
+    finally:
+        store.engine.dispose()
+
+
+def test_batch_cancel_event_failure_rolls_back_parent_members_and_child_intent(tmp_path, monkeypatch):
+    store = _storage(tmp_path)
+    batch_id, _, _, _ = _reserve_test_batch(store)
+    job_id, _ = _admit_test_batch_member(store, batch_id)
+    before = store.fetch_batch(batch_id=batch_id, owner="alice")
+    original = store._append_event_in_session
+
+    def fail_event(*args, **kwargs):
+        original(*args, **kwargs)
+        raise RuntimeError("injected cancellation event failure")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_append_event_in_session", fail_event)
+            with pytest.raises(RuntimeError, match="injected"):
+                store.cancel_batch(batch_id=batch_id, owner="alice")
+        assert store.fetch_batch(batch_id=batch_id, owner="alice") == before
+        assert store.dispatch_cancel_reason(job_id) is None
+        assert len(store.read_job_events(job_id, owner="alice")) == 1
+        assert store.cancel_batch(batch_id=batch_id, owner="alice") == [job_id]
+    finally:
+        store.engine.dispose()
+
+
+@pytest.mark.parametrize("damage", ["deleted", "revoked", "reassigned"])
+def test_batch_missing_child_is_consumed_and_never_readmitted(tmp_path, damage):
+    from app.auth import ResourceOwner
+
+    store = _storage(tmp_path)
+    batch_id, admission, request, _ = _reserve_test_batch(store, urls=["https://example.com/only"])
+    job_id, _ = _admit_test_batch_member(store, batch_id)
+    try:
+        if damage == "deleted":
+            assert store.delete_run(job_id)
+        else:
+            with store.session() as session:
+                grant = session.get(ResourceOwner, f"job:{job_id}")
+                assert grant is not None
+                if damage == "revoked":
+                    session.delete(grant)
+                else:
+                    grant.owner_key = "bob"
+                    session.add(grant)
+                session.commit()
+        snapshot = store.fetch_batch(batch_id=batch_id, owner="alice")
+        assert snapshot is not None and snapshot["state"] == "failed"
+        assert snapshot["failed"] == snapshot["unavailable"] == 1
+        assert snapshot["items"][0]["admission_status"] == "unavailable"
+        assert snapshot["items"][0]["job_id"] == job_id
+        assert store.pending_batch_members(limit=10) == []
+        assert store.reserve_batch(owner="alice", admission=admission, request=request, items=[], limit=0) == batch_id
+        with pytest.raises(CaptureAdmissionGone):
+            _admit_test_batch_member(store, batch_id)
+    finally:
+        store.engine.dispose()
+
+
+def test_batch_revoked_parent_receipt_is_gone_and_cannot_admit_children(tmp_path):
+    from app.auth import ResourceOwner
+
+    store = _storage(tmp_path)
+    batch_id, admission, request, items = _reserve_test_batch(store)
+    try:
+        with store.session() as session:
+            grant = session.get(ResourceOwner, f"batch:{batch_id}")
+            assert grant is not None
+            session.delete(grant)
+            session.commit()
+        assert store.fetch_batch(batch_id=batch_id, owner="alice") is None
+        assert store.list_batches(owner="alice") == ([], 0)
+        assert store.pending_batch_members(limit=10) == []
+        with pytest.raises(CaptureAdmissionGone):
+            store.reserve_batch(owner="alice", admission=admission, request=request, items=items, limit=1000)
+        with pytest.raises(CaptureAdmissionGone):
+            _admit_test_batch_member(store, batch_id)
+        with pytest.raises(KeyError):
+            store.cancel_batch(batch_id=batch_id, owner="alice")
+        with store.session() as session:
+            assert session.exec(select(RunRecord)).all() == []
+    finally:
+        store.engine.dispose()
+
+
+@pytest.mark.parametrize("damage", ["tags", "reuse_cache", "ordinal", "target"])
+def test_batch_member_request_and_ordinal_are_bound_to_its_reserved_identity(tmp_path, damage):
+    store = _storage(tmp_path)
+    batch_id, _, _, _ = _reserve_test_batch(store)
+    pending = store.pending_batch_members(limit=1)[0]
+    request = deepcopy(pending["request"])
+    original = deepcopy(request)
+    ordinal, job_id = 0, pending["job_id"]
+    if damage in {"tags", "reuse_cache"}:
+        original[damage] = ["changed"] if damage == "tags" else True
+    elif damage == "ordinal":
+        ordinal = 1
+    else:
+        job_id = "different-target"
+    try:
+        with pytest.raises(ValueError, match="conflicts"):
+            store.reserve_dispatch(
+                job_id=job_id, owner="alice", request=request, cache_key="test-key",
+                snapshot={"id": job_id, "url": request["url"], "state": "QUEUED"}, limit=1000,
+                batch_member=(batch_id, ordinal), batch_request=original,
+            )
+        with store.session() as session:
+            assert session.exec(select(RunRecord)).all() == []
+        pending_snapshot = store.fetch_batch(batch_id=batch_id, owner="alice")
+        assert pending_snapshot is not None and pending_snapshot["pending"] == 2
+        effective = {**request, "ocr_policy": "focr", "long_side_px": 1288}
+        assert _admit_test_batch_member(store, batch_id, request_override=effective)[1]
+    finally:
+        store.engine.dispose()
+
+
+def test_batch_failure_progress_and_terminal_totals_follow_owned_children(tmp_path):
+    store = _storage(tmp_path)
+    batch_id, _, _, _ = _reserve_test_batch(store)
+    job_id, _ = _admit_test_batch_member(store, batch_id)
+    try:
+        store.fail_batch_member(batch_id=batch_id, ordinal=1, owner="alice", error="Invalid saved capture options")
+        store.fail_batch_member(batch_id=batch_id, ordinal=0, owner="alice", error="Must not replace admitted work")
+        running = store.fetch_batch(batch_id=batch_id, owner="alice")
+        assert running is not None and running["state"] == "running" and running["failed"] == 1
+        with store.session() as session:
+            run = session.get(RunRecord, job_id)
+            assert run is not None
+            run.status, run.cache_hit = "DONE", True
+            session.add(run)
+            session.commit()
+        done = store.fetch_batch(batch_id=batch_id, owner="alice")
+        assert done is not None and done["state"] == "failed"
+        assert done["failed"] == done["completed"] == done["cache_hits"] == done["admitted"] == 1
+        assert done["pending"] == done["queued"] == done["cancelled"] == 0
+        assert store.cancel_batch(batch_id=batch_id, owner="alice") == []
+        assert store.fetch_batch(batch_id=batch_id, owner="alice") == done
+    finally:
+        store.engine.dispose()
+
+
+@pytest.mark.parametrize("invalid", ["empty", "too_many", "oversized", "reordered", "incomplete_child"])
+def test_batch_ledger_rejects_invalid_or_unbounded_requests_without_consuming_key(tmp_path, invalid):
+    from app.store import BATCH_REQUEST_MAX_BYTES, BatchRunRecord
+
+    store = _storage(tmp_path)
+    request, items = _batch_submission_fixture()
+    admission = _batch_admission_identity(request)
+    if invalid == "empty":
+        request["urls"], items = [], []
+    elif invalid == "too_many":
+        request, items = _batch_submission_fixture(["https://example.com/repeated"] * 201)
+    elif invalid == "oversized":
+        request["tags"] = ["x" * BATCH_REQUEST_MAX_BYTES]
+    elif invalid == "reordered":
+        items.reverse()
+    else:
+        items[0]["request"].pop("reuse_cache")
+    try:
+        with pytest.raises(ValueError):
+            store.reserve_batch(owner="alice", admission=admission, request=request, items=items, limit=1000)
+        assert store.fetch_capture_admission(owner="alice", admission=admission) is None
+        with store.session() as session:
+            assert session.exec(select(BatchRunRecord)).all() == []
+    finally:
+        store.engine.dispose()
+
+
+def test_batch_receipt_refuses_a_changed_parent_request(tmp_path):
+    from app.store import BatchRunRecord
+
+    store = _storage(tmp_path)
+    batch_id, admission, request, items = _reserve_test_batch(store)
+    try:
+        with store.session() as session:
+            parent = session.get(BatchRunRecord, batch_id)
+            assert parent is not None
+            parent.request = {**parent.request, "reuse_cache": True}
+            session.add(parent)
+            session.commit()
+        with pytest.raises(CaptureAdmissionGone):
+            store.fetch_capture_admission(owner="alice", admission=admission)
+        with pytest.raises(CaptureAdmissionGone):
+            store.reserve_batch(owner="alice", admission=admission, request=request, items=items, limit=1000)
+    finally:
+        store.engine.dispose()
+
+
+@pytest.mark.parametrize("field,value", [("tags", ["changed"]), ("reuse_cache", True), ("viewport_width", 42)])
+def test_batch_dispatch_rejects_effective_options_drift(tmp_path, field, value):
+    store = _storage(tmp_path)
+    batch_id, _, _, _ = _reserve_test_batch(store)
+    original = store.pending_batch_members(limit=1)[0]["request"]
+    try:
+        with pytest.raises(ValueError, match="conflicts"):
+            _admit_test_batch_member(store, batch_id, request_override={**original, field: value})
+        with store.session() as session:
+            assert session.exec(select(RunRecord)).all() == []
+    finally:
+        store.engine.dispose()
+
+
+def test_batch_cancellation_scan_survives_restart_and_rechecks_live_ownership(tmp_path):
+    from app.auth import ResourceOwner, queued_owner
+
+    store = _storage(tmp_path)
+    batch_id, _, _, _ = _reserve_test_batch(store)
+    children = [_admit_test_batch_member(store, batch_id, index, backend="redis")[0] for index in range(2)]
+    anonymous, _, _, _ = _reserve_test_batch(store, owner=None, urls=["https://example.com/anonymous"])
+    anonymous_job, _ = _admit_test_batch_member(store, anonymous, owner=None, backend="local")
+    with store.session() as session:
+        for job_id in [*children, anonymous_job]:
+            run = session.get(RunRecord, job_id)
+            assert run is not None
+            run.status = "CAPTURING"
+            session.add(run)
+        session.commit()
+    assert store.pending_batch_cancellations() == []
+    store.cancel_batch(batch_id=batch_id, owner="alice")
+    store.cancel_batch(batch_id=anonymous, owner=None)
+    store.engine.dispose()
+    reopened = Store(store.config)
+    expected = [{"job_id": job_id, "owner": "alice"} for job_id in children]
+    expected.append({"job_id": anonymous_job, "owner": None})
+    try:
+        assert reopened.pending_batch_cancellations() == expected
+        assert reopened.pending_batch_cancellations(limit=1, offset=1) == expected[1:2]
+        with queued_owner("alice"):
+            assert reopened.pending_batch_cancellations() == expected[:2]
+        with reopened.session() as session:
+            dispatch = session.get(CaptureDispatch, children[0])
+            assert dispatch is not None
+            dispatch.cancel_reason = None
+            session.add(dispatch)
+            session.commit()
+        assert reopened.pending_batch_cancellations() == expected[1:]
+        with reopened.session() as session:
+            grant = session.get(ResourceOwner, f"job:{children[1]}")
+            assert grant is not None
+            session.delete(grant)
+            session.commit()
+        assert reopened.pending_batch_cancellations() == expected[2:]
+        with reopened.session() as session:
+            session.add(ResourceOwner(resource=f"batch:{anonymous}", owner_key="different-owner"))
+            session.commit()
+        assert reopened.pending_batch_cancellations() == []
+        with reopened.session() as session:
+            grant = session.get(ResourceOwner, f"batch:{anonymous}")
+            assert grant is not None
+            session.delete(grant)
+            run = session.get(RunRecord, anonymous_job)
+            assert run is not None
+            run.status = "CANCELLED"
+            session.add(run)
+            session.commit()
+        assert reopened.pending_batch_cancellations() == []
+        with pytest.raises(ValueError):
+            reopened.pending_batch_cancellations(limit=0)
+        with pytest.raises(ValueError):
+            reopened.pending_batch_cancellations(offset=-1)
+    finally:
+        reopened.engine.dispose()

@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, BinaryIO, Callable, Genera
 import aiosqlite
 import sqlite_vec
 import zstandard as zstd
-from sqlalchemy import Column, LargeBinary, String, UniqueConstraint, event, func, or_, text, update
+from sqlalchemy import Column, LargeBinary, String, UniqueConstraint, event, func, literal, or_, text, update
 from sqlalchemy.dialects.sqlite import JSON as SQLITE_JSON
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
@@ -72,6 +72,9 @@ PREVIEW_TILE_LIMIT = 64
 PREVIEW_TILE_BYTES = 8192
 OCR_TILE_CHECKPOINT_MAX_BYTES = 20 * 1024 * 1024
 CAPTURE_ADMISSION_RESULT_MAX_BYTES = 64 * 1024
+BATCH_REQUEST_MAX_BYTES = 1024 * 1024
+BATCH_MEMBER_LIMIT = 200
+BATCH_ERROR_MAX_CHARS = 512
 
 # Outstanding deliveries are bounded independently of the retained delivery
 # receipts. Overflow is a durable, inspectable failure, never a hidden drop.
@@ -298,6 +301,31 @@ class CaptureDispatch(SQLModel, table=True):
     )
 
 
+class BatchRunRecord(SQLModel, table=True):
+    """An immutable ordered submission whose unadmitted members survive restart."""
+
+    __tablename__ = "batch_runs"
+    id: str = Field(primary_key=True)
+    owner_key: str | None = Field(default=None, index=True)
+    request: dict[str, Any] = Field(sa_column=Column(SQLITE_JSON, nullable=False))
+    created_at: datetime
+    cancel_requested: bool = False
+
+
+class BatchMemberRecord(SQLModel, table=True):
+    """One occurrence in the input list; repeated URLs retain separate identities."""
+
+    __tablename__ = "batch_members"
+    batch_id: str = Field(primary_key=True, foreign_key="batch_runs.id")
+    ordinal: int = Field(primary_key=True)
+    url: str
+    request: dict[str, Any] | None = Field(default=None, sa_column=Column(SQLITE_JSON))
+    # No runs foreign key: deleting a child cannot release its consumed slot.
+    job_id: str | None = Field(default=None, unique=True, index=True)
+    admission_status: str = Field(default="pending", index=True)
+    error: str | None = None
+
+
 @dataclass(frozen=True)
 class CaptureAdmission:
     """Public request identity without retaining a caller's idempotency key."""
@@ -519,6 +547,8 @@ class Store:
             "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_slot ON webhook_deliveries (status, claimed_slot)",
             "CREATE INDEX IF NOT EXISTS idx_section_embedding_meta_run_model ON section_embedding_meta (run_id, model)",
             "CREATE INDEX IF NOT EXISTS idx_section_embedding_meta_model_dim ON section_embedding_meta (model, dim)",
+            "CREATE INDEX IF NOT EXISTS idx_batch_runs_owner_created ON batch_runs (owner_key, created_at, id)",
+            "CREATE INDEX IF NOT EXISTS idx_batch_members_pending ON batch_members (admission_status, batch_id, ordinal)",
         )
         for ddl in index_ddls:
             conn.exec_driver_sql(ddl)
@@ -1359,7 +1389,7 @@ class Store:
         if (
             not isinstance(admission, CaptureAdmission)
             or not isinstance(admission.operation, str)
-            or admission.operation not in {"capture", "reprocess"}
+            or admission.operation not in {"capture", "reprocess", "batch"}
             or any(
                 not isinstance(value, str) or re.fullmatch(r"[a-f0-9]{64}", value) is None
                 for value in (admission.key_sha256, admission.request_sha256)
@@ -1378,6 +1408,7 @@ class Store:
         if (
             not isinstance(job_id, str) or not job_id or not isinstance(result, dict)
             or ("new_job_id" in result and result["new_job_id"] != job_id)
+            or ("batch_id" in result and result["batch_id"] != job_id)
         ):
             raise ValueError("Capture admission result conflicts with its target")
         try:
@@ -1416,14 +1447,24 @@ class Store:
             raise CaptureAdmissionConflict("Idempotency key already belongs to a different request")
         if not isinstance(job_id, str) or not job_id:
             raise CaptureAdmissionGone("Capture admission target is unavailable")
-        run = session.get(RunRecord, job_id)
-        grant = session.get(ResourceOwner, f"job:{job_id}")
+        run = (
+            session.get(BatchRunRecord, job_id)
+            if operation == "batch" else session.get(RunRecord, job_id)
+        )
+        resource_kind = "batch" if operation == "batch" else "job"
+        grant = session.get(ResourceOwner, f"{resource_kind}:{job_id}")
         if (
             run is None or run.owner_key != owner
             or (grant is None and owner is not None)
             or (grant is not None and grant.owner_key != owner)
         ):
             raise CaptureAdmissionGone("Capture admission target is unavailable")
+        if operation == "batch":
+            try:
+                if not isinstance(run, BatchRunRecord) or self._batch_request_digest(run.request) != request_digest:
+                    raise ValueError("Batch request identity changed")
+            except (TypeError, ValueError, UnicodeError, RecursionError):
+                raise CaptureAdmissionGone("Batch admission request is unavailable") from None
         if (
             not isinstance(digest, str) or re.fullmatch(r"[a-f0-9]{64}", digest) is None
             or type(size) is not int or not 0 < size <= CAPTURE_ADMISSION_RESULT_MAX_BYTES
@@ -1442,6 +1483,8 @@ class Store:
             result = json.loads(payload)
             if self._capture_admission_json(result, job_id=job_id) != payload:
                 raise ValueError("Capture admission result is not canonical")
+            if operation == "batch" and result != {"batch_id": job_id}:
+                raise ValueError("Batch admission result conflicts with its parent")
         except (TypeError, ValueError, UnicodeError, RecursionError):
             raise CaptureAdmissionGone("Capture admission result is unavailable") from None
         return CaptureAdmissionReceipt(job_id=job_id, result=result)
@@ -1457,6 +1500,396 @@ class Store:
                 session, owner=owner, owner_scope=owner_scope, admission=admission,
             )
 
+    @staticmethod
+    def _batch_request_digest(request: dict[str, Any]) -> str:
+        """Use the public operation fingerprint without importing the job manager."""
+        digest = hashlib.sha256()
+        size = 0
+        for part in json.JSONEncoder(
+            sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+        ).iterencode({"operation": "batch", "source_job_id": None, "request": request}):
+            if len(part) > BATCH_REQUEST_MAX_BYTES:
+                raise ValueError("Batch request exceeds its limit")
+            encoded = part.encode("utf-8")
+            size += len(encoded)
+            if size > BATCH_REQUEST_MAX_BYTES:
+                raise ValueError("Batch request exceeds its limit")
+            digest.update(encoded)
+        return digest.hexdigest()
+
+    @staticmethod
+    def _batch_error(error: str) -> str:
+        """Bound caller-supplied safe diagnostics; never stringify provider errors."""
+        if not isinstance(error, str):
+            raise ValueError("Batch errors must be strings")
+        value = " ".join("".join(
+            character if character.isprintable() else " "
+            for character in error[:BATCH_ERROR_MAX_CHARS]
+        ).split())
+        return value or "Capture admission failed"
+
+    @staticmethod
+    def _batch_submission(
+        request: dict[str, Any], items: list[dict[str, Any]],
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Freeze a bounded ledger, including expanded per-member requests."""
+        from app.schemas import JobCreateRequest
+
+        if (
+            not isinstance(request, dict) or not isinstance(items, list)
+            or not 1 <= len(items) <= BATCH_MEMBER_LIMIT
+        ):
+            raise ValueError("A batch requires between 1 and 200 members")
+        try:
+            encoded = bytearray()
+            for part in json.JSONEncoder(
+                sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+            ).iterencode({"request": request, "items": items}):
+                if len(part) > BATCH_REQUEST_MAX_BYTES:
+                    raise ValueError("Batch request exceeds its limit")
+                encoded.extend(part.encode("utf-8"))
+                if len(encoded) > BATCH_REQUEST_MAX_BYTES:
+                    raise ValueError("Batch request exceeds its limit")
+            frozen = json.loads(encoded)
+            if frozen != {"request": request, "items": items}:
+                raise ValueError("Batch request must contain only JSON values")
+        except (TypeError, ValueError, UnicodeError, RecursionError):
+            raise ValueError("Batch request must be bounded UTF-8 JSON") from None
+        saved_request, saved_items = frozen["request"], frozen["items"]
+        if saved_request.get("urls") != [item.get("url") for item in saved_items if isinstance(item, dict)]:
+            raise ValueError("Batch members must preserve the requested URL order")
+        for item in saved_items:
+            if not isinstance(item, dict) or not isinstance(item.get("url"), str):
+                raise ValueError("Batch members must contain a URL")
+            child = item.get("request")
+            if child is None:
+                if not isinstance(item.get("error"), str) or not item["error"].strip():
+                    raise ValueError("Invalid batch members require an admission error")
+                item["error"] = "Invalid capture URL or options"
+            elif (
+                not isinstance(child, dict) or item.get("error") is not None
+                or JobCreateRequest.model_validate(child).model_dump(mode="json") != child
+                or child["url"] != item["url"].strip()
+                or any(child.get(key) != value for key, value in saved_request.items() if key != "urls")
+            ):
+                raise ValueError("Batch member conflicts with its validated request")
+        return saved_request, saved_items
+
+    @staticmethod
+    def _batch_granted_statement() -> SelectOfScalar[BatchRunRecord]:
+        grants = select(ResourceOwner.resource).where(
+            col(ResourceOwner.resource) == "batch:" + col(BatchRunRecord.id),
+        )
+        return select(BatchRunRecord).where(or_(
+            col(BatchRunRecord.owner_key).is_(None) & ~grants.exists(),
+            grants.where(col(ResourceOwner.owner_key) == col(BatchRunRecord.owner_key)).exists(),
+        ))
+
+    @staticmethod
+    def _batch_parent_in_session(
+        session: Session, *, batch_id: str, owner: str | None,
+    ) -> BatchRunRecord | None:
+        actor = current_owner()
+        if actor is not None and actor != owner:
+            return None
+        record = session.get(BatchRunRecord, batch_id)
+        grant = session.get(ResourceOwner, f"batch:{batch_id}")
+        if (
+            record is None or record.owner_key != owner
+            or (grant is None and owner is not None)
+            or (grant is not None and grant.owner_key != owner)
+        ):
+            return None
+        return record
+
+    def reserve_batch(
+        self, *, owner: str | None, admission: CaptureAdmission,
+        request: dict[str, Any], items: list[dict[str, Any]], limit: int,
+    ) -> str:
+        """Commit the complete ordered frontier and consume its caller key once."""
+        owner_scope = self._capture_admission_scope(owner=owner, admission=admission)
+        if admission.operation != "batch":
+            raise ValueError("Batch admission requires a batch identity")
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            receipt = self._capture_admission_in_session(
+                session, owner=owner, owner_scope=owner_scope, admission=admission,
+            )
+            if receipt is not None:
+                parent = session.get(BatchRunRecord, receipt.job_id)
+                if parent is None or parent.request != request:
+                    raise CaptureAdmissionConflict("Idempotency key already belongs to a different batch")
+                return receipt.job_id
+            if type(limit) is not int or limit < 1:
+                raise ValueError("Batch admission limit must be a positive integer")
+            saved_request, saved_items = self._batch_submission(request, items)
+            if self._batch_request_digest(saved_request) != admission.request_sha256:
+                raise ValueError("Batch request conflicts with its admission identity")
+            pending = select(BatchMemberRecord.batch_id).where(
+                col(BatchMemberRecord.batch_id) == col(BatchRunRecord.id),
+                col(BatchMemberRecord.admission_status) == "pending",
+            ).exists()
+            active = self._batch_granted_statement().where(
+                col(BatchRunRecord.cancel_requested).is_(False), pending,
+            )
+            count = session.exec(select(func.count()).select_from(active.subquery())).one()
+            if count >= limit:
+                raise DispatchCapacityError("Batch admission queue unavailable, retry later")
+            batch_id = f"batch_{uuid4().hex}"
+            now = datetime.now(timezone.utc)
+            session.add(BatchRunRecord(
+                id=batch_id, owner_key=owner, request=saved_request, created_at=now,
+            ))
+            session.flush()
+            for ordinal, item in enumerate(saved_items):
+                valid = item.get("request") is not None
+                session.add(BatchMemberRecord(
+                    batch_id=batch_id, ordinal=ordinal, url=item["url"], request=item.get("request"),
+                    job_id=uuid4().hex if valid else None,
+                    admission_status="pending" if valid else "failed",
+                    error=None if valid else item["error"],
+                ))
+            if owner is not None:
+                session.add(ResourceOwner(resource=f"batch:{batch_id}", owner_key=owner))
+            payload = self._capture_admission_json({"batch_id": batch_id}, job_id=batch_id)
+            session.add(CaptureAdmissionRecord(
+                owner_scope=owner_scope, key_sha256=admission.key_sha256, owner_key=owner,
+                request_sha256=admission.request_sha256, operation="batch", job_id=batch_id,
+                result_json=payload, result_size=len(payload),
+                result_sha256=hashlib.sha256(payload).hexdigest(), created_at=now,
+            ))
+            session.commit()
+            return batch_id
+
+    def _batch_snapshot_in_session(
+        self, session: Session, record: BatchRunRecord,
+    ) -> dict[str, Any]:
+        rows = session.exec(
+            select(BatchMemberRecord, RunRecord, ResourceOwner)
+            .outerjoin(RunRecord, col(RunRecord.id) == col(BatchMemberRecord.job_id))
+            .outerjoin(ResourceOwner, col(ResourceOwner.resource) == literal("job:").concat(col(BatchMemberRecord.job_id)))
+            .where(col(BatchMemberRecord.batch_id) == record.id)
+            .order_by(col(BatchMemberRecord.ordinal))
+        ).all()
+        items: list[dict[str, Any]] = []
+        counts = dict.fromkeys(("pending", "admitted", "failed", "cancelled", "unavailable", "cache_hits", "queued", "completed", "active"), 0)
+        for member, run, grant in rows:
+            admission_status = member.admission_status
+            state = {"pending": "PENDING", "failed": "FAILED", "cancelled": "CANCELLED"}.get(admission_status)
+            error = member.error
+            cache_hit = False
+            if admission_status == "admitted":
+                counts["admitted"] += 1
+                if (
+                    run is None or run.owner_key != record.owner_key
+                    or (grant is None and record.owner_key is not None)
+                    or (grant is not None and grant.owner_key != record.owner_key)
+                ):
+                    admission_status, state = "unavailable", "UNAVAILABLE"
+                    error = "The original capture is no longer available"
+                    counts["unavailable"] += 1
+                    counts["failed"] += 1
+                else:
+                    state = run.status
+                    cache_hit = bool(run.cache_hit)
+                    if state == "DONE":
+                        counts["completed"] += 1
+                    elif state == "FAILED":
+                        counts["failed"] += 1
+                        error = "Capture failed; inspect the owned job for details"
+                    elif state == "CANCELLED":
+                        counts["cancelled"] += 1
+                        error = "Capture was cancelled"
+                    else:
+                        counts["active"] += 1
+                counts["cache_hits" if cache_hit else "queued"] += 1
+            elif admission_status in {"pending", "failed", "cancelled"}:
+                counts[admission_status] += 1
+            else:
+                admission_status, state = "unavailable", "UNAVAILABLE"
+                error = "Batch member admission is unavailable"
+                counts["unavailable"] += 1
+                counts["failed"] += 1
+            items.append({
+                "index": member.ordinal, "url": member.url, "job_id": member.job_id,
+                "admission_status": admission_status, "state": state,
+                "cache_hit": cache_hit, "error": error,
+            })
+        if counts["pending"] or counts["active"]:
+            state = "running"
+        elif record.cancel_requested or (items and counts["cancelled"] == len(items)):
+            state = "cancelled"
+        elif counts["failed"] or counts["cancelled"] or not items:
+            state = "failed"
+        else:
+            state = "completed"
+        created = record.created_at
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        return {
+            "batch_id": record.id, "created_at": created.isoformat(), "state": state,
+            "cancel_requested": record.cancel_requested, "submitted": len(items),
+            **counts, "items": items,
+        }
+
+    def fetch_batch(self, *, batch_id: str, owner: str | None) -> dict[str, Any] | None:
+        """Read the ordered parent and child states in one ownership-scoped snapshot."""
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN")
+            record = self._batch_parent_in_session(session, batch_id=batch_id, owner=owner)
+            return self._batch_snapshot_in_session(session, record) if record is not None else None
+
+    def list_batches(
+        self, *, owner: str | None, limit: int = 50, offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("Batch page limit must be between 1 and 100")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("Batch page offset must be nonnegative")
+        actor = current_owner()
+        if actor is not None and actor != owner:
+            return [], 0
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN")
+            statement = self._batch_granted_statement().where(col(BatchRunRecord.owner_key) == owner)
+            count = session.exec(select(func.count()).select_from(statement.subquery())).one()
+            rows = session.exec(statement.order_by(
+                col(BatchRunRecord.created_at).desc(), col(BatchRunRecord.id),
+            ).offset(offset).limit(limit)).all()
+            return [self._batch_snapshot_in_session(session, row) for row in rows], count
+
+    def pending_batch_members(self, *, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
+        """Read bounded service candidates; revoked parents never admit more work."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("Batch scan limit must be between 1 and 1000")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("Batch scan offset must be nonnegative")
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN")
+            parents = self._batch_granted_statement().where(col(BatchRunRecord.cancel_requested).is_(False))
+            actor = current_owner()
+            if actor is not None:
+                parents = parents.where(col(BatchRunRecord.owner_key) == actor)
+            parent_ids = parents.with_only_columns(col(BatchRunRecord.id))
+            rows = session.exec(
+                select(BatchMemberRecord, BatchRunRecord.owner_key)
+                .join(BatchRunRecord, col(BatchRunRecord.id) == col(BatchMemberRecord.batch_id))
+                .where(col(BatchMemberRecord.batch_id).in_(parent_ids), col(BatchMemberRecord.admission_status) == "pending")
+                .order_by(col(BatchRunRecord.created_at), col(BatchRunRecord.id), col(BatchMemberRecord.ordinal))
+                .offset(offset)
+                .limit(limit)
+            ).all()
+            return [{
+                "batch_id": member.batch_id, "ordinal": member.ordinal,
+                "job_id": member.job_id, "owner": owner, "request": member.request,
+            } for member, owner in rows]
+
+    def pending_batch_cancellations(
+        self, *, limit: int = 100, offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Recover committed cancellation intent independently of the dispatch backend."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("Batch cancellation scan limit must be between 1 and 1000")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("Batch cancellation scan offset must be nonnegative")
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN")
+            parents = self._batch_granted_statement().where(col(BatchRunRecord.cancel_requested).is_(True))
+            actor = current_owner()
+            if actor is not None:
+                parents = parents.where(col(BatchRunRecord.owner_key) == actor)
+            parent_ids = parents.with_only_columns(col(BatchRunRecord.id))
+            grants = select(ResourceOwner.resource).where(
+                col(ResourceOwner.resource) == "job:" + col(RunRecord.id),
+            )
+            rows = session.exec(
+                select(BatchMemberRecord.job_id, BatchRunRecord.owner_key)
+                .join(BatchRunRecord, col(BatchRunRecord.id) == col(BatchMemberRecord.batch_id))
+                .join(RunRecord, col(RunRecord.id) == col(BatchMemberRecord.job_id))
+                .join(CaptureDispatch, col(CaptureDispatch.job_id) == col(RunRecord.id))
+                .where(
+                    col(BatchMemberRecord.batch_id).in_(parent_ids),
+                    col(BatchMemberRecord.admission_status) == "admitted",
+                    col(RunRecord.owner_key).is_not_distinct_from(col(BatchRunRecord.owner_key)),
+                    col(RunRecord.status).not_in(("DONE", "FAILED", "CANCELLED")),
+                    col(CaptureDispatch.cancel_reason).is_not(None),
+                    or_(
+                        col(RunRecord.owner_key).is_(None) & ~grants.exists(),
+                        grants.where(col(ResourceOwner.owner_key) == col(RunRecord.owner_key)).exists(),
+                    ),
+                )
+                .order_by(col(BatchRunRecord.created_at), col(BatchRunRecord.id), col(BatchMemberRecord.ordinal))
+                .offset(offset).limit(limit)
+            ).all()
+            return [{"job_id": job_id, "owner": owner} for job_id, owner in rows]
+
+    def fail_batch_member(
+        self, *, batch_id: str, ordinal: int, owner: str | None, error: str,
+    ) -> None:
+        safe_error = self._batch_error(error)
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            parent = self._batch_parent_in_session(session, batch_id=batch_id, owner=owner)
+            if parent is None:
+                raise KeyError("Batch not found")
+            member = session.get(BatchMemberRecord, (batch_id, ordinal))
+            if member is None:
+                raise KeyError("Batch member not found")
+            if member.admission_status == "pending" and not parent.cancel_requested:
+                member.admission_status, member.error = "failed", safe_error
+                session.add(member)
+                session.commit()
+
+    def cancel_batch(self, *, batch_id: str, owner: str | None) -> list[str]:
+        """Cancel pending slots and persist admitted children's cancellation together."""
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            parent = self._batch_parent_in_session(session, batch_id=batch_id, owner=owner)
+            if parent is None:
+                raise KeyError("Batch not found")
+            members = session.exec(select(BatchMemberRecord).where(
+                col(BatchMemberRecord.batch_id) == batch_id,
+            ).order_by(col(BatchMemberRecord.ordinal))).all()
+            job_ids: list[str] = []
+            changed = False
+            for member in members:
+                if member.admission_status == "pending":
+                    member.admission_status, member.error = "cancelled", "Cancelled with batch"
+                    session.add(member)
+                    changed = True
+                elif member.admission_status == "admitted" and member.job_id is not None:
+                    run = session.get(RunRecord, member.job_id)
+                    grant = session.get(ResourceOwner, f"job:{member.job_id}")
+                    if (
+                        run is None or run.owner_key != owner
+                        or (grant is None and owner is not None)
+                        or (grant is not None and grant.owner_key != owner)
+                        or run.status in {"DONE", "FAILED", "CANCELLED"}
+                    ):
+                        continue
+                    job_ids.append(member.job_id)
+                    changed = True
+                    dispatch = session.get(CaptureDispatch, member.job_id)
+                    if dispatch is not None and dispatch.cancel_reason is None:
+                        dispatch.cancel_reason = "cancelled with batch"
+                        session.add(dispatch)
+                        if run.status == "QUEUED":
+                            self._finish_dispatch(session, run, "CANCELLED", dispatch.cancel_reason)
+                        else:
+                            self._append_event_in_session(
+                                session, job_id=member.job_id, owner=owner,
+                                payload={
+                                    "event": "cancellation_requested",
+                                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                                    "data": {"reason": dispatch.cancel_reason},
+                                },
+                            )
+            if changed:
+                parent.cancel_requested = True
+                session.add(parent)
+                session.commit()
+            return job_ids
+
     def reserve_dispatch(
         self,
         *,
@@ -1471,6 +1904,8 @@ class Store:
         prepared_source: PreparedCaptureSourceAdmission | None = None,
         admission: CaptureAdmission | None = None,
         admission_result: dict[str, Any] | None = None,
+        batch_member: tuple[str, int] | None = None,
+        batch_request: dict[str, Any] | None = None,
     ) -> bool:
         """Commit admission once, or reuse an identical stable child reservation."""
         if backend not in {"local", "redis"}:
@@ -1479,11 +1914,24 @@ class Store:
         admission_payload = None
         if admission is not None:
             owner_scope = self._capture_admission_scope(owner=owner, admission=admission)
+            if admission.operation == "batch":
+                raise ValueError("A batch receipt must target a batch parent")
             if admission_result is None:
                 raise ValueError("Capture admission requires its response metadata")
             admission_payload = self._capture_admission_json(admission_result, job_id=job_id)
         elif admission_result is not None:
             raise ValueError("Capture admission metadata requires an admission identity")
+        if batch_member is None:
+            if batch_request is not None:
+                raise ValueError("Batch request requires its member identity")
+        elif (
+            not isinstance(batch_member, tuple) or len(batch_member) != 2
+            or not isinstance(batch_member[0], str) or not batch_member[0]
+            or type(batch_member[1]) is not int or not 0 <= batch_member[1] < BATCH_MEMBER_LIMIT
+            or not isinstance(batch_request, dict) or admission is not None
+            or prepared_source is not None
+        ):
+            raise ValueError("Invalid batch member admission")
         identity = None
         reprocess_digest = None
         if prepared_source is not None:
@@ -1528,6 +1976,41 @@ class Store:
                     raise CaptureAdmissionConflict("Idempotency key already belongs to another admission")
             existing = session.get(RunRecord, job_id)
             dispatch = session.get(CaptureDispatch, job_id)
+            member = None
+            if batch_member is not None:
+                batch_id, ordinal = batch_member
+                parent = self._batch_parent_in_session(session, batch_id=batch_id, owner=owner)
+                if parent is None:
+                    raise CaptureAdmissionGone("The batch is no longer available")
+                if parent.cancel_requested:
+                    raise ValueError("The batch was cancelled")
+                member = session.get(BatchMemberRecord, (batch_id, ordinal))
+                if (
+                    member is None or member.job_id != job_id or member.request != batch_request
+                    or member.admission_status not in {"pending", "admitted"}
+                    or batch_request is None
+                    or set(request) != set(batch_request)
+                    or any(
+                        request[key] != value for key, value in batch_request.items()
+                        if key not in {"ocr_policy", "long_side_px", "tags"}
+                    )
+                    or request.get("tags") != list(dict.fromkeys(batch_request.get("tags", [])))
+                    or (
+                        request.get("ocr_policy") != "focr"
+                        and any(request.get(key) != batch_request.get(key) for key in ("ocr_policy", "long_side_px"))
+                    )
+                ):
+                    raise ValueError("Capture conflicts with its saved batch member")
+                if member.admission_status == "pending" and (existing is not None or dispatch is not None):
+                    raise ValueError("Pending batch member conflicts with an existing capture")
+                if member.admission_status == "admitted":
+                    grant = session.get(ResourceOwner, f"job:{job_id}")
+                    if (
+                        existing is None or existing.owner_key != owner
+                        or (grant is None and owner is not None)
+                        or (grant is not None and grant.owner_key != owner)
+                    ):
+                        raise CaptureAdmissionGone("The original batch capture is no longer available")
             if existing is not None or dispatch is not None:
                 if admission is not None and receipt is None:
                     raise CaptureAdmissionConflict("Capture target already belongs to another admission")
@@ -1629,6 +2112,9 @@ class Store:
                     job_id=job_id, result_json=admission_payload, result_size=len(admission_payload),
                     result_sha256=hashlib.sha256(admission_payload).hexdigest(), created_at=now,
                 ))
+            if member is not None:
+                member.admission_status, member.error = "admitted", None
+                session.add(member)
             session.flush()
             snapshot["manifest_path"] = str(paths.manifest_path)
             self._append_event_in_session(
@@ -3569,7 +4055,8 @@ class Store:
             if run.status not in terminal or recorded_state == run.status:
                 return None
             snapshot.update(
-                id=run.id, url=run.url, state=run.status, manifest_path=run.manifest_path
+                id=run.id, url=run.url, state=run.status, manifest_path=run.manifest_path,
+                cache_hit=bool(run.cache_hit), cache_source_job_id=run.cache_source_job_id,
             )
             if run.status == "DONE":
                 snapshot["progress"] = {"done": run.tiles_total or 0, "total": run.tiles_total or 0}

@@ -54,9 +54,9 @@ Retry-After: 30
 ## Endpoints
 
 
-### Safely retry capture and reprocessing submissions
+### Safely retry capture, reprocessing, and batch submissions
 
-`POST /jobs` and `POST /jobs/{id}/reprocess` accept an optional
+`POST /jobs`, `POST /jobs/{id}/reprocess`, and `POST /jobs/batch` accept an optional
 `Idempotency-Key` header. Generate a new opaque key for each intended operation
 and retain it before submitting. If the response is lost, repeat the same POST
 with the same key and request body:
@@ -73,7 +73,7 @@ The key must contain 1–200 visible ASCII characters without spaces. Invalid or
 repeated headers return 400. The server binds the key to the authenticated owner,
 the operation (including the source job for reprocessing), and the complete
 validated request. Different owners can independently use the same key; keys
-belonging to the same owner share one namespace across these two endpoints.
+belonging to the same owner share one namespace across these endpoints.
 Anonymous requests share the anonymous namespace, so use unguessable keys there.
 
 An identical retry returns HTTP 202 and the original job ID, with its current
@@ -99,7 +99,70 @@ to perform new work. Receipts currently have no automatic expiration.
 The guarantee is one durable job admission per owner and key. Worker recovery
 and provider-call checkpointing govern execution separately. Requests without
 the header retain their existing behavior and can create a new job on every
-submission. Batch, crawl, and replay endpoints do not yet accept this contract.
+submission. Crawl and replay endpoints do not yet accept this contract.
+
+### Durable bulk capture
+
+Send `Idempotency-Key` to `POST /jobs/batch` to persist the entire ordered request
+before any child capture is admitted. A batch accepts 1–200 URL positions:
+
+```http
+POST /jobs/batch
+Content-Type: application/json
+Idempotency-Key: documentation-2026-12-08
+
+{"urls":["https://example.com/intro","https://example.com/api"],"reuse_cache":false,"tags":["docs"]}
+```
+
+The HTTP 202 response includes `batch_id`, `state`, and ordered `items`. Each
+valid position receives a stable `job_id`, including positions still awaiting
+capacity. Duplicate URLs retain separate positions and capture identities.
+An invalid URL is a failed item; it does not discard valid siblings. The complete
+serialized request and expanded member options are limited to 1 MiB. A batch with temporary capture queue
+pressure retains its remaining items as `pending`, and the service admits them
+as capacity becomes available. Restart recovery uses the same saved positions
+and capture IDs. Parent admission is bounded separately by the capture admission
+limit; a new batch can receive 503 when that many accessible batches still have
+pending items. Retrying an existing batch remains possible at that limit.
+
+Repeat the same ordered request and key to recover the original batch. Changes
+to URL order, duplicate positions, profile, cache preference, OCR policy, or tags
+conflict with 409. A key already used for single capture or reprocessing also
+conflicts. The parent and all positions are committed together; each child is
+then linked to its position in the same transaction that admits its durable
+capture. Losing either HTTP response or process state cannot admit that position
+twice. Runtime profiles and OCR configuration are resolved when a pending child
+is admitted; an admitted child retains its saved capture request.
+
+| Operation | Endpoint |
+|---|---|
+| Recover a batch and its current item states | `GET /batches/{batch_id}` |
+| List the caller's saved batches | `GET /batches?limit=50&offset=0` |
+| Cancel pending work and admitted active children | `POST /batches/{batch_id}/cancel` |
+
+Each item reports `index`, `url`, `job_id`, `admission_status`, `state`,
+`cache_hit`, and `error`. A pending job ID is reserved and is not yet available
+through the individual job routes; observe the parent until that slot is
+admitted. Once admitted, normal job status, events, artifacts, and search apply.
+
+`state` is `running` while any position awaits admission or any accessible child
+is active. It becomes `completed` only when every child succeeds, `failed` when
+any item failed or became unavailable, or `cancelled` after requested cancellation
+has stopped the remaining work. Counts include `pending`, `admitted`, `completed`,
+`active`, `failed`, `cancelled`, and `unavailable`. `queued` counts admitted non-cache
+captures, including their terminal outcomes; it is not a count of work currently
+waiting. A completed batch can contain cache hits.
+
+Cancellation commits the parent flag, unadmitted slot cancellations, and owned
+active child cancellation intent together. `cancel_requested: true` acknowledges
+that intent; a still-running child keeps the parent `running` until its writes
+drain. Completed children remain readable. A removed or revoked child is reported
+as `unavailable` and is never recaptured. An inaccessible parent returns 404 on
+the status routes and 410 when its consumed key is retried. All catalog and
+control routes enforce the authenticated owner.
+
+Without a key, `POST /jobs/batch` retains its immediate per-URL submission
+behavior and can return capacity errors. It does not create a durable parent.
 
 #### CLI and browser recovery
 

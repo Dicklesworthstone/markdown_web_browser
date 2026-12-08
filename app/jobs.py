@@ -69,8 +69,8 @@ from app.ocr_client import (
     resolve_ocr_backend, submit_tiles,
 )
 from app.ocr_policy import resolve_model_policy, settings_for_policy
-from app.profiles import read_profile
-from app.schemas import JobCreateRequest, JobReprocessRequest, ManifestMetadata
+from app.profiles import ProfileError, read_profile
+from app.schemas import BatchJobRequest, JobCreateRequest, JobReprocessRequest, ManifestMetadata
 from app.settings import Settings, load_config, resolve_semantic_post_settings, settings as global_settings
 from app.store import (
     PREVIEW_TILE_BYTES, PREVIEW_TILE_LIMIT, CaptureAdmission, CaptureAdmissionGone,
@@ -237,7 +237,7 @@ def validate_idempotency_key(value: str) -> str:
 
 
 def _capture_admission(
-    key: str, operation: str, request: JobCreateRequest | JobReprocessRequest,
+    key: str, operation: str, request: JobCreateRequest | JobReprocessRequest | BatchJobRequest,
     *, source_job_id: str | None = None, tags: list[str] | None = None,
 ) -> CaptureAdmission:
     options = request.model_dump(mode="json")
@@ -441,6 +441,10 @@ class JobManager:
         self._dispatch_tasks: dict[str, asyncio.Task[JobSnapshot]] = {}
         self._dispatch_wakeup = asyncio.Event()
         self._local_recovery_task: asyncio.Task[None] | None = None
+        self._batch_recovery_task: asyncio.Task[None] | None = None
+        self._batch_wakeup = asyncio.Event()
+        self._batch_scan_offset = 0
+        self._batch_cancel_scan_offset = 0
         self._local_recovery_lock = asyncio.Lock()
         self._local_scan_offset = 0
         self._redis_scan_offset = 0
@@ -808,6 +812,212 @@ class JobManager:
                 self._admission_tasks.discard(admission)
             self._submitting -= 1
 
+    async def create_batch(
+        self, request: BatchJobRequest, *, idempotency_key: str,
+    ) -> dict[str, Any]:
+        """Persist the whole ordered request before admitting any member capture."""
+        identity = _capture_admission(idempotency_key, "batch", request)
+        owner = current_owner()
+        self.start_batch_dispatcher()
+
+        async def admit() -> dict[str, Any]:
+            receipt = await _await_thread_write(
+                self.store.fetch_capture_admission, owner=owner, admission=identity,
+            )
+            if receipt is not None:
+                batch_id = receipt.job_id
+            else:
+                if self._shutdown:
+                    raise JobCapacityError("Batch queue unavailable, retry later")
+
+                def prepare_items() -> list[dict[str, Any]]:
+                    items = []
+                    for url in request.urls:
+                        try:
+                            child = JobCreateRequest(
+                                url=url, profile_id=request.profile_id,
+                                reuse_cache=request.reuse_cache, ocr_policy=request.ocr_policy,
+                                tags=request.tags,
+                            )
+                        except ValueError:
+                            items.append({
+                                "url": url, "request": None,
+                                "error": "Invalid capture URL or options",
+                            })
+                        else:
+                            items.append({
+                                "url": url, "request": child.model_dump(mode="json"), "error": None,
+                            })
+                    return items
+
+                items = await _await_thread_write(prepare_items)
+                try:
+                    batch_id = await _await_thread_write(
+                        self.store.reserve_batch, owner=owner, admission=identity,
+                        request=request.model_dump(mode="json"), items=items,
+                        limit=self._admission_limit,
+                    )
+                except DispatchCapacityError as exc:
+                    raise JobCapacityError(str(exc)) from exc
+            self._batch_wakeup.set()
+            snapshot = await self.get_batch(batch_id)
+            if snapshot is None:
+                raise CaptureAdmissionGone("The original batch is no longer available")
+            return snapshot
+
+        task = asyncio.create_task(admit())
+        self._admission_tasks.add(task)
+        try:
+            return await task
+        finally:
+            self._admission_tasks.discard(task)
+
+    async def get_batch(self, batch_id: str) -> dict[str, Any] | None:
+        return await _await_thread_write(
+            self.store.fetch_batch, batch_id=batch_id, owner=current_owner(),
+        )
+
+    async def cancel_batch(self, batch_id: str) -> dict[str, Any] | None:
+        """Commit cancellation for pending slots and admitted children together."""
+        job_ids = await _await_thread_write(
+            self.store.cancel_batch, batch_id=batch_id, owner=current_owner(),
+        )
+        # The durable dispatch intent reaches workers in other processes too.
+        # Wake local writers immediately, without waiting for provider cleanup.
+        for job_id in job_ids:
+            await self._stop_batch_child(job_id)
+        self._batch_wakeup.set()
+        self._dispatch_wakeup.set()
+        return await self.get_batch(batch_id)
+
+    def start_batch_dispatcher(self) -> None:
+        """Recover pending member admissions independently of the HTTP caller."""
+        if self._shutdown:
+            return
+        if self._batch_recovery_task is None or self._batch_recovery_task.done():
+            self._batch_recovery_task = asyncio.create_task(
+                self._batch_recovery_loop(), context=Context(),
+            )
+
+    async def _batch_recovery_loop(self) -> None:
+        while not self._shutdown:
+            self._batch_wakeup.clear()
+            try:
+                await self._recover_batch_cancellations()
+                await self._recover_batch_members()
+                await self._recover_local_dispatches()
+            except Exception:
+                # Storage and transport failures leave the persisted slot
+                # pending. A transient outage must not discard the remainder.
+                LOGGER.exception("Bulk captures await durable admission recovery")
+            try:
+                await asyncio.wait_for(self._batch_wakeup.wait(), timeout=1)
+            except TimeoutError:
+                pass
+
+    async def _stop_batch_child(self, job_id: str) -> None:
+        task = self._tasks.get(job_id)
+        if task is not None and not task.done():
+            if not task.cancelling():
+                task.cancel()
+            return
+        from app.queue import _reconcile_idle_dispatch
+
+        # A dead Redis worker can leave CAPTURING behind. Reconcile only after
+        # its OS writer fence proves no capture is still publishing artifacts.
+        # This works even when this API replica has no Redis connection.
+        await _await_thread_write(
+            _reconcile_idle_dispatch, store=self.store, job_id=job_id, delivery_error=None,
+        )
+
+    async def _recover_batch_cancellations(self) -> None:
+        page_size = min(100, self._admission_limit)
+        rows = await _await_thread_write(
+            self.store.pending_batch_cancellations, limit=page_size,
+            offset=self._batch_cancel_scan_offset,
+        )
+        if not rows:
+            self._batch_cancel_scan_offset = 0
+            return
+        for row in rows:
+            if self._shutdown:
+                return
+            self._batch_cancel_scan_offset += 1
+            with queued_owner(row["owner"]):
+                await self._stop_batch_child(row["job_id"])
+        if len(rows) < page_size:
+            self._batch_cancel_scan_offset = 0
+
+    async def _recover_batch_members(self) -> None:
+        if self._shutdown or self._occupied_jobs() >= self._admission_limit:
+            return
+        page_size = min(100, self._admission_limit)
+        rows = await _await_thread_write(
+            self.store.pending_batch_members, limit=page_size, offset=self._batch_scan_offset,
+        )
+        if not rows:
+            self._batch_scan_offset = 0
+            return
+        for row in rows:
+            if self._shutdown or self._occupied_jobs() >= self._admission_limit:
+                return
+            # Rotate past a busy peer fence or temporarily unavailable profile.
+            # Removing successfully admitted rows can skip a later row in this
+            # pass; the bounded scan wraps and visits it on the next pass.
+            self._batch_scan_offset += 1
+            self._submitting += 1
+            lease = None
+            try:
+                batch_id, ordinal = row["batch_id"], row["ordinal"]
+                lease = await _try_capture_lease(
+                    self.store.db_path, f"batch-admission:{batch_id}:{ordinal}",
+                )
+                if lease is None:
+                    continue
+                with queued_owner(row["owner"]):
+                    # A peer may have admitted or cancelled this slot after our
+                    # scan. Read it under the member fence before policy work.
+                    parent = await self.get_batch(batch_id)
+                    if parent is None or parent["cancel_requested"]:
+                        continue
+                    member = parent["items"][ordinal]
+                    if member["admission_status"] != "pending":
+                        continue
+                    try:
+                        request = JobCreateRequest.model_validate(row["request"])
+                        await self._submit_job(
+                            request, tags=None, owner=row["owner"],
+                            stable_dispatch_id=row["job_id"],
+                            batch_member=(batch_id, ordinal),
+                        )
+                    except JobCapacityError:
+                        return
+                    except ProfileError as exc:
+                        if exc.code == "unavailable":
+                            LOGGER.warning("Batch %s awaits profile storage recovery", batch_id)
+                            continue
+                        await _await_thread_write(
+                            self.store.fail_batch_member, batch_id=batch_id, ordinal=ordinal,
+                            owner=row["owner"], error="Capture profile is unavailable",
+                        )
+                    except (ValueError, KeyError, CaptureAdmissionGone):
+                        # Refused child options are terminal for this slot;
+                        # retries cannot turn the same identity into new work.
+                        await _await_thread_write(
+                            self.store.fail_batch_member, batch_id=batch_id, ordinal=ordinal,
+                            owner=row["owner"], error="Capture URL, profile, or options are unavailable",
+                        )
+            finally:
+                try:
+                    if lease is not None:
+                        release = lease.__exit__
+                        await _await_thread_write(lambda: release(None, None, None))
+                finally:
+                    self._submitting -= 1
+                    self._dispatch_wakeup.set()
+        if len(rows) < page_size:
+            self._batch_scan_offset = 0
+
     async def reprocess_job(
         self,
         source_job_id: str,
@@ -1018,6 +1228,7 @@ class JobManager:
         stable_dispatch_id: str | None = None,
         local_dispatch: bool = False,
         admission: CaptureAdmission | None = None,
+        batch_member: tuple[str, int] | None = None,
     ) -> JobSnapshot:
         def prepare() -> tuple[Settings, CaptureConfig, str, bool]:
             active_settings = settings_for_policy(global_settings, request.ocr_policy)
@@ -1091,12 +1302,13 @@ class JobManager:
                 previous_key=expected_cache_key, current_key=cache_key,
             )
         capture_config.cache_key = cache_key
-        if admission is not None:
+        if admission is not None or batch_member is not None:
             # A cache clone also needs an atomic receipt and durable request.
             # Its claimed worker performs the normal cache lookup afterwards.
             return await self._dispatch_capture(
                 request, capture_config, cache_key, active_settings, tags,
                 job_id=stable_dispatch_id, admission=admission,
+                batch_member=batch_member,
             )
         # The CLI cannot attest to the loaded weights and tokenizer.
         # An interrupted job must finish the exact page it already captured.
@@ -1409,6 +1621,7 @@ class JobManager:
             self._resumable_jobs.discard(job_id)
             self._timed_out_jobs.discard(job_id)
         self._dispatch_wakeup.set()
+        self._batch_wakeup.set()
         if not task.cancelled():
             error = task.exception()
             if error is not None:
@@ -1428,6 +1641,7 @@ class JobManager:
         prepared_source: PreparedCaptureSourceAdmission | None = None,
         admission: CaptureAdmission | None = None,
         admission_result: dict[str, Any] | None = None,
+        batch_member: tuple[str, int] | None = None,
     ) -> JobSnapshot:
         job_id = job_id or uuid4().hex
         backend = backend or ("redis" if self.dispatch_queue is not None else "local")
@@ -1462,6 +1676,8 @@ class JobManager:
                 prepared_source=prepared_source,
                 admission=admission,
                 admission_result=(admission_result or {}) if admission is not None else None,
+                batch_member=batch_member,
+                batch_request=request.model_dump(mode="json") if batch_member is not None else None,
             )
         except DispatchCapacityError as exc:
             raise JobCapacityError(str(exc)) from exc
@@ -1651,6 +1867,7 @@ class JobManager:
             self._admission_tasks.discard(completed)
             self._resumable_jobs.discard(job_id)
             self._dispatch_wakeup.set()
+            self._batch_wakeup.set()
             if not completed.cancelled() and completed.exception() is not None:
                 LOGGER.error("Durable local capture %s failed: %s", job_id, completed.exception())
 
@@ -1873,6 +2090,8 @@ class JobManager:
                 "profile_id": record.profile_id,
                 "tags": list(record.tags or []),
                 "manifest_path": record.manifest_path,
+                "cache_hit": bool(record.cache_hit),
+                "cache_source_job_id": record.cache_source_job_id,
                 "seam_marker_count": record.seam_marker_count,
                 "seam_hash_count": record.seam_hash_count,
                 "progress": {
@@ -1962,6 +2181,8 @@ class JobManager:
                     record = await asyncio.to_thread(self.store.fetch_run, job_id)
                     if record is not None:
                         self._snapshots[job_id] = cast(JobSnapshot, latest.copy())
+                        self._snapshots[job_id]["cache_hit"] = bool(record.cache_hit)
+                        self._snapshots[job_id]["cache_source_job_id"] = record.cache_source_job_id
                         self._snapshots[job_id]["seam_marker_count"] = record.seam_marker_count
                         self._snapshots[job_id]["seam_hash_count"] = record.seam_hash_count
                         self._job_owners[job_id] = record.owner_key
@@ -2430,6 +2651,7 @@ class JobManager:
             self._local_recovery_task = asyncio.create_task(
                 self._local_recovery_loop(), context=Context()
             )
+            self.start_batch_dispatcher()
             self.start_webhook_dispatcher()
             LOGGER.info("Job watchdog started with %ds timeout", self._job_timeout_seconds)
 
@@ -2438,6 +2660,7 @@ class JobManager:
         tasks: set[asyncio.Future[Any] | None] = {
             self._watchdog_task,
             self._local_recovery_task,
+            self._batch_recovery_task,
             self._webhook_dispatcher,
             *self._tasks.values(),
             *self._dispatch_tasks.values(),
