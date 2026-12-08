@@ -225,6 +225,41 @@ async def test_recovered_crawl_visits_hash_routes_once_and_keeps_document_anchor
         await store.aclose()
 
 
+async def test_recovery_finishes_a_previously_admitted_incomplete_url_and_its_sibling(tmp_path):
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    calls = []
+
+    async def runner(**kwargs):
+        calls.append(kwargs["url"])
+        return await _fake_runner(**kwargs)
+
+    manager = JobManager(store=store, runner=runner)
+    crawler = CrawlOrchestrator(job_manager=manager)
+    journal = CrawlStore(store)
+    config = replace(crawl_config(), domain_allowlist=[])
+    valid = "https://example.com/readable"
+    try:
+        journal.create(crawl_id="incomplete-target", owner=None, config=asdict(config),
+                       options={"reuse_cache": False}, limit=1)
+        seed = journal.activate_page("incomplete-target", config.seed_url, owner=None)
+        assert seed and seed.job_id
+        journal.complete_page("incomplete-target", seed, owner=None, status="success",
+                              discovered_links=3, frontier=["https://", "https://example.com:port", valid])
+        incomplete = journal.activate_page("incomplete-target", "https://", owner=None)
+        assert incomplete and incomplete.job_id
+        await crawler.recover_pending()
+        result = await wait_status(crawler, "incomplete-target", timeout=3)
+        assert result["completed"] == 2 and result["failed"] == 1
+        failed = next(row for row in result["results"] if row["status"] == "failed")
+        assert failed["job_id"] == incomplete.job_id and failed["error"] == "Invalid crawl target URL"
+        assert calls == [valid]
+        assert store.fetch_run(incomplete.job_id) is None
+    finally:
+        await crawler.shutdown()
+        await manager.shutdown()
+        await store.aclose()
+
+
 async def test_resume_reuses_child_finished_before_parent_page_commit(tmp_path):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     calls = []

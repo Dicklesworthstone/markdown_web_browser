@@ -404,6 +404,9 @@ def extract_links_from_dom(
         # BeautifulSoup can return list for multi-value attrs; take first if list
         raw_href = href_attr[0] if isinstance(href_attr, list) else href_attr
         href = _resolve_href(str(raw_href), effective_base)
+        domain = _derive_domain(href)
+        if domain is None:
+            continue
         text = anchor.get_text(strip=True)
         rel = _normalize_rel(anchor.get("rel"))
         target_attr = anchor.get("target")
@@ -417,7 +420,7 @@ def extract_links_from_dom(
                 rel=rel,
                 target=target,
                 kind="anchor",
-                domain=_derive_domain(href),
+                domain=domain,
                 original_href=str(raw_href),
             )
         )
@@ -429,6 +432,9 @@ def extract_links_from_dom(
         # BeautifulSoup can return list for multi-value attrs; take first if list
         raw_action = action_attr[0] if isinstance(action_attr, list) else action_attr
         action = _resolve_href(str(raw_action), effective_base)
+        domain = _derive_domain(action)
+        if domain is None:
+            continue
         label_attr = form.get("aria-label") or form.get("name") or "[form]"
         label = label_attr[0] if isinstance(label_attr, list) else label_attr
         rel = _normalize_rel(form.get("rel"))
@@ -443,7 +449,7 @@ def extract_links_from_dom(
                 rel=rel,
                 target=target,
                 kind="form",
-                domain=_derive_domain(action),
+                domain=domain,
             )
         )
 
@@ -499,7 +505,7 @@ def extract_links_from_dom_boxes(
             domain = _derive_domain(target)
         except ValueError:
             continue
-        if target in records:
+        if domain is None or target in records:
             continue
         text = item.get("text")
         target_window = item.get("target")
@@ -587,6 +593,8 @@ def resolve_and_extract_markdown_links(
             domain = _derive_domain(target)
         except ValueError:
             # A malformed destination cannot invalidate the other anchors.
+            continue
+        if domain is None:
             continue
         if target != link.href:
             edits[link.start, link.end] = _markdown_destination(target, angled=link.angled)
@@ -715,6 +723,8 @@ def serialize_links(records: Iterable[LinkRecord]) -> list[dict[str, object]]:
     for record in records:
         rel_values = list(record.rel)
         domain = record.domain or _derive_domain(record.href)
+        if domain is None:
+            continue
         markdown_text = record.text or record.href
         payload.append(
             {
@@ -788,14 +798,20 @@ def _normalize_rel(value: object | None) -> tuple[str, ...]:
     return tuple(token for token in tokens if token)
 
 
-def _derive_domain(href: str) -> str:
+def _derive_domain(href: str) -> str | None:
     if not href:
         return "(unknown)"
-    parsed = urlparse(href)
-    if parsed.hostname:
-        return parsed.hostname.lower()
+    try:
+        parsed = urlparse(href)
+        host = parsed.hostname
+        if parsed.scheme in {"http", "https"} and (not host or parsed.port == 0):
+            return None
+    except ValueError:
+        return None
+    if host:
+        return host.lower()
     if href.startswith("#"):
         return "(fragment)"
-    if parsed.scheme and not parsed.hostname:
+    if parsed.scheme:
         return f"{parsed.scheme}:"
     return "(relative)"

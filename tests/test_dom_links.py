@@ -93,6 +93,20 @@ def test_hash_routes_keep_their_observed_document_and_html_base() -> None:
     ]
 
 
+def test_incomplete_http_links_do_not_discard_valid_anchors_and_forms() -> None:
+    from app.dom_links import extract_links_from_dom
+
+    links = extract_links_from_dom(
+        '<a href="/first">First</a><a href="https://">Unfinished</a>'
+        '<form action="https://example.com:99999"></form>'
+        '<form action="/search"></form><a href="/last">Last</a>',
+        base_url="https://example.com/",
+    )
+    assert {item.href for item in links} == {
+        "https://example.com/first", "https://example.com/search", "https://example.com/last",
+    }
+
+
 @pytest.mark.parametrize("resolved", [
     None, "", "relative", "javascript:alert(1)", "data:text/plain,hello",
     "vbscript:run()", "https://", "https://[", "https://example.com/a\nb",

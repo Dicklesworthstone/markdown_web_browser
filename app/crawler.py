@@ -17,6 +17,7 @@ import json
 from pathlib import Path
 import httpcore
 import httpx
+from pydantic import ValidationError
 
 from app.auth import current_owner, queued_owner
 from app.crawl_store import CrawlCapacityError, CrawlStore, PersistedCrawl, PersistedPage
@@ -353,7 +354,14 @@ class CrawlOrchestrator:
 
         assert self._durable is not None and self._job_manager is not None and page.job_id
         manager = self._job_manager
-        request = JobCreateRequest(url=page.url, **record.options)
+        try:
+            request = JobCreateRequest(url=page.url, **record.options)
+        except ValidationError as exc:
+            # Older frontiers could admit an incomplete URL. No child can be
+            # submitted for it; retain its reserved ID and complete this page.
+            if all(error["loc"] == ("url",) for error in exc.errors()):
+                return {"state": "FAILED", "error": "Invalid crawl target URL"}
+            raise
         started = datetime.fromisoformat(page.started_at or record.started_at)
         timeout_reason = f"crawl timeout after {self._child_timeout_s:g}s"
         while not self._shutting_down:
@@ -529,10 +537,15 @@ class CrawlOrchestrator:
         # Check depth
         if current_depth > config.max_depth:
             return False
+        try:
+            parsed = urlparse(url)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.port == 0:
+                return False
+        except ValueError:
+            return False
 
         # Check domain allowlist
         if config.domain_allowlist:
-            parsed = urlparse(url)
             domain = parsed.netloc.lower()
             if ":" in domain:
                 domain = domain.split(":", 1)[0]
@@ -548,11 +561,6 @@ class CrawlOrchestrator:
 
             if not allowed:
                 return False
-
-        # Check scheme (only http/https)
-        parsed = urlparse(url)
-        if parsed.scheme not in ["http", "https"]:
-            return False
 
         return True
 
