@@ -147,6 +147,7 @@ async def slice_into_tiles(
     target_long_side_px: int = 1288,
     device_scale_factor: float = 1,
     skip_top_css: float = 0,
+    stop_css: float | None = None,
 ) -> List[TileSlice]:
     """Slice a viewport-sized screenshot into <=1288 px-long aspect-preserving tiles.
 
@@ -154,6 +155,7 @@ async def slice_into_tiles(
     while keeping ≈``overlap_px`` pixels of vertical overlap so OCR stitching can
     deduplicate seams deterministically. ``skip_top_css`` skips already captured
     viewport rows while retaining crop coordinates in the original screenshot.
+    A scroll pane can also end above fixed page chrome at `stop_css`.
     """
 
     return await asyncio.to_thread(
@@ -165,6 +167,7 @@ async def slice_into_tiles(
         target_long_side_px,
         device_scale_factor,
         skip_top_css,
+        stop_css,
     )
 
 
@@ -176,6 +179,7 @@ def _slice_sync(
     target_long_side_px: int,
     device_scale_factor: float,
     skip_top_css: float = 0,
+    stop_css: float | None = None,
 ) -> List[TileSlice]:
     if not image_bytes:
         raise ValueError("image_bytes must be non-empty")
@@ -208,12 +212,13 @@ def _slice_sync(
 
     step = max(1, target_long_side_px - overlap_px)
     cursor = round(skip_top_css * device_scale_factor * scale_y)
-    if not 0 <= cursor < height:
-        raise ValueError("skip_top_css must leave at least one row of the viewport")
+    stop = height if stop_css is None else round(stop_css * device_scale_factor * scale_y)
+    if not 0 <= cursor < stop <= height:
+        raise ValueError("The viewport crop must include at least one row inside the screenshot")
     tile_idx = 0
 
-    while cursor < height:
-        remaining = height - cursor
+    while cursor < stop:
+        remaining = stop - cursor
         tile_height = target_long_side_px if remaining > target_long_side_px else remaining
 
         cropped = image.crop(0, cursor, width, tile_height)
@@ -258,7 +263,7 @@ def _slice_sync(
             )
         )
 
-        if cursor + tile_height >= height:
+        if cursor + tile_height >= stop:
             break
 
         cursor += step

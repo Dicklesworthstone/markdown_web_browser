@@ -131,6 +131,7 @@ async def test_redis_worker_rechecks_cache_after_queue_wait(tmp_path, monkeypatc
     ("observed-viewport-geometry-v7", True),
     ("table-aware-stitch-v8", True),
     ("visible-image-readiness-v9", True),
+    ("committed-document-v13", False),
     ("rendered-autolinks-v12", False),
     ("viewport-data-readiness-v11", False),
     ("source-aware-links-v10", False),

@@ -83,6 +83,11 @@ class _FakePage:
             return self.user_agent
         return None
 
+    async def evaluate_handle(self, script: str) -> Any:
+        from unittest.mock import AsyncMock, Mock
+
+        return Mock(as_element=Mock(return_value=None), dispose=AsyncMock())
+
     def apply_scroll(self, offset: float) -> None:
         self.scroll_calls.append(offset)
         self.scroll_y = offset
@@ -776,7 +781,7 @@ async def test_adversarial_busy_timeout_and_max_steps_truncation(
 
 
 
-@pytest.mark.parametrize("scenario", ["redirect", "reload", "snapshot", "history", "loop", "denied"])
+@pytest.mark.parametrize("scenario", ["redirect", "pane-redirect", "reload", "snapshot", "history", "loop", "denied"])
 async def test_capture_follows_only_committed_main_documents(scenario, monkeypatch, operator_network_settings):
     from dataclasses import replace
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -801,17 +806,23 @@ async def test_capture_follows_only_committed_main_documents(scenario, monkeypat
                     source_requests += 1
                 final = self.path == "/destination" or scenario == "reload" and source_requests > 1
                 color, name = ("#ff0000", "Final article") if final else ("#0000ff", "First page")
-                status = 503 if final and scenario in {"redirect", "snapshot"} else 200
+                status = 503 if final and scenario in {"redirect", "pane-redirect", "snapshot"} else 200
                 html = (f'<style>body{{margin:0;height:600px;background:{color}}}</style>'
                         f'<a href="./article">{name}</a>')
                 if not final:
                     action = {
-                        "redirect": "location.replace('/hop')", "reload": "location.reload()",
+                        "redirect": "location.replace('/hop')", "pane-redirect": "location.replace('/hop')",
+                        "reload": "location.reload()",
                         "loop": "location.reload()", "snapshot": "",
                         "denied": f"location.replace('http://127.0.0.2:{self.server.server_port}/blocked')",
                         "history": "history.replaceState(null, '', '/virtual#section')",
                     }[scenario]
-                    html += f'<script>addEventListener("scroll", () => {{{action}}}, {{once:true}})</script>'
+                    if scenario == "pane-redirect":
+                        html = ('<!doctype html><style>body{margin:0;background:blue}'
+                                'main{height:100vh;overflow:auto}article{height:600px}</style>'
+                                '<main id="reader"><article><a href="./old">First page</a></article></main>')
+                    listener = "reader" if scenario == "pane-redirect" else "window"
+                    html += f'<script>{listener}.addEventListener("scroll", () => {{{action}}}, {{once:true}})</script>'
                     if scenario == "history":
                         html += '<iframe style="display:none" src="/subframe"></iframe>'
             self.send_response(status)
@@ -866,7 +877,10 @@ async def test_capture_follows_only_committed_main_documents(scenario, monkeypat
             thread.join()
 
     navigation = result.manifest.navigation
-    redirected = scenario in {"redirect", "snapshot"}
+    if scenario == "pane-redirect":
+        assert result.manifest.scroll_policy.inner_scrollport is None
+        assert {box["resolved_href"] for box in result.dom_overlay if box["tag"] == "a"} == {origin + "/article"}
+    redirected = scenario in {"redirect", "pane-redirect", "snapshot"}
     changed = redirected or scenario == "reload"
     assert len(result.tiles) >= 3 and result.tiles[0].source_y_offset == 0
     expected_label = "Final article" if changed else "First page"
@@ -883,3 +897,103 @@ async def test_capture_follows_only_committed_main_documents(scenario, monkeypat
         origin + "/virtual#section" if scenario == "history" else navigation["response_url"]
     )
     assert bool(result.manifest.validation_failures) == (redirected)
+
+
+@pytest.mark.parametrize("max_steps", [12, 2])
+async def test_full_width_reader_scrolls_inner_pane_and_preserves_source_rows(
+    max_steps, capture_fixture_url, operator_network_settings, monkeypatch,
+):
+    """A fixed-height reading app must expose the same pixels and anchors as scrolling it."""
+    from dataclasses import replace
+    import pyvips
+
+    colors = [(37, 67, 97), (141, 85, 51), (73, 119, 54), (28, 154, 160),
+              (176, 65, 155), (234, 177, 62)]
+    sections = [
+        f'<section style="background:rgb{color}"><a href="/row/{i}">Row {i}</a></section>'
+        for i, color in enumerate(colors)
+    ]
+    html = (
+        '<!doctype html><style>*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden}'
+        'header{height:32px;background:#842830}footer{height:24px;background:#254c8a}'
+        'main{height:calc(100% - 56px);overflow-y:auto}section{height:120px}a{display:block}</style>'
+        '<header><a href="/index">Index</a></header><main id="reader">'
+        + ''.join(sections[:4]) + '</main><footer><a href="/help">Help</a></footer>'
+        + '<template id="nextPage">' + ''.join(sections[4:]) + '</template>'
+        + '<script>reader.addEventListener("scroll", () => {'
+          'reader.append(nextPage.content);}, {once:true})</script>'
+    )
+    settings = operator_network_settings
+    browser = replace(settings.browser, viewport_overlap_px=40, tile_overlap_px=20,
+                      scroll_settle_ms=5, max_viewport_sweeps=max_steps)
+    monkeypatch.setattr(capture_module, "get_settings", lambda: replace(settings, browser=browser))
+    dpr = 2 if max_steps == 12 else 1
+    result = await capture_module.capture_tiles(CaptureConfig(
+        url=capture_fixture_url(html.encode()), viewport_width=320, viewport_height=240,
+        device_scale_factor=dpr, long_side_px=320 * dpr,
+    ))
+    assert result.manifest.sweep_stats.total_scroll_height == 776
+    truncated = max_steps == 2
+    assert result.manifest.sweep_stats.truncated_by_max_steps is truncated
+    assert result.manifest.scroll_policy.viewport_step_px == 144
+    assert result.manifest.scroll_policy.inner_scrollport == (32, 216)
+    assert result.manifest.sweep_stats.overlap_match_ratio == 1.0
+    assert result.manifest.validation_failures == []
+    # Reconstruct every source scanline independently, including each overlap.
+    pixels = {}
+    for tile in result.tiles:
+        image = pyvips.Image.new_from_buffer(tile.png_bytes, "").copy_memory()
+        assert tile.source_height == 240 * dpr and tile.source_width == 320 * dpr
+        assert tile.source_y_offset == tile.viewport_y_offset + tile.source_crop_y / dpr
+        for row in range(0, tile.height, dpr):
+            y = int(tile.source_y_offset) + row // dpr
+            if y < 32:
+                wanted = (132, 40, 48)
+            elif y >= 752:
+                wanted = (37, 76, 138)
+            else:
+                wanted = colors[(y - 32) // 120]
+            actual = tuple(image.getpoint(225 * dpr, row)[:3])
+            assert actual == wanted, (y, actual, wanted)
+            pixels[y] = actual
+    assert sorted(pixels) == list(range(360 if truncated else 776))
+    anchors = [(entry["text"], entry["css_box"]["y"]) for entry in result.dom_overlay if entry["tag"] == "a"]
+    assert anchors.count(("Index", 0.0)) == 1
+    assert [y for name, y in anchors if name == "Help"] == ([] if truncated else [752.0])
+    assert {(name, y) for name, y in anchors if name.startswith("Row")} == {
+        (f"Row {i}", float(32 + 120 * i)) for i in range(3 if truncated else 6)
+    }
+
+
+@pytest.mark.parametrize("layout", ["side-widget", "scrolling-page", "moving-pane"])
+async def test_inner_scrollport_selection_preserves_the_main_source(
+    layout, capture_fixture_url, operator_network_settings, monkeypatch,
+):
+    from dataclasses import replace
+    from playwright.async_api import Error as PlaywrightError
+
+    settings = operator_network_settings
+    browser = replace(settings.browser, viewport_overlap_px=40, scroll_settle_ms=5, max_viewport_sweeps=8)
+    monkeypatch.setattr(capture_module, "get_settings", lambda: replace(settings, browser=browser))
+    width = "35%" if layout == "side-widget" else "100%"
+    html = (
+        '<!doctype html><style>*{box-sizing:border-box}body{margin:0}'
+        f'main{{height:200px;width:{width};overflow-y:auto}}a{{display:block}}</style>'
+        '<main id="pane"><a href="/one">Pane top</a><div style="height:500px"></div>'
+        '<a href="/two">Pane end</a></main>'
+    )
+    if layout == "scrolling-page":
+        html += '<div style="height:480px"></div><a href="/end">Document end</a>'
+    if layout == "moving-pane":
+        html += '<script>pane.onscroll=()=>{if(pane.scrollTop)pane.style.height="190px"}</script>'
+    config = CaptureConfig(url=capture_fixture_url(html.encode()), viewport_width=320,
+                           viewport_height=240, device_scale_factor=1, long_side_px=320)
+    if layout == "moving-pane":
+        with pytest.raises(PlaywrightError, match="Reading pane geometry changed"):
+            await capture_module.capture_tiles(config)
+        return
+    result = await capture_module.capture_tiles(config)
+    assert result.manifest.scroll_policy.inner_scrollport is None
+    assert (result.manifest.sweep_stats.sweep_count == 1) == (layout == "side-widget")
+    texts = {box["text"] for box in result.dom_overlay}
+    assert ("Document end" in texts) == (layout == "scrolling-page")
