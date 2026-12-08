@@ -3573,6 +3573,184 @@ async def test_capture_stage_callbacks_reach_global_and_job_streams(tmp_path: Pa
     assert not manager._global_subscribers and not manager._subscribers
 
 
+@pytest.mark.parametrize(("response_kind", "reason"), [
+    ("blank", "empty_markdown"),
+    ("incomplete", "incomplete_response"),
+    ("provenance", "provenance_changed"),
+    ("accepted", None),
+])
+async def test_semantic_cleanup_preserves_published_evidence_and_index(
+    tmp_path, monkeypatch, response_kind, reason,
+):
+    """A real OCR/stitch/cleanup capture keeps usable output after a bad model reply."""
+    import json
+    import re
+
+    import httpx
+    from app import main, ocr_client, semantic_post
+
+    url = "https://example.com/semantic-archive"
+    source = await _checkpoint_fixture(tmp_path, url)
+    source.tiles = [replace(
+        source.tiles[0], source_y_offset=0.0, viewport_y_offset=0.0, device_scale_factor=1.0,
+    )]
+    source.abandoned_tiles = []
+    source.dom_snapshot = b"<html><body></body></html>"
+    source.dom_overlay = []
+    source.document_url = url
+    source.manifest.viewport_width = source.manifest.viewport_height = 100
+    source.manifest.device_scale_factor = 1
+    source.manifest.long_side_px = 100
+    source.manifest.scroll_policy = replace(
+        source.manifest.scroll_policy, max_steps=1, viewport_overlap_px=0, viewport_step_px=100,
+    )
+    source.manifest.sweep_stats = replace(
+        source.manifest.sweep_stats, sweep_count=1, total_scroll_height=100,
+    )
+    source.manifest.seam_markers = []
+    original_sentence = "Invoice 7319 reports fourty two observations."
+    cleaned_sentence = "Invoice 7319 reports forty two observations."
+    ocr_markdown = f"# Sensor archive\n\n{original_sentence}\n\n[Reference](https://example.com/reference)\n"
+    provider_calls = []
+    semantic_inputs: list[tuple[str, float]] = []
+
+    async def capture(config):
+        assert (config.viewport_width, config.viewport_height, config.device_scale_factor) == (100, 100, 1)
+        return copy.deepcopy(source)
+
+    async def ocr_provider(request):
+        payload = json.loads(request.content)
+        assert payload["model"] == "olmOCR-2-7B-1025-FP8"
+        provider_calls.append(str(request.url))
+        return httpx.Response(
+            200, headers={"x-request-id": "semantic-input-ocr"},
+            json={"model": payload["model"], "choices": [{"message": {"content": ocr_markdown}}]},
+        )
+
+    async def submit_ocr(**kwargs):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(ocr_provider)) as client:
+            return await ocr_client.submit_tiles(client=client, **kwargs)
+
+    async def cleanup_provider(endpoint, payload, headers, timeout):
+        assert endpoint == "https://semantic.example/v1/chat/completions"
+        assert payload["model"] == "fixture-cleaner"
+        original = payload["messages"][-1]["content"]
+        assert original_sentence in original and "<!-- source: tile_0000," in original
+        semantic_inputs.append((original, timeout))
+        candidate = original.replace(original_sentence, cleaned_sentence)
+        if response_kind == "blank":
+            candidate = " \n\t"
+        elif response_kind == "provenance":
+            candidate = re.sub(r"<!-- source:[\s\S]*?-->", "", original)
+        return {"choices": [{
+            "finish_reason": "length" if response_kind == "incomplete" else "stop",
+            "message": {"content": candidate},
+        }]}
+
+    settings = replace(
+        jobs_module.global_settings,
+        browser=replace(
+            jobs_module.global_settings.browser,
+            viewport_width=100, viewport_height=100, device_scale_factor=1,
+            long_side_px=100, viewport_overlap_px=0, tile_overlap_px=0,
+            scroll_settle_ms=300, max_viewport_sweeps=1,
+        ),
+        ocr=replace(
+            jobs_module.global_settings.ocr, server_url="https://ocr.example/v1", api_key=None,
+            local_url=None, local_autostart=False, remote_provider=None,
+            model="olmOCR-2-7B-1025-FP8", backend="auto", use_fp8=True,
+            min_concurrency=1, max_concurrency=1,
+        ),
+        embedders=replace(jobs_module.global_settings.embedders, default_model="hash-bucket-v1"),
+        REQUIRE_API_KEY=False,
+    )
+    for name, value in {
+        "SEMANTIC_POST_ENDPOINT": "https://semantic.example/v1",
+        "SEMANTIC_POST_MODEL": "fixture-cleaner",
+        "SEMANTIC_POST_API_KEY": "",
+        "SEMANTIC_POST_TIMEOUT_MS": "1750",
+        "SEMANTIC_POST_MAX_CHARS": "100000",
+        "REQUIRE_API_KEY": "false",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(jobs_module, "global_settings", settings)
+    monkeypatch.setattr(jobs_module, "capture_tiles", capture)
+    monkeypatch.setattr(jobs_module, "submit_tiles", submit_ocr)
+    monkeypatch.setattr(semantic_post, "_post_semantic_payload", cleanup_provider)
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store)
+    monkeypatch.setattr(main, "settings", settings)
+    monkeypatch.setattr(main, "store", store)
+    monkeypatch.setattr(main, "JOB_MANAGER", manager)
+    try:
+        job = await manager.create_job(JobCreateRequest(
+            url=url, reuse_cache=False, semantic_post_enabled=True,
+            ocr_policy="olmOCR-2-7B-1025-FP8", viewport_width=100,
+            viewport_height=100, device_scale_factor=1, long_side_px=100,
+        ))
+        job_id = job["id"]
+        await asyncio.wait_for(manager._tasks[job_id], 10)
+        await manager.wait_for_job_cleanup(job_id)
+        snapshot = manager.get_snapshot(job_id)
+        assert snapshot is not None and snapshot["state"] == "DONE"
+        assert len(provider_calls) == len(semantic_inputs) == 1
+        original, timeout = semantic_inputs[0]
+        assert timeout == 1.75
+        expected = original if reason else original.replace(original_sentence, cleaned_sentence)
+        canonical = store.read_markdown(job_id)
+        body, appendix = canonical.split("\n\n## Links Appendix\n", 1)
+        assert body == expected.rstrip()
+        assert "https://example.com/reference" in appendix
+        assert store.resolve_artifact(job_id, "out.md").read_text() == canonical
+        assert re.findall(r"<!-- source:[\s\S]*?-->", canonical) == re.findall(
+            r"<!-- source:[\s\S]*?-->", original,
+        )
+        links = store.read_links(job_id)
+        assert isinstance(links, list)
+        assert any(link["href"] == "https://example.com/reference" and link["source"] == "OCR" for link in links)
+        manifest = store.read_manifest(job_id)
+        summary = manifest["semantic_post_summary"]
+        assert summary["applied"] is (reason is None)
+        if reason:
+            assert summary["status"] == "error"
+            assert summary["preserved_original"] is True
+            assert summary["error"] == summary["reason"] == reason
+        else:
+            assert summary["status"] == "success"
+            assert original_sentence not in canonical and cleaned_sentence in canonical
+        assert manifest["embedding_status"] == "indexed" and manifest["sections_embedded"] >= 1
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=main.app), base_url="http://test",
+        ) as client:
+            public_markdown = await client.get(f"/jobs/{job_id}/result.md")
+            assert public_markdown.status_code == 200 and public_markdown.text == canonical
+            search = await client.post("/jobs/search", json={
+                "query": "Invoice 7319", "mode": "vector", "model": "hash-bucket-v1", "job_id": job_id,
+            })
+            assert search.status_code == 200, search.text
+            result = search.json()
+            assert result["matches"] and not result["partial"]
+            for hit in result["matches"]:
+                assert hit["job_id"] == job_id
+                assert hit["markdown_sha256"] == hashlib.sha256(canonical.encode()).hexdigest()
+                assert hit["quote"] == canonical[hit["match_start"]:hit["match_end"]]
+            citation = await client.post(f"/jobs/{job_id}/cite", json={
+                "span": original_sentence if reason else cleaned_sentence,
+            })
+            if reason:
+                assert citation.status_code == 200, citation.text
+                assert citation.json()["support"] == "tile"
+                assert citation.json()["tile_sha256"] == source.tiles[0].sha256
+            else:
+                assert citation.status_code == 409, citation.text
+                assert citation.json()["detail"]["code"] == "source_unavailable"
+                assert "independent DOM support" in citation.json()["detail"]["message"]
+    finally:
+        await manager.shutdown()
+        await store.aclose()
+
+
 @pytest.mark.parametrize(
     "operation",
     ["extract_headings_from_html", "extract_dom_text_overlays", "stitch_markdown", "extract_links_from_markdown"],

@@ -4048,6 +4048,7 @@ async def _run_ocr_pipeline(
         endpoint=sem_cfg.endpoint,
         model=sem_cfg.model,
         api_key=sem_cfg.api_key,
+        timeout_ms=sem_cfg.timeout_ms,
         max_chars=sem_cfg.max_chars,
     )
     if semantic_settings.enabled:

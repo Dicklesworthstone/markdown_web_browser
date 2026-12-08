@@ -2,13 +2,28 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import asdict, dataclass, is_dataclass
 from typing import Any, Awaitable, Callable, Mapping
 from urllib.parse import urlparse
+import json
 import logging
+import re
 import time
 
 import httpx
+
+from app.citations import _source_evidence
+
+
+MAX_SEMANTIC_RESPONSE_BYTES = 20 * 1024 * 1024
+_PRODUCER_COMMENT = re.compile(
+    r"<!--[ \t]*(?:(?:source|seam-marker|dom-assist|normalized-heading|overlap-dedup|dedup):"
+    r"|table-header-trimmed\b)[\s\S]*?(?:-->|\Z)"
+)
+_TOKEN_COUNTERS = frozenset({
+    "prompt_tokens", "completion_tokens", "total_tokens", "input_tokens", "output_tokens", "cached_tokens",
+})
 
 
 @dataclass(slots=True)
@@ -36,6 +51,133 @@ class SemanticPostResult:
     def __init__(self, markdown: str, summary: dict[str, Any] | None) -> None:
         self.markdown = markdown
         self.summary = summary
+
+
+class _SemanticPostRejected(ValueError):
+    """A fixed local reason, never provider-controlled error text."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+@dataclass(frozen=True, slots=True)
+class _SourceContract:
+    comments: tuple[str, ...]
+    code: tuple[str, ...]
+    has_content: bool
+
+
+async def _await_semantic_task[T](task: asyncio.Task[T]) -> T:
+    """Keep admitted parsing and transport cleanup owned through cancellation."""
+    cancelled = False
+    while True:
+        try:
+            result = await asyncio.shield(task)
+            break
+        except asyncio.CancelledError:
+            cancelled = True
+            if task.done():
+                try:
+                    result = task.result()
+                except Exception as exc:
+                    raise asyncio.CancelledError from exc
+                break
+        except Exception as exc:
+            if cancelled:
+                raise asyncio.CancelledError from exc
+            raise
+    if cancelled:
+        raise asyncio.CancelledError
+    return result
+
+
+async def _semantic_work[T](operation: Callable[[], T]) -> T:
+    return await _await_semantic_task(asyncio.create_task(asyncio.to_thread(operation)))
+
+
+def _bounded_utf8(text: str) -> int:
+    if len(text) > MAX_SEMANTIC_RESPONSE_BYTES:
+        raise _SemanticPostRejected("response_too_large")
+    if "\x00" in text:
+        raise _SemanticPostRejected("invalid_response")
+    size = 0
+    try:
+        for offset in range(0, len(text), 8192):
+            size += len(text[offset:offset + 8192].encode("utf-8"))
+            if size > MAX_SEMANTIC_RESPONSE_BYTES:
+                raise _SemanticPostRejected("response_too_large")
+    except UnicodeError:
+        raise _SemanticPostRejected("invalid_response") from None
+    return size
+
+
+def _source_contract(markdown: str) -> _SourceContract:
+    _bounded_utf8(markdown)
+    evidence = _source_evidence(markdown)
+    return _SourceContract(
+        # Real boundaries can be inline in tables or inside an OCR-open fence.
+        # Protect their exact bytes/order, including literal producer examples.
+        comments=tuple(match[0] for match in _PRODUCER_COMMENT.finditer(markdown)),
+        code=tuple(markdown[left:right] for left, right in evidence.code),
+        has_content=any(markdown[left:right].strip() for left, right in evidence.visible),
+    )
+
+
+def _bounded_response(response: Mapping[str, Any]) -> None:
+    """Apply the wire bound to injected requesters as well as real HTTP replies."""
+    try:
+        size = 0
+        for part in json.JSONEncoder(
+            ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+        ).iterencode(dict(response)):
+            if len(part) > MAX_SEMANTIC_RESPONSE_BYTES - size:
+                raise _SemanticPostRejected("response_too_large")
+            size += len(part.encode("utf-8"))
+            if size > MAX_SEMANTIC_RESPONSE_BYTES:
+                raise _SemanticPostRejected("response_too_large")
+    except (TypeError, ValueError, UnicodeError, RecursionError) as exc:
+        if isinstance(exc, _SemanticPostRejected):
+            raise
+        raise _SemanticPostRejected("invalid_response") from None
+
+
+def _validate_semantic_response(
+    response: Any, source: _SourceContract,
+) -> tuple[str, dict[str, int]]:
+    if not isinstance(response, Mapping):
+        raise _SemanticPostRejected("invalid_response")
+    _bounded_response(response)
+    markdown = _extract_semantic_markdown(response)
+    if markdown is None:
+        raise _SemanticPostRejected("missing_markdown")
+    candidate = _source_contract(markdown)
+    if not candidate.has_content:
+        raise _SemanticPostRejected("empty_markdown")
+    if source.comments != candidate.comments:
+        raise _SemanticPostRejected("provenance_changed")
+    if source.code != candidate.code:
+        raise _SemanticPostRejected("literal_code_changed")
+    raw_usage = response.get("token_usage") or response.get("usage")
+    usage = {
+        key: value for key, value in raw_usage.items()
+        if key in _TOKEN_COUNTERS and type(value) is int and value >= 0
+    } if isinstance(raw_usage, Mapping) else {}
+    return markdown, usage
+
+
+def _preserved_result(
+    markdown: str, *, settings: SemanticPostSettings, provider: str, reason: str,
+    start: float, skipped: bool = False,
+) -> SemanticPostResult:
+    if not skipped:
+        LOGGER.warning("Semantic post-processing retained original Markdown: %s", reason)
+    return SemanticPostResult(markdown, _build_summary(
+        status="skipped" if skipped else "error", settings=settings, provider=provider,
+        reason=reason, error=None if skipped else reason,
+        latency_ms=int((time.perf_counter() - start) * 1000), applied=False,
+        extra={"preserved_original": True, "input_chars": len(markdown)},
+    ))
 
 
 async def apply_semantic_post(
@@ -81,6 +223,26 @@ async def apply_semantic_post(
         )
         return SemanticPostResult(markdown, summary)
 
+    start = time.perf_counter()
+    provider = _provider_label(settings.endpoint)
+    try:
+        source = await _semantic_work(lambda: _source_contract(markdown))
+    except _SemanticPostRejected as exc:
+        oversize = exc.code == "response_too_large"
+        return _preserved_result(
+            markdown, settings=settings, provider=provider, start=start,
+            reason="exceeds_validation_limit" if oversize else exc.code, skipped=oversize,
+        )
+    except Exception:
+        return _preserved_result(
+            markdown, settings=settings, provider=provider, start=start, reason="invalid_response",
+        )
+    if not source.has_content:
+        return _preserved_result(
+            markdown, settings=settings, provider=provider, start=start,
+            reason="empty_markdown", skipped=True,
+        )
+
     endpoint_url = _normalize_semantic_endpoint(settings.endpoint)
     is_openai_chat = endpoint_url.rstrip("/").endswith("/chat/completions")
     messages = [
@@ -111,6 +273,7 @@ async def apply_semantic_post(
         }
     headers = {
         "Content-Type": "application/json",
+        "Accept-Encoding": "identity",
     }
     if settings.api_key:
         raw_key = settings.api_key.strip()
@@ -119,47 +282,45 @@ async def apply_semantic_post(
                 raw_key if raw_key.lower().startswith("bearer ") else f"Bearer {raw_key}"
             )
 
-    provider = _provider_label(endpoint_url)
-    start = time.perf_counter()
     try:
-        response = await requester(
-            endpoint_url, payload, headers, settings.timeout_ms / 1000.0
+        timeout = settings.timeout_ms / 1000.0
+        async with asyncio.timeout(timeout):
+            response = await requester(endpoint_url, payload, headers, timeout)
+    except _SemanticPostRejected as exc:
+        return _preserved_result(
+            markdown, settings=settings, provider=provider, start=start, reason=exc.code,
         )
-    except Exception as exc:  # pragma: no cover - network surface
-        LOGGER.warning("Semantic post-processing failed for %s: %s", job_id, exc)
-        summary = _build_summary(
-            status="error",
-            settings=settings,
-            provider=provider,
-            error=str(exc),
+    except TimeoutError:
+        return _preserved_result(
+            markdown, settings=settings, provider=provider, start=start, reason="request_timeout",
         )
-        return SemanticPostResult(markdown, summary)
+    except Exception:
+        return _preserved_result(
+            markdown, settings=settings, provider=provider, start=start, reason="request_failed",
+        )
 
-    elapsed_ms = int((time.perf_counter() - start) * 1000)
-    new_markdown = _extract_semantic_markdown(response)
-    if new_markdown is None:
-        summary = _build_summary(
-            status="error",
-            settings=settings,
-            provider=provider,
-            error="missing_markdown",
-            extra={"response": _safe_excerpt(response)},
+    try:
+        new_markdown, usage = await _semantic_work(lambda: _validate_semantic_response(response, source))
+    except _SemanticPostRejected as exc:
+        return _preserved_result(
+            markdown, settings=settings, provider=provider, start=start, reason=exc.code,
         )
-        return SemanticPostResult(markdown, summary)
+    except Exception:
+        return _preserved_result(
+            markdown, settings=settings, provider=provider, start=start, reason="invalid_response",
+        )
 
     applied = new_markdown != markdown
     summary = _build_summary(
         status="success",
         settings=settings,
         provider=provider,
-        latency_ms=elapsed_ms,
+        latency_ms=int((time.perf_counter() - start) * 1000),
         applied=applied,
         delta_chars=len(new_markdown) - len(markdown),
         extra={
-            "model": response.get("model") or settings.model,
-            "token_usage": response.get("token_usage") or response.get("usage"),
-            "reason": response.get("reason"),
-            "notes": response.get("notes"),
+            "token_usage": usage or None,
+            "input_chars": len(markdown), "output_chars": len(new_markdown),
         },
     )
     return SemanticPostResult(new_markdown, summary)
@@ -172,33 +333,73 @@ def _normalize_semantic_endpoint(endpoint: str) -> str:
     return cleaned
 
 
+def _check_completion(*layers: Mapping[str, Any]) -> None:
+    for layer in layers:
+        if layer.get("error"):
+            raise _SemanticPostRejected("provider_error")
+        if layer.get("refusal"):
+            raise _SemanticPostRejected("provider_refusal")
+        if layer.get("tool_calls") or layer.get("function_call"):
+            raise _SemanticPostRejected("tool_calls")
+    for layer in layers:
+        if "finish_reason" in layer and layer["finish_reason"] != "stop":
+            raise _SemanticPostRejected("incomplete_response")
+        if (
+            layer.get("status") in ("incomplete", "in_progress", "queued", "truncated")
+            or layer.get("incomplete_details") is not None
+            or layer.get("truncated") is True or layer.get("incomplete") is True
+        ):
+            raise _SemanticPostRejected("incomplete_response")
+        if layer.get("status") in ("failed", "error", "cancelled"):
+            raise _SemanticPostRejected("provider_error")
+
+
 def _extract_semantic_markdown(response: Mapping[str, Any]) -> str | None:
-    if not isinstance(response, Mapping):
-        return None
-    direct = _coerce_markdown(response.get("markdown"))
-    if direct is not None:
-        return direct
+    _check_completion(response)
+    direct: str | None = None
+    first: Mapping[str, Any] | None = None
+    message: Mapping[str, Any] | None = None
     choices = response.get("choices")
-    if isinstance(choices, list) and choices:
+    if choices is not None:
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], Mapping):
+            raise _SemanticPostRejected("invalid_response")
         first = choices[0]
-        if isinstance(first, Mapping):
-            msg = first.get("message")
-            if isinstance(msg, Mapping):
-                content = msg.get("content")
-                if isinstance(content, str):
-                    return content
-                if isinstance(content, list):
-                    parts = [
-                        str(item.get("text"))
-                        for item in content
-                        if isinstance(item, Mapping) and isinstance(item.get("text"), str)
-                    ]
-                    if parts:
-                        return "\n".join(parts)
-            text_val = first.get("text")
-            if isinstance(text_val, str):
-                return text_val
-    return None
+        raw_message = first.get("message")
+        if raw_message is not None:
+            if not isinstance(raw_message, Mapping):
+                raise _SemanticPostRejected("invalid_response")
+            message = raw_message
+        _check_completion(first, message or {})
+    if "markdown" in response:
+        if not isinstance(response["markdown"], str):
+            raise _SemanticPostRejected("invalid_response")
+        direct = response["markdown"]
+    if message is not None:
+        content = message.get("content")
+        if isinstance(content, str):
+            return direct if direct is not None else content
+        if isinstance(content, list):
+            parts: list[str] = []
+            for item in content:
+                if not isinstance(item, Mapping):
+                    raise _SemanticPostRejected("invalid_response")
+                _check_completion(item)
+                kind = item.get("type", "text")
+                if kind == "refusal":
+                    raise _SemanticPostRejected("provider_refusal")
+                if kind in ("tool_call", "tool_use", "function_call"):
+                    raise _SemanticPostRejected("tool_calls")
+                if kind not in ("text", "output_text") or not isinstance(item.get("text"), str):
+                    raise _SemanticPostRejected("invalid_response")
+                parts.append(item["text"])
+            return direct if direct is not None else "\n".join(parts)
+        if content is not None:
+            raise _SemanticPostRejected("invalid_response")
+    if first is not None and "text" in first:
+        if not isinstance(first["text"], str):
+            raise _SemanticPostRejected("invalid_response")
+        return direct if direct is not None else first["text"]
+    return direct
 
 
 async def _post_semantic_payload(
@@ -207,10 +408,58 @@ async def _post_semantic_payload(
     headers: dict[str, str],
     timeout: float,
 ) -> Mapping[str, Any]:
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.post(endpoint, json=payload, headers=headers)
+    client = httpx.AsyncClient(timeout=timeout)
+    response: httpx.Response | None = None
+
+    async def close() -> None:
+        try:
+            if response is not None:
+                await response.aclose()
+        finally:
+            await client.aclose()
+
+    try:
+        request = client.build_request("POST", endpoint, json=payload, headers=headers)
+        response = await client.send(request, stream=True)
         response.raise_for_status()
-        return response.json()
+        if response.headers.get("Content-Encoding", "identity").strip().lower() != "identity":
+            raise _SemanticPostRejected("invalid_response")
+        content_length = response.headers.get("Content-Length")
+        if content_length is not None:
+            try:
+                declared = int(content_length)
+            except ValueError:
+                raise _SemanticPostRejected("invalid_response") from None
+            if declared < 0:
+                raise _SemanticPostRejected("invalid_response")
+            if declared > MAX_SEMANTIC_RESPONSE_BYTES:
+                raise _SemanticPostRejected("response_too_large")
+        if not isinstance(response.stream, httpx.AsyncByteStream):
+            raise _SemanticPostRejected("invalid_response")
+        body = bytearray()
+        # Encoding is already identity. HTTPX's aiter_bytes/aiter_raw closes
+        # at EOF and marks the response closed before stream.aclose finishes.
+        # Keep that close exclusively in the drained finally task below.
+        async for chunk in response.stream:
+            if len(body) + len(chunk) > MAX_SEMANTIC_RESPONSE_BYTES:
+                raise _SemanticPostRejected("response_too_large")
+            body.extend(chunk)
+        return await _semantic_work(lambda: _decode_response(bytes(body)))
+    finally:
+        await _await_semantic_task(asyncio.create_task(close()))
+
+
+def _decode_response(payload: bytes) -> Mapping[str, Any]:
+    def invalid_constant(value: str) -> None:
+        raise _SemanticPostRejected("invalid_response")
+
+    try:
+        response = json.loads(payload.decode("utf-8"), parse_constant=invalid_constant)
+    except (ValueError, UnicodeError, RecursionError):
+        raise _SemanticPostRejected("invalid_response") from None
+    if not isinstance(response, dict):
+        raise _SemanticPostRejected("invalid_response")
+    return response
 
 
 def _build_summary(
@@ -282,20 +531,10 @@ def _manifest_excerpt(manifest: Any) -> Mapping[str, Any] | None:
     return excerpt or None
 
 
-def _coerce_markdown(value: Any) -> str | None:
-    if isinstance(value, str):
-        return value
-    return None
-
-
 def _provider_label(endpoint: str | None) -> str:
     if not endpoint:
         return "semantic-post"
-    parsed = urlparse(endpoint)
-    return parsed.hostname or parsed.netloc or "semantic-post"
-
-
-def _safe_excerpt(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {key: value.get(key) for key in list(value.keys())[:5]}
-    return value
+    try:
+        return urlparse(endpoint).hostname or "semantic-post"
+    except ValueError:
+        return "semantic-post"

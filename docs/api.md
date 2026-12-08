@@ -108,6 +108,35 @@ when it fails, is cancelled, or becomes unavailable. `--no-watch` returns the
 admission receipt immediately. JSON output contains one object, with a
 `completion` field when watching.
 
+### Optional semantic cleanup preserves rejected input
+
+Set `semantic_post_enabled` on a capture or reprocessing request to run the
+configured semantic cleanup service after OCR and stitching. The service can
+return a direct `markdown` field or an OpenAI-compatible completion. The
+`SEMANTIC_POST_TIMEOUT_MS` setting bounds the request, and
+`semantic_post_max_chars` limits the input eligible for cleanup.
+Inputs larger than 20 MiB in UTF-8 are retained without cleanup even when no
+character limit is configured.
+
+Cleanup is optional: a failed or rejected response leaves the original stitched
+Markdown intact. Explicit truncation, refusal, tool calls, provider errors,
+malformed responses, empty output, and responses exceeding the 20 MiB limit are
+rejected. The replacement must also preserve the ordered provenance comments and
+literal code spans. Producer comments embedded in tables or across OCR code
+fences are retained; the service cannot rewrite their source hashes or move them
+into a different sequence.
+
+The manifest's `semantic_post_summary` records `status: "error"`,
+`applied: false`, `preserved_original: true`, and a stable `error`/`reason` code
+when cleanup is rejected. The capture can still finish successfully using its
+original Markdown. Provider response bodies and exception text are not copied
+into this failure summary.
+
+Accepted changes set `applied: true`. Structural validation does not establish
+that a model preserved every fact. Citations for semantically rewritten text
+continue to require independent DOM support; retaining source comments alone
+does not qualify the rewritten text as literal screenshot evidence.
+
 
 ### Search across captured pages
 

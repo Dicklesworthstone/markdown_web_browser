@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 import shlex
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
+from app import semantic_post
 from app.main import _compute_live_slo_summary, app
 from app.schemas import JobCreateRequest
 from scripts import mdwb_cli
@@ -584,6 +587,498 @@ def test_semantic_post_disabled_is_noop_when_request_unset() -> None:
     req = JobCreateRequest(url="https://example.com")
     assert req.semantic_post_enabled is False
     assert req.semantic_post_max_chars is None
+
+
+def _semantic_settings(
+    *, endpoint: str = "https://semantic.example/fix", timeout_ms: int = 1000,
+) -> semantic_post.SemanticPostSettings:
+    return semantic_post.SemanticPostSettings(
+        enabled=True,
+        endpoint=endpoint,
+        model="fixture-cleaner",
+        api_key="fixture-semantic-key",
+        timeout_ms=timeout_ms,
+    )
+
+
+async def _semantic_response(
+    response: Any, *, markdown: str = "# Original\n\nKeep every captured paragraph.",
+    settings: semantic_post.SemanticPostSettings | None = None,
+) -> semantic_post.SemanticPostResult:
+    """Exercise parsing and loss guards with controlled data, not a live model."""
+    async def answer(endpoint, payload, headers, timeout):
+        return response
+
+    return await semantic_post.apply_semantic_post(
+        markdown=markdown, manifest=None, job_id="semantic-fixture",
+        settings=settings or _semantic_settings(), requester=answer,
+    )
+
+
+def _assert_semantic_preserved(result, original: str, reason: str) -> None:
+    assert result.markdown == original
+    assert result.summary is not None
+    assert result.summary["status"] == "error"
+    assert result.summary["applied"] is False
+    assert result.summary["preserved_original"] is True
+    assert result.summary["error"] == result.summary["reason"] == reason
+
+
+@pytest.mark.parametrize("shape", ["direct", "chat", "text-blocks", "legacy-text"])
+async def test_semantic_post_accepts_complete_direct_and_chat_responses(shape):
+    """These are local protocol checks; they do not claim model quality."""
+    original, cleaned = "# Or1ginal\nParagraph.", "# Original\nParagraph."
+    if shape == "direct":
+        response = {"markdown": cleaned}
+    elif shape == "legacy-text":
+        response = {"choices": [{"text": cleaned, "finish_reason": "stop"}]}
+    else:
+        content = cleaned if shape == "chat" else [
+            {"type": "text", "text": "# Original"},
+            {"type": "output_text", "text": "Paragraph."},
+        ]
+        response = {"choices": [{"message": {"content": content}, "finish_reason": "stop"}]}
+    seen = []
+
+    async def answer(endpoint, payload, headers, timeout):
+        seen.append((endpoint, payload, headers, timeout))
+        return response
+
+    settings = _semantic_settings(
+        endpoint="https://semantic.example/fix" if shape == "direct" else "https://semantic.example/v1/",
+    )
+    result = await semantic_post.apply_semantic_post(
+        markdown=original, manifest={"tiles_total": 2}, job_id="semantic-fixture",
+        settings=settings, requester=answer,
+    )
+    assert result.markdown == cleaned
+    assert result.summary is not None
+    assert result.summary["status"] == "success" and result.summary["applied"] is True
+    assert result.summary["delta_chars"] == len(cleaned) - len(original)
+    assert len(seen) == 1
+    endpoint, payload, headers, timeout = seen[0]
+    assert headers["Authorization"] == "Bearer fixture-semantic-key"
+    assert timeout == 1.0
+    assert payload["messages"][-1] == {"role": "user", "content": original}
+    if shape == "direct":
+        assert endpoint == "https://semantic.example/fix"
+        assert payload["markdown"] == original and payload["manifest"]["tiles_total"] == 2
+    else:
+        assert endpoint == "https://semantic.example/v1/chat/completions"
+        assert payload["model"] == "fixture-cleaner" and payload["temperature"] == 0.0
+
+
+@pytest.mark.parametrize(("response", "reason"), [
+    ({"choices": [{"finish_reason": "length", "message": {"content": "Partial text"}}]},
+     "incomplete_response"),
+    ({"choices": [{"finish_reason": "content_filter", "message": {"content": "Partial text"}}]},
+     "incomplete_response"),
+    ({"choices": [{"finish_reason": "tool_calls", "message": {"content": "Partial text"}}]},
+     "incomplete_response"),
+    ({"markdown": "Partial text", "error": {"message": "provider-private-detail"}}, "provider_error"),
+    ({"choices": [{"message": {"content": "Partial text", "refusal": "provider-private-detail"}}]},
+     "provider_refusal"),
+    ({"choices": [{"message": {"content": [
+        {"type": "text", "text": "Partial text"},
+        {"type": "refusal", "refusal": "provider-private-detail"},
+    ]}}]}, "provider_refusal"),
+    ({"choices": [{"message": {"content": "Partial text", "tool_calls": [
+        {"type": "function", "function": {"name": "fetch_secret", "arguments": "{}"}},
+    ]}}]}, "tool_calls"),
+    ({"choices": [{"message": {"content": "Partial text", "function_call": {
+        "name": "fetch_secret", "arguments": "{}",
+    }}}]}, "tool_calls"),
+    ({"choices": [{"message": {"content": [
+        {"type": "text", "text": "Partial text"},
+        {"type": "image_url", "image_url": {"url": "https://private.example/"}},
+    ]}}]}, "invalid_response"),
+    ({"choices": [{"message": {"content": [
+        {"type": "text", "text": "Partial text"}, {"type": "text", "text": 123},
+    ]}}]}, "invalid_response"),
+    ({"choices": [{"message": {"content": [
+        {"type": "text", "text": "Partial text"}, "invalid trailing block",
+    ]}}]}, "invalid_response"),
+    ({"choices": [{"message": {"content": {"text": "Partial text"}}}]}, "invalid_response"),
+    ({"markdown": 123}, "invalid_response"),
+    ({"unexpected": "provider-private-detail"}, "missing_markdown"),
+])
+async def test_semantic_post_rejects_incomplete_or_malformed_provider_output(response, reason, caplog):
+    original = "# Original\n\nFirst paragraph.\n\nLast paragraph must survive."
+    result = await _semantic_response(response, markdown=original)
+    _assert_semantic_preserved(result, original, reason)
+    assert "provider-private-detail" not in json.dumps(result.summary) + caplog.text
+    assert result.summary is not None and "response" not in result.summary
+
+
+@pytest.mark.parametrize("replacement", [
+    "", " \n\t\r\n", "<!-- model produced metadata only -->",
+    "<!-- first -->\n\n<!-- second -->\n",
+])
+async def test_semantic_post_rejects_blank_or_metadata_only_replacements(replacement):
+    original = "A captured paragraph containing actual content."
+    result = await _semantic_response({"markdown": replacement}, markdown=original)
+    _assert_semantic_preserved(result, original, "empty_markdown")
+
+
+_SEMANTIC_MARKERS = (
+    "<!-- source: tile_0000, y=0, height=100, sha256=" + "a" * 64 + " -->",
+    "<!-- seam-marker: prev=tile_0000 curr=tile_0001 overlap_hash=" + "b" * 64 + " -->",
+    "<!-- source: tile_0001, y=80, height=100, sha256=" + "c" * 64 + " -->",
+    "<!-- dom-assist: tile=1, line=3, reason=heading_match, replacement='Example' -->",
+    "<!-- normalized-heading: #### Example -->",
+    "<!-- overlap-dedup: prev=tile_0000 curr=tile_0001 lines=1 -->",
+    "<!-- table-header-trimmed reason=identical -->",
+)
+
+
+async def test_semantic_post_accepts_rewrite_with_all_producer_markers_unchanged():
+    original = "\n\n".join([*_SEMANTIC_MARKERS, "# Examp1e", "Keep this paragraph."])
+    replacement = original.replace("# Examp1e", "# Example")
+    result = await _semantic_response({"markdown": replacement}, markdown=original)
+    assert result.markdown == replacement
+    assert result.summary is not None and result.summary["status"] == "success"
+    assert all(result.markdown.count(marker) == 1 for marker in _SEMANTIC_MARKERS)
+
+
+@pytest.mark.parametrize("marker", _SEMANTIC_MARKERS)
+async def test_semantic_post_rejects_removing_any_producer_marker(marker):
+    original = "\n\n".join([*_SEMANTIC_MARKERS, "# Example", "Keep this paragraph."])
+    result = await _semantic_response({"markdown": original.replace(marker, "")}, markdown=original)
+    _assert_semantic_preserved(result, original, "provenance_changed")
+
+
+@pytest.mark.parametrize("mutation", ["duplicate", "reorder", "alter", "insert"])
+async def test_semantic_post_preserves_marker_order_content_and_multiplicity(mutation):
+    original = "\n\n".join([*_SEMANTIC_MARKERS, "# Example", "Keep this paragraph."])
+    markers = list(_SEMANTIC_MARKERS)
+    if mutation == "duplicate":
+        markers.insert(1, markers[0])
+    elif mutation == "reorder":
+        markers[0], markers[2] = markers[2], markers[0]
+    elif mutation == "alter":
+        markers[0] = markers[0].replace("height=100", "height=101")
+    else:
+        markers.append("<!-- source: tile_0002, sha256=" + "d" * 64 + " -->")
+    replacement = "\n\n".join([*markers, "# Example", "Keep this paragraph."])
+    result = await _semantic_response({"markdown": replacement}, markdown=original)
+    _assert_semantic_preserved(result, original, "provenance_changed")
+
+
+@pytest.mark.parametrize("layout", ["table-cell", "open-fence"])
+async def test_semantic_post_protects_real_markers_inside_table_or_open_code(layout):
+    source, seam, following = _SEMANTIC_MARKERS[:3]
+    if layout == "table-cell":
+        original = f"{source}\n\n| Key | Value |\n| --- | --- |\n| A | 1 {seam}{following} |\n"
+    else:
+        original = f"{source}\n\n```python\nprint('first')\n{seam}\n{following}\nprint('second')\n"
+    result = await _semantic_response({"markdown": original.replace(following, "")}, markdown=original)
+    _assert_semantic_preserved(result, original, "provenance_changed")
+
+
+async def test_semantic_post_preserves_literal_examples_that_resemble_metadata():
+    original = (
+        "# Examp1e\n\n"
+        "The literal token is `<!-- source: example -->`.\n\n"
+        "```markdown\n<!-- seam-marker: example -->\n## Links Appendix\n"
+        "<!-- dom-assist: example -->\n```\n\n"
+        "    <!-- source: indented example -->\n\n"
+        "Keep these examples exactly."
+    )
+    replacement = original.replace("# Examp1e", "# Example")
+    result = await _semantic_response({"markdown": replacement}, markdown=original)
+    assert result.markdown == replacement
+    assert result.summary is not None and result.summary["status"] == "success"
+
+
+@pytest.mark.parametrize(("original", "replacement"), [
+    ("An example.\n\n```python\nx = 1\n```", "An example.\n\n```python\nx = 2\n```"),
+    ("Use `capture_id` here.", "Use `different_id` here."),
+    ("An example.\n\n    x = 1\n\nEnd.", "An example.\n\n    x = 2\n\nEnd."),
+    ("An example.\n\n```python\nx = 1\n```\n\nEnd.", "An example.\n\nEnd."),
+])
+async def test_semantic_post_rejects_literal_code_mutation_or_loss(original, replacement):
+    result = await _semantic_response({"markdown": replacement}, markdown=original)
+    _assert_semantic_preserved(result, original, "literal_code_changed")
+
+
+async def test_semantic_post_uses_safe_summary_metadata_without_provider_echoes(caplog):
+    private = "provider-private-secret-and-source-excerpt"
+    result = await _semantic_response({
+        "markdown": "A corrected paragraph.", "model": private, "reason": private,
+        "notes": {"private": private}, "token_usage": {
+            "prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7,
+            "input_tokens": True, "output_tokens": private, "cached_tokens": -1,
+            "private": private,
+        },
+    })
+    assert result.markdown == "A corrected paragraph."
+    assert result.summary is not None and result.summary["status"] == "success"
+    assert result.summary["configured_model"] == "fixture-cleaner"
+    assert result.summary["token_usage"] == {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+    assert private not in json.dumps(result.summary) + caplog.text
+    assert not {"notes", "response", "model", "reason"}.intersection(result.summary)
+
+
+async def test_semantic_post_request_failure_never_logs_provider_secret_or_original(caplog):
+    original, secret = "Captured confidential paragraph.", "semantic-private-token"
+
+    async def fail(endpoint, payload, headers, timeout):
+        raise RuntimeError(f"{secret}: rejected {original}")
+
+    result = await semantic_post.apply_semantic_post(
+        markdown=original, manifest=None, job_id="semantic-fixture",
+        settings=_semantic_settings(endpoint=f"https://user:{secret}@semantic.example/fix?key={secret}"),
+        requester=fail,
+    )
+    _assert_semantic_preserved(result, original, "request_failed")
+    diagnostics = json.dumps(result.summary) + caplog.text
+    assert secret not in diagnostics and original not in diagnostics
+    assert result.summary is not None and result.summary["provider"] == "semantic.example"
+
+
+async def test_semantic_post_enforces_utf8_response_limit_for_injected_requesters(monkeypatch):
+    limit = 256
+    monkeypatch.setattr(semantic_post, "MAX_SEMANTIC_RESPONSE_BYTES", limit)
+    replacement = "é" * 140
+    assert len(replacement) < limit < len(replacement.encode("utf-8"))
+    original = "Keep the captured document."
+    result = await _semantic_response({"markdown": replacement}, markdown=original)
+    _assert_semantic_preserved(result, original, "response_too_large")
+
+
+async def test_semantic_post_skips_oversized_utf8_source_before_provider(monkeypatch):
+    limit = 256
+    monkeypatch.setattr(semantic_post, "MAX_SEMANTIC_RESPONSE_BYTES", limit)
+    original = "é" * 140
+    assert len(original) < limit < len(original.encode("utf-8"))
+
+    async def never_call(endpoint, payload, headers, timeout):
+        raise AssertionError("Oversized source reached the semantic provider")
+
+    result = await semantic_post.apply_semantic_post(
+        markdown=original, manifest=None, job_id="semantic-fixture",
+        settings=_semantic_settings(), requester=never_call,
+    )
+    assert result.markdown == original
+    assert result.summary is not None
+    assert result.summary["status"] == "skipped"
+    assert result.summary["reason"] == "exceeds_validation_limit"
+    assert result.summary["applied"] is False and result.summary["preserved_original"] is True
+
+
+async def test_semantic_post_http_stream_accepts_complete_utf8_response(monkeypatch):
+    original, replacement = "A complete paragraph.", "A corrected λ paragraph."
+    body = json.dumps({"markdown": replacement}, ensure_ascii=False).encode("utf-8")
+    split = body.index("λ".encode("utf-8")) + 1
+    closed = asyncio.Event()
+    clients = []
+
+    class CompleteStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            # A multibyte character can be split across real HTTP body chunks.
+            yield body[:split]
+            yield body[split:]
+
+        async def aclose(self):
+            closed.set()
+
+    async def serve(request):
+        assert request.method == "POST"
+        assert json.loads(request.content)["markdown"] == original
+        assert request.headers["authorization"] == "Bearer fixture-semantic-key"
+        return httpx.Response(200, stream=CompleteStream())
+
+    real_client = httpx.AsyncClient
+
+    def client_factory(*args, **kwargs):
+        kwargs.update(transport=httpx.MockTransport(serve), trust_env=False)
+        client = real_client(*args, **kwargs)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(semantic_post.httpx, "AsyncClient", client_factory)
+    result = await semantic_post.apply_semantic_post(
+        markdown=original, manifest=None, job_id="semantic-fixture", settings=_semantic_settings(),
+    )
+    assert result.markdown == replacement
+    assert result.summary is not None and result.summary["status"] == "success"
+    assert closed.is_set() and len(clients) == 1 and clients[0].is_closed
+
+
+@pytest.mark.parametrize(("advertised_length", "encoding", "reason", "expected_reads"), [
+    (None, None, "response_too_large", 2),
+    ("1", None, "response_too_large", 2),
+    ("257", None, "response_too_large", 0),
+    (None, "gzip", "invalid_response", 0),
+])
+async def test_semantic_post_http_boundary_stops_reading_and_closes_stream(
+    monkeypatch, advertised_length, encoding, reason, expected_reads,
+):
+    """Use real HTTPX streaming over controlled transport; no provider is called."""
+    limit = 256
+    monkeypatch.setattr(semantic_post, "MAX_SEMANTIC_RESPONSE_BYTES", limit)
+    original = "Keep the captured document."
+    state = {"reads": 0, "closed": False}
+    clients = []
+
+    class OversizedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            state["reads"] += 1
+            yield b'{"markdown":"'
+            state["reads"] += 1
+            yield "é".encode() * 140
+            raise AssertionError("Read beyond the response byte limit")
+
+        async def aclose(self):
+            state["closed"] = True
+
+    async def serve(request):
+        assert json.loads(request.content)["markdown"] == original
+        assert request.headers["accept-encoding"] == "identity"
+        headers = {} if advertised_length is None else {"content-length": advertised_length}
+        if encoding:
+            headers["content-encoding"] = encoding
+        return httpx.Response(200, headers=headers, stream=OversizedStream())
+
+    real_client = httpx.AsyncClient
+
+    def client_factory(*args, **kwargs):
+        kwargs.update(transport=httpx.MockTransport(serve), trust_env=False)
+        client = real_client(*args, **kwargs)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(semantic_post.httpx, "AsyncClient", client_factory)
+    result = await semantic_post.apply_semantic_post(
+        markdown=original, manifest=None, job_id="semantic-fixture", settings=_semantic_settings(),
+    )
+    _assert_semantic_preserved(result, original, reason)
+    assert state["closed"] is True
+    assert state["reads"] == expected_reads
+    assert len(clients) == 1 and clients[0].is_closed
+
+
+async def test_semantic_post_http_cancellation_closes_response_and_propagates(monkeypatch):
+    reading, closed = asyncio.Event(), asyncio.Event()
+    clients = []
+
+    class PendingStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            reading.set()
+            await asyncio.Future()
+            yield b"unreachable"
+
+        async def aclose(self):
+            closed.set()
+
+    async def serve(request):
+        return httpx.Response(200, stream=PendingStream())
+
+    real_client = httpx.AsyncClient
+
+    def client_factory(*args, **kwargs):
+        kwargs.update(transport=httpx.MockTransport(serve), trust_env=False)
+        client = real_client(*args, **kwargs)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(semantic_post.httpx, "AsyncClient", client_factory)
+    pending = asyncio.create_task(semantic_post.apply_semantic_post(
+        markdown="Keep the original.", manifest=None, job_id="semantic-fixture",
+        settings=_semantic_settings(timeout_ms=5000),
+    ))
+    try:
+        await asyncio.wait_for(reading.wait(), 2)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(pending, 2)
+        assert closed.is_set()
+        assert len(clients) == 1 and clients[0].is_closed
+    finally:
+        if not pending.done():
+            pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+async def test_semantic_post_retains_eof_close_through_repeated_cancellation(monkeypatch):
+    """A response's is_closed flag must not substitute for its pending cleanup."""
+    reached_eof, closing, release, closed = (asyncio.Event() for _ in range(4))
+    interrupted = asyncio.Event()
+    clients, responses = [], []
+    close_calls = 0
+
+    class GatedCloseStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"markdown":"A complete corrected paragraph."}'
+            reached_eof.set()
+
+        async def aclose(self):
+            nonlocal close_calls
+            close_calls += 1
+            closing.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                interrupted.set()
+                raise
+            closed.set()
+
+    async def serve(request):
+        response = httpx.Response(200, stream=GatedCloseStream())
+        responses.append(response)
+        return response
+
+    real_client = httpx.AsyncClient
+
+    def client_factory(*args, **kwargs):
+        kwargs.update(transport=httpx.MockTransport(serve), trust_env=False)
+        client = real_client(*args, **kwargs)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(semantic_post.httpx, "AsyncClient", client_factory)
+    pending = asyncio.create_task(semantic_post.apply_semantic_post(
+        markdown="Keep the original.", manifest=None, job_id="semantic-fixture",
+        settings=_semantic_settings(timeout_ms=10000),
+    ))
+    try:
+        await asyncio.wait_for(closing.wait(), 2)
+        assert reached_eof.is_set() and responses[0].is_closed
+        assert not closed.is_set() and close_calls == 1
+        for _ in range(2):
+            pending.cancel()
+            await asyncio.sleep(0)
+            assert not pending.done(), "The semantic stage abandoned its admitted close"
+            assert not interrupted.is_set() and not closed.is_set()
+            assert not clients[0].is_closed
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(pending, 2)
+        assert closed.is_set() and not interrupted.is_set() and close_calls == 1
+        assert responses[0].is_closed and clients[0].is_closed
+    finally:
+        release.set()
+        if not pending.done():
+            pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+async def test_semantic_post_deadline_cancels_requester_and_preserves_original():
+    closed = asyncio.Event()
+    original = "Keep the original."
+
+    async def never_finish(endpoint, payload, headers, timeout):
+        try:
+            await asyncio.Future()
+        finally:
+            closed.set()
+
+    result = await asyncio.wait_for(semantic_post.apply_semantic_post(
+        markdown=original, manifest=None, job_id="semantic-fixture",
+        settings=_semantic_settings(timeout_ms=20), requester=never_finish,
+    ), 2)
+    _assert_semantic_preserved(result, original, "request_timeout")
+    assert closed.is_set()
 
 
 # ---------------------------------------------------------------------------
