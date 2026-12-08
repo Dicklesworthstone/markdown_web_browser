@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import difflib
 import math
 import re
@@ -26,7 +26,7 @@ _UNORDERED_LIST_PREFIX_RE = re.compile(r"^\s*(?:>+\s*)*(?:[-+*]\s+)")
 _BLOCKQUOTE_PREFIX_RE = re.compile(r"^\s*>+\s*")
 _LEADING_WS_RE = re.compile(r"^\s+")
 _SPACED_LETTERS_RE = re.compile(r"(?:[A-Za-z]\s+){3,}[A-Za-z]")
-_CODE_FENCE_PREFIXES = ("```", "~~~")
+_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
 _OLMOCR_FRONTMATTER_KEYS = frozenset(
     {
@@ -313,6 +313,31 @@ class DomOverlayIndex:
         return None
 
 
+@dataclass(frozen=True, slots=True)
+class _Fence:
+    opener: str
+    delimiter: str
+
+
+def _literal_code_lines(
+    lines: list[str], fence: _Fence | None,
+) -> tuple[set[int], _Fence | None]:
+    """Track top-level CommonMark fences across OCR tiles and protect indented code."""
+    literal: set[int] = set()
+    for index, line in enumerate(lines):
+        marker = _FENCE_RE.match(line)
+        if fence is not None:
+            literal.add(index)
+            if marker and marker[1].startswith(fence.delimiter) and not marker[2].strip():
+                fence = None
+        elif marker and (marker[1][0] != "`" or "`" not in marker[2]):
+            literal.add(index)
+            fence = _Fence(line, marker[1])
+        elif line.startswith(("    ", "\t")):
+            literal.add(index)
+    return literal, fence
+
+
 def stitch_markdown(
     chunks: Sequence[str],
     tiles: Sequence[TileSlice] | None = None,
@@ -337,7 +362,9 @@ def stitch_markdown(
     last_heading_level = 0
     last_table_signature: str | None = None
     previous_tile: TileSlice | None = None
-    previous_chunk: str = ""
+    previous_lines: list[str] = []
+    previous_literal: set[int] = set()
+    fence: _Fence | None = None
     heading_guide = HeadingGuide(dom_headings) if dom_headings else None
     overlay_index = DomOverlayIndex(dom_overlays)
     dom_assists: list[DomAssistEntry] = []
@@ -345,14 +372,21 @@ def stitch_markdown(
     dedup_events: list[DeduplicationResult] = []
 
     for idx, raw_chunk in enumerate(chunks):
-        chunk = clean_ocr_chunk(raw_chunk)
+        # A continuation may consist entirely of literal code such as "null".
+        chunk = raw_chunk if fence is not None else clean_ocr_chunk(raw_chunk)
         lines = _split_lines(chunk)
         tile = tiles[idx] if tiles and idx < len(tiles) else None
 
+        raw_lines = lines
+        incoming_fence = fence
+        raw_literal, fence = _literal_code_lines(lines, incoming_fence)
+        literal = raw_literal
         markers: list[str] = []
         # A repeated table header is structure. Comparing the entire table as
         # prose can discard distinct cells along with its repeated header.
         leading_table = _extract_table_header_signature(lines)
+        if leading_table and leading_table[1] in literal:
+            leading_table = None
 
         overlap_match, used_seam_marker = _tiles_share_overlap(previous_tile, tile)
         continuation = bool(
@@ -360,14 +394,14 @@ def stitch_markdown(
             and _same_table_columns(leading_table[0], last_table_signature)
         )
         if (
-            dedup_enabled and tile and previous_tile and previous_chunk
+            dedup_enabled and tile and previous_tile and previous_lines
             and (leading_table is None or continuation)
         ):
             # Compare data rows to data rows. Repeated headers cannot vouch
             # for any following row, even when its OCR text looks similar.
             data_start = leading_table[1] + 2 if leading_table else 0
             remaining, dedup_result = deduplicate_tile_overlap(
-                prev_lines=_split_lines(previous_chunk),
+                prev_lines=previous_lines,
                 curr_lines=lines[data_start:],
                 prev_tile=previous_tile,
                 curr_tile=tile,
@@ -378,11 +412,25 @@ def stitch_markdown(
                 max_search_window=settings.deduplication.max_search_window,
             )
 
+            removed = dedup_result.lines_removed
+            if removed and (
+                any(index >= len(previous_lines) - removed for index in previous_literal)
+                or any(data_start <= index < data_start + removed for index in literal)
+            ) and previous_lines[-removed:] != lines[data_start:data_start + removed]:
+                # One changed operator or whitespace can change the meaning of code.
+                remaining = lines[data_start:]
+                dedup_result = replace(
+                    dedup_result, lines_removed=0, method="no_match", similarity=None,
+                )
+
             if data_start and not remaining and dedup_result.lines_removed:
                 # Fully duplicated continuation needs no empty second table.
                 lines = lines[:data_start - 2]
             else:
                 lines = lines[:data_start] + remaining
+
+            if dedup_result.lines_removed:
+                literal, fence = _literal_code_lines(lines, incoming_fence)
 
             # Track all overlap deduplication attempts on overlapping tile pairs
             if dedup_result.method not in ("disabled", "no_overlap"):
@@ -391,13 +439,14 @@ def stitch_markdown(
                 markers.append(_format_dedup_comment(dedup_result))
 
         lines, last_heading_level, heading_changes = _normalize_headings(
-            lines, last_heading_level, heading_guide
+            lines, last_heading_level, heading_guide, literal
         )
 
         if overlay_index:
             lines, assists = _apply_dom_overlays(
                 lines,
                 overlay_index,
+                literal=literal,
                 tile_index=tile.index if tile else idx,
                 tile=tile,
             )
@@ -427,7 +476,7 @@ def stitch_markdown(
         # it describes, so both Markdown renderers and citations see one table.
         table = _extract_table_header_signature(lines)
         joined = False
-        if table:
+        if table and not incoming_fence:
             signature, start = table
             rows = lines[start + 2:]
             if (
@@ -445,14 +494,28 @@ def stitch_markdown(
                     joined = True
 
         if not joined:
+            # HTML comments inside fenced code render as visible code and cannot
+            # identify its source. Close and reopen the block around tile metadata,
+            # preserving the language, indent, and delimiter length.
+            separator = "\n\n" if processed else ""
+            if incoming_fence and not markers:
+                separator = "\n"
+            if incoming_fence and markers:
+                processed.append("\n" + incoming_fence.delimiter)
+                lines = [incoming_fence.opener, *lines]
             body = "\n".join(lines).strip("\n")
             if body.strip():
                 markers.append(body)
             if markers:
-                processed.append(("\n\n" if processed else "") + "\n\n".join(markers))
-        last_table_signature = _ending_table_signature(lines)
+                processed.append(separator + "\n\n".join(markers))
+        last_table_signature = None if fence else _ending_table_signature(lines)
         previous_tile = tile
-        previous_chunk = chunk
+        previous_lines = raw_lines
+        previous_literal = raw_literal
+
+    if fence:
+        # The capture pipeline may append generated content after stitching.
+        processed.append("\n" + fence.delimiter)
 
     return StitchResult(
         markdown="".join(processed),
@@ -472,13 +535,14 @@ def _normalize_headings(
     lines: list[str],
     last_level: int,
     guide: HeadingGuide | None,
+    literal: set[int],
 ) -> tuple[list[str], int, list[str]]:
     """Clamp heading jumps to ±1 level and record the original line."""
 
     normalized: list[str] = []
     changed_headings: list[str] = []
-    for line in lines:
-        match = _HEADING_RE.match(line.strip())
+    for index, line in enumerate(lines):
+        match = None if index in literal else _HEADING_RE.match(line.strip())
         if not match:
             normalized.append(line)
             continue
@@ -519,16 +583,7 @@ def _ending_table_signature(lines: list[str]) -> str | None:
     table = _extract_table_header_signature(lines[start:])
     if not table:
         return None
-    # The apparent trailing rows may be a literal example in a fence.
-    fence = ""
-    for line in lines[:start]:
-        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
-        if marker:
-            if not fence:
-                fence = marker[1]
-            elif marker[1].startswith(fence) and not marker[2].strip():
-                fence = ""
-    return None if fence else table[0]
+    return table[0]
 
 
 def _same_table_columns(first: str, second: str) -> bool:
@@ -661,35 +716,25 @@ def _apply_dom_overlays(
     lines: list[str],
     overlay_index: DomOverlayIndex,
     *,
+    literal: set[int],
     tile_index: int,
     tile: TileSlice | None = None,
 ) -> tuple[list[str], list[DomAssistEntry]]:
     updated: list[str] = []
     assists: list[DomAssistEntry] = []
     skip_next = False
-    in_code_fence = False
-    code_delimiter: str | None = None
     for line_idx, line in enumerate(lines):
         if skip_next:
             skip_next = False
             continue
-        stripped_line = line.strip()
-        fence = _detect_code_fence(stripped_line)
-        if fence:
-            if in_code_fence and fence == code_delimiter:
-                in_code_fence = False
-                code_delimiter = None
-            else:
-                in_code_fence = True
-                code_delimiter = fence
-            updated.append(line)
-            continue
         # A whole-line DOM replacement loses cell boundaries and may substitute
         # a neighboring cell's number for the screenshot transcription.
-        if in_code_fence or _is_indented_code_block(line) or _is_table_row(line):
+        if line_idx in literal or _is_table_row(line):
             updated.append(line)
             continue
         next_line = lines[line_idx + 1] if line_idx + 1 < len(lines) else None
+        if line_idx + 1 in literal:
+            next_line = None
         reason = _line_issue(line, next_line)
         if reason:
             stripped = line.lstrip("# ").strip()
@@ -804,27 +849,3 @@ def _format_dedup_comment(result: DeduplicationResult) -> str:
     if result.overlap_hash:
         parts.append(f"hash={result.overlap_hash[:8]}")
     return f"<!-- {' '.join(parts)} -->"
-
-
-def _detect_code_fence(line: str) -> str | None:
-    if not line:
-        return None
-    for prefix in _CODE_FENCE_PREFIXES:
-        if line.startswith(prefix):
-            return prefix
-    return None
-
-
-def _is_indented_code_block(line: str) -> bool:
-    if not line:
-        return False
-    if line.startswith("\t"):
-        return True
-    if line.startswith("    "):
-        stripped = line.lstrip()
-        if stripped.startswith(("-", "*", "+")):
-            return False
-        if re.match(r"\d+\.", stripped):
-            return False
-        return True
-    return False

@@ -560,3 +560,61 @@ def test_whole_line_dom_repair_cannot_replace_table_cells() -> None:
     )
     assert row in result.markdown
     assert result.dom_assists == []
+
+
+def test_code_fence_spanning_tiles_keeps_literal_text_and_citable_sources() -> None:
+    tiles = [_tile(0, 0), _tile(1, 0), _tile(2, 0)]
+    for i, tile in enumerate(tiles):
+        tile.sha256 = f"{i:064x}"
+    chunks = [
+        "~~~~python\n##### Literal heading\n~~~\n~~~ shorter fence",
+        "null",
+        "Revenue???\n```\n~~~~~\n###### Article heading",
+    ]
+    overlay = DomTextOverlay(
+        text="Revenue", normalized="revenue", source="caption", y=5, height=10,
+    )
+    result = stitch_markdown(chunks, tiles, dom_overlays=[overlay])
+    html = mistune.create_markdown(escape=False)(result.markdown)
+    assert isinstance(html, str)
+    soup = BeautifulSoup(html, "html.parser")
+    assert [block.get_text() for block in soup.select("pre > code.language-python")] == [
+        "##### Literal heading\n~~~\n~~~ shorter fence\n", "null\n", "Revenue???\n```\n",
+    ]
+    assert soup.select_one("h2").get_text() == "Article heading"
+    assert result.dom_assists == []
+    evidence = _source_evidence(result.markdown)
+    for literal, index in [("##### Literal heading", 0), ("null", 1), ("Revenue???", 2)]:
+        offset = result.markdown.index(literal)
+        marker = next(marker for a, b, marker, _ in evidence.regions if a <= offset < b)
+        assert f"source: tile_{index:04d}," in marker
+
+
+def test_stitch_preserves_indented_code_and_keeps_it_out_of_heading_outline() -> None:
+    chunk = "    ##### Example\n    value???\n\n###### Article"
+    result = stitch_markdown([chunk], [_tile(0, 0)])
+    assert "    ##### Example\n    value???" in result.markdown
+    assert "\n## Article" in result.markdown
+    assert "normalized-heading: ##### Example" not in result.markdown
+
+
+def test_fuzzy_overlap_cannot_discard_distinct_code_or_indentation() -> None:
+    tiles = [_tile(0, 0, bottom_sha="a"), _tile(1, 100, top_sha="a")]
+    first = "if account.balance >= threshold:\n    handle_transaction(account)"
+    second = "if account.balance <= threshold:\n        handle_transaction(account)"
+    result = stitch_markdown(
+        ["```python\n" + first, second + "\n```"], tiles, deduplicate_overlaps=True,
+    )
+    html = mistune.create_markdown(escape=False)(result.markdown)
+    assert isinstance(html, str)
+    blocks = BeautifulSoup(html, "html.parser").select("pre > code")
+    assert [block.get_text() for block in blocks] == [first + "\n", second + "\n"]
+
+
+def test_stitch_closes_final_code_before_generated_appendix() -> None:
+    markdown = stitch_markdown(["```text\nexample"], [_tile(0, 0)]).markdown
+    html = mistune.create_markdown(escape=False)(markdown + "\n\n## Links Appendix")
+    assert isinstance(html, str)
+    soup = BeautifulSoup(html, "html.parser")
+    assert soup.select_one("code").get_text() == "example\n"
+    assert soup.select_one("h2").get_text() == "Links Appendix"
