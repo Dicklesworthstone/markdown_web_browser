@@ -319,7 +319,7 @@ def test_declared_model_policy_changes_provider_limits_and_capture_size(monkeypa
 
 
 @pytest.mark.parametrize("policy", ["unknown", "GLM-OCR-MaaS", "GOT-OCR-2", ""])
-def test_unavailable_policies_refused_on_every_request_contract(policy):
+def test_unavailable_policies_refused_before_new_capture_admission(policy):
     from app.schemas import BatchJobRequest, CrawlRequest, JobCreateRequest, JobReplayRequest
 
     for model, payload in (
@@ -328,8 +328,15 @@ def test_unavailable_policies_refused_on_every_request_contract(policy):
         (CrawlRequest, {"url": "https://example.com"}),
         (JobReplayRequest, {}),
     ):
-        with pytest.raises(ValueError):
-            model.model_validate({**payload, "ocr_policy": policy})
+        if model is CrawlRequest and policy:
+            # Crawl receipt lookup precedes mutable policy validation. A new
+            # parent still builds this validated child before its first write.
+            request = model.model_validate({**payload, "ocr_policy": policy})
+            with pytest.raises(ValueError):
+                JobCreateRequest(url=str(request.url), ocr_policy=request.ocr_policy)
+        else:
+            with pytest.raises(ValueError):
+                model.model_validate({**payload, "ocr_policy": policy})
 
 
 def test_ignored_nested_capture_options_now_refuse():

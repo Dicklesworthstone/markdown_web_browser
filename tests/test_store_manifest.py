@@ -821,7 +821,7 @@ def test_capture_admission_event_failure_rolls_back_receipt_run_dispatch_and_gra
 
 @pytest.mark.parametrize("field,value", [
     ("key_sha256", "a" * 63), ("key_sha256", "A" * 64),
-    ("request_sha256", "g" * 64), ("operation", "crawl"),
+    ("request_sha256", "g" * 64), ("operation", "unknown"),
 ])
 def test_capture_admission_rejects_invalid_identity_before_writing(tmp_path, field, value):
     store = _storage(tmp_path)

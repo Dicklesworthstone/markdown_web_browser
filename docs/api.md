@@ -54,9 +54,10 @@ Retry-After: 30
 ## Endpoints
 
 
-### Safely retry capture, reprocessing, and batch submissions
+### Safely retry capture, reprocessing, batch, and crawl submissions
 
-`POST /jobs`, `POST /jobs/{id}/reprocess`, and `POST /jobs/batch` accept an optional
+`POST /jobs`, `POST /jobs/{id}/reprocess`, `POST /jobs/batch`, and
+`POST /jobs/crawl` accept an optional
 `Idempotency-Key` header. Generate a new opaque key for each intended operation
 and retain it before submitting. If the response is lost, repeat the same POST
 with the same key and request body:
@@ -99,7 +100,9 @@ to perform new work. Receipts currently have no automatic expiration.
 The guarantee is one durable job admission per owner and key. Worker recovery
 and provider-call checkpointing govern execution separately. Requests without
 the header retain their existing behavior and can create a new job on every
-submission. Crawl and replay endpoints do not yet accept this contract.
+submission. Bulk capture and crawl admission use the same key namespace with
+the collection semantics described below. Replay endpoints do not accept this
+contract.
 
 ### Durable bulk capture
 
@@ -127,7 +130,7 @@ pending items. Retrying an existing batch remains possible at that limit.
 
 Repeat the same ordered request and key to recover the original batch. Changes
 to URL order, duplicate positions, profile, cache preference, OCR policy, or tags
-conflict with 409. A key already used for single capture or reprocessing also
+conflict with 409. A key already used for single capture, reprocessing, or crawl admission also
 conflicts. The parent and all positions are committed together; each child is
 then linked to its position in the same transaction that admits its durable
 capture. Losing either HTTP response or process state cannot admit that position
@@ -1164,6 +1167,23 @@ commits a page outcome together with its discovered URLs. The capture profile,
 OCR policy, and cache preference are retained for recovery. Active crawls count
 toward a shared admission limit; a full queue returns HTTP 503 with `Retry-After`.
 
+Send `Idempotency-Key` to make initial crawl admission recoverable. The same
+owner, key, and validated request recover the original crawl and its current
+child IDs; the parent, seed, ownership grant, and receipt are committed together.
+An interrupted response can therefore be retried without launching another
+traversal. A receipt is replayed before current capacity or capture settings are
+checked. Completed and cancelled parents stay terminal and keep their existing
+frontier; replay never adds the seed again.
+
+The key shares the capture, reprocess, and batch namespace. Reusing it for a
+different operation, seed, limit, domain scope, or capture option returns HTTP
+409 (`idempotency-key-conflict`). A missing, revoked, or damaged saved parent
+returns HTTP 410 (`idempotency-result-unavailable`), consuming the old key rather
+than silently recapturing pages. The key uses the same 1–200 visible ASCII
+character validation as capture admission. Unkeyed requests continue to create
+new crawls. Revoked crawl grants prevent new page admission and exclude the
+parent from status, catalog, recovery, and capacity accounting.
+
 **Request Body**:
 ```json
 {
@@ -1190,6 +1210,26 @@ toward a shared admission limit; a full queue returns HTTP 503 with `Retry-After
   "queued_urls": ["https://example.com/index.html"]
 }
 ```
+
+`mdwb crawl` generates a key automatically and prints it before making a request.
+Use `--idempotency-key` to retain an operation across separate invocations:
+
+```bash
+mdwb crawl https://example.com/index.html --max-pages 100 --max-depth 2 --idempotency-key site-import-001 --json
+mdwb crawl https://example.com/index.html --idempotency-key site-import-002 --no-watch --json
+mdwb crawls show crawl_xyz789 --json
+```
+
+Transport failures retry the identical payload and key at most three times.
+An uncertain submission includes a recovery command with the original options;
+an acknowledged parent includes a `crawls show` continuation. These commands
+preserve the API path and omit embedded API credentials and query parameters.
+JSON output retains the observed crawl fields and adds `idempotency_key` and
+`next_actions`. Ctrl-C stops observation without cancelling the crawl and exits
+130 with recovery information. A terminal crawl with any failed or cancelled
+member exits nonzero, including when the parent's traversal status is
+`completed`. An already-completed `--no-watch` replay reads its final status once
+to distinguish a successful import from a traversal that recorded page failures.
 
 ---
 

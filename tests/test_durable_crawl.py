@@ -12,9 +12,9 @@ from typing import cast
 import pytest
 import httpx
 
-from app.auth import create_api_key, queued_owner
+from app.auth import ResourceOwner, create_api_key, queued_owner
 from app.crawler import CrawlConfig, CrawlOrchestrator
-from app.crawl_store import CrawlStore
+from app.crawl_store import CrawlNotFoundError, CrawlStore
 from app.jobs import JobManager
 from app.queue import JobQueue
 from app.schemas import JobCreateRequest
@@ -2018,3 +2018,67 @@ async def test_parallel_refusal_retains_sibling_ownership_through_pause_and_reco
         await peer.shutdown()
         await store.aclose()
         await peer_store.aclose()
+
+
+@pytest.mark.parametrize("retirement", ["revoked", "missing", "anonymous-claimed"])
+async def test_retired_parent_grants_cannot_fill_recovery_catalog_or_capacity(tmp_path, retirement):
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    journal = CrawlStore(store)
+    owner = None if retirement == "anonymous-claimed" else "owner:alice"
+    calls = []
+
+    async def runner(**kwargs):
+        calls.append(kwargs["job_id"])
+        return await _fake_runner(**kwargs)
+
+    manager = JobManager(store=store, runner=runner)
+    crawler = CrawlOrchestrator(job_manager=manager, max_active_crawls=1)
+    config = asdict(crawl_config(max_depth=0, max_pages=1))
+    options = {"profile_id": None, "ocr_policy": None, "reuse_cache": False}
+    retired = [f"retired-crawl-{ordinal}" for ordinal in range(3)]
+    try:
+        for crawl_id in retired:
+            journal.create(crawl_id=crawl_id, owner=owner, config=config, options=options, limit=1)
+            with store.session() as session:
+                grant = session.get(ResourceOwner, f"crawl:{crawl_id}")
+                if retirement == "anonymous-claimed":
+                    assert grant is None
+                    session.add(ResourceOwner(resource=f"crawl:{crawl_id}", owner_key="owner:other"))
+                elif retirement == "missing":
+                    assert grant is not None
+                    session.delete(grant)
+                else:
+                    assert grant is not None
+                    grant.owner_key = "owner:other"
+                    session.add(grant)
+                session.commit()
+            assert journal.get(crawl_id, owner=owner) is None
+            assert journal.snapshot(crawl_id, owner=owner) is None
+            with pytest.raises(CrawlNotFoundError):
+                store.search_markdown(query="Fixture", owner=owner, crawl_id=crawl_id)
+
+        # Filtering must precede LIMIT and the admission count: three revoked
+        # running rows cannot hide or block one newly authorized traversal.
+        assert journal.recoverable(limit=1) == []
+        assert journal.list_summaries(owner=owner, limit=1)["total"] == 0
+        current = journal.create(
+            crawl_id="authorized-crawl", owner=owner, config=config, options=options, limit=1,
+        )
+        assert [entry.crawl_id for entry in journal.recoverable(limit=1)] == [current.crawl_id]
+        catalog = journal.list_summaries(owner=owner, limit=1)
+        assert catalog["total"] == 1 and [entry["crawl_id"] for entry in catalog["items"]] == [current.crawl_id]
+        await crawler.recover_pending()
+        with queued_owner(owner):
+            result = await wait_status(crawler, current.crawl_id)
+        assert result["completed"] == 1 and result["failed"] == result["pending"] == 0
+        assert calls == [result["results"][0]["job_id"]]
+        with store.engine.connect() as connection:
+            assert connection.exec_driver_sql(
+                "SELECT count(*) FROM crawl_pages WHERE crawl_id LIKE 'retired-crawl-%' "
+                "AND status='pending' AND job_id IS NULL",
+            ).scalar_one() == len(retired)
+            assert connection.exec_driver_sql("SELECT count(*) FROM runs").scalar_one() == 1
+    finally:
+        await crawler.shutdown()
+        await manager.shutdown()
+        await store.aclose()

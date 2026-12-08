@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
@@ -13,8 +14,9 @@ import pytest
 
 from app import jobs, main
 from app.auth import ResourceOwner, claim_resource, create_api_key, queued_owner
+from app.crawler import CrawlOrchestrator
 from app.jobs import JobManager
-from app.schemas import BatchJobRequest, JobCreateRequest
+from app.schemas import BatchJobRequest, CrawlRequest, JobCreateRequest
 from app.store import DispatchCapacityError, StorageConfig, Store
 from tests.test_job_manager import _fake_runner
 
@@ -1480,3 +1482,489 @@ async def test_startup_finishes_batch_cancellation_interrupted_after_intent_comm
     finally:
         release.set()
         await asyncio.gather(cancelling, return_exceptions=True)
+
+
+_CRAWL_BODY: dict[str, Any] = {
+    "url": "https://example.com/keyed-crawl",
+    "max_pages": 1,
+    "max_depth": 0,
+    "max_concurrency": 1,
+    "domain_allowlist": ["example.com"],
+    "respect_robots_txt": False,
+    "crawl_delay_ms": 0,
+    "reuse_cache": False,
+}
+
+
+@pytest.fixture
+async def crawl_api(capture_api, monkeypatch):
+    api = capture_api
+    crawlers = []
+
+    def reopen_crawler(manager=None, *, max_active_crawls=32, activate=True):
+        selected = manager if manager is not None else api.reopen()
+        crawler = CrawlOrchestrator(job_manager=selected, max_active_crawls=max_active_crawls)
+        crawlers.append(crawler)
+        if activate:
+            monkeypatch.setattr(main, "store", selected.store)
+            monkeypatch.setattr(main, "JOB_MANAGER", selected)
+            monkeypatch.setattr(main, "_crawler", crawler)
+        return crawler
+
+    api.crawler = reopen_crawler(api.manager)
+    api.reopen_crawler = reopen_crawler
+    try:
+        yield api
+    finally:
+        api.release.set()
+        # Traversals must stop before the underlying capture managers and Store.
+        for crawler in crawlers:
+            await crawler.shutdown()
+
+
+async def _crawl_state(client, crawl_id, expected, *, headers=None):
+    async with asyncio.timeout(8):
+        while True:
+            response = await client.get(f"/crawl/{crawl_id}", headers=headers)
+            assert response.status_code == 200, response.text
+            result = response.json()
+            if result["status"] == expected:
+                return result
+            await asyncio.sleep(0.02)
+
+
+def _crawl_counts(store):
+    with store.engine.connect() as connection:
+        return {
+            "parents": connection.exec_driver_sql("SELECT count(*) FROM crawl_runs").scalar_one(),
+            "pages": connection.exec_driver_sql("SELECT count(*) FROM crawl_pages").scalar_one(),
+            "receipts": connection.exec_driver_sql(
+                "SELECT count(*) FROM capture_admission_receipts WHERE operation='crawl'",
+            ).scalar_one(),
+            "grants": connection.exec_driver_sql(
+                "SELECT count(*) FROM resourceowner WHERE resource LIKE 'crawl:%'",
+            ).scalar_one(),
+        }
+
+
+async def test_lost_crawl_http_receipt_recovers_original_parent_and_discovered_children(
+    crawl_api, monkeypatch,
+):
+    api = crawl_api
+    body = {**_CRAWL_BODY, "max_pages": 3, "max_depth": 1, "max_concurrency": 2}
+    admitted = []
+
+    def links(store, job_id):
+        record = store.fetch_run(job_id)
+        assert record is not None
+        return [{"href": "/child-one"}, {"href": "/child-two"}] if record.url == body["url"] else []
+
+    monkeypatch.setattr(Store, "read_links", links)
+
+    class DropCrawlReceipt(httpx.ASGITransport):
+        async def handle_async_request(self, request):
+            response = await super().handle_async_request(request)
+            await response.aread()
+            assert response.status_code == 202, response.text
+            admitted.append(response.json()["crawl_id"])
+            await response.aclose()
+            raise httpx.ReadError("The crawl response was lost", request=request)
+
+    headers = {"Idempotency-Key": "lost-crawl-receipt"}
+    async with httpx.AsyncClient(transport=DropCrawlReceipt(app=main.app), base_url="http://test") as lost:
+        with pytest.raises(httpx.ReadError, match="response was lost"):
+            await lost.post("/jobs/crawl", headers=headers, json=body)
+    await asyncio.wait_for(api.entered.wait(), 3)
+    original_seed = api.calls[0]
+    api.reopen_crawler()
+    replay = await api.client.post("/jobs/crawl", headers=headers, json=body)
+    assert replay.status_code == 202 and replay.json()["crawl_id"] == admitted[0], replay.text
+    assert api.calls == [original_seed]
+    api.release.set()
+    result = await _crawl_state(api.client, admitted[0], "completed")
+    assert result["completed"] == 3 and result["failed"] == result["pending"] == 0
+    identities = [page["job_id"] for page in result["results"]]
+    assert len(identities) == len(set(identities)) == 3
+    assert len(api.calls) == 3 and set(api.calls) == set(identities)
+    seed = next(page for page in result["results"] if page["url"] == body["url"])
+    assert seed["job_id"] == original_seed
+    assert {page["url"] for page in result["results"]} == {
+        body["url"], "https://example.com/child-one", "https://example.com/child-two",
+    }
+    assert _crawl_counts(api.store) == {"parents": 1, "pages": 3, "receipts": 1, "grants": 0}
+    assert _counts(api.store) == {"runs": 3, "dispatches": 3, "receipts": 1}
+
+
+async def test_independent_crawlers_share_one_parent_seed_receipt_and_owner_grant(crawl_api):
+    api = crawl_api
+    first = api.reopen_crawler(max_active_crawls=1, activate=False)
+    second = api.reopen_crawler(max_active_crawls=1, activate=False)
+    request = CrawlRequest.model_validate(_CRAWL_BODY)
+    with queued_owner("owner:alice"):
+        identities = await asyncio.gather(*(
+            crawler.start_crawl_request(request, idempotency_key="two-crawl-replicas")
+            for crawler in (first, second, first, second, second, first)
+        ))
+    assert len(set(identities)) == 1
+    crawl_id = identities[0]
+    await asyncio.wait_for(api.entered.wait(), 3)
+    assert len(api.calls) == 1
+    assert _crawl_counts(api.store) == {"parents": 1, "pages": 1, "receipts": 1, "grants": 1}
+    assert _counts(api.store) == {"runs": 1, "dispatches": 1, "receipts": 1}
+    with api.store.session() as session:
+        grant = session.get(ResourceOwner, f"crawl:{crawl_id}")
+        child_grant = session.get(ResourceOwner, f"job:{api.calls[0]}")
+        assert grant is not None and grant.owner_key == "owner:alice"
+        assert child_grant is not None and child_grant.owner_key == "owner:alice"
+    api.release.set()
+    await _state(api.manager, api.calls[0], "DONE", owner="owner:alice")
+    assert len(api.calls) == 1
+
+
+async def test_crawl_key_covers_all_options_and_conflicts_with_capture_and_batch(crawl_api):
+    api = crawl_api
+    headers = {"Idempotency-Key": "shared-crawl-operation"}
+    initial = await api.client.post("/jobs/crawl", headers=headers, json=_CRAWL_BODY)
+    assert initial.status_code == 202, initial.text
+    for changes in (
+        {"url": "https://example.com/other-seed"}, {"max_pages": 2}, {"max_depth": 1},
+        {"max_concurrency": 2}, {"domain_allowlist": ["sub.example.com"]},
+        {"respect_robots_txt": True}, {"crawl_delay_ms": 100}, {"reuse_cache": True},
+        {"profile_id": "other-profile"}, {"ocr_policy": "olmOCR-2-7B-1025-FP8"},
+    ):
+        response = await api.client.post("/jobs/crawl", headers=headers, json={**_CRAWL_BODY, **changes})
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"]["code"] == "idempotency-key-conflict"
+    for path, body in (("/jobs", _BODY), ("/jobs/batch", _BATCH_BODY)):
+        response = await api.client.post(path, headers=headers, json=body)
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"]["code"] == "idempotency-key-conflict"
+    await asyncio.wait_for(api.entered.wait(), 3)
+    assert len(api.calls) == 1
+    assert _crawl_counts(api.store) == {"parents": 1, "pages": 1, "receipts": 1, "grants": 0}
+    assert _counts(api.store) == {"runs": 1, "dispatches": 1, "receipts": 1}
+
+
+async def test_capture_receipt_cannot_be_reused_for_a_crawl(crawl_api):
+    api = crawl_api
+    headers = {"Idempotency-Key": "capture-then-crawl"}
+    capture = await api.client.post("/jobs", headers=headers, json=_BODY)
+    assert capture.status_code == 202, capture.text
+    response = await api.client.post("/jobs/crawl", headers=headers, json=_CRAWL_BODY)
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "idempotency-key-conflict"
+    assert _counts(api.store) == {"runs": 1, "dispatches": 1, "receipts": 1}
+
+
+@pytest.mark.parametrize("values", [
+    [b""], [b" "], [b"two words"], [b"x" * 201], [b"tab\tkey"], [b"non-ascii-\xff"],
+    [b"first", b"second"],
+])
+async def test_invalid_crawl_idempotency_header_cannot_start_a_parent(crawl_api, values):
+    api = crawl_api
+    response = await api.client.post(
+        "/jobs/crawl", headers=[(b"Idempotency-Key", value) for value in values], json=_CRAWL_BODY,
+    )
+    assert response.status_code == 400, response.text
+    assert _counts(api.store) == {"runs": 0, "dispatches": 0, "receipts": 0}
+    assert api.calls == []
+    catalog = await api.client.get("/crawl")
+    assert catalog.status_code == 200 and catalog.json()["items"] == [], catalog.text
+
+
+async def test_crawl_receipt_failure_rolls_back_parent_seed_and_owner_grant(crawl_api):
+    from sqlalchemy import event
+
+    api = crawl_api
+    request = CrawlRequest.model_validate(_CRAWL_BODY)
+
+    def fail_receipt(connection, cursor, statement, parameters, context, executemany):
+        if statement.startswith("INSERT INTO capture_admission_receipts"):
+            raise RuntimeError("injected crawl receipt failure")
+
+    event.listen(api.store.engine, "before_cursor_execute", fail_receipt)
+    try:
+        with queued_owner("owner:alice"), pytest.raises(RuntimeError, match="injected crawl receipt"):
+            await api.crawler.start_crawl_request(request, idempotency_key="atomic-crawl-admission")
+    finally:
+        event.remove(api.store.engine, "before_cursor_execute", fail_receipt)
+    assert _crawl_counts(api.store) == {"parents": 0, "pages": 0, "receipts": 0, "grants": 0}
+    assert _counts(api.store) == {"runs": 0, "dispatches": 0, "receipts": 0}
+    assert api.calls == []
+    with queued_owner("owner:alice"):
+        crawl_id = await api.crawler.start_crawl_request(request, idempotency_key="atomic-crawl-admission")
+        assert await api.crawler.aget_crawl_status(crawl_id) is not None
+    assert _crawl_counts(api.store) == {"parents": 1, "pages": 1, "receipts": 1, "grants": 1}
+
+
+async def test_cold_crawl_receipt_replays_before_full_capacity_and_changed_configuration(
+    crawl_api, monkeypatch,
+):
+    api = crawl_api
+    api.reopen_crawler(api.manager, max_active_crawls=1)
+    headers = {"Idempotency-Key": "crawl-full-capacity"}
+    initial = await api.client.post("/jobs/crawl", headers=headers, json=_CRAWL_BODY)
+    assert initial.status_code == 202, initial.text
+    await asyncio.wait_for(api.entered.wait(), 3)
+    cold = api.reopen_crawler(max_active_crawls=1)
+    overflow = await api.client.post(
+        "/jobs/crawl", headers={"Idempotency-Key": "another-crawl"},
+        json={**_CRAWL_BODY, "url": "https://example.com/overflow"},
+    )
+    assert overflow.status_code == 503 and overflow.headers["Retry-After"] == "1", overflow.text
+
+    async def new_admission_is_unavailable(*args, **kwargs):
+        raise AssertionError("A crawl receipt must replay before building a new crawl configuration")
+
+    def capture_configuration_changed(*args, **kwargs):
+        raise AssertionError("An admitted seed must not rebuild its capture configuration")
+
+    monkeypatch.setattr(cold, "start_crawl", new_admission_is_unavailable)
+    monkeypatch.setattr(jobs, "_build_capture_config", capture_configuration_changed)
+    monkeypatch.setattr(jobs, "bind_profile_snapshot", capture_configuration_changed)
+    assert cold._durable is not None
+    monkeypatch.setattr(cold._durable, "_ready", capture_configuration_changed)
+    # WAL readers can recover a consumed receipt while an unrelated writer is
+    # active. A cold schema initialization would instead wait for this lock.
+    with api.store.engine.connect() as writer:
+        writer.exec_driver_sql("BEGIN IMMEDIATE")
+        try:
+            replay = await asyncio.wait_for(
+                api.client.post("/jobs/crawl", headers=headers, json=_CRAWL_BODY), 2,
+            )
+        finally:
+            writer.rollback()
+    assert replay.status_code == 202 and replay.json()["crawl_id"] == initial.json()["crawl_id"], replay.text
+    assert replay.json()["started_at"] == initial.json()["started_at"]
+    assert len(api.calls) == 1
+    assert _crawl_counts(api.store) == {"parents": 1, "pages": 1, "receipts": 1, "grants": 0}
+
+
+@pytest.mark.parametrize("terminal", ["completed", "cancelled"])
+async def test_terminal_crawl_replay_preserves_empty_frontier_without_rescheduling(
+    crawl_api, monkeypatch, terminal,
+):
+    api = crawl_api
+    headers = {"Idempotency-Key": f"terminal-crawl-{terminal}"}
+    first = await api.client.post("/jobs/crawl", headers=headers, json=_CRAWL_BODY)
+    assert first.status_code == 202, first.text
+    crawl_id = first.json()["crawl_id"]
+    await asyncio.wait_for(api.entered.wait(), 3)
+    child_id = api.calls[0]
+    if terminal == "completed":
+        api.release.set()
+    else:
+        cancelled = await api.client.post(f"/crawl/{crawl_id}/cancel")
+        assert cancelled.status_code == 200, cancelled.text
+    result = await _crawl_state(api.client, crawl_id, terminal)
+    assert result["queued_urls"] == [] and result["active"] == result["pending"] == 0
+    await api.crawler.shutdown()
+    cold = api.reopen_crawler()
+
+    def must_not_reschedule(*args, **kwargs):
+        raise AssertionError("A terminal receipt must not restart traversal")
+
+    monkeypatch.setattr(cold, "_schedule_durable", must_not_reschedule)
+    replay = await api.client.post("/jobs/crawl", headers=headers, json=_CRAWL_BODY)
+    assert replay.status_code == 202, replay.text
+    assert replay.json()["crawl_id"] == crawl_id and replay.json()["status"] == terminal
+    assert replay.json()["queued_urls"] == [] and replay.json()["child_job_ids"] == [child_id]
+    assert replay.json()["started_at"] == first.json()["started_at"]
+    assert api.calls == [child_id]
+    assert _crawl_counts(api.store) == {"parents": 1, "pages": 1, "receipts": 1, "grants": 0}
+    assert _counts(api.store) == {"runs": 1, "dispatches": 1, "receipts": 1}
+
+
+async def test_crawl_receipts_and_parent_catalog_follow_owner_across_key_rotation(crawl_api, monkeypatch):
+    api = crawl_api
+    monkeypatch.setenv("REQUIRE_API_KEY", "true")
+    monkeypatch.setattr(main, "settings", replace(main.settings, REQUIRE_API_KEY=True))
+    with api.store.session() as session:
+        alice, _ = create_api_key(session, "Alice", owner="alice", rate_limit=1000)
+        rotated, _ = create_api_key(session, "Alice rotated", owner="alice", rate_limit=1000)
+        bob, _ = create_api_key(session, "Bob", owner="bob", rate_limit=1000)
+
+    def headers(key):
+        return {main.settings.API_KEY_HEADER: key, "Idempotency-Key": "owner-scoped-crawl"}
+
+    denied = await api.client.post("/jobs/crawl", headers={"Idempotency-Key": "owner-scoped-crawl"}, json=_CRAWL_BODY)
+    assert denied.status_code == 401
+    first = await api.client.post("/jobs/crawl", headers=headers(alice), json=_CRAWL_BODY)
+    other = await api.client.post("/jobs/crawl", headers=headers(bob), json=_CRAWL_BODY)
+    replay = await api.client.post("/jobs/crawl", headers=headers(rotated), json=_CRAWL_BODY)
+    assert first.status_code == other.status_code == replay.status_code == 202
+    alice_id, bob_id = first.json()["crawl_id"], other.json()["crawl_id"]
+    assert alice_id != bob_id and replay.json()["crawl_id"] == alice_id
+    for path, method in ((f"/crawl/{alice_id}", "GET"), (f"/crawl/{alice_id}/cancel", "POST")):
+        response = await api.client.request(method, path, headers=headers(bob))
+        assert response.status_code == 404, response.text
+    for key, crawl_id in ((alice, alice_id), (rotated, alice_id), (bob, bob_id)):
+        catalog = await api.client.get("/crawl", headers=headers(key))
+        assert catalog.status_code == 200, catalog.text
+        assert catalog.json()["total"] == 1
+        assert [item["crawl_id"] for item in catalog.json()["items"]] == [crawl_id]
+    api.release.set()
+    await _crawl_state(api.client, alice_id, "completed", headers=headers(alice))
+    await _crawl_state(api.client, bob_id, "completed", headers=headers(bob))
+    assert len(api.calls) == len(set(api.calls)) == 2
+    assert _crawl_counts(api.store) == {"parents": 2, "pages": 2, "receipts": 2, "grants": 2}
+
+
+@pytest.mark.parametrize("retirement", [
+    "deleted", "revoked", "configuration", "options", "seed", "malformed", "status", "timestamp",
+])
+async def test_retired_or_corrupt_crawl_target_cannot_reuse_its_consumed_key(
+    crawl_api, monkeypatch, retirement,
+):
+    api = crawl_api
+    monkeypatch.setenv("REQUIRE_API_KEY", "true")
+    monkeypatch.setattr(main, "settings", replace(main.settings, REQUIRE_API_KEY=True))
+    with api.store.session() as session:
+        token, _ = create_api_key(session, "Alice", owner="alice", rate_limit=1000)
+    headers = {main.settings.API_KEY_HEADER: token, "Idempotency-Key": f"retired-crawl-{retirement}"}
+    initial = await api.client.post("/jobs/crawl", headers=headers, json=_CRAWL_BODY)
+    assert initial.status_code == 202, initial.text
+    crawl_id = initial.json()["crawl_id"]
+    api.release.set()
+    await _crawl_state(api.client, crawl_id, "completed", headers=headers)
+    await api.crawler.shutdown()
+    if retirement == "revoked":
+        with api.store.session() as session:
+            grant = session.get(ResourceOwner, f"crawl:{crawl_id}")
+            assert grant is not None
+            grant.owner_key = "owner:revoked"
+            session.add(grant)
+            session.commit()
+    else:
+        with api.store.engine.begin() as connection:
+            if retirement in {"deleted", "seed"}:
+                connection.exec_driver_sql("DELETE FROM crawl_pages WHERE crawl_id=?", (crawl_id,))
+                if retirement == "deleted":
+                    connection.exec_driver_sql("DELETE FROM crawl_runs WHERE crawl_id=?", (crawl_id,))
+            elif retirement in {"configuration", "options"}:
+                column = "config" if retirement == "configuration" else "options"
+                value = json.loads(connection.exec_driver_sql(
+                    f"SELECT {column} FROM crawl_runs WHERE crawl_id=?", (crawl_id,),
+                ).scalar_one())
+                value["max_pages" if retirement == "configuration" else "reuse_cache"] = 2 if retirement == "configuration" else True
+                connection.exec_driver_sql(
+                    f"UPDATE crawl_runs SET {column}=? WHERE crawl_id=?", (json.dumps(value), crawl_id),
+                )
+            elif retirement == "malformed":
+                connection.exec_driver_sql("UPDATE crawl_runs SET config='{' WHERE crawl_id=?", (crawl_id,))
+            elif retirement == "status":
+                connection.exec_driver_sql("UPDATE crawl_runs SET status='running' WHERE crawl_id=?", (crawl_id,))
+            else:
+                connection.exec_driver_sql("UPDATE crawl_runs SET started_at='not-a-date' WHERE crawl_id=?", (crawl_id,))
+    api.reopen_crawler()
+    unavailable = await api.client.post("/jobs/crawl", headers=headers, json=_CRAWL_BODY)
+    assert unavailable.status_code == 410, unavailable.text
+    assert unavailable.json()["detail"]["code"] == "idempotency-result-unavailable"
+    assert len(api.calls) == 1
+    assert _counts(api.store) == {"runs": 1, "dispatches": 1, "receipts": 1}
+    with api.store.engine.connect() as connection:
+        assert connection.exec_driver_sql("SELECT count(*) FROM crawl_runs").scalar_one() == (
+            0 if retirement == "deleted" else 1
+        )
+
+
+async def test_keyed_crawl_requires_a_durable_manager_before_starting_work():
+    crawler = CrawlOrchestrator()
+    try:
+        with pytest.raises(ValueError, match="durable"):
+            await crawler.start_crawl_request(
+                CrawlRequest.model_validate(_CRAWL_BODY), idempotency_key="durability-required",
+            )
+        assert crawler._active_crawls == {} and crawler._tasks == {}
+    finally:
+        await crawler.shutdown()
+
+
+async def test_crawl_admission_cancelled_after_parent_commit_is_recovered_on_restart(
+    crawl_api, monkeypatch,
+):
+    api = crawl_api
+    assert api.crawler._durable is not None
+    create = api.crawler._durable.create
+    entered, release = Event(), Event()
+    committed = []
+
+    def committed_without_acknowledgement(**kwargs):
+        result = create(**kwargs)
+        committed.append(result.crawl_id)
+        entered.set()
+        assert release.wait(5), "the committed crawl admission must be released"
+        return result
+
+    monkeypatch.setattr(api.crawler._durable, "create", committed_without_acknowledgement)
+    monkeypatch.setattr(api.crawler, "_start_recovery", lambda: None)
+    monkeypatch.setattr(api.crawler, "_schedule_durable", lambda record: None)
+    admitting = asyncio.create_task(api.crawler.start_crawl_request(
+        CrawlRequest.model_validate(_CRAWL_BODY), idempotency_key="crawl-parent-commit-lost",
+    ))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        assert _crawl_counts(api.store) == {"parents": 1, "pages": 1, "receipts": 1, "grants": 0}
+        admitting.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(admitting, 3)
+        await api.crawler.shutdown()
+        assert api.calls == [] and _counts(api.store) == {"runs": 0, "dispatches": 0, "receipts": 1}
+        api.reopen_crawler()
+        replay = await api.client.post(
+            "/jobs/crawl", headers={"Idempotency-Key": "crawl-parent-commit-lost"}, json=_CRAWL_BODY,
+        )
+        assert replay.status_code == 202 and replay.json()["crawl_id"] == committed[0], replay.text
+        api.release.set()
+        terminal = await _crawl_state(api.client, committed[0], "completed")
+        assert terminal["completed"] == 1 and terminal["pending"] == terminal["failed"] == 0
+        assert api.calls == [terminal["results"][0]["job_id"]]
+        assert _crawl_counts(api.store) == {"parents": 1, "pages": 1, "receipts": 1, "grants": 0}
+        assert _counts(api.store) == {"runs": 1, "dispatches": 1, "receipts": 1}
+    finally:
+        release.set()
+        await asyncio.gather(admitting, return_exceptions=True)
+
+
+async def test_crawl_receipt_replays_after_its_ocr_policy_is_retired(crawl_api, monkeypatch):
+    from app import ocr_policy
+
+    api = crawl_api
+    body = {**_CRAWL_BODY, "ocr_policy": "olmOCR-2-7B-1025-FP8"}
+    headers = {"Idempotency-Key": "crawl-retired-policy"}
+    initial = await api.client.post("/jobs/crawl", headers=headers, json=body)
+    assert initial.status_code == 202, initial.text
+    await asyncio.wait_for(api.entered.wait(), 3)
+
+    def retired_policy(name):
+        raise ValueError(f"OCR policy {name} has been retired")
+
+    monkeypatch.setattr(ocr_policy, "resolve_model_policy", retired_policy)
+    replay = await api.client.post("/jobs/crawl", headers=headers, json=body)
+    assert replay.status_code == 202 and replay.json()["crawl_id"] == initial.json()["crawl_id"], replay.text
+    assert replay.json()["started_at"] == initial.json()["started_at"]
+    fresh = await api.client.post(
+        "/jobs/crawl", headers={"Idempotency-Key": "fresh-retired-policy"}, json=body,
+    )
+    assert fresh.status_code == 400, fresh.text
+    assert len(api.calls) == 1
+    assert _crawl_counts(api.store) == {"parents": 1, "pages": 1, "receipts": 1, "grants": 0}
+
+
+async def test_shutting_down_crawler_replays_receipts_but_refuses_new_admission(crawl_api):
+    api = crawl_api
+    headers = {"Idempotency-Key": "crawl-before-shutdown"}
+    initial = await api.client.post("/jobs/crawl", headers=headers, json=_CRAWL_BODY)
+    assert initial.status_code == 202, initial.text
+    await asyncio.wait_for(api.entered.wait(), 3)
+    await api.crawler.shutdown()
+    replay = await api.client.post("/jobs/crawl", headers=headers, json=_CRAWL_BODY)
+    assert replay.status_code == 202 and replay.json()["crawl_id"] == initial.json()["crawl_id"], replay.text
+    assert replay.json()["child_job_ids"] == api.calls
+    fresh = await api.client.post(
+        "/jobs/crawl", headers={"Idempotency-Key": "crawl-after-shutdown"}, json=_CRAWL_BODY,
+    )
+    assert fresh.status_code == 503 and fresh.headers["Retry-After"] == "1", fresh.text
+    assert len(api.calls) == 1
+    assert _crawl_counts(api.store) == {"parents": 1, "pages": 1, "receipts": 1, "grants": 0}

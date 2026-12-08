@@ -1389,7 +1389,7 @@ class Store:
         if (
             not isinstance(admission, CaptureAdmission)
             or not isinstance(admission.operation, str)
-            or admission.operation not in {"capture", "reprocess", "batch"}
+            or admission.operation not in {"capture", "reprocess", "batch", "crawl"}
             or any(
                 not isinstance(value, str) or re.fullmatch(r"[a-f0-9]{64}", value) is None
                 for value in (admission.key_sha256, admission.request_sha256)
@@ -1409,6 +1409,7 @@ class Store:
             not isinstance(job_id, str) or not job_id or not isinstance(result, dict)
             or ("new_job_id" in result and result["new_job_id"] != job_id)
             or ("batch_id" in result and result["batch_id"] != job_id)
+            or ("crawl_id" in result and result["crawl_id"] != job_id)
         ):
             raise ValueError("Capture admission result conflicts with its target")
         try:
@@ -1447,24 +1448,35 @@ class Store:
             raise CaptureAdmissionConflict("Idempotency key already belongs to a different request")
         if not isinstance(job_id, str) or not job_id:
             raise CaptureAdmissionGone("Capture admission target is unavailable")
-        run = (
-            session.get(BatchRunRecord, job_id)
-            if operation == "batch" else session.get(RunRecord, job_id)
-        )
-        resource_kind = "batch" if operation == "batch" else "job"
-        grant = session.get(ResourceOwner, f"{resource_kind}:{job_id}")
-        if (
-            run is None or run.owner_key != owner
-            or (grant is None and owner is not None)
-            or (grant is not None and grant.owner_key != owner)
-        ):
-            raise CaptureAdmissionGone("Capture admission target is unavailable")
-        if operation == "batch":
+        crawl = None
+        if operation == "crawl":
+            from app.crawl_store import CrawlStore
+
             try:
-                if not isinstance(run, BatchRunRecord) or self._batch_request_digest(run.request) != request_digest:
-                    raise ValueError("Batch request identity changed")
+                crawl = CrawlStore.admission_target(connection, crawl_id=job_id, owner=owner)
             except (TypeError, ValueError, UnicodeError, RecursionError):
-                raise CaptureAdmissionGone("Batch admission request is unavailable") from None
+                raise CaptureAdmissionGone("Crawl admission target is unavailable") from None
+            if crawl is None:
+                raise CaptureAdmissionGone("Crawl admission target is unavailable")
+        else:
+            run = (
+                session.get(BatchRunRecord, job_id)
+                if operation == "batch" else session.get(RunRecord, job_id)
+            )
+            resource_kind = "batch" if operation == "batch" else "job"
+            grant = session.get(ResourceOwner, f"{resource_kind}:{job_id}")
+            if (
+                run is None or run.owner_key != owner
+                or (grant is None and owner is not None)
+                or (grant is not None and grant.owner_key != owner)
+            ):
+                raise CaptureAdmissionGone("Capture admission target is unavailable")
+            if operation == "batch":
+                try:
+                    if not isinstance(run, BatchRunRecord) or self._batch_request_digest(run.request) != request_digest:
+                        raise ValueError("Batch request identity changed")
+                except (TypeError, ValueError, UnicodeError, RecursionError):
+                    raise CaptureAdmissionGone("Batch admission request is unavailable") from None
         if (
             not isinstance(digest, str) or re.fullmatch(r"[a-f0-9]{64}", digest) is None
             or type(size) is not int or not 0 < size <= CAPTURE_ADMISSION_RESULT_MAX_BYTES
@@ -1485,6 +1497,14 @@ class Store:
                 raise ValueError("Capture admission result is not canonical")
             if operation == "batch" and result != {"batch_id": job_id}:
                 raise ValueError("Batch admission result conflicts with its parent")
+            if operation == "crawl":
+                from app.crawl_store import CrawlStore
+
+                if crawl is None or result != {
+                    "crawl_id": job_id,
+                    "configuration_sha256": CrawlStore.admission_configuration_digest(crawl.config, crawl.options),
+                }:
+                    raise ValueError("Crawl admission result conflicts with its parent")
         except (TypeError, ValueError, UnicodeError, RecursionError):
             raise CaptureAdmissionGone("Capture admission result is unavailable") from None
         return CaptureAdmissionReceipt(job_id=job_id, result=result)
@@ -1914,8 +1934,8 @@ class Store:
         admission_payload = None
         if admission is not None:
             owner_scope = self._capture_admission_scope(owner=owner, admission=admission)
-            if admission.operation == "batch":
-                raise ValueError("A batch receipt must target a batch parent")
+            if admission.operation in {"batch", "crawl"}:
+                raise ValueError("A collection receipt must target its collection parent")
             if admission_result is None:
                 raise ValueError("Capture admission requires its response metadata")
             admission_payload = self._capture_admission_json(admission_result, job_id=job_id)

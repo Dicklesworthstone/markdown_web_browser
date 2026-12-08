@@ -36,7 +36,8 @@ from app.settings import get_settings
 
 if TYPE_CHECKING:
     from app.jobs import JobManager
-    from app.store import RunRecord
+    from app.schemas import CrawlRequest
+    from app.store import CaptureAdmission, RunRecord
 
 LOGGER = logging.getLogger(__name__)
 _ROBOTS_TIMEOUT_S = 5.0
@@ -863,6 +864,49 @@ class CrawlOrchestrator:
                 urls.append(href)
         return urls
 
+    async def start_crawl_request(
+        self, request: CrawlRequest, *, idempotency_key: str | None = None,
+    ) -> str:
+        """Recover a keyed crawl before applying today's admission settings."""
+        from app.jobs import _await_thread_write, _capture_admission
+        from app.store import CaptureAdmissionGone
+
+        identity = (
+            _capture_admission(idempotency_key, "crawl", request)
+            if idempotency_key is not None else None
+        )
+        if identity is not None:
+            durable = self._durable
+            if durable is None:
+                raise ValueError("Keyed crawls require a durable capture manager")
+            owner = current_owner()
+            receipt = await _await_thread_write(
+                durable.store.fetch_capture_admission, owner=owner, admission=identity,
+            )
+            if receipt is not None:
+                record = await _await_thread_write(
+                    durable.get, crawl_id=receipt.job_id, owner=owner,
+                )
+                if record is None:
+                    raise CaptureAdmissionGone("The original crawl is no longer available")
+                if record.status in {"pending", "running"} and not self._shutting_down:
+                    self._start_recovery()
+                    self._schedule_durable(record)
+                return record.crawl_id
+
+        config = CrawlConfig(
+            seed_url=str(request.url), max_pages=request.max_pages,
+            max_depth=request.max_depth, max_concurrency=request.max_concurrency,
+            domain_allowlist=list(request.domain_allowlist),
+            respect_robots_txt=request.respect_robots_txt,
+            crawl_delay_ms=request.crawl_delay_ms,
+        )
+        return await self.start_crawl(
+            config, profile_id=request.profile_id, ocr_policy=request.ocr_policy,
+            reuse_cache=request.reuse_cache, admission=identity,
+            admission_request=request.model_dump(mode="json") if identity is not None else None,
+        )
+
     async def start_crawl(
         self,
         config: CrawlConfig,
@@ -871,16 +915,21 @@ class CrawlOrchestrator:
         profile_id: str | None = None,
         ocr_policy: str | None = None,
         reuse_cache: bool = True,
+        admission: CaptureAdmission | None = None,
+        admission_request: dict[str, Any] | None = None,
     ) -> str:
         """Start a new crawl job."""
         import uuid
+        from app.jobs import JobCapacityError
 
         if self._shutting_down:
-            raise RuntimeError("Crawler is shutting down")
+            raise JobCapacityError("Crawler is shutting down")
+        if admission is not None and (self._durable is None or capture_fn is not None):
+            raise ValueError("Keyed crawls require a durable capture manager")
         if (self._durable is None or capture_fn is not None) and config.max_concurrency != 1:
             raise ValueError("Parallel crawls require a JobManager-backed durable frontier")
         if self._durable is not None and capture_fn is None:
-            from app.jobs import JobCapacityError, _await_admitted_task
+            from app.jobs import _await_admitted_task
             from app.schemas import JobCreateRequest
 
             # Validate replayable child options before committing the parent.
@@ -896,6 +945,7 @@ class CrawlOrchestrator:
                     "profile_id": child.profile_id, "ocr_policy": child.ocr_policy,
                     "reuse_cache": child.reuse_cache,
                 }, limit=self._max_active_crawls,
+                admission=admission, admission_request=admission_request,
             ))
             self._admissions.add(creation)
             try:
@@ -904,8 +954,9 @@ class CrawlOrchestrator:
                 raise JobCapacityError(str(exc)) from exc
             finally:
                 self._admissions.discard(creation)
-            self._schedule_durable(record)
-            return crawl_id
+            if record.status in {"pending", "running"}:
+                self._schedule_durable(record)
+            return record.crawl_id
         crawl_id = f"crawl_{uuid.uuid4().hex[:12]}"
 
         state = CrawlState(

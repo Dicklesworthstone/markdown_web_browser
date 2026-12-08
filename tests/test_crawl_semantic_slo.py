@@ -112,7 +112,7 @@ def test_crawl_rejects_invalid_domain_scope_before_admission(monkeypatch, client
     from app.crawler import CrawlConfig
 
     class NeverAdmit:
-        async def start_crawl(self, *args, **kwargs):
+        async def start_crawl_request(self, *args, **kwargs):
             raise AssertionError("An invalid domain scope reached admission")
 
     monkeypatch.setattr("app.main._crawler", NeverAdmit())
@@ -135,7 +135,7 @@ def test_recovered_crawl_rejects_malformed_domain_scope_container(domains):
 @pytest.mark.parametrize("limit", [0, 17, True, 1.5, "2"])
 def test_crawl_rejects_invalid_concurrency_before_admission(monkeypatch, client, limit):
     class NeverAdmit:
-        async def start_crawl(self, *args, **kwargs):
+        async def start_crawl_request(self, *args, **kwargs):
             raise AssertionError("An invalid concurrency limit reached admission")
 
     monkeypatch.setattr("app.main._crawler", NeverAdmit())
@@ -152,10 +152,11 @@ def test_crawl_endpoint_returns_crawl_id(
     fake_state: dict[str, object] = {}
 
     class _FakeOrchestrator:
-        async def start_crawl(self, config, *, profile_id=None, ocr_policy=None, reuse_cache=True):  # noqa: ANN001
-            fake_state["seed"] = config.seed_url
-            fake_state["max_concurrency"] = config.max_concurrency
-            fake_state["options"] = (profile_id, ocr_policy, reuse_cache)
+        async def start_crawl_request(self, request, *, idempotency_key=None):  # noqa: ANN001
+            fake_state["seed"] = str(request.url)
+            fake_state["max_concurrency"] = request.max_concurrency
+            fake_state["options"] = (request.profile_id, request.ocr_policy, request.reuse_cache)
+            fake_state["idempotency_key"] = idempotency_key
             return "crawl_test123"
 
         async def aget_crawl_status(self, crawl_id: str):  # noqa: ANN001
@@ -195,6 +196,7 @@ def test_crawl_endpoint_returns_crawl_id(
     assert body["crawl_id"] == "crawl_test123"
     assert body["seed_url"].rstrip("/") == "https://example.com"
     assert fake_state["options"] == (None, None, True)
+    assert fake_state["idempotency_key"] is None
     assert body["max_concurrency"] == fake_state["max_concurrency"] == 3
     status = client.get("/crawl/crawl_test123")
     assert status.status_code == 200
@@ -246,6 +248,7 @@ def test_crawl_cli_stops_at_terminal_state_and_keeps_json_clean(
         calls.append((request.method, request.url.path))
         if request.method == "POST":
             assert request.url.path == "/jobs/crawl"
+            assert request.headers["Idempotency-Key"] == "crawl-cli-test"
             assert json.loads(request.content) == {
                 "url": url, "max_pages": 3, "max_depth": 1,
                 "max_concurrency": 3,
@@ -273,6 +276,7 @@ def test_crawl_cli_stops_at_terminal_state_and_keeps_json_clean(
         "crawl", url, "--watch", "--max-pages", "3", "--domain-allowlist", "example.org",
         "--max-concurrency", "3",
         "--profile", "research", "--ocr-policy", "focr", "--no-cache", "--poll-interval", "0.01",
+        "--idempotency-key", "crawl-cli-test",
     ]
     if json_output:
         arguments.append("--json")
@@ -286,8 +290,13 @@ def test_crawl_cli_stops_at_terminal_state_and_keeps_json_clean(
     assert client.is_closed
     if json_output:
         # Parsing ALL stdout rejects both initial/progress text and extra JSON.
-        assert json.loads(result.stdout) == final
-        assert result.stderr == ""
+        output = json.loads(result.stdout)
+        assert output.pop("idempotency_key") == "crawl-cli-test"
+        assert output.pop("next_actions") == [
+            "mdwb crawls show crawl-fixture --api-base https://api.example --json",
+        ]
+        assert output == final
+        assert result.stderr == "Idempotency key: crawl-cli-test\n"
     else:
         assert "status=running" in result.stdout
         assert result.stdout.count("status=running") == 2
@@ -322,6 +331,7 @@ def test_crawl_cli_no_watch_returns_only_admission_json(monkeypatch):
     def serve(request):
         calls.append((request.method, request.url.path))
         assert request.method == "POST" and request.url.path == "/jobs/crawl"
+        assert request.headers["Idempotency-Key"] == "crawl-cli-no-watch"
         return httpx.Response(202, json=initial)
 
     settings = mdwb_cli.APISettings(
@@ -332,9 +342,16 @@ def test_crawl_cli_no_watch_returns_only_admission_json(monkeypatch):
     monkeypatch.setattr(mdwb_cli, "_client", lambda *args, **kwargs: client)
     result = CliRunner().invoke(mdwb_cli.cli, [
         "crawl", initial["seed_url"], "--no-watch", "--json",
+        "--idempotency-key", "crawl-cli-no-watch",
     ])
     assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout) == initial
+    output = json.loads(result.stdout)
+    assert output.pop("idempotency_key") == "crawl-cli-no-watch"
+    assert output.pop("next_actions") == [
+        "mdwb crawls show crawl-fixture --api-base https://api.example --json",
+    ]
+    assert output == initial
+    assert result.stderr == "Idempotency key: crawl-cli-no-watch\n"
     assert calls == [("POST", "/jobs/crawl")]
     assert client.is_closed
 

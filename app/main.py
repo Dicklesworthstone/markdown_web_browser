@@ -36,7 +36,7 @@ from app.citations import (
 from app.auth import AUTH_CONTEXT, authenticate, current_owner, owns_resource
 from app.rate_limit import consume_shared
 from app.queue import JobQueue
-from app.crawler import CrawlConfig, CrawlStatus, get_crawler
+from app.crawler import CrawlStatus, get_crawler
 from app.crawl_store import CrawlNotFoundError
 from app.dom_links import blend_dom_with_ocr, demo_dom_links, demo_ocr_links, serialize_links
 from app.extraction import TextExtraction, extract_markdown, extract_source_todos, extract_table_page, summarize_source
@@ -883,7 +883,7 @@ async def schema_discovery() -> dict[str, Any]:
                 "GET /batches": "List this owner's durable batches with bounded limit/offset pagination.",
                 "GET /batches/{id}": "Observe every ordered batch slot, including pending admissions and current child outcomes.",
                 "POST /batches/{id}/cancel": "Persist cancellation for pending slots and active children; cancel_requested acknowledges intent while writers drain.",
-                "POST /jobs/crawl": "Start a durable breadth-first crawl with max_depth 0-2 and max_concurrency 1-16.",
+                "POST /jobs/crawl": "Start a durable breadth-first crawl with max_depth 0-2 and max_concurrency 1-16. Retain an Idempotency-Key to recover the same parent, frontier, and children after a lost response.",
                 "POST /jobs/{id}/reprocess": "Create a new OCR job from verified saved pixels and DOM. Optional OCR/semantic overrides; no browser navigation. Returns 202 + JobReprocessResponse.",
                 "POST /replay": "Replay a stored manifest by enqueueing a new capture.",
             },
@@ -1216,31 +1216,26 @@ async def cancel_batch(batch_id: str) -> BatchJobResponse:
 @app.post("/jobs/crawl", response_model=CrawlResponse, status_code=status.HTTP_202_ACCEPTED)
 async def start_crawl(request: CrawlRequest, http_request: Request) -> CrawlResponse:
     """Kick off a multi-URL crawl that reuses the capture pipeline."""
-    config = CrawlConfig(
-        seed_url=str(request.url),
-        max_pages=request.max_pages,
-        max_depth=request.max_depth,
-        max_concurrency=request.max_concurrency,
-        domain_allowlist=list(request.domain_allowlist),
-        respect_robots_txt=request.respect_robots_txt,
-        crawl_delay_ms=request.crawl_delay_ms,
-    )
-
-    crawl_id = await _crawler.start_crawl(
-        config,
-        profile_id=request.profile_id,
-        ocr_policy=request.ocr_policy,
-        reuse_cache=request.reuse_cache,
-    )
-    snapshot = await _crawler.aget_crawl_status(crawl_id) or {}
+    key = _request_idempotency_key(http_request)
+    try:
+        crawl_id = await _crawler.start_crawl_request(request, idempotency_key=key)
+    except CaptureAdmissionConflict:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    snapshot = await _crawler.aget_crawl_status(crawl_id)
+    if snapshot is None:
+        if key is not None:
+            raise CaptureAdmissionGone("The original crawl is no longer available")
+        raise HTTPException(status_code=404, detail="Crawl not found")
     return CrawlResponse(
         crawl_id=crawl_id,
-        seed_url=config.seed_url,
-        status=snapshot.get("status", "running"),
-        started_at=snapshot.get("started_at", ""),
-        max_concurrency=config.max_concurrency,
+        seed_url=snapshot["seed_url"],
+        status=snapshot["status"],
+        started_at=snapshot["started_at"],
+        max_concurrency=snapshot.get("max_concurrency", 1),
         child_job_ids=[r.get("job_id") for r in snapshot.get("results", []) if r.get("job_id")],
-        queued_urls=list(snapshot.get("queued_urls") or [config.seed_url]),
+        queued_urls=list(snapshot.get("queued_urls", [])),
     )
 
 

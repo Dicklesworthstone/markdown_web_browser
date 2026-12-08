@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 from dataclasses import dataclass
@@ -11,13 +12,25 @@ from uuid import uuid4
 
 from sqlalchemy import text
 
-from app.auth import ResourceOwner
+from app.auth import ResourceOwner, current_owner
 from app.cache import normalize_capture_url
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Connection, RowMapping
     from sqlalchemy.sql.elements import TextClause
-    from app.store import Store
+    from app.store import CaptureAdmission, Store
+
+
+CRAWL_ADMISSION_MAX_BYTES = 1024 * 1024
+# ResourceOwner is SQLModel's existing resourceowner table. Keep this predicate
+# inside every bounded parent selection, so revoked parents cannot fill a page.
+_CRAWL_GRANTED = (
+    "((crawl_runs.owner_key IS NULL AND NOT EXISTS ("
+    "SELECT 1 FROM resourceowner AS grant_row WHERE grant_row.resource='crawl:'||crawl_runs.crawl_id)) "
+    "OR EXISTS (SELECT 1 FROM resourceowner AS grant_row "
+    "WHERE grant_row.resource='crawl:'||crawl_runs.crawl_id "
+    "AND grant_row.owner_key=crawl_runs.owner_key))"
+)
 
 
 class CrawlCapacityError(RuntimeError):
@@ -155,11 +168,90 @@ class CrawlStore:
 
     @staticmethod
     def _owned(connection: Connection, crawl_id: str, owner: str | None) -> PersistedCrawl | None:
+        actor = current_owner()
+        if actor is not None and actor != owner:
+            return None
         row = connection.exec_driver_sql(
-            "SELECT * FROM crawl_runs WHERE crawl_id=? AND owner_key IS ?",
+            f"SELECT * FROM crawl_runs WHERE crawl_id=? AND owner_key IS ? AND {_CRAWL_GRANTED}",
             (crawl_id, owner),
         ).mappings().first()
         return _crawl(row) if row is not None else None
+
+    @staticmethod
+    def _admission_json(value: dict[str, Any]) -> bytes:
+        """Bound and freeze stored admission inputs without reloading current policy."""
+        if not isinstance(value, dict):
+            raise ValueError("Crawl admission inputs must be JSON objects")
+        try:
+            encoded = bytearray()
+            for part in json.JSONEncoder(
+                sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+            ).iterencode(value):
+                if len(part) > CRAWL_ADMISSION_MAX_BYTES:
+                    raise ValueError("Crawl admission input exceeds its limit")
+                encoded.extend(part.encode("utf-8"))
+                if len(encoded) > CRAWL_ADMISSION_MAX_BYTES:
+                    raise ValueError("Crawl admission input exceeds its limit")
+            payload = bytes(encoded)
+            if json.loads(payload) != value:
+                raise ValueError("Crawl admission input must contain only JSON values")
+            return payload
+        except (TypeError, ValueError, UnicodeError, RecursionError):
+            raise ValueError("Crawl admission input must be bounded UTF-8 JSON") from None
+
+    @classmethod
+    def admission_configuration_digest(
+        cls, config: dict[str, Any], options: dict[str, Any],
+    ) -> str:
+        if not isinstance(config, dict) or not isinstance(options, dict):
+            raise ValueError("Crawl configuration must contain JSON objects")
+        return hashlib.sha256(cls._admission_json({"config": config, "options": options})).hexdigest()
+
+    @classmethod
+    def admission_target(
+        cls, connection: Connection, *, crawl_id: str, owner: str | None,
+    ) -> PersistedCrawl | None:
+        """Authorize an intact receipt target without initializing crawl schema."""
+        tables = connection.exec_driver_sql(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' "
+            "AND name IN ('crawl_runs','crawl_pages')"
+        ).scalar_one()
+        if tables != 2:
+            return None
+        sizes = connection.exec_driver_sql(
+            "SELECT typeof(config),typeof(options),length(CAST(config AS BLOB)),"
+            "length(CAST(options AS BLOB)),status,started_at,finished_at,cancel_requested "
+            "FROM crawl_runs WHERE crawl_id=? AND owner_key IS ?",
+            (crawl_id, owner),
+        ).first()
+        if (
+            sizes is None or sizes[0] != "text" or sizes[1] != "text"
+            or type(sizes[2]) is not int or type(sizes[3]) is not int
+            or sizes[2] + sizes[3] > CRAWL_ADMISSION_MAX_BYTES
+            or sizes[4] not in {"pending", "running", "completed", "failed", "cancelled"}
+            or type(sizes[7]) is not int or sizes[7] not in {0, 1}
+            or (sizes[4] in {"completed", "failed", "cancelled"}) != (sizes[6] is not None)
+        ):
+            return None
+        try:
+            for stamp in (sizes[5], *(() if sizes[6] is None else (sizes[6],))):
+                if not isinstance(stamp, str) or not 1 <= len(stamp) <= 64:
+                    return None
+                if datetime.fromisoformat(stamp).tzinfo is None:
+                    return None
+        except ValueError:
+            return None
+        crawl = cls._owned(connection, crawl_id, owner)
+        if (
+            crawl is None or not isinstance(crawl.config, dict) or not isinstance(crawl.options, dict)
+            or not isinstance(crawl.config.get("seed_url"), str)
+        ):
+            return None
+        seed = connection.exec_driver_sql(
+            "SELECT 1 FROM crawl_pages WHERE crawl_id=? AND url=? AND depth=0",
+            (crawl_id, crawl.config["seed_url"]),
+        ).first()
+        return crawl if seed is not None else None
 
     @staticmethod
     def validate_search_scope(
@@ -173,10 +265,11 @@ class CrawlStore:
         if tables != 2:
             raise CrawlNotFoundError("Crawl not found")
         owned = connection.exec_driver_sql(
-            "SELECT 1 FROM crawl_runs WHERE crawl_id=? AND owner_key IS ?",
+            f"SELECT 1 FROM crawl_runs WHERE crawl_id=? AND owner_key IS ? AND {_CRAWL_GRANTED}",
             (crawl_id, owner),
         ).first()
-        if owned is None:
+        actor = current_owner()
+        if owned is None or (actor is not None and actor != owner):
             raise CrawlNotFoundError("Crawl not found")
 
     @classmethod
@@ -201,20 +294,74 @@ class CrawlStore:
         config: dict[str, Any],
         options: dict[str, Any],
         limit: int,
+        admission: CaptureAdmission | None = None,
+        admission_request: dict[str, Any] | None = None,
     ) -> PersistedCrawl:
+        from app.store import CaptureAdmissionGone, CaptureAdmissionRecord
+
+        actor = current_owner()
+        if actor is not None and actor != owner:
+            raise CrawlNotFoundError("Crawl not found")
+        owner_scope = None
+        if admission is not None:
+            owner_scope = self.store._capture_admission_scope(owner=owner, admission=admission)
+            if admission.operation != "crawl" or admission_request is None:
+                raise ValueError("Keyed crawl admission requires its public crawl request")
+        elif admission_request is not None:
+            raise ValueError("Crawl admission request requires its operation identity")
         self._ready()
         with self.store.session() as session:
             connection = session.connection()
             connection.exec_driver_sql("BEGIN IMMEDIATE")
+            if admission is not None and owner_scope is not None:
+                receipt = self.store._capture_admission_in_session(
+                    session, owner=owner, owner_scope=owner_scope, admission=admission,
+                )
+                if receipt is not None:
+                    original = self.admission_target(connection, crawl_id=receipt.job_id, owner=owner)
+                    if original is None:
+                        raise CaptureAdmissionGone("The original crawl is no longer available")
+                    return original
+                # Only genuinely new admission depends on the current caller's
+                # prepared configuration. Replays use their persisted parent.
+                if not isinstance(config, dict) or not isinstance(options, dict):
+                    raise ValueError("Crawl configuration must contain JSON objects")
+                expected_request = {
+                    "url": config.get("seed_url"),
+                    **{key: config.get(key) for key in (
+                        "max_pages", "max_depth", "max_concurrency", "domain_allowlist",
+                        "respect_robots_txt", "crawl_delay_ms",
+                    )},
+                    "profile_id": options.get("profile_id"),
+                    "ocr_policy": options.get("ocr_policy"),
+                    "reuse_cache": options.get("reuse_cache", True),
+                }
+                request_payload = self._admission_json({
+                    "operation": "crawl", "source_job_id": None, "request": admission_request,
+                })
+                if (
+                    admission_request != expected_request
+                    or hashlib.sha256(request_payload).hexdigest() != admission.request_sha256
+                    or set(options) != {"profile_id", "ocr_policy", "reuse_cache"}
+                ):
+                    raise ValueError("Crawl configuration conflicts with its admission request")
+                frozen = json.loads(self._admission_json({"config": config, "options": options}))
+                config, options = frozen["config"], frozen["options"]
             active = connection.exec_driver_sql(
-                "SELECT count(*) FROM crawl_runs WHERE status IN ('pending','running')"
+                "SELECT count(*) FROM crawl_runs WHERE status IN ('pending','running') "
+                f"AND {_CRAWL_GRANTED}"
             ).scalar_one()
             if active >= limit:
                 raise CrawlCapacityError("Crawl queue unavailable, retry later")
             connection.exec_driver_sql(
                 "INSERT INTO crawl_runs "
                 "(crawl_id,owner_key,config,options,status,started_at) VALUES (?,?,?,?,?,?)",
-                (crawl_id, owner, json.dumps(config), json.dumps(options), "running", _now()),
+                (
+                    crawl_id, owner,
+                    self._admission_json(config).decode("utf-8") if admission is not None else json.dumps(config),
+                    self._admission_json(options).decode("utf-8") if admission is not None else json.dumps(options),
+                    "running", _now(),
+                ),
             )
             connection.exec_driver_sql(
                 "INSERT INTO crawl_pages(crawl_id,url,depth,status) VALUES (?,?,0,'pending')",
@@ -222,14 +369,33 @@ class CrawlStore:
             )
             if owner is not None:
                 session.add(ResourceOwner(resource=f"crawl:{crawl_id}", owner_key=owner))
+            if admission is not None and owner_scope is not None:
+                receipt_payload = self.store._capture_admission_json({
+                    "crawl_id": crawl_id,
+                    "configuration_sha256": self.admission_configuration_digest(config, options),
+                }, job_id=crawl_id)
+                session.add(CaptureAdmissionRecord(
+                    owner_scope=owner_scope, key_sha256=admission.key_sha256, owner_key=owner,
+                    request_sha256=admission.request_sha256, operation="crawl", job_id=crawl_id,
+                    result_json=receipt_payload, result_size=len(receipt_payload),
+                    result_sha256=hashlib.sha256(receipt_payload).hexdigest(),
+                    created_at=datetime.now(timezone.utc),
+                ))
+            # Raw SQL ownership reads cannot autoflush the ORM grant/receipt.
+            session.flush()
             result = self._owned(connection, crawl_id, owner)
             assert result is not None
             session.commit()
             return result
 
     def get(self, crawl_id: str, *, owner: str | None) -> PersistedCrawl | None:
-        self._ready()
         with self.store.engine.connect() as connection:
+            # A keyed replay already has durable identity; observing it must
+            # not require the writer lock just to mark this instance ready.
+            if connection.exec_driver_sql(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='crawl_runs'",
+            ).first() is None:
+                return None
             return self._owned(connection, crawl_id, owner)
 
     def list_summaries(
@@ -250,7 +416,7 @@ class CrawlStore:
         if type(offset) is not int or offset < 0:
             raise ValueError("Crawl catalog offset must be a nonnegative integer")
         filters = {"limit": str(limit), "offset": str(offset)}
-        predicate = "owner_key IS ?"
+        predicate = f"owner_key IS ? AND {_CRAWL_GRANTED}"
         parameters: tuple[Any, ...] = (owner,)
         if status is not None:
             filters["status"] = status
@@ -259,6 +425,9 @@ class CrawlStore:
         result: dict[str, Any] = {
             "items": [], "total": 0, "filtered": 0, "filters": filters,
         }
+        actor = current_owner()
+        if actor is not None and actor != owner:
+            return result
         with self.store.engine.connect() as connection:
             connection.exec_driver_sql("BEGIN")
             # A cold read must not initialize tables, migrate indexes, or take
@@ -319,10 +488,16 @@ class CrawlStore:
     def recoverable(self, *, limit: int) -> list[PersistedCrawl]:
         """Service-only scan; each resumed traversal adopts its persisted owner."""
         self._ready()
+        predicate = f"status IN ('pending','running') AND {_CRAWL_GRANTED}"
+        parameters: tuple[Any, ...] = ()
+        actor = current_owner()
+        if actor is not None:
+            predicate += " AND owner_key IS ?"
+            parameters = (actor,)
         with self.store.engine.connect() as connection:
             rows = connection.exec_driver_sql(
-                "SELECT * FROM crawl_runs WHERE status IN ('pending','running') "
-                "ORDER BY started_at,crawl_id LIMIT ?", (limit,),
+                f"SELECT * FROM crawl_runs WHERE {predicate} "
+                "ORDER BY started_at,crawl_id LIMIT ?", (*parameters, limit),
             ).mappings()
             return [_crawl(row) for row in rows]
 
@@ -628,9 +803,14 @@ class CrawlStore:
             session.commit()
 
     def snapshot(self, crawl_id: str, *, owner: str | None) -> dict[str, Any] | None:
-        self._ready()
         with self.store.engine.connect() as connection:
             connection.exec_driver_sql("BEGIN")
+            tables = connection.exec_driver_sql(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' "
+                "AND name IN ('crawl_runs','crawl_pages')"
+            ).scalar_one()
+            if tables != 2:
+                return None
             crawl = self._owned(connection, crawl_id, owner)
             if crawl is None:
                 return None

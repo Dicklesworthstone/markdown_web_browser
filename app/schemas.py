@@ -931,8 +931,10 @@ class CrawlRequest(BaseModel):
     profile_id: ProfileId | None = Field(
         default=None, description="Auth profile id (passed to each child job)"
     )
-    ocr_policy: OCRPolicyId | None = Field(
-        default=None, description="OCR policy key for each child"
+    # A retired policy must not prevent recovery of a consumed operation key.
+    # New parents validate availability through JobCreateRequest after lookup.
+    ocr_policy: str | None = Field(
+        default=None, min_length=1, max_length=200, description="OCR policy key for each child"
     )
 
     @field_validator("domain_allowlist")
@@ -944,7 +946,7 @@ class CrawlRequest(BaseModel):
 
 
 class CrawlResponse(BaseModel):
-    """Initial response for /jobs/crawl: the crawl id and queued seed."""
+    """Accepted or recovered crawl identity and its current queued work."""
 
     crawl_id: str
     seed_url: str

@@ -70,7 +70,7 @@ from app.ocr_client import (
 )
 from app.ocr_policy import resolve_model_policy, settings_for_policy
 from app.profiles import ProfileError, read_profile
-from app.schemas import BatchJobRequest, JobCreateRequest, JobReprocessRequest, ManifestMetadata
+from app.schemas import BatchJobRequest, CrawlRequest, JobCreateRequest, JobReprocessRequest, ManifestMetadata
 from app.settings import Settings, load_config, resolve_semantic_post_settings, settings as global_settings
 from app.store import (
     PREVIEW_TILE_BYTES, PREVIEW_TILE_LIMIT, CaptureAdmission, CaptureAdmissionGone,
@@ -237,7 +237,8 @@ def validate_idempotency_key(value: str) -> str:
 
 
 def _capture_admission(
-    key: str, operation: str, request: JobCreateRequest | JobReprocessRequest | BatchJobRequest,
+    key: str, operation: str,
+    request: JobCreateRequest | JobReprocessRequest | BatchJobRequest | CrawlRequest,
     *, source_job_id: str | None = None, tags: list[str] | None = None,
 ) -> CaptureAdmission:
     options = request.model_dump(mode="json")

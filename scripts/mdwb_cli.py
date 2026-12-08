@@ -1890,6 +1890,36 @@ def watch(
             shared_client.close()
 
 
+def _crawl_receipt(
+    value: Any, *, seed_url: str, crawl_id: str | None = None, max_concurrency: int | None = None,
+) -> dict[str, Any]:
+    """Require the acknowledged parent and seed before following any crawl."""
+    from pydantic import HttpUrl
+
+    if not isinstance(value, dict):
+        raise ValueError("Crawl response is not an object")
+    identity = value.get("crawl_id")
+    if not isinstance(identity, str) or not identity.strip() or len(identity) > 128:
+        raise ValueError("Crawl response has no identifier")
+    if crawl_id is not None and identity != crawl_id:
+        raise ValueError("Crawl response identity changed")
+    if not isinstance(value.get("seed_url"), str) or str(HttpUrl(value["seed_url"])) != seed_url:
+        raise ValueError("Crawl response belongs to another seed")
+    if value.get("status") not in {"pending", "running", "completed", "failed", "cancelled"}:
+        raise ValueError("Crawl response has an unknown state")
+    if "max_concurrency" in value and (
+        type(value["max_concurrency"]) is not int or not 1 <= value["max_concurrency"] <= 16
+        or (max_concurrency is not None and value["max_concurrency"] != max_concurrency)
+    ):
+        raise ValueError("Crawl response concurrency changed")
+    if "started_at" in value and (
+        not isinstance(value["started_at"], str) or not value["started_at"]
+        or datetime.fromisoformat(value["started_at"]).tzinfo is None
+    ):
+        raise ValueError("Invalid crawl admission time")
+    return dict(value)
+
+
 @cli.command()
 def crawl(
     url: str = typer.Argument(..., help="Seed URL to crawl"),
@@ -1911,6 +1941,9 @@ def crawl(
         500, "--crawl-delay-ms", min=0, max=60_000, help="Minimum spacing between page admissions (ms)",
     ),
     reuse_cache: bool = typer.Option(True, "--reuse-cache/--no-cache"),
+    idempotency_key: Optional[str] = typer.Option(
+        None, "--idempotency-key", help="Recover the same crawl; use a fresh key for intentional new work.",
+    ),
     profile: Optional[str] = typer.Option(None, "--profile"),
     ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy"),
     watch: bool = typer.Option(
@@ -1923,7 +1956,20 @@ def crawl(
     http2: bool = typer.Option(True, "--http2/--no-http2"),
 ) -> None:
     """Crawl a seed URL with bounded breadth-first expansion (PLAN §15)."""
-    api_root = _resolve_settings(api_base).base_url
+    from app.schemas import CrawlRequest, CrawlStatusResponse
+
+    try:
+        admission_key = _admission_key(idempotency_key)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--idempotency-key") from exc
+    if not math.isfinite(poll_interval):
+        raise typer.BadParameter("Poll interval must be finite.", param_hint="--poll-interval")
+    try:
+        api_settings = _resolve_settings(api_base)
+        api_root = _batch_api_root(api_settings.base_url)
+        httpx.URL(api_root)
+    except (httpx.InvalidURL, OSError, ValueError, TypeError, typer.BadParameter):
+        _crawl_command_error("configuration_error", "Could not load a valid API configuration.", json_output)
     payload: dict[str, Any] = {
         "url": url,
         "max_pages": max_pages,
@@ -1938,52 +1984,132 @@ def crawl(
         payload["profile_id"] = profile
     if ocr_policy:
         payload["ocr_policy"] = ocr_policy
-    with _client(_resolve_settings(api_root), http2=http2, timeout=30.0) as client:
-        response = client.post(f"{api_root}/jobs/crawl", json=payload)
-        response.raise_for_status()
-        initial = response.json()
-        if not watch:
-            if json_output:
-                typer.echo(json.dumps(initial, indent=2))
-            else:
-                typer.echo(
-                    f"crawl_id={initial['crawl_id']} seed={initial['seed_url']} status={initial['status']}"
-                )
-            return
-        crawl_id = initial["crawl_id"]
-        if not json_output:
-            typer.echo(
-                f"crawl_id={crawl_id} seed={initial['seed_url']} "
-                f"queued={initial.get('queued_urls', [])}"
+    try:
+        payload = CrawlRequest.model_validate(payload).model_dump(mode="json", exclude_unset=True)
+    except ValueError as exc:
+        raise typer.BadParameter("Invalid crawl seed, domain scope, profile, or OCR policy.") from exc
+    arguments = ["mdwb", "crawl", f"--idempotency-key={admission_key}"]
+    for option in ("max_pages", "max_depth", "max_concurrency", "crawl_delay_ms"):
+        arguments.extend(["--" + option.replace("_", "-"), str(payload[option])])
+    if payload["domain_allowlist"]:
+        arguments.append("--domain-allowlist=" + ",".join(payload["domain_allowlist"]))
+    arguments.append("--respect-robots" if payload["respect_robots_txt"] else "--no-respect-robots")
+    arguments.append("--reuse-cache" if payload["reuse_cache"] else "--no-cache")
+    for option, field in (("--profile", "profile_id"), ("--ocr-policy", "ocr_policy")):
+        if payload.get(field) is not None:
+            arguments.append(f"{option}={payload[field]}")
+    arguments.extend(["--watch" if watch else "--no-watch", "--poll-interval", str(poll_interval), payload["url"]])
+    next_actions = [_batch_command(arguments, api_root=api_root, http2=http2, json_output=json_output)]
+    typer.echo(f"Idempotency key: {admission_key}", err=True)
+    snapshot: dict[str, Any] | None = None
+    try:
+        with _client(api_settings, http2=http2, timeout=30.0) as client:
+            response = _post_job_admission(
+                client, f"{api_root}/jobs/crawl", payload=payload, idempotency_key=admission_key,
             )
-        last_progress: tuple[Any, ...] | None = None
-        while True:
-            poll = client.get(f"{api_root}/crawl/{crawl_id}")
-            poll.raise_for_status()
-            snap = poll.json()
-            status = snap.get("status")
-            progress = tuple(snap.get(key) for key in (
-                "status", "visited", "active", "completed", "failed", "pending",
-            ))
-            if progress != last_progress and not json_output:
-                typer.echo(
-                    f"[{snap.get('visited', 0)} visited / {snap.get('active', 0)} active / "
-                    f"{snap.get('completed', 0)} done / "
-                    f"{snap.get('failed', 0)} failed / {snap.get('pending', 0)} pending] status={status}"
-                )
-                last_progress = progress
-            if status in {"completed", "failed", "cancelled"}:
-                if json_output:
-                    typer.echo(json.dumps(snap, indent=2))
+            response.raise_for_status()
+            snapshot = _crawl_receipt(
+                response.json(), seed_url=payload["url"], max_concurrency=payload["max_concurrency"],
+            )
+            crawl_id = snapshot["crawl_id"]
+            started_at = datetime.fromisoformat(snapshot["started_at"]) if snapshot.get("started_at") else None
+            next_actions = [_batch_command(
+                ["mdwb", "crawls", "show", crawl_id], api_root=api_root, http2=http2, json_output=json_output,
+            )]
+            if not json_output:
+                if watch:
+                    typer.echo(f"crawl_id={crawl_id} seed={snapshot['seed_url']} queued={snapshot.get('queued_urls', [])}")
                 else:
-                    for r in snap.get("results", []):
-                        typer.echo(
-                            f"  - [{r.get('status'):>7}] {r.get('url')} job_id={r.get('job_id')}"
-                        )
-                if status in {"failed", "cancelled"}:
-                    raise typer.Exit(1)
-                return
-            time.sleep(poll_interval)
+                    typer.echo(f"crawl_id={crawl_id} seed={snapshot['seed_url']} status={snapshot['status']}")
+            # A completed replay may contain failed pages. Even --no-watch
+            # reads that already-terminal parent once before reporting success.
+            observe = watch or snapshot["status"] == "completed"
+            failures = 0
+            last_progress: tuple[Any, ...] | None = None
+            while observe:
+                try:
+                    poll = client.get(f"{api_root}/crawl/{quote(crawl_id, safe='')}")
+                    poll.raise_for_status()
+                except httpx.HTTPStatusError as exc:
+                    failures += 1
+                    code = exc.response.status_code
+                    if failures >= 3 or (code not in {408, 429} and code < 500):
+                        raise
+                    time.sleep(poll_interval)
+                    continue
+                except httpx.TransportError:
+                    failures += 1
+                    if failures >= 3:
+                        raise
+                    time.sleep(poll_interval)
+                    continue
+                candidate = _crawl_receipt(
+                    CrawlStatusResponse.model_validate(poll.json(), strict=True).model_dump(mode="json"),
+                    seed_url=payload["url"], crawl_id=crawl_id, max_concurrency=payload["max_concurrency"],
+                )
+                candidate_started = datetime.fromisoformat(candidate["started_at"])
+                if started_at is not None and candidate_started != started_at:
+                    raise ValueError("Crawl admission time changed")
+                if any(candidate[field] < 0 for field in ("visited", "active", "completed", "failed", "pending")):
+                    raise ValueError("Invalid crawl counters")
+                if any(item["status"] not in {"pending", "success", "failed", "skipped", "cancelled"} for item in candidate["results"]):
+                    raise ValueError("Invalid crawl member state")
+                if candidate["status"] in {"completed", "failed", "cancelled"}:
+                    finished_at = candidate.get("finished_at")
+                    if (candidate["active"] != 0 or not isinstance(finished_at, str) or not finished_at
+                            or datetime.fromisoformat(finished_at).tzinfo is None):
+                        raise ValueError("Terminal crawl has no verified completion time or still has active captures")
+                snapshot = candidate
+                started_at = candidate_started
+                failures = 0
+                progress = tuple(snapshot.get(key) for key in ("status", "visited", "active", "completed", "failed", "pending"))
+                if progress != last_progress and not json_output:
+                    typer.echo(
+                        f"[{snapshot['visited']} visited / {snapshot['active']} active / "
+                        f"{snapshot['completed']} done / {snapshot['failed']} failed / "
+                        f"{snapshot['pending']} pending] status={snapshot['status']}"
+                    )
+                    last_progress = progress
+                if not watch or snapshot["status"] in {"completed", "failed", "cancelled"}:
+                    break
+                time.sleep(poll_interval)
+    except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError, TypeError, KeyError, KeyboardInterrupt) as exc:
+        if isinstance(exc, httpx.HTTPStatusError):
+            error = _agent_http_error(exc.response)
+        elif isinstance(exc, (httpx.InvalidURL, OSError)):
+            error = {"code": "configuration_error", "message": "Could not load a valid API configuration."}
+        elif snapshot is None:
+            error = {
+                "code": "admission_uncertain",
+                "message": "Could not confirm crawl admission. Retry the recovery command with the same key.",
+            }
+        elif isinstance(exc, KeyboardInterrupt):
+            error = {"code": "interrupted", "message": "Stopped waiting. Inspect the persisted crawl to continue."}
+        elif isinstance(exc, httpx.RequestError):
+            error = {"code": "unavailable", "message": "Could not read the persisted crawl status."}
+        else:
+            error = {"code": "invalid_response", "message": "The API returned an invalid crawl result."}
+        output = {**(snapshot or {}), "idempotency_key": admission_key, "error": error, "next_actions": next_actions}
+        if isinstance(exc, KeyboardInterrupt):
+            output["interrupted"] = True
+        if json_output:
+            typer.echo(json.dumps(output, ensure_ascii=False))
+        else:
+            typer.echo(error["message"], err=True)
+            for action in next_actions:
+                typer.echo(f"Continue with: {action}", err=True)
+        raise typer.Exit(130 if isinstance(exc, KeyboardInterrupt) else 1) from exc
+    assert snapshot is not None
+    snapshot["idempotency_key"] = admission_key
+    snapshot["next_actions"] = next_actions
+    if json_output:
+        typer.echo(json.dumps(snapshot, indent=2, ensure_ascii=False))
+    elif watch:
+        for item in snapshot.get("results", []):
+            typer.echo(f"  - [{item['status']:>7}] {item['url']} job_id={item['job_id']}")
+    if (snapshot["status"] in {"failed", "cancelled"} or snapshot.get("failed", 0)
+            or any(item["status"] in {"failed", "cancelled"} for item in snapshot.get("results", []))):
+        raise typer.Exit(1)
 
 
 def _crawl_command_error(code: str, message: str, json_output: bool) -> NoReturn:
