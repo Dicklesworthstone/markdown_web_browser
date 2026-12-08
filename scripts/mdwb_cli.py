@@ -69,6 +69,8 @@ jobs_cli = typer.Typer(help="Job utilities (events/watch/replay).")
 cli.add_typer(jobs_cli, name="jobs")
 crawls_cli = typer.Typer(help="List, inspect, and cancel durable crawls.")
 cli.add_typer(crawls_cli, name="crawls")
+batches_cli = typer.Typer(help="List, inspect, and cancel durable batches.")
+cli.add_typer(batches_cli, name="batches")
 resume_cli = typer.Typer(help="Inspect resume state (done_flags/work_index).")
 cli.add_typer(resume_cli, name="resume")
 jobs_replay_cli = typer.Typer(help="Replay helpers (manifest, future inputs).")
@@ -3803,6 +3805,185 @@ def metrics(
         console.print(f"  {name:>20s}  {n}")
 
 
+def _batch_snapshot(
+    value: Any, *, batch_id: str | None = None, urls: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Refuse an unkeyed, reordered, or contradictory durable parent receipt."""
+    from app.schemas import BatchJobResponse
+
+    result = BatchJobResponse.model_validate(value, strict=True).model_dump(mode="json")
+    identity = result.get("batch_id")
+    if not isinstance(identity, str) or not identity.strip() or len(identity) > 128:
+        raise ValueError("Missing durable batch identifier")
+    if batch_id is not None and identity != batch_id:
+        raise ValueError("Batch identity changed")
+    if result.get("state") not in {"running", "completed", "failed", "cancelled"}:
+        raise ValueError("Unrecognized batch state")
+    items = result["items"]
+    if not 1 <= result["submitted"] <= 200 or len(items) != result["submitted"]:
+        raise ValueError("Batch membership is incomplete")
+    if urls is not None and [item["url"] for item in items] != list(urls):
+        raise ValueError("Batch URLs or their order changed")
+    for field in ("pending", "admitted", "active", "completed", "cancelled", "unavailable", "failed", "queued", "cache_hits"):
+        if type(result.get(field)) is not int or not 0 <= result[field] <= result["submitted"]:
+            raise ValueError("Invalid batch counters")
+    if (type(result.get("cancel_requested")) is not bool or not result.get("created_at")
+            or datetime.fromisoformat(result["created_at"]).tzinfo is None):
+        raise ValueError("Missing durable batch metadata")
+    active = {
+        "QUEUED", "BROWSER_STARTING", "NAVIGATING", "SCROLLING", "CAPTURING",
+        "TILING", "OCR_SUBMITTING", "OCR_WAITING", "STITCHING", "PERSISTING",
+    }
+    for index, item in enumerate(items):
+        if type(item.get("index")) is not int or item["index"] != index:
+            raise ValueError("Batch slot identity changed")
+        admission = item.get("admission_status")
+        if admission not in {"pending", "admitted", "failed", "cancelled", "unavailable"}:
+            raise ValueError("Invalid batch slot status")
+        if admission in {"pending", "admitted"} and (
+            not isinstance(item.get("job_id"), str) or not item["job_id"].strip()
+        ):
+            raise ValueError("Batch slot has no reserved capture identifier")
+        if admission == "admitted" and item.get("state") not in active | _TERMINAL_STATES:
+            raise ValueError("Admitted slot has no valid capture state")
+        if result["state"] != "running" and (
+            admission == "pending" or (admission == "admitted" and item["state"] in active)
+        ):
+            raise ValueError("Terminal batch still contains pending work")
+    counts = {
+        "pending": sum(item["admission_status"] == "pending" for item in items),
+        "active": sum(item["admission_status"] == "admitted" and item["state"] in active for item in items),
+        "completed": sum(item["admission_status"] == "admitted" and item["state"] == "DONE" for item in items),
+        "failed": sum(item["admission_status"] in {"failed", "unavailable"}
+                      or (item["admission_status"] == "admitted" and item["state"] == "FAILED") for item in items),
+        "cancelled": sum(item["admission_status"] == "cancelled"
+                         or (item["admission_status"] == "admitted" and item["state"] == "CANCELLED") for item in items),
+        "unavailable": sum(item["admission_status"] == "unavailable" for item in items),
+    }
+    if any(result[field] != count for field, count in counts.items()):
+        raise ValueError("Batch counters disagree with its slots")
+    if result["state"] == "completed" and (
+        result["completed"] != len(items)
+        or any(result[field] for field in ("pending", "active", "failed", "cancelled", "unavailable"))
+        or any(item["admission_status"] != "admitted" or item["state"] != "DONE" for item in items)
+    ):
+        raise ValueError("Completed batch contains unsuccessful captures")
+    return result
+
+
+def _batch_api_root(api_base: str) -> str:
+    """Append API routes to the configured path, never to a query or fragment."""
+    try:
+        endpoint = urlsplit(api_base)
+        if endpoint.scheme not in {"http", "https"} or not endpoint.hostname:
+            raise ValueError("Invalid API origin")
+        _ = endpoint.port
+    except ValueError as exc:
+        raise typer.BadParameter("API base must be an absolute HTTP or HTTPS URL.", param_hint="--api-base") from exc
+    return urlunsplit((endpoint.scheme, endpoint.netloc, endpoint.path.rstrip("/"), "", ""))
+
+
+def _batch_command(
+    arguments: list[str], *, api_root: str, http2: bool, json_output: bool,
+) -> str:
+    endpoint = urlsplit(api_root)
+    safe_endpoint = urlunsplit((endpoint.scheme, endpoint.netloc.rsplit("@", 1)[-1], endpoint.path, "", ""))
+    arguments = [*arguments, "--api-base", safe_endpoint]
+    if not http2:
+        arguments.append("--no-http2")
+    if json_output:
+        arguments.append("--json")
+    return shlex.join(arguments)
+
+
+def _batch_error(
+    exc: Exception | KeyboardInterrupt, *, json_output: bool,
+    next_actions: list[str], idempotency_key: str | None = None,
+    snapshot: dict[str, Any] | None = None,
+) -> NoReturn:
+    interrupted = isinstance(exc, KeyboardInterrupt)
+    if interrupted:
+        error = {"code": "interrupted", "message": "Stopped waiting; inspect the persisted batch to continue."}
+    elif isinstance(exc, httpx.HTTPStatusError):
+        error = _agent_http_error(exc.response)
+    elif isinstance(exc, httpx.RequestError):
+        error = {"code": "unavailable", "message": "Could not reach the batch API."}
+    else:
+        error = {"code": "invalid_response", "message": "The API returned an invalid batch result."}
+    if snapshot is None and idempotency_key is not None and not isinstance(exc, httpx.HTTPStatusError):
+        error = {
+            "code": "admission_uncertain", "message": "Could not confirm batch admission. Retry the recovery command with the same key.",
+        }
+    output: dict[str, Any] = {**(snapshot or {}), "error": error, "next_actions": next_actions}
+    if idempotency_key is not None:
+        output["idempotency_key"] = idempotency_key
+    if snapshot is not None:
+        output["completion"] = _batch_completion(snapshot)
+        output["completion"]["ok"] = False
+        if interrupted:
+            output["completion"]["interrupted"] = True
+    if json_output:
+        typer.echo(json.dumps(output, ensure_ascii=False))
+    else:
+        typer.echo(error["message"], err=True)
+        for action in next_actions:
+            typer.echo(f"Continue with: {action}", err=True)
+    raise typer.Exit(130 if interrupted else 1)
+
+
+def _observe_batch(
+    client: httpx.Client, snapshot: dict[str, Any], *, api_root: str, poll_interval: float,
+) -> Iterable[dict[str, Any]]:
+    """Observe the durable parent, including slots admitted after the first response."""
+    yield snapshot
+    failures = 0
+    batch_id = snapshot["batch_id"]
+    urls = [item["url"] for item in snapshot["items"]]
+    job_ids = [item["job_id"] for item in snapshot["items"]]
+    while snapshot["state"] == "running":
+        try:
+            response = client.get(f"{api_root}/batches/{quote(batch_id, safe='')}")
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            failures += 1
+            code = exc.response.status_code
+            if failures >= 3 or (code not in {408, 429} and code < 500):
+                raise
+            time.sleep(poll_interval)
+            continue
+        except httpx.RequestError:
+            failures += 1
+            if failures >= 3:
+                raise
+            time.sleep(poll_interval)
+            continue
+        snapshot = _batch_snapshot(response.json(), batch_id=batch_id, urls=urls)
+        if [item["job_id"] for item in snapshot["items"]] != job_ids:
+            raise ValueError("Reserved batch capture identifiers changed")
+        failures = 0
+        yield snapshot
+        if snapshot["state"] == "running":
+            time.sleep(poll_interval)
+
+
+def _batch_completion(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "ok": snapshot["state"] == "completed", "total": snapshot["submitted"],
+        "done": snapshot["completed"], "failed": snapshot["failed"], "cancelled": snapshot["cancelled"],
+        "unavailable": snapshot["unavailable"], "pending": snapshot["pending"], "items": snapshot["items"],
+    }
+
+
+def _print_batch_summary(snapshot: Mapping[str, Any]) -> None:
+    typer.echo(
+        f"batch_id={snapshot['batch_id']} state={snapshot['state']}: "
+        f"{snapshot['completed']} done / {snapshot['failed']} failed / "
+        f"{snapshot['cancelled']} cancelled / {snapshot['unavailable']} unavailable / {snapshot['pending']} pending"
+    )
+    if snapshot["cancel_requested"] and snapshot["state"] == "running":
+        typer.echo("Cancellation requested; admitted captures are still stopping.")
+
+
 @cli.command()
 def batch(
     urls: Optional[str] = typer.Argument(
@@ -3818,17 +3999,25 @@ def batch(
         None, "--tag", help="Tag applied to every job (repeat for multiple)."
     ),
     reuse_cache: bool = typer.Option(True, "--reuse-cache/--no-cache"),
-    watch: bool = typer.Option(
-        True, "--watch/--no-watch", help="Wait for every child outcome; exit nonzero on any failure."
+    idempotency_key: Optional[str] = typer.Option(
+        None, "--idempotency-key", help="Recover the same durable batch; use a fresh key for intentional new work.",
     ),
+    watch: bool = typer.Option(
+        True, "--watch/--no-watch", "--wait/--no-wait", help="Wait for every batch slot; exit nonzero on any failure."
+    ),
+    poll_interval: float = typer.Option(1.0, "--poll-interval", min=0.01, help="Seconds between parent status polls."),
     http2: bool = typer.Option(True, "--http2/--no-http2"),
     json_output: bool = typer.Option(False, "--json"),
 ) -> None:
-    """Submit a list of URLs as one batch (POST /jobs/batch).
+    """Persist an ordered URL batch and recover its work with a stable operation key."""
+    from app.schemas import BatchJobRequest
 
-    Each URL becomes its own job; all share the same profile/OCR/tags so a
-    follow-up `mdwb jobs list --tag X` can scope the run cheaply.
-    """
+    try:
+        admission_key = _admission_key(idempotency_key)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--idempotency-key") from exc
+    if not math.isfinite(poll_interval):
+        raise typer.BadParameter("Poll interval must be finite.", param_hint="--poll-interval")
     payload_urls: list[str] = []
     if url_inline:
         payload_urls.extend(url_inline)
@@ -3845,7 +4034,8 @@ def batch(
         raise typer.BadParameter("No URLs provided. Pass --url, a file path, or `-` for stdin.")
     if len(payload_urls) > 200:
         raise typer.BadParameter(f"Too many URLs ({len(payload_urls)}). Max 200 per batch.")
-    api_root = _resolve_settings(api_base).base_url
+    api_settings = _resolve_settings(api_base)
+    api_root = _batch_api_root(api_settings.base_url)
     body: dict[str, Any] = {
         "urls": payload_urls,
         "reuse_cache": reuse_cache,
@@ -3856,26 +4046,161 @@ def batch(
         body["ocr_policy"] = ocr_policy
     if tag:
         body["tags"] = list(tag)
-    with _client(_resolve_settings(api_root), http2=http2, timeout=60.0) as client:
-        response = client.post(f"{api_root}/jobs/batch", json=body)
-        response.raise_for_status()
-        result = response.json()
-    if not json_output:
-        console.print(
-            f"[green]Batch submitted[/]: {result['submitted']} URLs "
-            f"({result['cache_hits']} cache hits, {result['queued']} queued, {result['failed']} failed)"
+    try:
+        body = BatchJobRequest.model_validate(body).model_dump(mode="json", exclude_unset=True)
+    except ValueError as exc:
+        raise typer.BadParameter("Invalid batch profile, OCR policy, tags, or URLs.") from exc
+    recovery_args = ["mdwb", "batch", f"--idempotency-key={admission_key}"]
+    recovery_args.extend(f"--url={url}" for url in body["urls"])
+    recovery_args.append("--reuse-cache" if reuse_cache else "--no-cache")
+    for option, field in (("--profile", "profile_id"), ("--ocr-policy", "ocr_policy")):
+        if body.get(field) is not None:
+            recovery_args.append(f"{option}={body[field]}")
+    for label in body.get("tags", []):
+        recovery_args.append(f"--tag={label}")
+    recovery_args.extend(["--watch" if watch else "--no-watch", "--poll-interval", str(poll_interval)])
+    next_actions = [_batch_command(recovery_args, api_root=api_root, http2=http2, json_output=json_output)]
+    typer.echo(f"Idempotency key: {admission_key}", err=True)
+    result: dict[str, Any] | None = None
+    try:
+        with _client(api_settings, http2=http2, timeout=60.0) as client:
+            response = _post_job_admission(
+                client, f"{api_root}/jobs/batch", payload=body, idempotency_key=admission_key,
+            )
+            response.raise_for_status()
+            result = _batch_snapshot(response.json(), urls=body["urls"])
+            next_actions = [_batch_command(
+                ["mdwb", "batches", "show", result["batch_id"], *(["--wait"] if watch else [])],
+                api_root=api_root, http2=http2, json_output=json_output,
+            )]
+            if not json_output:
+                typer.echo(f"Batch submitted: {result['submitted']} URLs")
+            observations = _observe_batch(client, result, api_root=api_root, poll_interval=poll_interval) if watch else [result]
+            for result in observations:
+                if not json_output:
+                    _print_batch_summary(result)
+    except (httpx.HTTPError, ValueError, TypeError, KeyError, KeyboardInterrupt) as exc:
+        _batch_error(
+            exc, json_output=json_output, next_actions=next_actions,
+            idempotency_key=admission_key, snapshot=result,
         )
-        for item in result.get("items", []):
-            marker = "[cyan]hit[/]" if item.get("cache_hit") else "[yellow]new[/]"
-            console.print(f"  {marker}  {item.get('url')} -> {item.get('job_id') or item.get('error')}")
+    assert result is not None
+    result["idempotency_key"] = admission_key
+    result["next_actions"] = next_actions
     if watch:
-        result["completion"] = _complete_job_submissions(
-            result.get("items", []), api_root, quiet=json_output, http2=http2,
-        )
+        result["completion"] = _batch_completion(result)
+        if not json_output:
+            typer.echo(f"Completion: {result['state']}")
     if json_output:
-        typer.echo(json.dumps(result, indent=2))
-    if watch and not result["completion"]["ok"]:
+        typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
+    if result["state"] in {"failed", "cancelled"} or any(result[field] for field in ("failed", "cancelled", "unavailable")):
         raise typer.Exit(1)
+
+
+@batches_cli.command("list")
+def batches_list(
+    limit: int = typer.Option(50, "--limit", min=1, max=100),
+    offset: int = typer.Option(0, "--offset", min=0),
+    api_base: Optional[str] = typer.Option(None, "--api-base"),
+    json_output: bool = typer.Option(False, "--json"),
+    http2: bool = typer.Option(True, "--http2/--no-http2"),
+) -> None:
+    """Find this account's durable batches, including after client or server restarts."""
+    from app.schemas import BatchListResponse
+
+    try:
+        settings = _resolve_settings(api_base)
+        api_root = _batch_api_root(settings.base_url)
+        with _client(settings, http2=http2) as client:
+            response = client.get(f"{api_root}/batches", params={"limit": limit, "offset": offset})
+            response.raise_for_status()
+            result = BatchListResponse.model_validate(response.json(), strict=True).model_dump(mode="json")
+        result["items"] = [_batch_snapshot(item) for item in result["items"]]
+        if (result["filtered"] != len(result["items"]) or result["total"] < result["filtered"]
+                or result["limit"] != limit or result["offset"] != offset):
+            raise ValueError("Batch catalog counts or page changed")
+    except (httpx.HTTPError, ValueError, TypeError, KeyError, KeyboardInterrupt) as exc:
+        _batch_error(exc, json_output=json_output, next_actions=[])
+    if json_output:
+        typer.echo(json.dumps(result, ensure_ascii=False))
+        return
+    typer.echo(f"Showing {result['filtered']} of {result['total']} batches; offset={offset}.")
+    for item in result["items"]:
+        _print_batch_summary(item)
+
+
+@batches_cli.command("show")
+def batches_show(
+    batch_id: str = typer.Argument(..., help="Identifier from batch submission or batches list"),
+    watch: bool = typer.Option(False, "--watch/--no-watch", "--wait/--no-wait", help="Wait for every persisted batch slot."),
+    poll_interval: float = typer.Option(1.0, "--poll-interval", min=0.01),
+    api_base: Optional[str] = typer.Option(None, "--api-base"),
+    json_output: bool = typer.Option(False, "--json"),
+    http2: bool = typer.Option(True, "--http2/--no-http2"),
+) -> None:
+    """Inspect original slot order and resume waiting for pending admissions."""
+    if not math.isfinite(poll_interval):
+        raise typer.BadParameter("Poll interval must be finite.", param_hint="--poll-interval")
+    settings = _resolve_settings(api_base)
+    api_root = _batch_api_root(settings.base_url)
+    next_actions = [_batch_command(
+        ["mdwb", "batches", "show", batch_id, *(["--wait"] if watch else [])],
+        api_root=api_root, http2=http2, json_output=json_output,
+    )]
+    result: dict[str, Any] | None = None
+    try:
+        with _client(settings, http2=http2) as client:
+            response = client.get(f"{api_root}/batches/{quote(batch_id, safe='')}")
+            response.raise_for_status()
+            result = _batch_snapshot(response.json(), batch_id=batch_id)
+            observations = _observe_batch(client, result, api_root=api_root, poll_interval=poll_interval) if watch else [result]
+            for result in observations:
+                if not json_output:
+                    _print_batch_summary(result)
+    except (httpx.HTTPError, ValueError, TypeError, KeyError, KeyboardInterrupt) as exc:
+        _batch_error(exc, json_output=json_output, next_actions=next_actions, snapshot=result)
+    assert result is not None
+    if watch:
+        result["completion"] = _batch_completion(result)
+    if json_output:
+        typer.echo(json.dumps(result, ensure_ascii=False))
+    else:
+        for item in result["items"]:
+            state = item["state"] if item["admission_status"] == "admitted" else item["admission_status"]
+            typer.echo(f"  {item['index'] + 1}. [{state}] {item['url']} job_id={item.get('job_id') or '—'}")
+    if result["state"] in {"failed", "cancelled"} or any(result[field] for field in ("failed", "cancelled", "unavailable")):
+        raise typer.Exit(1)
+
+
+@batches_cli.command("cancel")
+def batches_cancel(
+    batch_id: str = typer.Argument(..., help="Identifier of the batch to stop"),
+    api_base: Optional[str] = typer.Option(None, "--api-base"),
+    json_output: bool = typer.Option(False, "--json"),
+    http2: bool = typer.Option(True, "--http2/--no-http2"),
+) -> None:
+    """Cancel pending admissions and request cancellation of admitted captures."""
+    settings = _resolve_settings(api_base)
+    api_root = _batch_api_root(settings.base_url)
+    next_actions = [_batch_command(
+        ["mdwb", "batches", "show", batch_id, "--wait"],
+        api_root=api_root, http2=http2, json_output=json_output,
+    )]
+    try:
+        with _client(settings, http2=http2) as client:
+            response = client.post(f"{api_root}/batches/{quote(batch_id, safe='')}/cancel")
+            response.raise_for_status()
+            result = _batch_snapshot(response.json(), batch_id=batch_id)
+        if result["state"] == "running" and not result["cancel_requested"]:
+            raise ValueError("Cancellation was not acknowledged")
+    except (httpx.HTTPError, ValueError, TypeError, KeyError, KeyboardInterrupt) as exc:
+        _batch_error(exc, json_output=json_output, next_actions=next_actions)
+    result["next_actions"] = next_actions
+    if json_output:
+        typer.echo(json.dumps(result, ensure_ascii=False))
+    else:
+        _print_batch_summary(result)
+        typer.echo(f"Inspect progress with: {next_actions[0]}")
 
 
 @cli.command()

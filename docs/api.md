@@ -164,6 +164,40 @@ control routes enforce the authenticated owner.
 Without a key, `POST /jobs/batch` retains its immediate per-URL submission
 behavior and can return capacity errors. It does not create a durable parent.
 
+#### Bulk CLI recovery and control
+
+`mdwb batch` uses a durable operation key automatically. Retain the key printed
+on stderr or provide `--idempotency-key` yourself. The command makes at most
+three submission attempts after transport failures, with the same key and
+payload. It waits on the parent by default, including positions admitted after
+the first response; `--no-watch` or `--no-wait` returns the receipt immediately.
+
+```bash
+mdwb batch urls.txt --idempotency-key docs-import-001 --no-cache --json
+mdwb batch --url https://example.com/intro --url https://example.com/api --no-wait
+mdwb batches list --json
+mdwb batches show <batch-id> --wait --json
+mdwb batches cancel <batch-id> --json
+```
+
+`--watch` and `--wait` are equivalent; `--poll-interval` controls observation
+spacing. JSON retains the parent snapshot, operation key, continuation commands,
+and a `completion` object when waiting. A failed, cancelled, or unavailable
+member causes a nonzero exit. A submission with an uncertain response prints a
+recovery command containing the original ordered URLs, capture options, and key;
+it does not depend on the original input file remaining unchanged. Once the
+parent is acknowledged, continuation uses `batches show`, not another submission.
+Recovery commands retain the API path and omit embedded credentials and query
+parameters. Normal API authentication remains required.
+
+The client validates ordered membership, reserved child IDs, counters, and
+terminal outcomes on every observation. It retains the last valid snapshot
+after an invalid response or repeated connection failures. Ctrl-C exits 130 and
+prints recovery information without cancelling the server's batch. Explicit
+`batches cancel` acknowledges durable cancellation; use `batches show --wait` to
+observe active children finishing their cleanup. The command requires a server
+with the durable batch endpoints described above.
+
 #### CLI and browser recovery
 
 `mdwb fetch`, `mdwb agent capture`, and `mdwb jobs reprocess` generate a key for
