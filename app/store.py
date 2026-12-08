@@ -2970,7 +2970,25 @@ class Store:
         if not isinstance(manifest, Mapping):
             raise ValueError(f"Invalid manifest.json inside bundle {bundle_path}")
 
+        # Compare the bytes actually streamed from the archive with the
+        # publisher's capture manifest, including files we never deserialize.
+        # Older captures predate these hashes and still verify tile-by-tile.
+        bindings = manifest.get("artifact_sha256", {})
+        if not isinstance(bindings, dict):
+            raise ValueError("Invalid capture file hashes in bundle manifest")
+        if bindings:
+            evidence_paths = {
+                "out.md", "links.json", "artifact/artifacts.json",
+                "artifact/dom.html", "artifact/dom_overlay.json",
+            }
+            if "out.md" not in bindings or (evidence_paths & inventory.keys()) - bindings.keys():
+                raise ValueError("Incomplete capture file hashes in bundle manifest")
+            for path, expected in bindings.items():
+                if path not in inventory or inventory[path]["sha256"] != expected:
+                    raise ValueError(f"Bundle capture file missing or SHA256 mismatch: {path}")
+
         declared: set[str] = set()
+        tiles_verified = 0
         if "artifact/artifacts.json" in documents:
             try:
                 artifacts_list = json.loads(documents["artifact/artifacts.json"].decode("utf-8"))
@@ -2996,6 +3014,8 @@ class Store:
                         f"Bundle tile SHA256 mismatch for {rel}: "
                         f"expected {expected_sha}, got {tile['sha256']}"
                     )
+                if expected_sha:
+                    tiles_verified += 1
 
         if require_tiles and "tiles_total" in manifest and manifest["tiles_total"] != len(declared):
             raise ValueError("Bundle tile count does not match manifest.tiles_total")
@@ -3015,6 +3035,7 @@ class Store:
             "markdown": markdown,
             "links": links,
             "files": [inventory[rel] for rel in sorted(inventory)],
+            "tiles_verified": tiles_verified,
         }
 
     def upsert_embeddings(

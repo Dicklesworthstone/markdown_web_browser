@@ -4971,6 +4971,31 @@ def jobs_links(
         _write_text_output(text, out, description="links")
 
 
+@jobs_artifacts_cli.command("verify")
+def verify_capture_bundle(
+    bundle: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+) -> None:
+    """Verify a full saved capture bundle locally and print its evidence receipt."""
+    from app.store import Store
+
+    try:
+        capture = Store.load_bundle(bundle, require_tiles=True)
+        files = {entry["path"]: entry for entry in capture["files"]}
+        if "out.md" not in files:
+            raise ValueError("Capture bundle is missing out.md")
+    except (OSError, ValueError) as exc:
+        typer.echo(f"Bundle verification failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    manifest = capture["manifest"]
+    typer.echo(json.dumps({
+        "url": manifest.get("url"),
+        "manifest_sha256": files["manifest.json"]["sha256"],
+        "markdown_sha256": files["out.md"]["sha256"],
+        "capture_file_hashes_verified": bool(manifest.get("artifact_sha256")),
+        "tiles_verified": capture["tiles_verified"],
+    }))
+
+
 @jobs_artifacts_cli.command("bundle")
 def jobs_bundle(
     job_id: str = typer.Argument(..., help="Job identifier"),
