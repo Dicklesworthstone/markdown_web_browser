@@ -20,6 +20,7 @@ import httpx
 
 from app.auth import current_owner, queued_owner
 from app.crawl_store import CrawlCapacityError, CrawlStore, PersistedCrawl, PersistedPage
+from app.dom_links import is_hash_route, source_identity
 from app.egress import (
     EgressDenied,
     NetworkPolicy,
@@ -627,12 +628,26 @@ class CrawlOrchestrator:
             anchors = payload
         else:
             anchors = None
-        if not isinstance(anchors, list):
+        if not isinstance(anchors, list) or not anchors:
             return []
 
+        # Older captures may have retained same-document route fragments without
+        # their authority/path. Resolve those against the recorded document even
+        # when the original request redirected to another URL.
+        read_manifest = getattr(active_store, "read_manifest", None)
+        if callable(read_manifest):
+            try:
+                manifest = read_manifest(job_id)
+            except (OSError, ValueError, KeyError):
+                manifest = None
+            if isinstance(manifest, dict):
+                recorded = source_identity(base_url or "", manifest).get("document_url")
+                if isinstance(recorded, str) and recorded:
+                    base_url = recorded
+        base_document = base_url.partition("#")[0] if base_url else None
+        current_page = base_url if base_url and is_hash_route(base_url) else base_document
         urls: list[str] = []
         seen: set[str] = set()
-        normalized_base = base_url.split("#", 1)[0] if base_url else None
         for entry in anchors:
             if not isinstance(entry, dict):
                 continue
@@ -640,14 +655,25 @@ class CrawlOrchestrator:
             if not isinstance(raw_href, str):
                 continue
             href = raw_href.strip()
-            if not href or href.startswith(("#", "javascript:", "mailto:", "tel:", "data:")):
+            if not href or href.startswith(("javascript:", "mailto:", "tel:", "data:")):
                 continue
-            if base_url and not href.startswith(("http://", "https://")):
-                href = urljoin(base_url, href)
-            href = href.split("#", 1)[0]
+            if href.startswith("#"):
+                if not base_document or not is_hash_route(href):
+                    continue
+                href = base_document + href
+            elif base_url and not href.startswith(("http://", "https://")):
+                try:
+                    href = urljoin(base_url, href)
+                except ValueError:
+                    continue
             if not href.startswith(("http://", "https://")):
                 continue
-            if normalized_base and href == normalized_base:
+            document, delimiter, _ = href.partition("#")
+            if delimiter and not is_hash_route(href):
+                if document == base_document:
+                    continue
+                href = document
+            if href == current_page:
                 continue
             if href not in seen:
                 seen.add(href)

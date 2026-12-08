@@ -74,6 +74,25 @@ def test_observed_fragments_use_the_document_url_at_observation_time() -> None:
     ]
 
 
+def test_hash_routes_keep_their_observed_document_and_html_base() -> None:
+    from app.dom_links import extract_links_from_dom
+
+    document = "https://example.com/start#/home"
+    links = extract_links_from_dom(
+        '<base href="/manual/"><a href="#/intro">Intro</a><a href="#section">Section</a>',
+        base_url=document,
+    )
+    assert [link.href for link in links] == ["https://example.com/manual/#/intro", "#section"]
+    observed = extract_links_from_dom_boxes([
+        {"tag": "a", "href": "#!article", "document_url": document,
+         "resolved_href": "https://example.com/start#!article"},
+        {"tag": "a", "href": "#/older", "document_url": "https://example.com/old"},
+    ], base_url="https://example.com/current")
+    assert [link.href for link in observed] == [
+        "https://example.com/start#!article", "https://example.com/old#/older",
+    ]
+
+
 @pytest.mark.parametrize("resolved", [
     None, "", "relative", "javascript:alert(1)", "data:text/plain,hello",
     "vbscript:run()", "https://", "https://[", "https://example.com/a\nb",

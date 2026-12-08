@@ -186,12 +186,20 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
     return result
 
 
+def is_hash_route(href: str) -> bool:
+    """Recognize path-style and hashbang navigation while leaving document anchors alone."""
+    fragment = href.partition("#")[2]
+    return fragment.startswith("/") or (fragment.startswith("!") and len(fragment) > 1)
+
+
 def _resolve_href(href: str, base_url: str | None) -> str:
     cleaned = href.strip()
     if not cleaned or not base_url:
         return cleaned
     lowered = cleaned.lower()
-    if lowered.startswith(("http://", "https://", "#", "mailto:", "tel:", "javascript:", "data:")):
+    if cleaned.startswith("#"):
+        return base_url.partition("#")[0] + cleaned if is_hash_route(cleaned) else cleaned
+    if lowered.startswith(("http://", "https://", "mailto:", "tel:", "javascript:", "data:")):
         return cleaned
     try:
         return urljoin(base_url, cleaned)
@@ -484,7 +492,7 @@ def extract_links_from_dom_boxes(
                 if parsed.scheme.lower() in {"http", "https"} and not parsed.hostname:
                     continue
             if (
-                raw.startswith("#") and document_url
+                raw.startswith("#") and not is_hash_route(raw) and document_url
                 and urldefrag(target).url == urldefrag(document_url).url
             ):
                 target = raw

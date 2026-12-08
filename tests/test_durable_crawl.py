@@ -165,6 +165,66 @@ async def test_restart_preserves_frontier_completed_pages_owner_and_active_child
         await second_store.aclose()
 
 
+async def test_recovered_crawl_visits_hash_routes_once_and_keeps_document_anchors_out(tmp_path):
+    from app.dom_links import extract_links_from_dom, serialize_links
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    seed = "https://example.com/start"
+    document = "https://example.com/manual/?edition=2"
+    home, guide, api, legacy = (
+        document + fragment for fragment in ("#/home", "#/guide", "#!/api?rev=2", "#!legacy")
+    )
+    calls = []
+
+    async def runner(**kwargs):
+        url, job_id = kwargs["url"], kwargs["job_id"]
+        calls.append(url)
+        result, artifacts = await _fake_runner(**kwargs)
+        effective = home if url == seed else url
+        result.manifest.navigation = {"document_url": effective, "status": 200}
+        store.write_manifest(job_id=job_id, manifest=result.manifest)
+        html = {
+            seed: '<a href="#/home">Home</a><a href="#/guide">Guide</a><a href="#toc">Contents</a>',
+            guide: f'<a href="{guide}">Self</a><a href="{api}">API</a><a href="#!">Menu</a>',
+        }.get(url, "")
+        links = serialize_links(extract_links_from_dom(html, base_url=effective))
+        if url == seed:
+            # Captures written before route-aware harvesting saved relative fragments.
+            links.extend([
+                {"href": "#/guide"}, {"href": "#!legacy"}, {"href": "https://outside.test/#/guide"},
+                {"href": "/appendix#section"},
+            ])
+        store.write_links(job_id=job_id, links=links)
+        return result, artifacts
+
+    manager = JobManager(store=store, runner=runner)
+    crawler = CrawlOrchestrator(job_manager=manager)
+    journal = CrawlStore(store)
+    try:
+        with queued_owner("alice"):
+            config = replace(crawl_config(max_depth=2, max_pages=8), seed_url=seed)
+            journal.create(crawl_id="hash-routes", owner="alice", config=asdict(config),
+                           options={"reuse_cache": True}, limit=1)
+            page = journal.activate_page("hash-routes", seed, owner="alice")
+            assert page and page.job_id
+            await manager.ensure_crawl_child(page.job_id, JobCreateRequest(url=seed), owner="alice")
+            await wait_child(manager, page.job_id)
+        # Recover after the seed capture committed, before the frontier was expanded.
+        await crawler.recover_pending()
+        with queued_owner("alice"):
+            result = await wait_status(crawler, "hash-routes")
+        expected = {(seed, 0), ("https://example.com/appendix", 1), (guide, 1), (legacy, 1), (api, 2)}
+        assert calls[0] == seed and calls[-1] == api
+        assert Counter(calls) == Counter(url for url, _ in expected)
+        assert result["completed"] == len(expected) and result["failed"] == 0
+        assert {(r["url"], r["depth"]) for r in result["results"]} == expected
+        assert len({r["job_id"] for r in result["results"]}) == len(expected)
+    finally:
+        await crawler.shutdown()
+        await manager.shutdown()
+        await store.aclose()
+
+
 async def test_resume_reuses_child_finished_before_parent_page_commit(tmp_path):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     calls = []
