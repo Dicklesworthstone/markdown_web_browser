@@ -5,6 +5,7 @@ from __future__ import annotations
 import bisect
 from dataclasses import dataclass
 import hashlib
+import json
 import math
 import re
 from typing import TYPE_CHECKING, Any, Literal
@@ -592,6 +593,25 @@ def _element_band(
     return band
 
 
+def _published_rows(
+    store: Store, job_id: str, path: str, hashes: dict[str, str],
+) -> list[dict[str, Any]]:
+    """Decode the exact bytes authenticated by the published capture manifest."""
+    try:
+        data = store.resolve_artifact(job_id, path).read_bytes()
+    except OSError as exc:
+        raise CitationError(409, "source_mismatch", f"Published citation evidence is missing: {path}") from exc
+    if hashlib.sha256(data).hexdigest() != hashes.get(path):
+        raise CitationError(409, "source_mismatch", f"Stored citation evidence disagrees with the capture: {path}")
+    try:
+        rows = json.loads(data)
+    except ValueError as exc:
+        raise CitationError(409, "source_mismatch", f"Published citation evidence is unreadable: {path}") from exc
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise CitationError(409, "source_mismatch", f"Invalid published citation evidence: {path}")
+    return rows
+
+
 def cite_span(
     store: Store,
     job_id: str,
@@ -608,8 +628,19 @@ def cite_span(
     if record.status != "DONE":
         raise CitationError(409, "capture_incomplete", "Citations require a completed capture")
     try:
+        manifest = store.read_manifest(job_id)
+    except (OSError, ValueError) as exc:
+        raise CitationError(409, "source_unavailable", "Capture manifest unavailable") from exc
+    if not isinstance(manifest, dict):
+        raise CitationError(409, "source_unavailable", "Invalid capture manifest")
+    hashes = manifest.get("artifact_sha256")
+    if hashes is not None and not isinstance(hashes, dict):
+        raise CitationError(409, "source_mismatch", "Invalid published artifact hashes")
+    try:
         markdown_bytes = store.resolve_artifact(job_id, "out.md").read_bytes()
     except FileNotFoundError as exc:
+        if hashes:
+            raise CitationError(409, "source_mismatch", "Published Markdown is missing") from exc
         raise CitationError(404, "markdown_unavailable", "Markdown not available") from exc
     document_digest = hashlib.sha256(markdown_bytes).hexdigest()
     if markdown_sha256 is not None:
@@ -617,7 +648,12 @@ def cite_span(
             raise CitationError(422, "invalid_revision", "Expected a 64-character hexadecimal Markdown digest")
         if document_digest != markdown_sha256.lower():
             raise CitationError(409, "stale_capture", "Captured Markdown changed; repeat the search or extraction before citing")
-    artifacts = store.read_artifacts(job_id)
+    if hashes and document_digest != hashes.get("out.md"):
+        raise CitationError(409, "source_mismatch", "Stored Markdown disagrees with the published capture")
+    artifacts = (
+        _published_rows(store, job_id, "artifact/artifacts.json", hashes)
+        if hashes else store.read_artifacts(job_id)
+    )
     known_sources = artifact_source_identities(artifacts)
     position, index, digest, marker = _locate_span(
         markdown_bytes.decode("utf-8"), span, start_char=start_char, known_sources=known_sources,
@@ -640,12 +676,14 @@ def cite_span(
         raise CitationError(409, "tile_unavailable", "Source tile is missing") from exc
     except (OSError, Image.DecompressionBombError) as exc:
         raise CitationError(409, "source_mismatch", "Source tile is not a readable PNG") from exc
-    band = _element_band(span, tile, store.read_dom_overlay(job_id))
+    if hashes:
+        # An overlay added after publication cannot upgrade a tile citation.
+        overlay_path = "artifact/dom_overlay.json"
+        overlays = _published_rows(store, job_id, overlay_path, hashes) if overlay_path in hashes else []
+    else:
+        overlays = store.read_dom_overlay(job_id)
+    band = _element_band(span, tile, overlays)
     if band is None:
-        try:
-            manifest = store.read_manifest(job_id)
-        except (FileNotFoundError, ValueError) as exc:
-            raise CitationError(409, "source_unavailable", "Capture manifest unavailable") from exc
         semantic = manifest.get("semantic_post_summary") or {}
         if semantic.get("applied"):
             raise CitationError(

@@ -346,6 +346,69 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     assert stale.status_code == 409 and stale.json()["detail"]["code"] == "source_mismatch"
 
 
+@pytest.mark.parametrize("change", ["markdown", "inventory", "overlay", "missing_overlay", "added_overlay"])
+def test_cite_honors_published_artifact_hashes(client, isolated_store, secured_settings, change):
+    from datetime import datetime, timezone
+    import hashlib
+    import io
+
+    from PIL import Image, ImageDraw
+
+    from app.auth import create_api_key
+    from app.stitch import stitch_markdown
+    from app.tiler import TileSlice
+
+    job_id, url, span = "published-evidence", "https://example.org/report", "Invoice 42"
+    with isolated_store.session() as session:
+        key, _ = create_api_key(session, "author", owner="alice")
+    client.headers["X-API-Key"] = key
+    with grant_capture(isolated_store, secured_settings, key, job_id):
+        isolated_store.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
+    image = Image.new("RGB", (120, 90), "white")
+    ImageDraw.Draw(image).text((8, 12), span, fill="black")
+    png = io.BytesIO()
+    image.save(png, "PNG")
+    tile = TileSlice(index=0, png_bytes=png.getvalue(), sha256=hashlib.sha256(png.getvalue()).hexdigest(),
+                     width=120, height=90, scale=1, source_y_offset=0, viewport_y_offset=0,
+                     overlap_px=0, top_overlap_sha256=None, bottom_overlap_sha256=None)
+    isolated_store.write_tiles(job_id=job_id, tiles=[tile])
+    markdown = stitch_markdown([span], [tile], job_id=job_id).markdown.replace("\n", "\r\n")
+    isolated_store.write_markdown(job_id=job_id, content=markdown)
+    box = {"text": span, "viewport_y_offset": 0, "css_box": {"x": 8, "y": 12, "width": 60, "height": 14}}
+    if change != "added_overlay":
+        isolated_store.write_dom_overlay(job_id=job_id, overlay=[box])
+    isolated_store.write_manifest(job_id=job_id, manifest={
+        "url": url, "artifact_sha256": isolated_store.capture_file_hashes(job_id),
+    })
+    isolated_store.update_status(job_id=job_id, status="DONE")
+    route = f"/jobs/{job_id}/cite"
+    original = client.post(route, json={"span": span})
+    assert original.status_code == 200, original.text
+    assert original.json()["support"] == ("tile" if change == "added_overlay" else "dom_element")
+
+    if change == "markdown":
+        modified = markdown.replace(span, "Invoice 99")
+        isolated_store.write_markdown(job_id=job_id, content=modified)
+        span = "Invoice 99"
+        # A caller who read the modified Markdown can supply its current digest.
+        pinned = client.post(route, json={"span": span, "markdown_sha256": hashlib.sha256(modified.encode()).hexdigest()})
+        assert pinned.status_code == 409 and pinned.json()["detail"]["code"] == "source_mismatch"
+    elif change == "inventory":
+        inventory = isolated_store.resolve_artifact(job_id, "artifact/artifacts.json")
+        inventory.write_bytes(inventory.read_bytes() + b"\n")
+    elif change == "missing_overlay":
+        overlay = isolated_store.resolve_artifact(job_id, "artifact/dom_overlay.json")
+        overlay.rename(overlay.with_suffix(".unavailable"))
+    else:
+        isolated_store.write_dom_overlay(job_id=job_id, overlay=[{**box, "css_box": {**box["css_box"], "y": 52}}])
+    response = client.post(route, json={"span": span})
+    if change == "added_overlay":
+        assert response.status_code == 200 and response.json()["support"] == "tile"
+        assert response.json()["highlight"] is None
+    else:
+        assert response.status_code == 409 and response.json()["detail"]["code"] == "source_mismatch"
+
+
 def test_cite_repeated_occurrences_are_revision_bound(
     client, isolated_store, monkeypatch, secured_settings,
 ):
