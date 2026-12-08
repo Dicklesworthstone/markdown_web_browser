@@ -10,12 +10,15 @@ import io
 import json
 import sqlite3
 import tarfile
+from typing import Any
 
 import pytest
 from sqlmodel import Session, SQLModel, create_engine, select
 import zstandard as zstd
 
 from app.store import (
+    CAPTURE_ADMISSION_RESULT_MAX_BYTES,
+    CaptureAdmission, CaptureAdmissionConflict, CaptureAdmissionGone, CaptureAdmissionRecord,
     CaptureDispatch, CaptureSourceCheckpoint, DispatchCapacityError, LinkRecord, OCRTileCheckpoint, RunRecord,
     StorageConfig, Store,
     _build_runtime_cache_key,
@@ -531,6 +534,363 @@ def _reserve_capture_dispatch(store: Store, job_id: str, *, backend: str = "redi
         backend=backend,
     )
     return request
+
+
+def _capture_admission_identity(*, key: str = "one-client-request") -> CaptureAdmission:
+    return CaptureAdmission(
+        key_sha256=hashlib.sha256(key.encode()).hexdigest(),
+        request_sha256=hashlib.sha256(b"validated public request").hexdigest(),
+        operation="capture",
+    )
+
+
+def _reserve_capture_admission(
+    store: Store, *, job_id: str = "admitted", owner: str | None = "alice",
+    admission: CaptureAdmission | None = None, result: dict[str, Any] | None = None,
+    snapshot: dict[str, Any] | None = None, limit: int = 1000, backend: str = "local",
+) -> bool:
+    request = JobCreateRequest(
+        url="https://example.com/idempotent#route", tags=["retained"], reuse_cache=False,
+    ).model_dump(mode="json")
+    return store.reserve_dispatch(
+        job_id=job_id, owner=owner, request=request, cache_key=f"admission-{job_id}",
+        snapshot=snapshot if snapshot is not None else {
+            "id": job_id, "url": request["url"], "state": "QUEUED",
+        },
+        limit=limit, backend=backend, admission=admission or _capture_admission_identity(),
+        admission_result={} if result is None else result,
+    )
+
+
+@pytest.mark.parametrize("owner", ["alice", None])
+@pytest.mark.parametrize("backend", ["local", "redis"])
+def test_capture_admission_survives_restart_and_replays_one_immutable_result(tmp_path, owner, backend):
+    store = _storage(tmp_path)
+    admission = _capture_admission_identity()
+    metadata: dict[str, Any] = {"new_job_id": "admitted", "nested": {"values": ["saved"]}}
+    expected = deepcopy(metadata)
+    try:
+        assert store.fetch_capture_admission(owner=owner, admission=admission) is None
+        assert _reserve_capture_admission(store, owner=owner, backend=backend, result=metadata)
+        metadata["nested"]["values"].append("not retained")
+        receipt = store.fetch_capture_admission(owner=owner, admission=admission)
+        assert receipt is not None and receipt.job_id == "admitted" and receipt.result == expected
+        receipt.result["nested"]["values"].append("not written back")
+        record = store.fetch_run("admitted")
+        assert record is not None
+        manifest_path = record.manifest_path
+        events = store.read_job_events("admitted", owner=owner)
+        assert len(events) == 1
+    finally:
+        store.engine.dispose()
+    reopened = Store(store.config)
+    try:
+        restored = reopened.fetch_capture_admission(owner=owner, admission=admission)
+        assert restored is not None and restored.result == expected
+        snapshot: dict[str, Any] = {}
+        assert not _reserve_capture_admission(
+            reopened, owner=owner, backend=backend, result=expected, snapshot=snapshot, limit=0,
+        )
+        assert snapshot == {"manifest_path": manifest_path, "state": "QUEUED"}
+        assert reopened.read_job_events("admitted", owner=owner) == events
+        with reopened.session() as session:
+            rows = session.exec(select(CaptureAdmissionRecord)).all()
+            assert len(rows) == 1
+            assert rows[0].owner_key == owner
+            assert rows[0].key_sha256 == admission.key_sha256
+            assert b"one-client-request" not in rows[0].result_json
+    finally:
+        reopened.engine.dispose()
+
+
+@pytest.mark.parametrize("same_job", [False, True])
+def test_capture_admission_serializes_competing_store_instances(tmp_path, same_job):
+    from threading import Barrier
+
+    first = _storage(tmp_path)
+    second = Store(first.config)
+    stores = [first, second]
+    ready = Barrier(2)
+    admission = _capture_admission_identity()
+
+    def reserve(index: int) -> bool | str:
+        ready.wait(timeout=10)
+        try:
+            return _reserve_capture_admission(
+                stores[index], job_id="shared" if same_job else f"candidate-{index}", admission=admission,
+            )
+        except CaptureAdmissionConflict:
+            return "conflict"
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            outcomes = list(workers.map(reserve, range(2)))
+        assert outcomes.count(True) == 1
+        assert outcomes.count(False if same_job else "conflict") == 1
+        receipt = first.fetch_capture_admission(owner="alice", admission=admission)
+        assert receipt is not None
+        with first.session() as session:
+            assert len(session.exec(select(CaptureAdmissionRecord)).all()) == 1
+            assert len(session.exec(select(RunRecord)).all()) == 1
+            assert len(session.exec(select(CaptureDispatch)).all()) == 1
+        assert len(first.read_job_events(receipt.job_id, owner="alice")) == 1
+    finally:
+        first.engine.dispose()
+        second.engine.dispose()
+
+
+def test_capture_admission_owner_namespaces_include_anonymous_without_collisions(tmp_path):
+    store = _storage(tmp_path)
+    admission = _capture_admission_identity()
+    owners = [None, "null", "alice", "bob"]
+    try:
+        for index, owner in enumerate(owners):
+            assert store.fetch_capture_admission(owner=owner, admission=admission) is None
+            assert _reserve_capture_admission(store, job_id=f"owner-{index}", owner=owner)
+        for index, owner in enumerate(owners):
+            receipt = store.fetch_capture_admission(owner=owner, admission=admission)
+            assert receipt is not None and receipt.job_id == f"owner-{index}"
+        with store.session() as session:
+            rows = session.exec(select(CaptureAdmissionRecord)).all()
+            assert len({row.owner_scope for row in rows}) == len(owners)
+    finally:
+        store.engine.dispose()
+
+
+@pytest.mark.parametrize("changed", ["request", "operation", "target", "metadata"])
+def test_capture_admission_conflicts_do_not_allocate_or_overwrite(tmp_path, changed):
+    store = _storage(tmp_path)
+    admission = _capture_admission_identity()
+    conflicting = replace(
+        admission,
+        request_sha256="f" * 64 if changed == "request" else admission.request_sha256,
+        operation="reprocess" if changed == "operation" else admission.operation,
+    )
+    try:
+        assert _reserve_capture_admission(store)
+        if changed in {"request", "operation"}:
+            with pytest.raises(CaptureAdmissionConflict):
+                store.fetch_capture_admission(owner="alice", admission=conflicting)
+        with pytest.raises(CaptureAdmissionConflict):
+            _reserve_capture_admission(
+                store, job_id="other" if changed == "target" else "admitted",
+                admission=conflicting, result={"changed": True} if changed == "metadata" else {}, limit=0,
+            )
+        assert store.fetch_run("other") is None
+        receipt = store.fetch_capture_admission(owner="alice", admission=admission)
+        assert receipt is not None and receipt.job_id == "admitted" and receipt.result == {}
+        assert len(store.read_job_events("admitted", owner="alice")) == 1
+    finally:
+        store.engine.dispose()
+
+
+@pytest.mark.parametrize("status", ["DONE", "FAILED", "CANCELLED"])
+def test_capture_admission_terminal_target_remains_consumed(tmp_path, status):
+    store = _storage(tmp_path)
+    try:
+        assert _reserve_capture_admission(store)
+        with store.session() as session:
+            run = session.get(RunRecord, "admitted")
+            assert run is not None
+            run.status = status
+            run.finished_at = datetime.now(timezone.utc)
+            session.add(run)
+            session.commit()
+        receipt = store.fetch_capture_admission(owner="alice", admission=_capture_admission_identity())
+        assert receipt is not None and receipt.job_id == "admitted"
+        snapshot: dict[str, Any] = {}
+        assert not _reserve_capture_admission(store, snapshot=snapshot, limit=0)
+        assert snapshot["state"] == status
+        assert len(store.read_job_events("admitted", owner="alice")) == 1
+    finally:
+        store.engine.dispose()
+
+
+def test_capture_admission_deletion_retains_a_tombstone_across_restart(tmp_path):
+    store = _storage(tmp_path)
+    admission = _capture_admission_identity()
+    try:
+        assert _reserve_capture_admission(store)
+        assert store.delete_run("admitted")
+        with store.session() as session:
+            assert len(session.exec(select(CaptureAdmissionRecord)).all()) == 1
+            assert session.get(RunRecord, "admitted") is None
+            assert session.get(CaptureDispatch, "admitted") is None
+    finally:
+        store.engine.dispose()
+    reopened = Store(store.config)
+    try:
+        with pytest.raises(CaptureAdmissionGone):
+            reopened.fetch_capture_admission(owner="alice", admission=admission)
+        with pytest.raises(CaptureAdmissionGone):
+            _reserve_capture_admission(reopened, job_id="replacement")
+        assert reopened.fetch_run("replacement") is None
+        assert _reserve_capture_admission(
+            reopened, job_id="explicit-new-request", admission=_capture_admission_identity(key="another key"),
+        )
+    finally:
+        reopened.engine.dispose()
+
+
+@pytest.mark.parametrize("owner,damage", [
+    ("alice", "missing_grant"), ("alice", "foreign_grant"), (None, "foreign_grant"),
+    ("alice", "run_owner"), (None, "run_owner"),
+])
+def test_capture_admission_refuses_revoked_or_reassigned_target(tmp_path, owner, damage):
+    from app.auth import ResourceOwner
+
+    store = _storage(tmp_path)
+    try:
+        assert _reserve_capture_admission(store, owner=owner)
+        with store.session() as session:
+            if damage == "run_owner":
+                run = session.get(RunRecord, "admitted")
+                assert run is not None
+                run.owner_key = "another-owner"
+                session.add(run)
+            else:
+                grant = session.get(ResourceOwner, "job:admitted")
+                if damage == "missing_grant":
+                    assert grant is not None
+                    session.delete(grant)
+                elif grant is not None:
+                    grant.owner_key = "another-owner"
+                    session.add(grant)
+                else:
+                    session.add(ResourceOwner(resource="job:admitted", owner_key="another-owner"))
+            session.commit()
+        with pytest.raises(CaptureAdmissionGone):
+            store.fetch_capture_admission(owner=owner, admission=_capture_admission_identity())
+        with pytest.raises(CaptureAdmissionGone):
+            _reserve_capture_admission(store, owner=owner, job_id="replacement")
+        assert store.fetch_run("replacement") is None
+    finally:
+        store.engine.dispose()
+
+
+def test_capture_admission_capacity_failure_does_not_consume_a_key(tmp_path):
+    store = _storage(tmp_path)
+    admission = _capture_admission_identity()
+    try:
+        _reserve_capture_dispatch(store, "occupied")
+        with pytest.raises(DispatchCapacityError):
+            _reserve_capture_admission(store, limit=1)
+        assert store.fetch_capture_admission(owner="alice", admission=admission) is None
+        assert store.fetch_run("admitted") is None
+        assert store.read_job_events("admitted", owner="alice") == []
+        with store.session() as session:
+            run = session.get(RunRecord, "occupied")
+            assert run is not None
+            run.status = "FAILED"
+            session.add(run)
+            session.commit()
+        assert _reserve_capture_admission(store, limit=1)
+        assert store.fetch_capture_admission(owner="alice", admission=admission) is not None
+    finally:
+        store.engine.dispose()
+
+
+def test_capture_admission_event_failure_rolls_back_receipt_run_dispatch_and_grant(tmp_path, monkeypatch):
+    from app.auth import ResourceOwner
+
+    store = _storage(tmp_path)
+
+    def fail_after_flush(session: Session, **kwargs) -> None:
+        assert session.get(RunRecord, "admitted") is not None
+        assert session.get(CaptureDispatch, "admitted") is not None
+        assert session.get(ResourceOwner, "job:admitted") is not None
+        assert len(session.exec(select(CaptureAdmissionRecord)).all()) == 1
+        raise OSError("event persistence interrupted")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_append_event_in_session", fail_after_flush)
+            with pytest.raises(OSError, match="event persistence interrupted"):
+                _reserve_capture_admission(store)
+        with store.session() as session:
+            assert session.get(RunRecord, "admitted") is None
+            assert session.get(CaptureDispatch, "admitted") is None
+            assert session.get(ResourceOwner, "job:admitted") is None
+            assert session.exec(select(CaptureAdmissionRecord)).all() == []
+        assert store.read_job_events("admitted", owner="alice") == []
+        assert _reserve_capture_admission(store)
+        assert len(store.read_job_events("admitted", owner="alice")) == 1
+    finally:
+        store.engine.dispose()
+
+
+@pytest.mark.parametrize("field,value", [
+    ("key_sha256", "a" * 63), ("key_sha256", "A" * 64),
+    ("request_sha256", "g" * 64), ("operation", "crawl"),
+])
+def test_capture_admission_rejects_invalid_identity_before_writing(tmp_path, field, value):
+    store = _storage(tmp_path)
+    admission = replace(_capture_admission_identity(), **{field: value})
+    try:
+        with pytest.raises(ValueError):
+            store.fetch_capture_admission(owner="alice", admission=admission)
+        with pytest.raises(ValueError):
+            _reserve_capture_admission(store, admission=admission)
+        assert store.fetch_run("admitted") is None
+        with store.session() as session:
+            assert session.exec(select(CaptureAdmissionRecord)).all() == []
+    finally:
+        store.engine.dispose()
+
+
+@pytest.mark.parametrize("result", [
+    {"new_job_id": "another-target"}, {"number": float("nan")}, {"nested": {1: "not a JSON key"}},
+    {"text": "x" * CAPTURE_ADMISSION_RESULT_MAX_BYTES}, {"text": "\ud800"},
+])
+def test_capture_admission_rejects_invalid_or_oversized_result_before_writing(tmp_path, result):
+    store = _storage(tmp_path)
+    try:
+        with pytest.raises(ValueError):
+            _reserve_capture_admission(store, result=result)
+        assert store.fetch_run("admitted") is None
+        assert store.fetch_capture_admission(owner="alice", admission=_capture_admission_identity()) is None
+    finally:
+        store.engine.dispose()
+
+
+@pytest.mark.parametrize("damage", ["digest", "invalid_json", "oversized", "owner"])
+def test_capture_admission_damaged_receipt_is_not_an_unused_key(tmp_path, damage):
+    store = _storage(tmp_path)
+    try:
+        assert _reserve_capture_admission(store)
+        with store.session() as session:
+            row = session.exec(select(CaptureAdmissionRecord)).one()
+            if damage == "owner":
+                row.owner_key = "another-owner"
+            else:
+                row.result_json = (
+                    b"[]" if damage == "digest" else b"xx" if damage == "invalid_json"
+                    else b" " * (CAPTURE_ADMISSION_RESULT_MAX_BYTES + 1)
+                )
+                row.result_size = len(row.result_json)
+                if damage != "digest":
+                    row.result_sha256 = hashlib.sha256(row.result_json).hexdigest()
+            session.add(row)
+            session.commit()
+        with pytest.raises(CaptureAdmissionGone):
+            store.fetch_capture_admission(owner="alice", admission=_capture_admission_identity())
+        with pytest.raises(CaptureAdmissionGone):
+            _reserve_capture_admission(store, job_id="replacement")
+        assert store.fetch_run("replacement") is None
+    finally:
+        store.engine.dispose()
+
+
+def test_capture_admission_cannot_retroactively_claim_an_existing_target(tmp_path):
+    store = _storage(tmp_path)
+    try:
+        _reserve_capture_dispatch(store, "admitted")
+        with pytest.raises(CaptureAdmissionConflict):
+            _reserve_capture_admission(store)
+        assert store.fetch_capture_admission(owner="alice", admission=_capture_admission_identity()) is None
+        assert len(store.read_job_events("admitted", owner="alice")) == 1
+    finally:
+        store.engine.dispose()
 
 
 def _capture_checkpoint_fixture(store: Store, *, backend: str = "local", profile_id=None, owner="alice"):
@@ -1279,6 +1639,67 @@ async def test_reprocess_admission_revalidates_source_and_rolls_back_all_metadat
         with store.session() as session:
             assert session.get(CaptureSourceCheckpoint, "new") is None
         assert (store.config.cache_root / prepared.checkpoint.artifact_root / "capture.json").exists()
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.parametrize("revocation", ["delete", "reassign"])
+async def test_capture_admission_reprocess_rechecks_source_grant_after_copy(tmp_path, revocation):
+    from app.auth import ResourceOwner
+
+    store = _storage(tmp_path)
+    try:
+        _, identity, capture = _capture_checkpoint_fixture(store)
+        digest = store.write_capture_source(
+            job_id="checkpoint", capture=capture, request_identity=identity,
+        )
+        store.update_status(job_id="checkpoint", status="DONE")
+        target_identity = _reprocess_checkpoint_identity(identity, digest)
+        prepared = store.prepare_capture_source_admission(
+            job_id="new", source_job_id="checkpoint", owner="alice", request_identity=target_identity,
+        )
+        admission = replace(_capture_admission_identity(), operation="reprocess")
+
+        def reserve() -> bool:
+            return store.reserve_dispatch(
+                job_id="new", owner="alice", request=target_identity["request"],
+                cache_key=target_identity["capture_cache_key"], limit=10, backend="local",
+                snapshot={"id": "new", "url": prepared.run.url, "state": "QUEUED"},
+                prepared_source=prepared, admission=admission,
+                admission_result={
+                    "original_job_id": "checkpoint", "new_job_id": "new", "url": prepared.run.url,
+                    "source_checkpoint_sha256": digest,
+                },
+            )
+
+        with store.session() as session:
+            grant = session.get(ResourceOwner, "job:checkpoint")
+            assert grant is not None
+            if revocation == "delete":
+                session.delete(grant)
+            else:
+                grant.owner_key = "another-owner"
+                session.add(grant)
+            session.commit()
+        with pytest.raises(KeyError, match="Reprocessing source is unavailable"):
+            reserve()
+        assert store.fetch_capture_admission(owner="alice", admission=admission) is None
+        assert store.fetch_run("new") is None and not store.has_dispatch("new")
+        assert store.read_job_events("new", owner="alice") == []
+        with store.session() as session:
+            assert session.get(ResourceOwner, "job:new") is None
+            assert session.get(CaptureSourceCheckpoint, "new") is None
+            grant = session.get(ResourceOwner, "job:checkpoint")
+            if grant is None:
+                grant = ResourceOwner(resource="job:checkpoint", owner_key="alice")
+            else:
+                grant.owner_key = "alice"
+            session.add(grant)
+            session.commit()
+        assert reserve()
+        receipt = store.fetch_capture_admission(owner="alice", admission=admission)
+        assert receipt is not None and receipt.job_id == "new"
+        assert receipt.result["source_checkpoint_sha256"] == digest
     finally:
         await store.aclose()
 
@@ -3052,7 +3473,6 @@ async def test_slow_db_writer_and_slow_embedder_do_not_stall_health_or_sse_strea
     import sqlite3
     import threading
     import time
-    from typing import Any
     import httpx
     import app.main as main_mod
     import app.embedders as embedders_mod
@@ -3656,8 +4076,6 @@ async def test_crawl_catalog_counts_and_page_aggregates_share_a_read_snapshot(tm
 
 
 async def test_crawl_catalog_rejects_invalid_filters_at_storage_and_public_wrapper(tmp_path):
-    from typing import Any
-
     from app.crawl_store import CrawlStore
     from app.crawler import CrawlOrchestrator, CrawlStatus
 

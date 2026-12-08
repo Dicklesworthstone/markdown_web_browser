@@ -54,6 +54,54 @@ Retry-After: 30
 ## Endpoints
 
 
+### Safely retry capture and reprocessing submissions
+
+`POST /jobs` and `POST /jobs/{id}/reprocess` accept an optional
+`Idempotency-Key` header. Generate a new opaque key for each intended operation
+and retain it before submitting. If the response is lost, repeat the same POST
+with the same key and request body:
+
+```http
+POST /jobs
+Content-Type: application/json
+Idempotency-Key: capture-2026-12-08-invoice-001
+
+{"url":"https://example.com/invoice","reuse_cache":false}
+```
+
+The key must contain 1–200 visible ASCII characters without spaces. Invalid or
+repeated headers return 400. The server binds the key to the authenticated owner,
+the operation (including the source job for reprocessing), and the complete
+validated request. Different owners can independently use the same key; keys
+belonging to the same owner share one namespace across these two endpoints.
+Anonymous requests share the anonymous namespace, so use unguessable keys there.
+
+An identical retry returns HTTP 202 and the original job ID, with its current
+state. Concurrent callers and processes converge on that same admission. The
+receipt is committed atomically with the job, ownership grant, initial event,
+and durable dispatch request. This also covers forced captures, cache hits,
+and OCR-only reprocessing. A retry reads the original receipt before checking
+new admission capacity or rereading profiles, policies, or reprocessing source
+files. Authentication and API rate limits still apply. New reprocessing work
+requires the original source's ownership grant before copying and again at
+commit; an admitted retry requires the independent target's grant, so it can
+recover even after the original source was deleted or its grant revoked.
+
+Reusing a key with a different validated request or operation returns 409 with
+`detail.code: "idempotency-key-conflict"`. Completed, failed, and cancelled jobs
+retain their key: retrying does not start them again. Deleting or pruning a job
+retains its consumed key; a retry returns 410 with
+`detail.code: "idempotency-result-unavailable"` instead of silently creating
+another capture. A revoked target ownership grant also refuses recovery.
+New reprocessing requests for an inaccessible source return 404. Use a new key when you intend
+to perform new work. Receipts currently have no automatic expiration.
+
+The guarantee is one durable job admission per owner and key. Worker recovery
+and provider-call checkpointing govern execution separately. Requests without
+the header retain their existing behavior and can create a new job on every
+submission. Batch, crawl, and replay endpoints do not yet accept this contract.
+
+
 ### Reprocess saved capture evidence
 
 `POST /jobs/{id}/reprocess` creates a new job that runs OCR and subsequent processing
@@ -93,8 +141,8 @@ The HTTP 202 receipt identifies the new job and the exact frozen source:
 Poll or watch `new_job_id` for completion. Missing and foreign jobs return 404.
 An active source, absent or corrupt checkpoint, or incompatible processing
 configuration returns 409. Invalid or unsupported request fields return 422;
-unavailable admission capacity returns 503. Each successful POST admits a distinct
-new job. Its checkpoint copy remains independent of the original job's lifetime,
+unavailable admission capacity returns 503. Without an `Idempotency-Key`, each
+successful POST admits a distinct new job. Its checkpoint copy remains independent of the original job's lifetime,
 and its cache identity includes the frozen source revision.
 
 ```bash

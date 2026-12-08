@@ -71,6 +71,7 @@ DEFAULT_JOB_STATE = "BROWSER_STARTING"
 PREVIEW_TILE_LIMIT = 64
 PREVIEW_TILE_BYTES = 8192
 OCR_TILE_CHECKPOINT_MAX_BYTES = 20 * 1024 * 1024
+CAPTURE_ADMISSION_RESULT_MAX_BYTES = 64 * 1024
 
 # Outstanding deliveries are bounded independently of the retained delivery
 # receipts. Overflow is a durable, inspectable failure, never a hidden drop.
@@ -295,6 +296,48 @@ class CaptureDispatch(SQLModel, table=True):
         default="redis",
         sa_column=Column(String, nullable=False, server_default="redis", index=True),
     )
+
+
+@dataclass(frozen=True)
+class CaptureAdmission:
+    """Public request identity without retaining a caller's idempotency key."""
+
+    key_sha256: str
+    request_sha256: str
+    operation: str
+
+
+@dataclass(frozen=True)
+class CaptureAdmissionReceipt:
+    """The original admitted target and its immutable public response metadata."""
+
+    job_id: str
+    result: dict[str, Any]
+
+
+class CaptureAdmissionConflict(ValueError):
+    """An owner's key has already admitted a different operation or request."""
+
+
+class CaptureAdmissionGone(LookupError):
+    """A consumed key no longer has an accessible, intact target receipt."""
+
+
+class CaptureAdmissionRecord(SQLModel, table=True):
+    """Durable key consumption; deliberately retained after run deletion."""
+
+    __tablename__ = "capture_admission_receipts"
+    owner_scope: str = Field(primary_key=True)
+    key_sha256: str = Field(primary_key=True)
+    owner_key: str | None = None
+    request_sha256: str
+    operation: str
+    # No runs foreign key: deleting or pruning a target must never free its key.
+    job_id: str = Field(index=True)
+    result_sha256: str
+    result_size: int
+    result_json: bytes = Field(sa_column=Column(LargeBinary, nullable=False))
+    created_at: datetime
 
 
 class DispatchCapacityError(RuntimeError):
@@ -1309,6 +1352,111 @@ class Store:
             source_request_sha256=checkpoint.request_sha256,
         )
 
+    @staticmethod
+    def _capture_admission_scope(*, owner: str | None, admission: CaptureAdmission) -> str:
+        if owner is not None and (not isinstance(owner, str) or not owner):
+            raise ValueError("Invalid capture admission owner")
+        if (
+            not isinstance(admission, CaptureAdmission)
+            or not isinstance(admission.operation, str)
+            or admission.operation not in {"capture", "reprocess"}
+            or any(
+                not isinstance(value, str) or re.fullmatch(r"[a-f0-9]{64}", value) is None
+                for value in (admission.key_sha256, admission.request_sha256)
+            )
+        ):
+            raise ValueError("Invalid capture admission identity")
+        actor = current_owner()
+        if actor is not None and actor != owner:
+            raise CaptureAdmissionGone("Capture admission is unavailable for this owner")
+        # JSON distinguishes the anonymous namespace from every possible owner
+        # string, including literal "null" and strings containing delimiters.
+        return json.dumps(owner, ensure_ascii=True, separators=(",", ":"))
+
+    @staticmethod
+    def _capture_admission_json(result: dict[str, Any], *, job_id: str) -> bytes:
+        if (
+            not isinstance(job_id, str) or not job_id or not isinstance(result, dict)
+            or ("new_job_id" in result and result["new_job_id"] != job_id)
+        ):
+            raise ValueError("Capture admission result conflicts with its target")
+        try:
+            encoded = bytearray()
+            for part in json.JSONEncoder(
+                sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+            ).iterencode(result):
+                if len(part) > CAPTURE_ADMISSION_RESULT_MAX_BYTES:
+                    raise ValueError("Capture admission result exceeds its limit")
+                encoded.extend(part.encode("utf-8"))
+                if len(encoded) > CAPTURE_ADMISSION_RESULT_MAX_BYTES:
+                    raise ValueError("Capture admission result exceeds its limit")
+            payload = bytes(encoded)
+            if json.loads(payload) != result:
+                raise ValueError("Capture admission result must contain only JSON values")
+            return payload
+        except (TypeError, ValueError, UnicodeError, RecursionError):
+            raise ValueError("Capture admission result must be bounded UTF-8 JSON") from None
+
+    def _capture_admission_in_session(
+        self, session: Session, *, owner: str | None, owner_scope: str, admission: CaptureAdmission,
+    ) -> CaptureAdmissionReceipt | None:
+        connection = session.connection()
+        params = (owner_scope, admission.key_sha256)
+        row = connection.exec_driver_sql(
+            "SELECT owner_key, request_sha256, operation, job_id, result_sha256, result_size, "
+            "length(result_json), typeof(result_json) FROM capture_admission_receipts "
+            "WHERE owner_scope = ? AND key_sha256 = ?", params,
+        ).first()
+        if row is None:
+            return None
+        saved_owner, request_digest, operation, job_id, digest, size, actual_size, storage_type = row
+        if saved_owner != owner:
+            raise CaptureAdmissionGone("Capture admission owner is unavailable")
+        if request_digest != admission.request_sha256 or operation != admission.operation:
+            raise CaptureAdmissionConflict("Idempotency key already belongs to a different request")
+        if not isinstance(job_id, str) or not job_id:
+            raise CaptureAdmissionGone("Capture admission target is unavailable")
+        run = session.get(RunRecord, job_id)
+        grant = session.get(ResourceOwner, f"job:{job_id}")
+        if (
+            run is None or run.owner_key != owner
+            or (grant is None and owner is not None)
+            or (grant is not None and grant.owner_key != owner)
+        ):
+            raise CaptureAdmissionGone("Capture admission target is unavailable")
+        if (
+            not isinstance(digest, str) or re.fullmatch(r"[a-f0-9]{64}", digest) is None
+            or type(size) is not int or not 0 < size <= CAPTURE_ADMISSION_RESULT_MAX_BYTES
+            or storage_type != "blob" or type(actual_size) is not int or actual_size != size
+        ):
+            raise CaptureAdmissionGone("Capture admission result is unavailable")
+        # Size is checked before fetching the blob, within the same SQLite
+        # snapshot. A damaged receipt is consumed, never treated as a cache miss.
+        payload = connection.exec_driver_sql(
+            "SELECT result_json FROM capture_admission_receipts "
+            "WHERE owner_scope = ? AND key_sha256 = ?", params,
+        ).scalar_one()
+        if not isinstance(payload, bytes) or hashlib.sha256(payload).hexdigest() != digest:
+            raise CaptureAdmissionGone("Capture admission result is unavailable")
+        try:
+            result = json.loads(payload)
+            if self._capture_admission_json(result, job_id=job_id) != payload:
+                raise ValueError("Capture admission result is not canonical")
+        except (TypeError, ValueError, UnicodeError, RecursionError):
+            raise CaptureAdmissionGone("Capture admission result is unavailable") from None
+        return CaptureAdmissionReceipt(job_id=job_id, result=result)
+
+    def fetch_capture_admission(
+        self, *, owner: str | None, admission: CaptureAdmission,
+    ) -> CaptureAdmissionReceipt | None:
+        """Replay only an intact receipt whose original target is still owned."""
+        owner_scope = self._capture_admission_scope(owner=owner, admission=admission)
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN")
+            return self._capture_admission_in_session(
+                session, owner=owner, owner_scope=owner_scope, admission=admission,
+            )
+
     def reserve_dispatch(
         self,
         *,
@@ -1321,10 +1469,21 @@ class Store:
         backend: str = "redis",
         source_job_id: str | None = None,
         prepared_source: PreparedCaptureSourceAdmission | None = None,
+        admission: CaptureAdmission | None = None,
+        admission_result: dict[str, Any] | None = None,
     ) -> bool:
         """Commit admission once, or reuse an identical stable child reservation."""
         if backend not in {"local", "redis"}:
             raise ValueError("Capture backend must be local or redis")
+        owner_scope = None
+        admission_payload = None
+        if admission is not None:
+            owner_scope = self._capture_admission_scope(owner=owner, admission=admission)
+            if admission_result is None:
+                raise ValueError("Capture admission requires its response metadata")
+            admission_payload = self._capture_admission_json(admission_result, job_id=job_id)
+        elif admission_result is not None:
+            raise ValueError("Capture admission metadata requires an admission identity")
         identity = None
         reprocess_digest = None
         if prepared_source is not None:
@@ -1358,9 +1517,20 @@ class Store:
         with self.session() as session:
             conn = session.connection()
             conn.exec_driver_sql("BEGIN IMMEDIATE")
+            receipt = None
+            if admission is not None and owner_scope is not None:
+                receipt = self._capture_admission_in_session(
+                    session, owner=owner, owner_scope=owner_scope, admission=admission,
+                )
+                if receipt is not None and (
+                    receipt.job_id != job_id or receipt.result != admission_result
+                ):
+                    raise CaptureAdmissionConflict("Idempotency key already belongs to another admission")
             existing = session.get(RunRecord, job_id)
             dispatch = session.get(CaptureDispatch, job_id)
             if existing is not None or dispatch is not None:
+                if admission is not None and receipt is None:
+                    raise CaptureAdmissionConflict("Capture target already belongs to another admission")
                 if (
                     existing is None
                     or dispatch is None
@@ -1396,6 +1566,10 @@ class Store:
                 ):
                     raise ValueError("Capture cache source conflicts with its admission")
             if prepared_source is not None:
+                if admission is not None and owner is not None:
+                    source_grant = session.get(ResourceOwner, f"job:{prepared_source.source_job_id}")
+                    if source_grant is None or source_grant.owner_key != owner:
+                        raise KeyError("Reprocessing source is unavailable")
                 source = session.get(RunRecord, prepared_source.source_job_id)
                 checkpoint = session.get(CaptureSourceCheckpoint, prepared_source.source_job_id)
                 if (
@@ -1448,6 +1622,13 @@ class Store:
                 session.add(CaptureSourceCheckpoint(**prepared_source.checkpoint.model_dump()))
             if owner:
                 session.add(ResourceOwner(resource=f"job:{job_id}", owner_key=owner))
+            if admission is not None and owner_scope is not None and admission_payload is not None:
+                session.add(CaptureAdmissionRecord(
+                    owner_scope=owner_scope, key_sha256=admission.key_sha256, owner_key=owner,
+                    request_sha256=admission.request_sha256, operation=admission.operation,
+                    job_id=job_id, result_json=admission_payload, result_size=len(admission_payload),
+                    result_sha256=hashlib.sha256(admission_payload).hexdigest(), created_at=now,
+                ))
             session.flush()
             snapshot["manifest_path"] = str(paths.manifest_path)
             self._append_event_in_session(
@@ -3614,6 +3795,8 @@ class Store:
             session.exec(_delete(CaptureDispatch).where(col(CaptureDispatch.job_id) == job_id))
             session.exec(_delete(OCRTileCheckpoint).where(col(OCRTileCheckpoint.job_id) == job_id))
             session.exec(_delete(CaptureSourceCheckpoint).where(col(CaptureSourceCheckpoint.job_id) == job_id))
+            # CaptureAdmissionRecord is an enduring consumed-key receipt. Its
+            # target becoming unavailable must never admit another paid capture.
             session.exec(
                 _delete(ResourceOwner).where(col(ResourceOwner.resource) == f"job:{job_id}")
             )

@@ -73,7 +73,8 @@ from app.profiles import read_profile
 from app.schemas import JobCreateRequest, JobReprocessRequest, ManifestMetadata
 from app.settings import Settings, load_config, resolve_semantic_post_settings, settings as global_settings
 from app.store import (
-    PREVIEW_TILE_BYTES, PREVIEW_TILE_LIMIT, DispatchCapacityError, PreparedCaptureSourceAdmission, Store,
+    PREVIEW_TILE_BYTES, PREVIEW_TILE_LIMIT, CaptureAdmission, CaptureAdmissionGone,
+    CaptureAdmissionReceipt, DispatchCapacityError, PreparedCaptureSourceAdmission, Store,
     WEBHOOK_DELIVERY_SLOTS, WEBHOOK_REGISTRATIONS_PER_JOB, WebhookDelivery, build_store,
 )
 from app.queue import JobQueue
@@ -226,6 +227,30 @@ class JobState(str, Enum):
 
 class JobCapacityError(RuntimeError):
     """The API process has no remaining capture admission capacity."""
+
+
+def validate_idempotency_key(value: str) -> str:
+    """Keep the public operation key opaque, bounded, and safe for HTTP headers."""
+    if not isinstance(value, str) or re.fullmatch(r"[!-~]{1,200}", value) is None:
+        raise ValueError("Idempotency-Key must contain 1 to 200 visible ASCII characters without spaces")
+    return value
+
+
+def _capture_admission(
+    key: str, operation: str, request: JobCreateRequest | JobReprocessRequest,
+    *, source_job_id: str | None = None, tags: list[str] | None = None,
+) -> CaptureAdmission:
+    options = request.model_dump(mode="json")
+    if isinstance(request, JobCreateRequest):
+        options["tags"] = list(dict.fromkeys([*request.tags, *(tags or [])]))
+    payload = json.dumps(
+        {"operation": operation, "source_job_id": source_job_id, "request": options},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+    ).encode("utf-8")
+    return CaptureAdmission(
+        key_sha256=hashlib.sha256(validate_idempotency_key(key).encode("ascii")).hexdigest(),
+        request_sha256=hashlib.sha256(payload).hexdigest(), operation=operation,
+    )
 
 
 class EventHistoryGap(ValueError):
@@ -745,12 +770,27 @@ class JobManager:
         *,
         tags: list[str] | None = None,
         owner: str | None = None,
+        idempotency_key: str | None = None,
     ) -> JobSnapshot:
         """Submit a new job (or reuse cache hit).
 
         ``tags`` are persisted on the underlying RunRecord so agents can scope
         follow-up queries (e.g. all jobs in dataset:2026-q1) via GET /jobs?tag=...
         """
+        if idempotency_key is not None:
+            active_owner = current_owner()
+            if owner is not None and owner != active_owner:
+                raise ValueError("Capture owner does not match the active owner context")
+            identity = _capture_admission(idempotency_key, "capture", request, tags=tags)
+
+            async def submit() -> JobSnapshot:
+                return await self._submit_job(
+                    request, tags=tags, owner=active_owner,
+                    stable_dispatch_id=uuid4().hex, admission=identity,
+                )
+
+            _, snapshot = await self._idempotent_admission(identity, owner=active_owner, submit=submit)
+            return snapshot
         # Reserve capacity before the first await, including concurrent submissions
         # that are still checking the cache or committing their initial event.
         if self._shutdown or self._occupied_jobs() >= self._admission_limit:
@@ -774,11 +814,24 @@ class JobManager:
         request: JobReprocessRequest,
         *,
         owner: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Admit new OCR work over a terminal job's original browser evidence."""
         active_owner = current_owner()
         if owner is not None and owner != active_owner:
             raise KeyError(f"Run {source_job_id} not found")
+        if idempotency_key is not None:
+            identity = _capture_admission(
+                idempotency_key, "reprocess", request, source_job_id=source_job_id,
+            )
+
+            async def submit() -> dict[str, Any]:
+                return await self._reprocess_job(
+                    source_job_id, request, owner=active_owner, admission=identity,
+                )
+
+            receipt, snapshot = await self._idempotent_admission(identity, owner=active_owner, submit=submit)
+            return {**receipt.result, "state": snapshot["state"]}
         if self._shutdown or self._occupied_jobs() >= self._admission_limit:
             raise JobCapacityError("Capture queue unavailable, retry later")
         self._submitting += 1
@@ -790,12 +843,108 @@ class JobManager:
             self._admission_tasks.discard(admission)
             self._submitting -= 1
 
+    async def _idempotent_admission(
+        self, identity: CaptureAdmission, *, owner: str | None,
+        submit: Callable[[], Awaitable[Any]],
+    ) -> tuple[CaptureAdmissionReceipt, JobSnapshot]:
+        # Each waiter owns its task. Cancelling one disconnected request cannot
+        # cancel another caller's admission or release its native writer fence.
+        task = asyncio.create_task(self._admit_with_key(identity, owner=owner, submit=submit))
+        self._admission_tasks.add(task)
+        try:
+            return await task
+        finally:
+            self._admission_tasks.discard(task)
+
+    async def _admit_with_key(
+        self, identity: CaptureAdmission, *, owner: str | None,
+        submit: Callable[[], Awaitable[Any]],
+    ) -> tuple[CaptureAdmissionReceipt, JobSnapshot]:
+        scope = hashlib.sha256(json.dumps(
+            [owner, identity.key_sha256], separators=(",", ":"), ensure_ascii=False,
+        ).encode("utf-8")).hexdigest()
+        lease = None
+        while lease is None:
+            lease = await _try_capture_lease(self.store.db_path, f"request-admission:{scope}")
+            if lease is None:
+                await asyncio.sleep(0.05)
+        try:
+            receipt = await _await_thread_write(
+                self.store.fetch_capture_admission, owner=owner, admission=identity,
+            )
+            if receipt is None:
+                # Existing receipts remain readable under full capacity or
+                # changed configuration. Only genuinely new work is admitted.
+                if self._shutdown or self._occupied_jobs() >= self._admission_limit:
+                    raise JobCapacityError("Capture queue unavailable, retry later")
+                self._submitting += 1
+                try:
+                    await submit()
+                finally:
+                    self._submitting -= 1
+                receipt = await _await_thread_write(
+                    self.store.fetch_capture_admission, owner=owner, admission=identity,
+                )
+                if receipt is None:
+                    raise EventPersistenceError("Capture admission receipt is unavailable")
+            await self.restore_job_history(receipt.job_id)
+            snapshot = await _await_thread_write(self.get_snapshot, job_id=receipt.job_id)
+            if snapshot is None:
+                raise CaptureAdmissionGone("The original admission is no longer available")
+            await self._resume_keyed_local_dispatch(receipt.job_id, owner, snapshot)
+            return receipt, snapshot
+        finally:
+            release = lease.__exit__
+            await _await_thread_write(lambda: release(None, None, None))
+
+    async def _resume_keyed_local_dispatch(
+        self, job_id: str, owner: str | None, snapshot: JobSnapshot,
+    ) -> None:
+        if self._shutdown or self._is_terminal_value(snapshot.get("state")):
+            return
+        running = self._tasks.get(job_id) or self._dispatch_tasks.get(job_id)
+        if running is not None and not running.done():
+            return
+        if self._occupied_jobs() >= self._admission_limit:
+            self._dispatch_wakeup.set()
+            return
+        # Reserve before the next await: retries for different saved jobs must
+        # share this process's capacity, including while their writer is acquired.
+        self._submitting += 1
+        writer = None
+        try:
+            backend = await _await_thread_write(self.store.dispatch_backend, job_id=job_id)
+            if backend != "local":
+                # The durable Redis dispatcher owns delivery, including retries
+                # after a lost acknowledgement. A replay never changes backend.
+                return
+            saved = await _await_thread_write(self.store.fetch_dispatch, job_id=job_id, owner=owner)
+            if saved is None:
+                raise CaptureAdmissionGone("The original capture request is no longer available")
+            writer = await _try_capture_lease(self.store.db_path, job_id)
+            if writer is not None and not self._shutdown:
+                admitted_writer, writer = writer, None
+                self._schedule_local_dispatch(job_id, owner, saved[0], saved[1], admitted_writer)
+        finally:
+            try:
+                if writer is not None:
+                    release = writer.__exit__
+                    await _await_thread_write(lambda: release(None, None, None))
+            finally:
+                self._submitting -= 1
+                self._dispatch_wakeup.set()
+
     async def _reprocess_job(
         self, source_job_id: str, overrides: JobReprocessRequest, *, owner: str | None,
+        admission: CaptureAdmission | None = None,
     ) -> dict[str, Any]:
         job_id = uuid4().hex
 
         def prepare() -> tuple[JobCreateRequest, Settings, CaptureConfig, PreparedCaptureSourceAdmission]:
+            if admission is not None and owner is not None and not owns_resource(
+                self.store, f"job:{source_job_id}", owner,
+            ):
+                raise KeyError(f"Run {source_job_id} not found")
             saved_identity = self.store.capture_source_identity(job_id=source_job_id, owner=owner)
             source = self.store.fetch_run(source_job_id)
             if source is None or source.owner_key != owner:
@@ -838,23 +987,24 @@ class JobManager:
         except DispatchCapacityError as exc:
             raise JobCapacityError(str(exc)) from exc
         assert config.cache_key is not None
+        result = {
+            "original_job_id": source_job_id,
+            "new_job_id": job_id,
+            "url": request.url,
+            "source_checkpoint_sha256": prepared.checkpoint.descriptor_sha256,
+        }
         snapshot = await self._dispatch_capture(
             request, config, config.cache_key, settings, None,
             job_id=job_id, prepared_source=prepared,
+            admission=admission, admission_result=result if admission is not None else None,
         )
-        if self.dispatch_queue is None:
+        if self.dispatch_queue is None and admission is None:
             writer = await _try_capture_lease(self.store.db_path, job_id)
             if writer is not None:
                 self._schedule_local_dispatch(
                     job_id, owner, request.model_dump(mode="json"), config.cache_key, writer,
                 )
-        return {
-            "original_job_id": source_job_id,
-            "new_job_id": job_id,
-            "url": request.url,
-            "state": snapshot["state"],
-            "source_checkpoint_sha256": prepared.checkpoint.descriptor_sha256,
-        }
+        return {**result, "state": snapshot["state"]}
 
     async def _submit_job(
         self,
@@ -867,6 +1017,7 @@ class JobManager:
         preallocated: bool = False,
         stable_dispatch_id: str | None = None,
         local_dispatch: bool = False,
+        admission: CaptureAdmission | None = None,
     ) -> JobSnapshot:
         def prepare() -> tuple[Settings, CaptureConfig, str, bool]:
             active_settings = settings_for_policy(global_settings, request.ocr_policy)
@@ -940,6 +1091,13 @@ class JobManager:
                 previous_key=expected_cache_key, current_key=cache_key,
             )
         capture_config.cache_key = cache_key
+        if admission is not None:
+            # A cache clone also needs an atomic receipt and durable request.
+            # Its claimed worker performs the normal cache lookup afterwards.
+            return await self._dispatch_capture(
+                request, capture_config, cache_key, active_settings, tags,
+                job_id=stable_dispatch_id, admission=admission,
+            )
         # The CLI cannot attest to the loaded weights and tokenizer.
         # An interrupted job must finish the exact page it already captured.
         # A later cache entry or in-flight peer could contain a changed page.
@@ -1268,6 +1426,8 @@ class JobManager:
         backend: str | None = None,
         source_job_id: str | None = None,
         prepared_source: PreparedCaptureSourceAdmission | None = None,
+        admission: CaptureAdmission | None = None,
+        admission_result: dict[str, Any] | None = None,
     ) -> JobSnapshot:
         job_id = job_id or uuid4().hex
         backend = backend or ("redis" if self.dispatch_queue is not None else "local")
@@ -1300,10 +1460,12 @@ class JobManager:
                 backend=backend,
                 source_job_id=source_job_id,
                 prepared_source=prepared_source,
+                admission=admission,
+                admission_result=(admission_result or {}) if admission is not None else None,
             )
         except DispatchCapacityError as exc:
             raise JobCapacityError(str(exc)) from exc
-        except ValueError:
+        except (ValueError, KeyError, CaptureAdmissionGone):
             raise
         except Exception as exc:
             raise EventPersistenceError("Capture admission journal is unavailable") from exc

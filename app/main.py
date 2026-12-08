@@ -71,6 +71,7 @@ from app.jobs import (
     _parse_markdown_sections,
     build_signed_webhook_sender,
     request_from_manifest,
+    validate_idempotency_key,
 )
 from app.schemas import (
     BatchJobItem,
@@ -159,7 +160,9 @@ from app.schemas import (
 )
 from app import bundled_path
 from app.settings import settings
-from app.store import BundleNotReadyError, RunPaths, build_store
+from app.store import (
+    BundleNotReadyError, CaptureAdmissionConflict, CaptureAdmissionGone, RunPaths, build_store,
+)
 from app.retrieval import RetrievalRequest, RetrievalResponse, find_occurrences, read_article_page, retrieve
 from app.warning_log import summarize_dom_assists
 
@@ -359,6 +362,34 @@ async def event_journal_unavailable(request: Request, exc: EventPersistenceError
     return JSONResponse(status_code=503, content={"detail": {"code": "event-journal-unavailable"}})
 
 
+@app.exception_handler(CaptureAdmissionConflict)
+async def capture_admission_conflict(request: Request, exc: CaptureAdmissionConflict) -> JSONResponse:
+    return JSONResponse(
+        status_code=409, headers={"Cache-Control": "private, no-store"},
+        content={"detail": {"code": "idempotency-key-conflict", "message": str(exc)}},
+    )
+
+
+@app.exception_handler(CaptureAdmissionGone)
+async def capture_admission_gone(request: Request, exc: CaptureAdmissionGone) -> JSONResponse:
+    return JSONResponse(
+        status_code=410, headers={"Cache-Control": "private, no-store"},
+        content={"detail": {"code": "idempotency-result-unavailable", "message": str(exc)}},
+    )
+
+
+def _request_idempotency_key(request: Request) -> str | None:
+    values = request.headers.getlist("Idempotency-Key")
+    if not values:
+        return None
+    try:
+        if len(values) != 1:
+            raise ValueError("Send exactly one Idempotency-Key header")
+        return validate_idempotency_key(values[0])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.middleware("http")
 async def access_control(request: Request, call_next):
     """Authenticate before route admission and confine all job surfaces to owners."""
@@ -402,7 +433,15 @@ async def access_control(request: Request, call_next):
                 resource = f"job:{match.group(1)}"
             if path.startswith("/crawl/"):
                 resource = f"crawl:{path.split('/')[2]}"
-            if resource is not None and not await asyncio.to_thread(
+            # A keyed reprocess retry authorizes its independently owned target
+            # receipt even if the original source has since been pruned. New
+            # admission checks the source grant before copying and at commit.
+            keyed_reprocess = (
+                request.method == "POST"
+                and re.fullmatch(r"/jobs/[^/]+/reprocess", path) is not None
+                and bool(request.headers.getlist("Idempotency-Key"))
+            )
+            if resource is not None and not keyed_reprocess and not await asyncio.to_thread(
                 owns_resource,
                 store,
                 resource,
@@ -1017,9 +1056,15 @@ async def _call_create_job(
 
 
 @app.post("/jobs", response_model=JobSnapshotResponse, status_code=status.HTTP_202_ACCEPTED)
-async def create_job(request: JobCreateRequest) -> JobSnapshotResponse:
+async def create_job(request: JobCreateRequest, http_request: Request) -> JobSnapshotResponse:
+    key = _request_idempotency_key(http_request)
     try:
-        snapshot = await JOB_MANAGER.create_job(request)
+        if key is None:
+            snapshot = await JOB_MANAGER.create_job(request)
+        else:
+            snapshot = await JOB_MANAGER.create_job(request, idempotency_key=key)
+    except CaptureAdmissionConflict:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return _snapshot_to_response(snapshot)
@@ -3095,10 +3140,14 @@ async def job_reprocess(
     http_request: Request,
 ) -> JobReprocessResponse:
     """Create a new OCR job from this owner's verified, completed browser capture."""
+    key = _request_idempotency_key(http_request)
     try:
         receipt = await JOB_MANAGER.reprocess_job(
             job_id, request, owner=get_request_owner(http_request),
+            **({"idempotency_key": key} if key is not None else {}),
         )
+    except CaptureAdmissionConflict:
+        raise
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Job not found") from exc
     except ValueError as exc:
