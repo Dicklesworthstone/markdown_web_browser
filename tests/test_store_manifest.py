@@ -1126,6 +1126,58 @@ async def test_reprocess_dispatch_never_falls_back_when_checkpoint_evidence_is_l
         await reopened.aclose()
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_parallel_store_startup_shares_one_complete_schema(tmp_path, legacy):
+    from threading import Barrier
+
+    config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    if legacy:
+        with sqlite3.connect(config.db_path) as conn:
+            conn.execute("CREATE TABLE api_keys (id INTEGER PRIMARY KEY)")
+            conn.execute("INSERT INTO api_keys VALUES (7)")
+    barrier = Barrier(8)
+
+    def open_replica(_):
+        barrier.wait(timeout=30)
+        replica = Store(config)
+        try:
+            with replica.engine.connect() as conn:
+                assert conn.exec_driver_sql(
+                    "SELECT count(*) FROM section_embeddings"
+                ).scalar_one() == 0
+                if legacy:
+                    assert conn.exec_driver_sql(
+                        "SELECT is_admin FROM api_keys WHERE id=7"
+                    ).scalar_one() == 0
+                return conn.exec_driver_sql(
+                    "SELECT epoch FROM event_cursors WHERE scope_key=''"
+                ).scalar_one()
+        finally:
+            replica.engine.dispose()
+
+    with ThreadPoolExecutor(8) as replicas:
+        assert len(set(replicas.map(open_replica, range(8)))) == 1
+
+
+def test_interrupted_store_bootstrap_rolls_back_and_can_retry(tmp_path, monkeypatch):
+    config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+
+    def interrupt(*args):
+        raise RuntimeError("interrupted after schema creation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Store, "_ensure_indexes", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            Store(config)
+    with sqlite3.connect(config.db_path) as conn:
+        assert conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == []
+    reopened = Store(config)
+    try:
+        assert reopened.pending_dispatches() == []
+    finally:
+        reopened.engine.dispose()
+
+
 def test_dispatch_backend_migrates_existing_table_and_preserves_legacy_rows(tmp_path):
     config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
     options = {"url": "https://example.com/legacy", "tags": ["legacy"], "reuse_cache": False}

@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import stat
 from enum import Enum
 from pathlib import Path, PurePosixPath
@@ -28,6 +29,7 @@ import sqlite_vec
 import zstandard as zstd
 from sqlalchemy import Column, String, UniqueConstraint, event, func, or_, text, update
 from sqlalchemy.dialects.sqlite import JSON as SQLITE_JSON
+from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlmodel import Field, Session, SQLModel, col, create_engine, select
 from sqlmodel.sql.expression import SelectOfScalar
@@ -407,12 +409,16 @@ class Store:
         self._io_semaphore = asyncio.Semaphore(32)
         self._active_task_sessions: dict[int, int] = {}
         self.session_sharing_violations: int = 0
-        SQLModel.metadata.create_all(self.engine)
-        self._ensure_vec_table()
-        self._ensure_run_columns()
-        self._ensure_dispatch_columns()
-        self._ensure_indexes()
         with self.engine.begin() as conn:
+            # API replicas and workers can open the same new or legacy database
+            # at once. Acquire SQLite's writer lock before inspecting any schema,
+            # and publish the tables, migrations and cursor namespace together.
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            SQLModel.metadata.create_all(conn)
+            self._ensure_vec_table(conn)
+            self._ensure_run_columns(conn)
+            self._ensure_dispatch_columns(conn)
+            self._ensure_indexes(conn)
             columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(api_keys)")}
             if "is_admin" not in columns:
                 conn.exec_driver_sql(
@@ -439,7 +445,7 @@ class Store:
             return self._event_namespace.hex
         return uuid5(self._event_namespace, scope_key).hex
 
-    def _ensure_indexes(self) -> None:
+    def _ensure_indexes(self, conn: Connection) -> None:
         """Create workload-driven indexes on runs, links, webhooks, and embedding metadata."""
         index_ddls = (
             "CREATE INDEX IF NOT EXISTS idx_runs_status_started_at ON runs (status, started_at DESC)",
@@ -454,11 +460,10 @@ class Store:
             "CREATE INDEX IF NOT EXISTS idx_section_embedding_meta_run_model ON section_embedding_meta (run_id, model)",
             "CREATE INDEX IF NOT EXISTS idx_section_embedding_meta_model_dim ON section_embedding_meta (model, dim)",
         )
-        with self.engine.begin() as conn:
-            for ddl in index_ddls:
-                conn.exec_driver_sql(ddl)
+        for ddl in index_ddls:
+            conn.exec_driver_sql(ddl)
 
-    def _ensure_vec_table(self) -> None:
+    def _ensure_vec_table(self, conn: Connection) -> None:
         ddl = text(
             """
             CREATE VIRTUAL TABLE IF NOT EXISTS section_embeddings USING vec0(
@@ -470,35 +475,34 @@ class Store:
             )
             """.format(dim=EMBEDDING_DIM)
         )
-        with self.engine.begin() as conn:
-            conn.exec_driver_sql(ddl.text)
-            from .embeddings import ensure_embedding_sources
+        conn.exec_driver_sql(ddl.text)
+        from .embeddings import ensure_embedding_sources
 
-            ensure_embedding_sources(conn)
-            conn.exec_driver_sql(
-                """
-                CREATE TABLE IF NOT EXISTS section_embedding_meta (
-                    run_id TEXT NOT NULL,
-                    section_id TEXT NOT NULL,
-                    model TEXT NOT NULL,
-                    dim INTEGER NOT NULL,
-                    PRIMARY KEY (run_id, section_id)
-                )
-                """
+        ensure_embedding_sources(conn)
+        conn.exec_driver_sql(
+            """
+            CREATE TABLE IF NOT EXISTS section_embedding_meta (
+                run_id TEXT NOT NULL,
+                section_id TEXT NOT NULL,
+                model TEXT NOT NULL,
+                dim INTEGER NOT NULL,
+                PRIMARY KEY (run_id, section_id)
             )
-            conn.exec_driver_sql(
-                """
-                CREATE TABLE IF NOT EXISTS rate_limit_buckets (
-                    key TEXT PRIMARY KEY,
-                    capacity INTEGER NOT NULL,
-                    tokens REAL NOT NULL,
-                    refill_rate REAL NOT NULL,
-                    last_refill REAL NOT NULL
-                )
-                """
+            """
+        )
+        conn.exec_driver_sql(
+            """
+            CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+                key TEXT PRIMARY KEY,
+                capacity INTEGER NOT NULL,
+                tokens REAL NOT NULL,
+                refill_rate REAL NOT NULL,
+                last_refill REAL NOT NULL
             )
+            """
+        )
 
-    def _ensure_run_columns(self) -> None:
+    def _ensure_run_columns(self, conn: Connection) -> None:
         """Add newly introduced run columns when upgrading existing databases."""
 
         expected_types = {
@@ -529,41 +533,29 @@ class Store:
         # Valid SQLite column types for validation
         valid_types = {"INTEGER", "TEXT", "REAL", "JSON", "BLOB", "NUMERIC"}
 
-        with self.engine.begin() as conn:
-            existing = {
-                row[1]  # column name
-                for row in conn.exec_driver_sql("PRAGMA table_info(runs)")
-            }
-            for column, ddl in expected_types.items():
-                if column not in existing:
-                    # Validate column name and type to prevent SQL injection
-                    if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", column):
-                        raise ValueError(f"Invalid column name: {column}")
-                    if ddl not in valid_types:
-                        raise ValueError(f"Invalid column type: {ddl}")
+        existing = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(runs)")}
+        for column, ddl in expected_types.items():
+            if column not in existing:
+                # Validate column name and type to prevent SQL injection
+                if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", column):
+                    raise ValueError(f"Invalid column name: {column}")
+                if ddl not in valid_types:
+                    raise ValueError(f"Invalid column type: {ddl}")
 
-                    # Safe to use f-string now that inputs are validated
-                    conn.exec_driver_sql(f"ALTER TABLE runs ADD COLUMN {column} {ddl}")
+                conn.exec_driver_sql(f"ALTER TABLE runs ADD COLUMN {column} {ddl}")
 
-    def _ensure_dispatch_columns(self) -> None:
+    def _ensure_dispatch_columns(self, conn: Connection) -> None:
         """Retain existing Redis admissions when adding explicit local delivery."""
-        with self.engine.begin() as conn:
-            # Store construction can race across API and worker processes.
-            # Serialize the schema check and additive migration together.
-            conn.exec_driver_sql("BEGIN IMMEDIATE")
-            columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(capture_dispatch)")}
-            if "backend" not in columns:
-                conn.exec_driver_sql(
-                    "ALTER TABLE capture_dispatch ADD COLUMN backend "
-                    "TEXT NOT NULL DEFAULT 'redis'"
-                )
-            if "reprocess_source_sha256" not in columns:
-                conn.exec_driver_sql(
-                    "ALTER TABLE capture_dispatch ADD COLUMN reprocess_source_sha256 TEXT"
-                )
+        columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(capture_dispatch)")}
+        if "backend" not in columns:
             conn.exec_driver_sql(
-                "CREATE INDEX IF NOT EXISTS ix_capture_dispatch_backend ON capture_dispatch (backend)"
+                "ALTER TABLE capture_dispatch ADD COLUMN backend TEXT NOT NULL DEFAULT 'redis'"
             )
+        if "reprocess_source_sha256" not in columns:
+            conn.exec_driver_sql("ALTER TABLE capture_dispatch ADD COLUMN reprocess_source_sha256 TEXT")
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_capture_dispatch_backend ON capture_dispatch (backend)"
+        )
 
     @contextmanager
     def session(self) -> Generator[Session, None, None]:
@@ -4361,7 +4353,20 @@ def _create_engine(db_path: Path):
         dbapi_connection.enable_load_extension(True)
         sqlite_vec.load(dbapi_connection)
         # Enable WAL mode for concurrent read/write operations
-        result = dbapi_connection.execute("PRAGMA journal_mode=WAL").fetchone()
+        # Concurrent first opens can receive SQLITE_BUSY immediately during
+        # a journal-mode upgrade, even with sqlite3's busy timeout configured.
+        deadline = time.monotonic() + 30.0
+        while True:
+            try:
+                result = dbapi_connection.execute("PRAGMA journal_mode=WAL").fetchone()
+                break
+            except sqlite3.OperationalError as exc:
+                if (
+                    getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                time.sleep(0.05)
         if result and result[0].lower() != "wal":
             LOGGER.warning("Failed to enable WAL mode, got: %s", result[0])
         dbapi_connection.execute("PRAGMA synchronous=NORMAL").fetchone()
