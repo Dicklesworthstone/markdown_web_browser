@@ -48,6 +48,7 @@ class CitationError(ValueError):
 _SOURCE = re.compile(r"<!-- source: tile_(\d{1,10}),")
 _SOURCE_HASH = re.compile(r", sha256=([a-f0-9]{64})(?=,| )")
 _SOURCE_COMMENT = re.compile(r"<!-- source:[\s\S]*?-->")
+_COMMENT_LINE_END = re.compile(r"[ \t]*(?:\r\n|\n|\r|\Z)")
 _MARKDOWN_CONTROL = re.compile(
     r"(?P<appendix>^## Links Appendix\r?\n<!-- links-appendix:)"
     r"|(?P<comment><!--[\s\S]*?(?:-->|\Z))",
@@ -403,6 +404,47 @@ def _parse_link_evidence(
         else:
             ranges.append((left, right))
     return ranges, sorted(code)
+
+
+def strip_markdown_comments(markdown: str) -> str:
+    """Remove HTML comments while preserving literal code and link destinations."""
+    if "<!--" not in markdown:
+        return markdown
+    hidden, code = _parse_link_evidence(markdown)
+    protected = iter(sorted([*hidden, *code]))
+    span = next(protected, None)
+    pieces: list[str] = []
+    start = cursor = 0
+    while (opening := markdown.find("<!--", cursor)) >= 0:
+        while span is not None and span[1] <= opening:
+            span = next(protected, None)
+        if span is not None and span[0] <= opening:
+            cursor = span[1]
+            continue
+        backslash = opening
+        while backslash > 0 and markdown[backslash - 1] == "\\":
+            backslash -= 1
+        if (opening - backslash) % 2:
+            cursor = opening + 4
+            continue
+        closing = markdown.find("-->", opening + 4)
+        if closing < 0:
+            break
+        end = closing + 3
+        # A standalone marker owns its line ending. Inline comments must
+        # leave the next heading, paragraph or code block on its own line.
+        line_start = max(
+            start, markdown.rfind("\n", start, opening) + 1, markdown.rfind("\r", start, opening) + 1,
+        )
+        if not markdown[line_start:opening].strip(" \t"):
+            newline = _COMMENT_LINE_END.match(markdown, end)
+            if newline:
+                opening = line_start
+                end = newline.end()
+        pieces.append(markdown[start:opening])
+        start = cursor = end
+    pieces.append(markdown[start:])
+    return "".join(pieces)
 
 
 def inline_markdown_links(markdown: str) -> list[MarkdownLinkTarget]:

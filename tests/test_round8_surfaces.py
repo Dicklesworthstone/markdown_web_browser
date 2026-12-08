@@ -83,6 +83,29 @@ def test_export_strips_provenance(monkeypatch: pytest.MonkeyPatch, client: TestC
     assert body["truncated"] is False
 
 
+@pytest.mark.parametrize("route", ["export.md", "result.md?raw=true", "result.md/raw"])
+def test_clean_markdown_preserves_literal_examples_and_line_boundaries(
+    monkeypatch: pytest.MonkeyPatch, client: TestClient, route: str,
+) -> None:
+    literal = (
+        "    <!-- indented example -->\r\n\r\n"
+        "~~~~html\r\n<!-- source: tile_0009, example -->\r\n~~~~\r\n"
+        "Inline `<!-- unclosed example` and \\<!-- escaped -->.\r\n"
+        '[manual](https://example.org "use <!-- literal -->")\r\n'
+    )
+    md = literal + "<!-- source: tile_0001, metadata -->  \r\nBody<!-- inline -->\r\n# Next\r\n"
+    expected = literal + "Body\r\n# Next\r\n"
+    monkeypatch.setattr(type(main_mod.store), "read_markdown", lambda self, jid: md)
+    response = client.get(f"/jobs/abc/{route}")
+    assert response.status_code == 200
+    if route == "export.md":
+        assert response.json()["markdown"] == expected
+        assert response.json()["char_count"] == len(expected)
+        assert client.get("/jobs/abc/export.md?strip_provenance=false").json()["markdown"] == md
+    else:
+        assert response.text == expected
+
+
 def test_queries_returns_sections_and_links(
     monkeypatch: pytest.MonkeyPatch, client: TestClient
 ) -> None:

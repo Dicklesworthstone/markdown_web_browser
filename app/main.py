@@ -30,7 +30,9 @@ from prometheus_client import start_http_server
 from prometheus_fastapi_instrumentator import Instrumentator
 
 from app import metrics
-from app.citations import CitationError, SpanCitation, artifact_source_identities, cite_span
+from app.citations import (
+    CitationError, SpanCitation, artifact_source_identities, cite_span, strip_markdown_comments,
+)
 from app.auth import AUTH_CONTEXT, authenticate, current_owner, owns_resource
 from app.rate_limit import consume_shared
 from app.queue import JobQueue
@@ -2358,9 +2360,7 @@ async def job_export_md(
     if not md:
         raise HTTPException(status_code=404, detail="Markdown not available")
     if strip_provenance:
-        import re as _re
-
-        md = _re.sub(r"<!--.*?-->\n?", "", md, flags=_re.DOTALL).strip()
+        md = await asyncio.to_thread(strip_markdown_comments, md)
     truncated = False
     if max_chars is not None and len(md) > max_chars:
         md = md[:max_chars]
@@ -3431,9 +3431,7 @@ async def job_markdown(job_id: str, raw: bool = False) -> PlainTextResponse:
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Markdown not available yet") from None
     if raw:
-        import re as _re
-
-        markdown = _re.sub(r"<!--[\s\S]*?-->\n?", "", markdown, flags=_re.DOTALL).strip()
+        markdown = await asyncio.to_thread(strip_markdown_comments, markdown)
     return PlainTextResponse(markdown, media_type="text/markdown")
 
 
