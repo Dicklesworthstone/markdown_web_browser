@@ -374,6 +374,10 @@ def request_from_manifest(manifest: Mapping[str, Any]) -> JobCreateRequest:
     return JobCreateRequest.model_validate(options)
 
 
+class _JobDeadlineExpired(TimeoutError):
+    """The manager's capture deadline expired while the runner was active."""
+
+
 class JobManager:
     """In-memory job registry backed by Store persistence."""
 
@@ -2626,12 +2630,18 @@ class JobManager:
                 config=config,
                 request=request,
             )
-            if self._job_timeout_seconds > 0:
-                capture_result, tile_artifacts = await asyncio.wait_for(
-                    runner_coro, timeout=float(self._job_timeout_seconds)
-                )
-            else:
-                capture_result, tile_artifacts = await runner_coro
+            deadline = asyncio.timeout(self._job_timeout_seconds if self._job_timeout_seconds > 0 else None)
+            try:
+                async with deadline:
+                    capture_result, tile_artifacts = await runner_coro
+            except TimeoutError as exc:
+                if deadline.expired():
+                    raise _JobDeadlineExpired from exc
+                raise
+            # A runner may finish its cleanup and suppress deadline cancellation.
+            # Its late result must never be published as a successful capture.
+            if deadline.expired():
+                raise _JobDeadlineExpired
             cancellation = await _await_thread_write(cancel_reason, job_id=job_id)
             if cancellation is not None:
                 self._snapshots[job_id]["error"] = cancellation
@@ -2670,7 +2680,7 @@ class JobManager:
             if self._is_terminal(job_id) and not self._state_is(job_id, JobState.DONE):
                 raise asyncio.CancelledError
             self._set_state(job_id, JobState.DONE)
-        except asyncio.TimeoutError:
+        except _JobDeadlineExpired:
             timeout_msg = f"Job timeout after {self._job_timeout_seconds}s"
             await self._restore_source_artifacts(job_id)
             self._set_error(job_id, timeout_msg)

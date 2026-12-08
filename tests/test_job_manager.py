@@ -3107,6 +3107,49 @@ async def test_job_timeout_marks_failed_and_persists(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_late_runner_result_cannot_complete_timed_out_job(tmp_path: Path):
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+
+    async def runner(**kwargs):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return await _fake_runner(**kwargs)
+
+    manager = JobManager(store=store, runner=runner, job_timeout_seconds=1)
+    try:
+        job = await manager.create_job(JobCreateRequest(url="https://example.com/late-result"))
+        await manager._tasks[job["id"]]
+        record = store.fetch_run(job["id"])
+        assert record is not None and record.status == JobState.FAILED
+        events = store.read_job_events(job["id"], owner=None)
+        assert events[-1]["snapshot"]["error"] == "Job timeout after 1s"
+        assert all(event.get("snapshot", {}).get("state") != JobState.DONE for event in events)
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deadline_seconds", [0, 600])
+async def test_runner_timeout_keeps_its_own_error(tmp_path: Path, deadline_seconds):
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+
+    async def runner(**kwargs):
+        raise TimeoutError("OCR provider read timed out")
+
+    manager = JobManager(store=store, runner=runner, job_timeout_seconds=deadline_seconds)
+    try:
+        job = await manager.create_job(JobCreateRequest(url="https://example.com/provider-timeout"))
+        with pytest.raises(TimeoutError, match="OCR provider read timed out"):
+            await manager._tasks[job["id"]]
+        record = store.fetch_run(job["id"])
+        assert record is not None and record.status == JobState.FAILED
+        assert store.read_job_events(job["id"], owner=None)[-1]["snapshot"]["error"] == "OCR provider read timed out"
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.asyncio
 async def test_job_manager_shutdown_cancels_active_tasks(tmp_path: Path):
     """JobManager.shutdown cancels all in-flight tasks and stops the watchdog."""
     config = StorageConfig(cache_root=tmp_path / "cache", db_path=tmp_path / "runs.db")
