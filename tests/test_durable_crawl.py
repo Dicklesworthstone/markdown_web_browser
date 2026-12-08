@@ -677,7 +677,8 @@ def _seed_crawl_catalog(store):
     journal.complete_page("alice-cancelled", cancelled, owner="owner:alice", status="cancelled")
     assert journal.request_cancel("alice-cancelled", owner="owner:alice")
     assert journal.finish_if_idle("alice-completed", owner="owner:alice")
-    journal.fail("alice-failed", owner="owner:alice", error="durable traversal failure")
+    journal.request_failure("alice-failed", owner="owner:alice", error="durable traversal failure")
+    assert journal.finish_if_idle("alice-failed", owner="owner:alice")
     with store.engine.begin() as connection:
         connection.exec_driver_sql(
             "UPDATE crawl_runs SET started_at=? WHERE crawl_id=?",
@@ -1252,26 +1253,24 @@ async def test_owned_sdk_manager_drains_before_store_close(tmp_path, monkeypatch
     from app.jobs import JobShutdownTimeout
 
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
-    cancelling, release, shutdown_started, timed_out = (asyncio.Event() for _ in range(4))
+    entered, cancelling, release, shutdown_started, timed_out = (asyncio.Event() for _ in range(5))
     closed = []
 
     async def allow(self, url):
         return True
 
     async def runner(**kwargs):
-        await _fake_runner(**kwargs)
-        store.update_status(
-            job_id=kwargs["job_id"], status="DONE", finished_at=datetime.now(timezone.utc)
-        )
-        await manager._adopt_committed_terminal(kwargs["job_id"])
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            cancelling.set()
-            await release.wait()
-            raise
+        if kwargs["url"].endswith("/background"):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelling.set()
+                await release.wait()
+                raise
+        return await _fake_runner(**kwargs)
 
-    manager = JobManager(store=store, runner=runner)
+    manager = JobManager(store=store, runner=runner, max_active_jobs=2)
     shutdown, close = manager.shutdown, store.aclose
 
     async def bounded_shutdown():
@@ -1287,6 +1286,10 @@ async def test_owned_sdk_manager_drains_before_store_close(tmp_path, monkeypatch
         closed.append(True)
         await close()
 
+    # The seed must release its own writer before its parent completes. SDK
+    # shutdown still owns other captures admitted on the same manager.
+    await manager.create_job(JobCreateRequest(url="https://example.com/background", reuse_cache=False))
+    await asyncio.wait_for(entered.wait(), 3)
     monkeypatch.setattr(RobotsChecker, "can_fetch", allow)
     monkeypatch.setattr(jobs_module, "JobManager", lambda: manager)
     monkeypatch.setattr(manager, "shutdown", bounded_shutdown)
@@ -1312,3 +1315,638 @@ async def test_owned_sdk_manager_drains_before_store_close(tmp_path, monkeypatch
         await asyncio.gather(caller, return_exceptions=True)
         await manager.wait_closed()
         await close()
+
+
+_SAVED_CRAWL_POLICY = "olmOCR-2-7B-1025-FP8"
+
+
+async def wait_refusal(journal, crawl_id, *, owner="alice"):
+    async with asyncio.timeout(5):
+        while True:
+            record = await asyncio.to_thread(journal.get, crawl_id, owner=owner)
+            if record is not None and record.error is not None:
+                return record
+            await asyncio.sleep(0.02)
+
+
+@pytest.mark.parametrize("policy", ["private-unknown-policy", "GLM-OCR-MaaS"])
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_recovered_policy_refusal_finishes_without_allocating_a_child(
+    tmp_path, policy, cancelled,
+):
+    storage = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store, peer_store = Store(storage), Store(storage)
+    calls = []
+
+    async def runner(**kwargs):
+        calls.append(kwargs["job_id"])
+        return await _fake_runner(**kwargs)
+
+    manager = JobManager(store=peer_store, runner=runner)
+    crawler = CrawlOrchestrator(job_manager=manager)
+    journal = CrawlStore(store)
+    crawl_id = "refused-policy"
+    try:
+        journal.create(
+            crawl_id=crawl_id, owner="alice", config=asdict(crawl_config(max_depth=0, max_pages=1)),
+            options={"ocr_policy": policy, "reuse_cache": False}, limit=1,
+        )
+        page = journal.activate_page(crawl_id, "https://example.com/", owner="alice")
+        assert page is not None and page.job_id
+        if cancelled:
+            assert journal.request_cancel(crawl_id, owner="alice")
+        await crawler.recover_pending()
+        with queued_owner("bob"):
+            assert await crawler.aget_crawl_status(crawl_id) is None
+            assert not await crawler.cancel_crawl(crawl_id)
+        with queued_owner("alice"):
+            result = await wait_status(crawler, crawl_id, status="cancelled" if cancelled else "failed")
+        assert result["finished_at"] and result["active"] == 0
+        assert result["results"][0]["job_id"] == page.job_id
+        assert result["results"][0]["status"] == ("cancelled" if cancelled else "failed")
+        assert result["cancel_requested"] is cancelled
+        if cancelled:
+            assert result["error"] is None
+        else:
+            assert result["error"] == "Saved crawl request is no longer valid; review its URL, profile and OCR policy"
+            assert policy not in result["error"]
+        assert calls == [] and store.fetch_run(page.job_id) is None
+        assert crawl_id not in {record.crawl_id for record in journal.recoverable(limit=10)}
+        replacement = journal.create(
+            crawl_id="after-refusal", owner="alice", config=asdict(crawl_config()),
+            options={"reuse_cache": False}, limit=1,
+        )
+        assert replacement.crawl_id == "after-refusal"
+    finally:
+        await crawler.shutdown()
+        await manager.shutdown()
+        await peer_store.aclose()
+        await store.aclose()
+
+
+@pytest.mark.parametrize("failure", ["capacity", "journal", "profile-storage"])
+async def test_transient_admission_failure_retries_the_same_reserved_child(
+    tmp_path, monkeypatch, failure,
+):
+    from app.jobs import EventPersistenceError, JobCapacityError
+    from app.profiles import ProfileError
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    calls, attempts = [], []
+
+    async def runner(**kwargs):
+        calls.append(kwargs["job_id"])
+        return await _fake_runner(**kwargs)
+
+    manager = JobManager(store=store, runner=runner)
+    crawler = CrawlOrchestrator(job_manager=manager)
+    journal = CrawlStore(store)
+    ensure = manager.ensure_crawl_child
+
+    async def unavailable_once(job_id, request, *, owner):
+        attempts.append(job_id)
+        if len(attempts) == 1:
+            if failure == "capacity":
+                raise JobCapacityError("Capture queue unavailable, retry later")
+            if failure == "journal":
+                raise EventPersistenceError("Capture admission journal is unavailable")
+            raise ProfileError("unavailable", "Profile storage is unavailable")
+        return await ensure(job_id, request, owner=owner)
+
+    monkeypatch.setattr(manager, "ensure_crawl_child", unavailable_once)
+    try:
+        journal.create(
+            crawl_id="transient-admission", owner="alice",
+            config=asdict(crawl_config(max_depth=0, max_pages=1)),
+            options={"reuse_cache": False}, limit=1,
+        )
+        page = journal.activate_page("transient-admission", "https://example.com/", owner="alice")
+        assert page is not None and page.job_id
+        await crawler.recover_pending()
+        if failure != "capacity":
+            await asyncio.wait_for(crawler._tasks["transient-admission"], 3)
+            paused = journal.get("transient-admission", owner="alice")
+            assert paused is not None and paused.error is None and paused.finished_at is None
+            assert journal.active_pages("transient-admission", owner="alice")[0].job_id == page.job_id
+            assert store.fetch_run(page.job_id) is None
+            await crawler.recover_pending()
+        with queued_owner("alice"):
+            result = await wait_status(crawler, "transient-admission")
+        assert result["error"] is None and not result["cancel_requested"]
+        assert result["completed"] == 1 and result["failed"] == 0
+        assert result["results"][0]["job_id"] == page.job_id
+        assert len(attempts) >= 2 and set(attempts) == {page.job_id}
+        assert calls == [page.job_id]
+        with store.engine.connect() as connection:
+            assert connection.exec_driver_sql("SELECT count(*) FROM runs").scalar_one() == 1
+    finally:
+        await crawler.shutdown()
+        await manager.shutdown()
+        await store.aclose()
+
+
+async def test_malformed_capture_profile_is_a_safe_permanent_crawl_refusal(tmp_path, monkeypatch):
+    import app.jobs as jobs
+    from app.profiles import profile_state_path
+    from uuid import uuid4
+
+    profiles = tmp_path / "profiles"
+    monkeypatch.setattr(
+        jobs, "global_settings",
+        replace(jobs.global_settings, storage=replace(jobs.global_settings.storage, profiles_root=profiles)),
+    )
+    secret = uuid4().hex
+    path = profile_state_path(profiles, "broken", owner="alice")
+    path.parent.mkdir(parents=True)
+    path.write_text('{"cookies":[{"name":"' + secret + '"}],"origins":[]}', encoding="utf-8")
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store, runner=_fake_runner)
+    crawler = CrawlOrchestrator(job_manager=manager)
+    journal = CrawlStore(store)
+    try:
+        journal.create(
+            crawl_id="broken-profile", owner="alice",
+            config=asdict(crawl_config(max_depth=0, max_pages=1)),
+            options={"profile_id": "broken", "reuse_cache": False}, limit=1,
+        )
+        page = journal.activate_page("broken-profile", "https://example.com/", owner="alice")
+        assert page is not None and page.job_id
+        await crawler.recover_pending()
+        with queued_owner("alice"):
+            result = await wait_status(crawler, "broken-profile", status="failed")
+        assert result["failed"] == 1 and result["active"] == 0
+        assert "invalid_state" in result["error"]
+        assert secret not in str(result) and str(path) not in str(result)
+        assert result["results"][0]["job_id"] == page.job_id
+        assert store.fetch_run(page.job_id) is None
+    finally:
+        await crawler.shutdown()
+        await manager.shutdown()
+        await store.aclose()
+
+
+@pytest.mark.parametrize("phase", ["done", "live-done", "cancelled"])
+async def test_retired_policy_preserves_completed_child_and_existing_cancellation(
+    tmp_path, monkeypatch, phase,
+):
+    import app.ocr_policy as policy
+
+    storage = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store, peer_store = Store(storage), Store(storage)
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def runner(**kwargs):
+        calls.append(kwargs["job_id"])
+        if phase == "cancelled":
+            entered.set()
+            await asyncio.Event().wait()
+        result = await _fake_runner(**kwargs)
+        if phase == "live-done":
+            store.update_status(
+                job_id=kwargs["job_id"], status="DONE", finished_at=datetime.now(timezone.utc),
+            )
+            entered.set()
+            await release.wait()
+        return result
+
+    manager = JobManager(store=store, runner=runner)
+    peer = JobManager(store=peer_store, runner=runner)
+    crawler = CrawlOrchestrator(job_manager=manager if phase == "live-done" else peer)
+    journal = CrawlStore(store)
+    try:
+        journal.create(
+            crawl_id="retired-policy", owner="alice",
+            config=asdict(crawl_config(max_depth=0, max_pages=1)),
+            options={"ocr_policy": _SAVED_CRAWL_POLICY, "reuse_cache": False}, limit=1,
+        )
+        page = journal.activate_page("retired-policy", "https://example.com/", owner="alice")
+        assert page is not None and page.job_id
+        with queued_owner("alice"):
+            await manager.ensure_crawl_child(
+                page.job_id, JobCreateRequest(url=page.url, ocr_policy=_SAVED_CRAWL_POLICY, reuse_cache=False),
+                owner="alice",
+            )
+            if phase == "done":
+                await wait_child(manager, page.job_id)
+                await manager.wait_for_job_cleanup(page.job_id)
+            else:
+                await asyncio.wait_for(entered.wait(), 3)
+        monkeypatch.setattr(policy, "load_model_policies", lambda: ())
+        if phase == "cancelled":
+            assert journal.request_cancel("retired-policy", owner="alice")
+        await crawler.recover_pending()
+        if phase == "live-done":
+            async with asyncio.timeout(3):
+                while manager._snapshots[page.job_id]["state"] != "DONE":
+                    await asyncio.sleep(0.01)
+            pending = journal.get("retired-policy", owner="alice")
+            assert pending is not None and pending.status == "running"
+            assert pending.error is None and pending.finished_at is None
+            assert not manager._tasks[page.job_id].done()
+            release.set()
+        with queued_owner("alice"):
+            result = await wait_status(crawler, "retired-policy", status="cancelled" if phase == "cancelled" else "completed")
+        assert result["error"] is None and result["active"] == 0
+        assert result["completed"] == (0 if phase == "cancelled" else 1)
+        assert result["results"][0]["job_id"] == page.job_id
+        assert result["results"][0]["status"] == ("cancelled" if phase == "cancelled" else "success")
+        record = store.fetch_run(page.job_id)
+        assert record is not None and record.status == ("CANCELLED" if phase == "cancelled" else "DONE")
+        assert calls == [page.job_id]
+    finally:
+        release.set()
+        await crawler.shutdown()
+        await manager.shutdown()
+        await peer.shutdown()
+        await store.aclose()
+        await peer_store.aclose()
+
+
+@pytest.mark.parametrize("terminal_first", [True, False])
+async def test_refusal_race_preserves_the_first_durable_outcome(tmp_path, monkeypatch, terminal_first):
+    from arq import Retry
+    from app.queue import capture_writer_lock
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    entered, publish, committed, release = (asyncio.Event() for _ in range(4))
+    calls = []
+
+    async def runner(**kwargs):
+        calls.append(kwargs["job_id"])
+        result = await _fake_runner(**kwargs)
+        store.write_links(job_id=kwargs["job_id"], links=[{"href": "/must-not-expand"}])
+        if not terminal_first:
+            entered.set()
+            await publish.wait()
+            store.update_status(
+                job_id=kwargs["job_id"], status="DONE", finished_at=datetime.now(timezone.utc),
+            )
+            committed.set()
+            await release.wait()
+        return result
+
+    manager = JobManager(store=store, runner=runner)
+    crawler = CrawlOrchestrator(job_manager=manager)
+    journal = CrawlStore(store)
+    ensure = manager.ensure_crawl_child
+
+    async def refuse_after_commit(job_id, request, *, owner):
+        await ensure(job_id, request, owner=owner)
+        await wait_child(manager, job_id)
+        await manager.wait_for_job_cleanup(job_id)
+        raise ValueError("private admission details must not replace a committed result")
+
+    try:
+        journal.create(
+            crawl_id="refusal-order", owner="alice",
+            config=asdict(crawl_config(max_depth=0 if terminal_first else 1, max_pages=2)),
+            options={"reuse_cache": False}, limit=1,
+        )
+        page = journal.activate_page("refusal-order", "https://example.com/", owner="alice")
+        assert page is not None and page.job_id
+        if terminal_first:
+            monkeypatch.setattr(manager, "ensure_crawl_child", refuse_after_commit)
+        else:
+            with queued_owner("alice"):
+                await manager.ensure_crawl_child(page.job_id, JobCreateRequest(url=page.url, reuse_cache=False), owner="alice")
+            await asyncio.wait_for(entered.wait(), 3)
+            journal.request_failure("refusal-order", owner="alice", error="Earlier admission refusal", page=page)
+            journal.request_cancel("refusal-order", owner="alice")
+            publish.set()
+            await asyncio.wait_for(committed.wait(), 3)
+        await crawler.recover_pending()
+        if not terminal_first:
+            async with asyncio.timeout(3):
+                while manager._snapshots[page.job_id]["state"] != "DONE":
+                    await asyncio.sleep(0.01)
+            pending = journal.get("refusal-order", owner="alice")
+            assert pending is not None and pending.status == "running"
+            assert pending.finished_at is None and pending.error == "Earlier admission refusal"
+            with pytest.raises(Retry), capture_writer_lock(store.db_path, page.job_id, retry_delay=1):
+                pytest.fail("the parent acknowledged a terminal child before writer cleanup")
+            release.set()
+        with queued_owner("alice"):
+            result = await wait_status(crawler, "refusal-order", status="completed" if terminal_first else "failed")
+        assert result["completed"] == 1 and result["failed"] == result["active"] == result["pending"] == 0
+        assert result["error"] == (None if terminal_first else "Earlier admission refusal")
+        assert result["results"][0]["job_id"] == page.job_id
+        assert result["results"][0]["status"] == "success"
+        assert store.dispatch_cancel_reason(page.job_id) is None
+        assert calls == [page.job_id]
+    finally:
+        publish.set()
+        release.set()
+        await crawler.shutdown()
+        await manager.shutdown()
+        await store.aclose()
+
+
+@pytest.mark.parametrize(("phase", "conflict"), [
+    ("done", "policy"), ("running", "policy"), ("cancelled", "policy"), ("done", "route"),
+    ("done", "malformed-dispatch"),
+])
+async def test_conflicting_child_is_never_adopted_or_cancelled_by_a_crawl(
+    tmp_path, monkeypatch, phase, conflict,
+):
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def runner(**kwargs):
+        if phase != "done":
+            entered.set()
+            await release.wait()
+        return await _fake_runner(**kwargs)
+
+    manager = JobManager(store=store, runner=runner)
+    crawler = CrawlOrchestrator(job_manager=manager)
+    journal = CrawlStore(store)
+    config = replace(crawl_config(max_depth=0, max_pages=1), seed_url="https://example.com/#/intended")
+    try:
+        journal.create(
+            crawl_id="conflicting-child", owner="alice", config=asdict(config),
+            options={"ocr_policy": _SAVED_CRAWL_POLICY, "reuse_cache": False}, limit=1,
+        )
+        page = journal.activate_page("conflicting-child", config.seed_url, owner="alice")
+        assert page is not None and page.job_id
+        request = JobCreateRequest(
+            url="https://example.com/#/different-route" if conflict == "route" else page.url,
+            ocr_policy="olmOCR-2-7B-1025" if conflict == "policy" else _SAVED_CRAWL_POLICY,
+            reuse_cache=False,
+        )
+        with queued_owner("alice"):
+            await manager.ensure_crawl_child(page.job_id, request, owner="alice")
+            if phase == "done":
+                await wait_child(manager, page.job_id)
+                await manager.wait_for_job_cleanup(page.job_id)
+            else:
+                await asyncio.wait_for(entered.wait(), 3)
+        if phase == "cancelled":
+            assert journal.request_cancel("conflicting-child", owner="alice")
+        if conflict == "malformed-dispatch":
+            with store.engine.begin() as connection:
+                connection.exec_driver_sql("UPDATE capture_dispatch SET request='null' WHERE job_id=?", (page.job_id,))
+        await crawler.recover_pending()
+        with queued_owner("alice"):
+            result = await wait_status(crawler, "conflicting-child", status="cancelled" if phase == "cancelled" else "failed")
+        assert result["completed"] == 0 and result["active"] == 0
+        assert result["results"][0]["job_id"] == page.job_id
+        assert store.dispatch_cancel_reason(page.job_id) is None
+        record = store.fetch_run(page.job_id)
+        assert record is not None and record.status == ("DONE" if phase == "done" else "CAPTURING")
+        if phase != "done":
+            assert not manager._tasks[page.job_id].done() and not manager._tasks[page.job_id].cancelling()
+        else:
+            assert result["results"][0]["status"] == "failed"
+    finally:
+        release.set()
+        await crawler.shutdown()
+        await manager.shutdown()
+        await store.aclose()
+
+
+async def test_crawl_reuses_cached_capture_with_equivalent_url_identity(tmp_path, monkeypatch):
+    import app.jobs as jobs
+
+    monkeypatch.setattr(
+        jobs, "global_settings",
+        replace(jobs.global_settings, ocr=replace(jobs.global_settings.ocr, local_url="")),
+    )
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    calls = []
+
+    async def runner(**kwargs):
+        calls.append(kwargs["job_id"])
+        return await _fake_runner(**kwargs)
+
+    manager = JobManager(store=store, runner=runner)
+    crawler = CrawlOrchestrator(job_manager=manager)
+    try:
+        source = await manager.create_job(JobCreateRequest(url="https://example.com/", reuse_cache=False))
+        await manager._tasks[source["id"]]
+        store.write_markdown(job_id=source["id"], content="# Reusable captured page\n")
+        config = replace(crawl_config(max_depth=0, max_pages=1), seed_url="https://example.com")
+        crawl_id = await crawler.start_crawl(config, reuse_cache=True)
+        result = await wait_status(crawler, crawl_id)
+        assert result["completed"] == 1 and result["failed"] == 0 and result["error"] is None
+        page = result["results"][0]
+        assert page["url"] == "https://example.com" and page["job_id"] != source["id"]
+        record = store.fetch_run(page["job_id"])
+        assert record is not None and record.url == "https://example.com/"
+        snapshot = manager.get_snapshot(page["job_id"])
+        assert snapshot is not None and snapshot["cache_hit"]
+        assert snapshot["cache_source_job_id"] == source["id"]
+        assert calls == [source["id"]]
+    finally:
+        await crawler.shutdown()
+        await manager.shutdown()
+        await store.aclose()
+
+
+@pytest.mark.parametrize("phase", ["pending", "done", "running"])
+async def test_malformed_saved_config_reconciles_owned_children_before_finishing(tmp_path, phase):
+    import json
+    from arq import Retry
+    from app.queue import capture_writer_lock
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    entered, cancelling, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def runner(**kwargs):
+        calls.append(kwargs["job_id"])
+        if phase == "running":
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelling.set()
+                await release.wait()
+        result = await _fake_runner(**kwargs)
+        store.write_links(job_id=kwargs["job_id"], links=[{"href": "/must-not-expand"}])
+        return result
+
+    manager = JobManager(store=store, runner=runner, job_timeout_seconds=0)
+    crawler = CrawlOrchestrator(job_manager=manager)
+    journal = CrawlStore(store)
+    config = asdict(crawl_config(max_depth=1, max_pages=2))
+    page = None
+    try:
+        journal.create(crawl_id="bad-config", owner="alice", config=config, options={"reuse_cache": False}, limit=1)
+        if phase != "pending":
+            page = journal.activate_page("bad-config", "https://example.com/", owner="alice")
+            assert page is not None and page.job_id
+            with queued_owner("alice"):
+                await manager.ensure_crawl_child(page.job_id, JobCreateRequest(url=page.url, reuse_cache=False), owner="alice")
+                if phase == "done":
+                    await wait_child(manager, page.job_id)
+                    await manager.wait_for_job_cleanup(page.job_id)
+                else:
+                    await asyncio.wait_for(entered.wait(), 3)
+        config["max_pages"] = "invalid-limit"
+        with store.engine.begin() as connection:
+            connection.exec_driver_sql("UPDATE crawl_runs SET config=? WHERE crawl_id=?", (json.dumps(config), "bad-config"))
+        await crawler.recover_pending()
+        if phase == "running":
+            assert page is not None and page.job_id
+            await asyncio.wait_for(cancelling.wait(), 3)
+            pending = journal.get("bad-config", owner="alice")
+            assert pending is not None and pending.status == "running" and pending.finished_at is None
+            assert pending.error == "Saved crawl configuration is no longer valid"
+            with pytest.raises(Retry), capture_writer_lock(store.db_path, page.job_id, retry_delay=1):
+                pytest.fail("invalid configuration released an owned writer before cleanup")
+            release.set()
+        with queued_owner("alice"):
+            result = await wait_status(crawler, "bad-config", status="failed")
+        assert result["error"] == "Saved crawl configuration is no longer valid"
+        assert result["finished_at"] and result["active"] == 0
+        assert result["completed"] == (1 if phase == "done" else 0)
+        assert result["failed"] == (1 if phase == "running" else 0)
+        assert result["discovered"] == 1
+        assert calls == ([] if page is None else [page.job_id])
+        if page is not None:
+            assert page.job_id is not None
+            assert result["results"][0]["job_id"] == page.job_id
+            saved = store.fetch_run(page.job_id)
+            assert saved is not None and saved.status == ("DONE" if phase == "done" else "CANCELLED")
+    finally:
+        release.set()
+        await crawler.shutdown()
+        await manager.shutdown()
+        await store.aclose()
+
+
+@pytest.mark.parametrize("phase", ["late-admission", "terminal-writer"])
+async def test_parallel_refusal_retains_sibling_ownership_through_pause_and_recovery(
+    tmp_path, monkeypatch, phase,
+):
+    from arq import Retry
+    from app.queue import capture_writer_lock
+
+    storage = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store, peer_store = Store(storage), Store(storage)
+    a_entered, b_admitting, admit, refuse, b_entered, cancelling, release, observed = (
+        asyncio.Event() for _ in range(8)
+    )
+    calls, identities = [], {}
+
+    async def runner(**kwargs):
+        name, job_id = kwargs["url"].removeprefix("https://example.com/"), kwargs["job_id"]
+        calls.append(name)
+        if name == "b":
+            b_entered.set()
+            if phase == "late-admission":
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelling.set()
+                    await release.wait()
+            else:
+                result = await _fake_runner(**kwargs)
+                store.write_links(job_id=job_id, links=[{"href": "/grandchild"}])
+                store.update_status(job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc))
+                await release.wait()
+                return result
+        result = await _fake_runner(**kwargs)
+        if name == "":
+            store.write_links(job_id=job_id, links=[{"href": f"/{child}"} for child in ("a", "b", "c")])
+        return result
+
+    manager = JobManager(store=store, runner=runner, job_timeout_seconds=0)
+    peer = JobManager(store=peer_store, runner=_fake_runner)
+    crawler, after = CrawlOrchestrator(job_manager=manager), CrawlOrchestrator(job_manager=peer)
+    journal = CrawlStore(store)
+    ensure, adopt = manager.ensure_crawl_child, manager._adopt_committed_terminal
+    pause = None
+
+    async def gated_admission(job_id, request, *, owner):
+        name = request.url.removeprefix("https://example.com/")
+        identities[name] = job_id
+        if name == "a":
+            a_entered.set()
+            await refuse.wait()
+            raise ValueError("private admission details")
+        if name == "b":
+            b_admitting.set()
+            if phase == "late-admission":
+                await admit.wait()
+            result = await ensure(job_id, request, owner=owner)
+            await b_entered.wait()
+            return result
+        return await ensure(job_id, request, owner=owner)
+
+    async def observed_terminal(job_id):
+        result = await adopt(job_id)
+        if job_id == identities.get("b") and result:
+            observed.set()
+        return result
+
+    monkeypatch.setattr(manager, "ensure_crawl_child", gated_admission)
+    monkeypatch.setattr(manager, "_adopt_committed_terminal", observed_terminal)
+    try:
+        with queued_owner("alice"):
+            crawl_id = await crawler.start_crawl(crawl_config(max_depth=2, max_pages=5, max_concurrency=2), reuse_cache=False)
+        await asyncio.wait_for(a_entered.wait(), 3)
+        await asyncio.wait_for(b_admitting.wait(), 3)
+        if phase == "terminal-writer":
+            await asyncio.wait_for(observed.wait(), 3)
+            assert journal.active_pages(crawl_id, owner="alice")
+        else:
+            assert store.fetch_run(identities["b"]) is None
+        refuse.set()
+        refusal = await wait_refusal(journal, crawl_id)
+        assert refusal.status == "running" and refusal.finished_at is None
+        assert refusal.error == "Capture admission refused the saved request or child identity"
+        assert store.fetch_run(identities["a"]) is None
+        pause = asyncio.create_task(crawler.shutdown())
+        if phase == "late-admission":
+            await asyncio.sleep(0.03)
+            assert not pause.done(), "parent pause must retain its in-flight sibling admission"
+            with pytest.raises(Retry), capture_writer_lock(store.db_path, f"crawl:{crawl_id}", retry_delay=1):
+                pytest.fail("parent fence escaped before the sibling admission settled")
+            admit.set()
+            await asyncio.wait_for(cancelling.wait(), 3)
+            assert store.dispatch_cancel_reason(identities["b"]) == refusal.error
+        await asyncio.wait_for(pause, 3)
+        with capture_writer_lock(store.db_path, f"crawl:{crawl_id}", retry_delay=1):
+            pass
+        with pytest.raises(Retry), capture_writer_lock(store.db_path, identities["b"], retry_delay=1):
+            pytest.fail("the sibling writer escaped its unfinished cleanup")
+        await after.recover_pending()
+        # Pausing can interrupt the refused page's acknowledgement. Let the
+        # peer finish that page while the sibling's cleanup gate stays closed.
+        async with asyncio.timeout(3):
+            while True:
+                with queued_owner("alice"):
+                    pending = await after.aget_crawl_status(crawl_id)
+                assert pending is not None and pending["status"] == "running"
+                assert pending["finished_at"] is None and pending["active"] in {1, 2}
+                if pending["active"] == 1:
+                    break
+                await asyncio.sleep(0.01)
+        assert pending is not None and pending["status"] == "running" and pending["finished_at"] is None
+        assert pending["error"] == refusal.error and pending["active"] == 1
+        assert pending["completed"] == 1 and pending["pending"] == 1
+        assert calls == ["", "b"] and set(identities) == {"", "a", "b"}
+        release.set()
+        with queued_owner("alice"):
+            result = await wait_status(after, crawl_id, status="failed")
+        assert result["error"] == refusal.error and result["active"] == 0
+        assert result["completed"] == (2 if phase == "terminal-writer" else 1)
+        assert result["failed"] == (1 if phase == "terminal-writer" else 2)
+        assert result["pending"] == 1 and result["visited"] == 3
+        assert result["queued_urls"] == ["https://example.com/c"]
+        assert {row["job_id"] for row in result["results"]} == set(identities.values())
+        assert calls == ["", "b"]
+    finally:
+        admit.set()
+        refuse.set()
+        release.set()
+        if pause is not None:
+            await asyncio.gather(pause, return_exceptions=True)
+        await crawler.shutdown()
+        await after.shutdown()
+        await manager.shutdown()
+        await peer.shutdown()
+        await store.aclose()
+        await peer_store.aclose()

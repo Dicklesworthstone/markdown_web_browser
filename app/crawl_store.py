@@ -12,6 +12,7 @@ from uuid import uuid4
 from sqlalchemy import text
 
 from app.auth import ResourceOwner
+from app.cache import normalize_capture_url
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Connection, RowMapping
@@ -49,6 +50,31 @@ class PersistedPage:
     started_at: str | None
     error: str | None
     discovered_links: int
+
+
+def matches_crawl_child(
+    crawl: PersistedCrawl,
+    page: PersistedPage,
+    *,
+    url: str,
+    profile_id: str | None,
+    request: dict[str, Any] | None,
+) -> bool:
+    """Compare saved identity without revalidating a retired admission policy."""
+    if not isinstance(crawl.options, dict) or (request is not None and not isinstance(request, dict)):
+        return False
+    expected_url = normalize_capture_url(page.url)
+    if (normalize_capture_url(url), profile_id) != (expected_url, crawl.options.get("profile_id")):
+        return False
+    if request is None:
+        return True
+    if not isinstance(request.get("url"), str) or normalize_capture_url(request["url"]) != expected_url:
+        return False
+    return all(
+        request.get(key) == value
+        for key, value in crawl.options.items()
+        if value is not None and key not in {"url", "reuse_cache", "tags"}
+    )
 
 
 def _now() -> str:
@@ -311,6 +337,10 @@ class CrawlStore:
                 "ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END,depth,url LIMIT 1",
                 (crawl_id,),
             ).mappings().first()
+            if row is not None and row["status"] == "pending" and (
+                crawl.cancel_requested or crawl.error is not None
+            ):
+                return None
             return _page(row) if row is not None else None
 
     def active_pages(self, crawl_id: str, *, owner: str | None) -> list[PersistedPage]:
@@ -338,7 +368,10 @@ class CrawlStore:
         with self.store.engine.connect() as connection:
             connection.exec_driver_sql("BEGIN")
             crawl = self._owned(connection, crawl_id, owner)
-            if crawl is None or crawl.cancel_requested or crawl.status not in {"pending", "running"}:
+            if (
+                crawl is None or crawl.cancel_requested or crawl.error is not None
+                or crawl.status not in {"pending", "running"}
+            ):
                 return []
             rows = connection.exec_driver_sql(
                 "SELECT * FROM crawl_pages WHERE crawl_id=? AND status='pending' "
@@ -357,7 +390,10 @@ class CrawlStore:
             connection = session.connection()
             connection.exec_driver_sql("BEGIN IMMEDIATE")
             crawl = self._owned(connection, crawl_id, owner)
-            if crawl is None or crawl.cancel_requested or crawl.status not in {"pending", "running"}:
+            if (
+                crawl is None or crawl.cancel_requested or crawl.error is not None
+                or crawl.status not in {"pending", "running"}
+            ):
                 return None
             row = connection.exec_driver_sql(
                 "SELECT * FROM crawl_pages WHERE crawl_id=? AND url=?", (crawl_id, url),
@@ -464,6 +500,7 @@ class CrawlStore:
             if (
                 status == "success"
                 and not crawl.cancel_requested
+                and crawl.error is None
                 and crawl.status in {"pending", "running"}
                 and page.depth < int(crawl.config["max_depth"])
             ):
@@ -491,14 +528,16 @@ class CrawlStore:
             if counts.get("active", 0):
                 return False
             visited = sum(count for state, count in counts.items() if state not in {"pending", "skipped"})
-            if crawl.cancel_requested:
+            if crawl.error is not None:
+                status = "failed"
+            elif crawl.cancel_requested:
                 status = "cancelled"
             elif counts.get("pending", 0) and visited < int(crawl.config["max_pages"]):
                 return False
             else:
                 status = "completed"
             connection.exec_driver_sql(
-                "UPDATE crawl_runs SET status=?,finished_at=?,error=NULL WHERE crawl_id=?",
+                "UPDATE crawl_runs SET status=?,finished_at=? WHERE crawl_id=?",
                 (status, _now(), crawl_id),
             )
             session.commit()
@@ -521,13 +560,25 @@ class CrawlStore:
             ).first()
             if active is None:
                 connection.exec_driver_sql(
-                    "UPDATE crawl_runs SET status='cancelled',finished_at=? WHERE crawl_id=?",
-                    (_now(), crawl_id),
+                    "UPDATE crawl_runs SET status=?,finished_at=? WHERE crawl_id=?",
+                    ("failed" if crawl.error is not None else "cancelled", _now(), crawl_id),
                 )
             session.commit()
             return True
 
-    def fail(self, crawl_id: str, *, owner: str | None, error: str) -> None:
+    def request_failure(
+        self,
+        crawl_id: str,
+        *,
+        owner: str | None,
+        error: str,
+        page: PersistedPage | None = None,
+    ) -> None:
+        """Stop admission durably, retaining active children until they are drained."""
+        from app.store import CaptureDispatch, RunRecord
+
+        if not error:
+            raise ValueError("A permanent crawl failure requires a reason")
         self._ready()
         with self.store.session() as session:
             connection = session.connection()
@@ -535,10 +586,45 @@ class CrawlStore:
             crawl = self._owned(connection, crawl_id, owner)
             if crawl is None or crawl.status not in {"pending", "running"}:
                 return
+            if crawl.cancel_requested and crawl.error is None:
+                return  # The first persisted parent intent determines its outcome.
+            if page is not None and crawl.error is None:
+                row = connection.exec_driver_sql(
+                    "SELECT * FROM crawl_pages WHERE crawl_id=? AND url=?", (crawl_id, page.url),
+                ).mappings().first()
+                if row is None or row["status"] != "active" or row["job_id"] != page.job_id:
+                    return
+                child = session.get(RunRecord, page.job_id) if page.job_id else None
+                grant = session.get(ResourceOwner, f"job:{page.job_id}") if page.job_id else None
+                dispatch = session.get(CaptureDispatch, page.job_id) if page.job_id else None
+                if (
+                    child is not None
+                    and child.status in {"DONE", "FAILED", "CANCELLED"}
+                    and child.owner_key == owner
+                    and (dispatch is None or isinstance(dispatch.request, dict))
+                    and (
+                        grant is None and owner is None
+                        or grant is not None and grant.owner_key == owner
+                    )
+                    and matches_crawl_child(
+                        crawl, page, url=child.url, profile_id=child.profile_id,
+                        request=dispatch.request if dispatch is not None else None,
+                    )
+                ):
+                    # A matching child's terminal commit can beat stale admission
+                    # validation. An unrelated completed sibling cannot do so.
+                    return
             connection.exec_driver_sql(
-                "UPDATE crawl_runs SET status='failed',finished_at=?,error=? WHERE crawl_id=?",
-                (_now(), error, crawl_id),
+                "UPDATE crawl_runs SET error=COALESCE(error,?) WHERE crawl_id=?", (error, crawl_id),
             )
+            active = connection.exec_driver_sql(
+                "SELECT 1 FROM crawl_pages WHERE crawl_id=? AND status='active' LIMIT 1", (crawl_id,),
+            ).first()
+            if active is None:
+                connection.exec_driver_sql(
+                    "UPDATE crawl_runs SET status='failed',finished_at=? WHERE crawl_id=?",
+                    (_now(), crawl_id),
+                )
             session.commit()
 
     def snapshot(self, crawl_id: str, *, owner: str | None) -> dict[str, Any] | None:

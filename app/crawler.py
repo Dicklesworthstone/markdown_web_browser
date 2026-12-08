@@ -20,7 +20,9 @@ import httpx
 from pydantic import ValidationError
 
 from app.auth import current_owner, queued_owner
-from app.crawl_store import CrawlCapacityError, CrawlStore, PersistedCrawl, PersistedPage
+from app.crawl_store import (
+    CrawlCapacityError, CrawlStore, PersistedCrawl, PersistedPage, matches_crawl_child,
+)
 from app.dom_links import is_hash_route, source_identity
 from app.egress import (
     EgressDenied,
@@ -33,6 +35,7 @@ from app.settings import get_settings
 
 if TYPE_CHECKING:
     from app.jobs import JobManager
+    from app.store import RunRecord
 
 LOGGER = logging.getLogger(__name__)
 _ROBOTS_TIMEOUT_S = 5.0
@@ -46,6 +49,10 @@ class CrawlCleanupError(RuntimeError):
     def __init__(self, job_id: str) -> None:
         super().__init__(f"Could not finish cancelling capture job {job_id}")
         self.job_id = job_id
+
+
+class _CrawlAdmissionError(ValueError):
+    """A permanent refusal with a safe reason suitable for the crawl journal."""
 
 
 class CrawlStatus(str, Enum):
@@ -327,41 +334,64 @@ class CrawlOrchestrator:
                 latest = await _await_thread_write(
                     self._durable.get, crawl_id=crawl_id, owner=record.owner
                 )
-                if latest is not None and latest.cancel_requested:
+                if latest is not None and (latest.cancel_requested or latest.error is not None):
                     # Shielded admission has drained before reaching this
                     # handler. Persist cancellation of that new child before
                     # its coordinator releases the crawl writer fence.
-                    await self._cancel_durable_page(page, owner=record.owner)
+                    await self._cancel_durable_page(
+                        page, record=latest, reason=latest.error or "crawl cancelled"
+                    )
 
             await _await_admitted_task(asyncio.create_task(preserve_cancellation()))
             raise
 
-    async def _cancel_durable_page(self, page: PersistedPage, *, owner: str | None) -> None:
+    async def _matching_durable_child(
+        self, page: PersistedPage, record: PersistedCrawl,
+    ) -> RunRecord | None:
+        """Verify the persisted child before observing or cancelling its writer."""
         from app.jobs import _await_thread_write
 
         assert self._job_manager is not None and page.job_id is not None
-        child = await _await_thread_write(
-            self._job_manager.store.fetch_queued_run, job_id=page.job_id, owner=owner
-        )
+        store = self._job_manager.store
+        try:
+            child = await _await_thread_write(
+                store.fetch_queued_run, job_id=page.job_id, owner=record.owner
+            )
+            dispatch = await _await_thread_write(
+                store.fetch_dispatch, job_id=page.job_id, owner=record.owner
+            ) if child is not None else None
+        except (TypeError, ValueError) as exc:
+            raise _CrawlAdmissionError("Crawl child identity conflicts with its saved request") from exc
+        if child is not None and not matches_crawl_child(
+            record, page, url=child.url, profile_id=child.profile_id,
+            request=dispatch[0] if dispatch is not None else None,
+        ):
+            raise _CrawlAdmissionError("Crawl child identity conflicts with its saved request")
+        return child
+
+    async def _cancel_durable_page(
+        self, page: PersistedPage, *, record: PersistedCrawl, reason: str = "crawl cancelled",
+    ) -> None:
+        assert self._job_manager is not None and page.job_id is not None
+        try:
+            child = await self._matching_durable_child(page, record)
+        except _CrawlAdmissionError:
+            return  # A conflicting capture must never receive this crawl's cancellation.
         if child is not None:
-            await self._job_manager.cancel_job(page.job_id, reason="crawl cancelled")
+            await self._job_manager.cancel_job(page.job_id, reason=reason)
 
     async def _observe_durable_child(
         self, crawl_id: str, page: PersistedPage, record: PersistedCrawl
     ) -> dict[str, Any] | None:
-        from app.jobs import JobCapacityError, _await_admitted_task, _await_thread_write
+        from app.jobs import (
+            JobCapacityError, _await_admitted_task, _await_thread_write, _try_capture_lease,
+        )
+        from app.profiles import ProfileError
         from app.schemas import JobCreateRequest
 
         assert self._durable is not None and self._job_manager is not None and page.job_id
         manager = self._job_manager
-        try:
-            request = JobCreateRequest(url=page.url, **record.options)
-        except ValidationError as exc:
-            # Older frontiers could admit an incomplete URL. No child can be
-            # submitted for it; retain its reserved ID and complete this page.
-            if all(error["loc"] == ("url",) for error in exc.errors()):
-                return {"state": "FAILED", "error": "Invalid crawl target URL"}
-            raise
+        request = None
         started = datetime.fromisoformat(page.started_at or record.started_at)
         timeout_reason = f"crawl timeout after {self._child_timeout_s:g}s"
         while not self._shutting_down:
@@ -371,25 +401,51 @@ class CrawlOrchestrator:
             if latest is None:
                 return None
             timed_out = (datetime.now(timezone.utc) - started).total_seconds() >= self._child_timeout_s
-            cancelling = latest.cancel_requested or timed_out
-            if not cancelling:
-                try:
-                    await _await_admitted_task(asyncio.create_task(
-                        manager.ensure_crawl_child(page.job_id, request, owner=record.owner)
-                    ))
-                except JobCapacityError:
-                    await asyncio.sleep(0.25)
-                    continue
-            running = manager._tasks.get(page.job_id)
-            if running is None or running.done():
-                await manager.restore_job_history(page.job_id)
-            snapshot = await _await_thread_write(manager.get_snapshot, job_id=page.job_id)
-            if snapshot is None:
-                if cancelling:
-                    return {"state": "CANCELLED", "error": timeout_reason if timed_out else "crawl cancelled"}
-                raise RuntimeError("Durable crawl child disappeared after admission")
-            state = str(getattr(snapshot.get("state"), "value", snapshot.get("state"))).upper()
+            cancelling = latest.cancel_requested or latest.error is not None or timed_out
+            cancel_reason = latest.error or (timeout_reason if timed_out else "crawl cancelled")
+            try:
+                child = await self._matching_durable_child(page, record)
+            except _CrawlAdmissionError as exc:
+                if latest.error:
+                    return {"state": "FAILED", "error": latest.error}
+                if latest.cancel_requested:
+                    return {"state": "CANCELLED", "error": str(exc)}
+                raise
+            snapshot = None
+            if child is not None:
+                running = manager._tasks.get(page.job_id)
+                if running is None or running.done():
+                    await manager.restore_job_history(page.job_id)
+                snapshot = await _await_thread_write(manager.get_snapshot, job_id=page.job_id)
+                if snapshot is None:
+                    if latest.error:
+                        return {"state": "FAILED", "error": latest.error}
+                    if latest.cancel_requested:
+                        return {
+                            "state": "CANCELLED",
+                            "error": "Crawl child ownership conflicts with its saved request",
+                        }
+                    raise _CrawlAdmissionError("Crawl child ownership conflicts with its saved request")
+                if child.status in {"DONE", "FAILED", "CANCELLED"}:
+                    # A terminal run can commit before a live runner updates its
+                    # snapshot. Reconcile without releasing its writer fence.
+                    await manager._adopt_committed_terminal(page.job_id)
+                    snapshot = await _await_thread_write(manager.get_snapshot, job_id=page.job_id)
+            state = (
+                str(getattr(snapshot.get("state"), "value", snapshot.get("state"))).upper()
+                if snapshot is not None else None
+            )
             if state in {"DONE", "FAILED", "CANCELLED"}:
+                # Always join the verified writer before acknowledging its page:
+                # a sibling can persist refusal after our last parent read.
+                # Keep this page active until local or remote cleanup releases
+                # the shared OS fence, even when its result already committed.
+                lease = await _try_capture_lease(manager.store.db_path, page.job_id)
+                if lease is None:
+                    await asyncio.sleep(0.05)
+                    continue
+                await _await_thread_write(lambda: lease.__exit__(None, None, None))
+                assert snapshot is not None
                 result = dict(snapshot)
                 if state != "DONE" and not result.get("error"):
                     reason = await _await_thread_write(
@@ -398,9 +454,44 @@ class CrawlOrchestrator:
                     result["error"] = reason or f"capture {state.lower()}"
                 return result
             if cancelling:
-                await manager.cancel_job(
-                    page.job_id, reason=timeout_reason if timed_out else "crawl cancelled"
-                )
+                if snapshot is None:
+                    return {
+                        "state": "FAILED" if latest.error else "CANCELLED",
+                        "error": cancel_reason,
+                    }
+                await manager.cancel_job(page.job_id, reason=cancel_reason)
+            else:
+                # Terminal outcomes and cancellation remain usable after policy
+                # retirement; only new or resumed admission needs validation.
+                if request is None:
+                    try:
+                        request = JobCreateRequest(url=page.url, **record.options)
+                    except (TypeError, ValueError) as exc:
+                        # An invalid frontier URL with no admitted child fails
+                        # only that page. Preserve valid sibling traversal.
+                        if (
+                            child is None and isinstance(exc, ValidationError)
+                            and all(error["loc"] == ("url",) for error in exc.errors())
+                        ):
+                            return {"state": "FAILED", "error": "Invalid crawl target URL"}
+                        raise _CrawlAdmissionError(
+                            "Saved crawl request is no longer valid; review its URL, profile and OCR policy"
+                        ) from exc
+                try:
+                    await _await_admitted_task(asyncio.create_task(
+                        manager.ensure_crawl_child(page.job_id, request, owner=record.owner)
+                    ))
+                except JobCapacityError:
+                    pass  # Capacity can recover; the persisted page deadline still applies.
+                except ProfileError as exc:
+                    if exc.code == "unavailable":
+                        raise  # Storage can recover without changing the saved request.
+                    raise _CrawlAdmissionError(f"Capture profile refused ({exc.code}): {exc.message}") from exc
+                except ValueError as exc:
+                    # Arbitrary admission errors can include private request data.
+                    raise _CrawlAdmissionError(
+                        "Capture admission refused the saved request or child identity"
+                    ) from exc
             await asyncio.sleep(0.25)
         return None
 
@@ -410,21 +501,48 @@ class CrawlOrchestrator:
         from app.jobs import _await_thread_write
 
         assert self._durable is not None
-        config = CrawlConfig(**record.config)
-        snapshot = await self._durable_child(crawl_id, page, record)
+        config = None
+        if not record.error and not record.cancel_requested:
+            try:
+                config = CrawlConfig(**record.config)
+            except (TypeError, ValueError):
+                await _await_thread_write(
+                    self._durable.request_failure, crawl_id=crawl_id, owner=record.owner,
+                    error="Saved crawl configuration is no longer valid",
+                )
+        snapshot = None
+        while not self._shutting_down:
+            try:
+                snapshot = await self._durable_child(crawl_id, page, record)
+            except _CrawlAdmissionError as exc:
+                # Persist refusal before any sibling coordinator is stopped.
+                # Reobserve this exact child: admission may already have handed
+                # it to a writer, or its terminal commit may beat the refusal.
+                await _await_thread_write(
+                    self._durable.request_failure, crawl_id=crawl_id, owner=record.owner,
+                    error=str(exc), page=page,
+                )
+            else:
+                break
         if snapshot is None:
             return
         child_state, error = _crawl_child_outcome(snapshot)
         links: list[str] = []
         frontier: list[str] = []
-        if child_state == "DONE" and page.depth < config.max_depth:
-            links = await self._extract_links(job_id=page.job_id or "", base_url=page.url)
-            frontier = [url for url in links if self._should_crawl(url, config, page.depth + 1)]
         latest = await _await_thread_write(
             self._durable.get, crawl_id=crawl_id, owner=record.owner
         )
+        if (
+            child_state == "DONE" and config is not None and page.depth < config.max_depth
+            and latest is not None and not latest.cancel_requested and not latest.error
+        ):
+            links = await self._extract_links(job_id=page.job_id or "", base_url=page.url)
+            frontier = [url for url in links if self._should_crawl(url, config, page.depth + 1)]
         status = "success" if child_state == "DONE" else "failed"
-        if child_state == "CANCELLED" and latest is not None and latest.cancel_requested:
+        if (
+            child_state == "CANCELLED" and latest is not None
+            and latest.cancel_requested and not latest.error
+        ):
             status = "cancelled"
         await _await_thread_write(
             self._durable.complete_page, crawl_id=crawl_id, page=page, owner=record.owner,
@@ -448,7 +566,16 @@ class CrawlOrchestrator:
                 record = await _await_thread_write(self._durable.get, crawl_id=crawl_id, owner=owner)
                 if record is None or record.status not in {"pending", "running"}:
                     return
-                config = CrawlConfig(**record.config)
+                config = None
+                if not record.error and not record.cancel_requested:
+                    try:
+                        config = CrawlConfig(**record.config)
+                    except (TypeError, ValueError):
+                        await _await_thread_write(
+                            self._durable.request_failure, crawl_id=crawl_id, owner=owner,
+                            error="Saved crawl configuration is no longer valid",
+                        )
+                        continue
                 # Recover every committed child identity before admitting any
                 # new page. A finished capture may still need its frontier
                 # transaction; it must never be recaptured under another ID.
@@ -463,14 +590,15 @@ class CrawlOrchestrator:
                         )
                 if await _await_thread_write(self._durable.finish_if_idle, crawl_id=crawl_id, owner=owner):
                     return
-                slots = config.max_concurrency - len(children)
+                slots = config.max_concurrency - len(children) if config is not None else 0
                 pending = (
                     await _await_thread_write(
                         self._durable.pending_pages, crawl_id=crawl_id, owner=owner, limit=slots
                     )
-                    if slots > 0 and not record.cancel_requested else []
+                    if slots > 0 and not record.cancel_requested and not record.error else []
                 )
                 for page in pending:
+                    assert config is not None
                     allowed = self._should_crawl(page.url, config, page.depth)
                     if allowed and config.respect_robots_txt:
                         checker = self._robots_checker
@@ -1024,14 +1152,18 @@ class CrawlOrchestrator:
                     owner = current_owner()
 
                     async def cancel_active() -> None:
-                        assert self._durable is not None
+                        assert self._durable is not None and record is not None
+                        cancellation_record = record
                         pages = await _await_thread_write(
                             self._durable.active_pages, crawl_id=crawl_id, owner=owner
                         )
                         # Attempt every child even if one cleanup fails. The
                         # persisted parent intent lets recovery retry failures.
                         outcomes = await asyncio.gather(
-                            *(self._cancel_durable_page(page, owner=owner) for page in pages),
+                            *(self._cancel_durable_page(
+                                page, record=cancellation_record,
+                                reason=cancellation_record.error or "crawl cancelled",
+                            ) for page in pages),
                             return_exceptions=True,
                         )
                         for outcome in outcomes:
