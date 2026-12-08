@@ -6,10 +6,12 @@ import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, nullcontext
 import base64
+import hashlib
+import json
 import logging
 import time
 from urllib.parse import urlparse
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Protocol, Sequence
 
 import httpx
@@ -43,6 +45,7 @@ from app.remote_ocr import (
     remote_endpoint,
     remote_headers,
     remote_health_url,
+    remote_request_identity,
     send_with_cleanup,
     submit_remote_tile,
 )
@@ -362,6 +365,23 @@ class OCRPreviewError(RuntimeError):
     """Provisional output could not be published; never retry it as an OCR failure."""
 
 
+class OCRCheckpointError(RuntimeError):
+    """Durable OCR receipts could not be restored or published; never fail over."""
+
+
+class OCRCheckpointStore(Protocol):
+    """Job-scoped persistence bound by the caller to its owner and frozen source."""
+
+    async def load(
+        self, *, request_index: int, tile_id: str, tile_sha256: str, request_fingerprint: str,
+    ) -> dict[str, Any] | None: ...
+
+    async def save(
+        self, *, request_index: int, tile_id: str, tile_sha256: str,
+        request_fingerprint: str, result: dict[str, Any],
+    ) -> None: ...
+
+
 @dataclass(slots=True)
 class OCRRequest:
     """Describe each tile submission to the OCR backend."""
@@ -384,6 +404,7 @@ class OCRBatchTelemetry:
     requested_model: str | None = None
     served_model: str | None = None
     usage: dict[str, int] = field(default_factory=dict)
+    reused: bool = False
 
 
 @dataclass(slots=True)
@@ -459,6 +480,7 @@ class SubmitTilesResult:
     reevaluation_reason_code: str | None = None
     served_model: str | None = None
     prompt_template: str | None = None
+    reused_tiles: int = 0
 
 
 @dataclass(slots=True)
@@ -1017,6 +1039,7 @@ async def submit_tiles(
     client: httpx.AsyncClient | None = None,
     on_progress: Callable[..., None] | None = None,
     on_preview: Callable[[str, dict[str, Any]], None] | None = None,
+    checkpoint_store: OCRCheckpointStore | None = None,
 ) -> SubmitTilesResult:
     """Submit tiles to the selected OCR/vision API and return Markdown + telemetry.
 
@@ -1031,6 +1054,11 @@ async def submit_tiles(
     Only the first 64 requests are previewed, with at most 8 KiB of UTF-8 per tile.
     The full returned chunks remain unchanged for canonical stitching. A failed
     or cancelled final attempt leaves its last preview explicitly provisional.
+
+    An optional job-scoped checkpoint store retains full validated HTTP tile
+    results before progress is published. Recovery requests only missing tiles
+    from the same backend and request identity. Local ``focr`` returns one whole
+    batch and does not support tile checkpoints through this interface.
     """
 
     cfg = settings or get_settings()
@@ -1178,8 +1206,13 @@ async def submit_tiles(
             capabilities=capabilities_snapshot,
         )
         next_backend_id = chain[idx + 1] if idx + 1 < len(chain) else None
+        checkpoints = (
+            await _load_checkpoints(checkpoint_store, requests, settings=cfg, backend=candidate)
+            if checkpoint_store is not None else None
+        )
+        fully_reused = checkpoints is not None and all(batch is not None for _, batch in checkpoints)
 
-        if _circuit_breaker.is_open(candidate.backend_id):
+        if not fully_reused and _circuit_breaker.is_open(candidate.backend_id):
             open_remaining = _circuit_breaker.open_until(candidate.backend_id)
             detail = (
                 f"circuit-open-{open_remaining:.0f}s"
@@ -1203,7 +1236,7 @@ async def submit_tiles(
             continue
 
         local_service: dict[str, object] | None = None
-        if candidate.backend_id.endswith("-local-openai"):
+        if not fully_reused and candidate.backend_id.endswith("-local-openai"):
             status = await ensure_local_ocr_service(
                 settings=cfg,
                 capabilities=capabilities_snapshot,
@@ -1284,8 +1317,10 @@ async def submit_tiles(
                 client=client,
                 on_progress=report_attempt_progress if callable(on_progress) else None,
                 on_chunk=report_attempt_chunk if on_preview is not None else None,
+                checkpoint_store=checkpoint_store,
+                checkpoints=checkpoints,
             )
-        except (OCRPreviewError, CapacityConfigurationError):
+        except (OCRPreviewError, OCRCheckpointError, CapacityConfigurationError):
             raise
         except Exception as exc:
             circuit_opened, cooldown_s = _circuit_breaker.record_failure(candidate.backend_id)
@@ -1311,7 +1346,8 @@ async def submit_tiles(
             last_error = exc
             continue
 
-        _circuit_breaker.record_success(candidate.backend_id)
+        if result.reused_tiles < len(requests):
+            _circuit_breaker.record_success(candidate.backend_id)
         if idx > 0:
             failover_events.append(
                 OCRFailoverEvent(
@@ -1348,6 +1384,8 @@ async def _submit_tiles_single_backend(
     client: httpx.AsyncClient | None,
     on_progress: Callable[..., None] | None = None,
     on_chunk: Callable[[int, OCRRequest, str], None] | None = None,
+    checkpoint_store: OCRCheckpointStore | None = None,
+    checkpoints: Sequence[tuple[_CheckpointIdentity, _BatchResult | None]] | None = None,
 ) -> SubmitTilesResult:
     native_remote = backend.backend_mode in NATIVE_REMOTE_MODES
     if backend.backend_mode not in {
@@ -1383,7 +1421,29 @@ async def _submit_tiles_single_backend(
     markdown_chunks = [""] * len(requests)
     observed_served_models: list[str] = []
     observed_prompt_templates: list[str] = []
-    pending = enumerate(requests)
+    reused_tiles = sum(batch is not None for _, batch in checkpoints) if checkpoints is not None else 0
+    pending = (
+        (index, request) for index, request in enumerate(requests)
+        if checkpoints is None or checkpoints[index][1] is None
+    )
+
+    def accept_batch(index: int, request: OCRRequest, batch: _BatchResult) -> None:
+        (markdown_chunks[index],) = batch.markdown
+        if on_chunk is not None:
+            on_chunk(index, request, markdown_chunks[index])
+        telemetry.append(batch.telemetry)
+        if batch.served_model:
+            observed_served_models.append(batch.served_model)
+        if batch.prompt_template:
+            observed_prompt_templates.append(batch.prompt_template)
+        if on_progress is not None:
+            on_progress(
+                len(telemetry), len(requests),
+                {
+                    "tile_ids": list(batch.tile_ids), "request_id": batch.telemetry.request_id,
+                    "reused": batch.telemetry.reused, "reused_tiles": reused_tiles,
+                },
+            )
 
     async def submit_worker(http_client: httpx.AsyncClient) -> None:
         # Every protocol produces one tile per response. Only encode after a
@@ -1428,59 +1488,52 @@ async def _submit_tiles_single_backend(
                         backend_id=backend.backend_id,
                         capacity=capacity,
                     )
+                if checkpoint_store is not None and checkpoints is not None:
+                    # Admit the durable write before another await can deliver
+                    # a sibling's cancellation and discard this verified result.
+                    await _save_checkpoint(checkpoint_store, checkpoints[index][0], batch)
                 await limiter.record(batch.telemetry)
-            (markdown_chunks[index],) = batch.markdown
-            if on_chunk is not None:
-                on_chunk(index, request, markdown_chunks[index])
-            telemetry.append(batch.telemetry)
-            if batch.served_model:
-                observed_served_models.append(batch.served_model)
-            if batch.prompt_template:
-                observed_prompt_templates.append(batch.prompt_template)
-            if on_progress is not None:
-                on_progress(
-                    len(telemetry),
-                    len(requests),
-                    {
-                        "tile_ids": list(batch.tile_ids),
-                        "request_id": batch.telemetry.request_id,
-                    },
-                )
+            accept_batch(index, request, batch)
 
-    client_context = (
-        nullcontext(client)
-        if client is not None
-        else remote_client(settings=settings.ocr)
-        if native_remote
-        else httpx.AsyncClient(timeout=_resolve_request_timeout(backend=backend), http2=True)
-    )
     try:
-        async with client_context as http_client:
-            try:
-                async with asyncio.TaskGroup() as group:
-                    for _ in range(min(len(requests), max_limit)):
-                        group.create_task(submit_worker(http_client))
-            except ExceptionGroup as errors:
-                # Publication and local admission failures are never provider
-                # failures, even if another request failed at the same time.
-                # All sibling requests and capacity acquisitions are drained.
-                for error in errors.exceptions:
-                    if isinstance(error, (OCRPreviewError, CapacityConfigurationError)):
-                        raise error
-                # Preserve the provider exception and HTTP status for failover
-                # telemetry after the task group has drained all siblings.
-                raise errors.exceptions[0]
+        if checkpoints is not None:
+            for index, (_, batch) in enumerate(checkpoints):
+                if batch is not None:
+                    accept_batch(index, requests[index], batch)
+        if reused_tiles < len(requests):
+            client_context = (
+                nullcontext(client)
+                if client is not None
+                else remote_client(settings=settings.ocr)
+                if native_remote
+                else httpx.AsyncClient(timeout=_resolve_request_timeout(backend=backend), http2=True)
+            )
+            async with client_context as http_client:
+                try:
+                    async with asyncio.TaskGroup() as group:
+                        for _ in range(min(len(requests) - reused_tiles, max_limit)):
+                            group.create_task(submit_worker(http_client))
+                except ExceptionGroup as errors:
+                    # Persistence and local admission failures are never
+                    # provider failures, even when a sibling also fails.
+                    for error in errors.exceptions:
+                        if isinstance(error, (OCRPreviewError, OCRCheckpointError, CapacityConfigurationError)):
+                            raise error
+                    # Every sibling and admitted write has drained before
+                    # choosing whether another backend should be attempted.
+                    raise errors.exceptions[0]
     finally:
         await capacity.aclose()
 
+    fresh_batches = [batch for batch in telemetry if not batch.reused]
     quota_status = _quota_tracker.record(
-        len(requests), limit=settings.ocr.daily_quota_tiles, ratio=_QUOTA_WARNING_RATIO
+        len(fresh_batches), limit=settings.ocr.daily_quota_tiles, ratio=_QUOTA_WARNING_RATIO
     )
     reevaluate_policy, reevaluation_reason_code, policy_state = (
         _evaluate_runtime_policy_reevaluation(
             backend=backend,
-            batches=telemetry,
-        )
+            batches=fresh_batches,
+        ) if fresh_batches else (False, None, None)
     )
     autotune_snapshot = limiter.snapshot()
     autotune_snapshot.reevaluate_policy = reevaluate_policy
@@ -1515,6 +1568,7 @@ async def _submit_tiles_single_backend(
         reevaluation_reason_code=reevaluation_reason_code,
         served_model=served_model,
         prompt_template=prompt_template,
+        reused_tiles=reused_tiles,
     )
 
 
@@ -1543,6 +1597,166 @@ class _BatchResult:
     telemetry: OCRBatchTelemetry
     served_model: str | None = None
     prompt_template: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _CheckpointIdentity:
+    request_index: int
+    tile_id: str
+    tile_sha256: str
+    request_fingerprint: str
+    allowed_models: frozenset[tuple[str, str]]
+    native_remote: bool
+
+
+def _checkpoint_identity(
+    index: int, request: OCRRequest, *, settings: Settings, backend: OCRBackendRuntime,
+) -> _CheckpointIdentity:
+    """Hash exact request variants, including aliases, without saving secrets."""
+    tile_sha256 = hashlib.sha256(request.tile_bytes).hexdigest()
+    model = request.model or settings.ocr.model
+    native_remote = backend.backend_mode in NATIVE_REMOTE_MODES
+    identity: dict[str, Any] = {
+        "schema": "mdwb.ocr-tile.v1",
+        "backend_id": backend.backend_id,
+        "backend_mode": backend.backend_mode,
+        "hardware_path": backend.hardware_path,
+        "provider": backend.provider,
+        "tile_sha256": tile_sha256,
+        "requested_model": model,
+        "use_fp8": settings.ocr.use_fp8,
+    }
+    if native_remote:
+        identity["request"] = remote_request_identity(
+            model=model, settings=settings.ocr, backend_mode=backend.backend_mode,
+        )
+        allowed_models = {(model, PROMPT_TEMPLATE_GENERIC_OCR)}
+    else:
+        endpoint = _normalize_endpoint(
+            _select_server_url(settings, backend=backend), backend_mode=backend.backend_mode,
+        )
+        # Real image bytes are bound above. Build small payloads through the
+        # same alias, prompt and endpoint rewrite paths used by submission.
+        placeholder = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode("ascii")
+        tile = _EncodedTile(request.tile_id, placeholder, len(placeholder), model)
+        variants = []
+        allowed_models = set()
+        for alias in _model_alias_candidates(model, backend_id=backend.backend_id):
+            payload = _build_payload(
+                [tile], use_fp8=settings.ocr.use_fp8, backend_mode=backend.backend_mode,
+                backend_id=backend.backend_id, model_override=alias, endpoint=endpoint,
+            )
+            variants.append(payload)
+            allowed_models.add((payload["model"], resolve_prompt_template(alias)))
+        if not variants:
+            raise ValueError("OCR checkpoints require a selected model")
+        identity["request"] = {"endpoint": endpoint, "transport": "httpx", "variants": variants}
+    fingerprint = hashlib.sha256(json.dumps(
+        identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+    ).encode("utf-8")).hexdigest()
+    return _CheckpointIdentity(
+        index, request.tile_id, tile_sha256, fingerprint, frozenset(allowed_models), native_remote,
+    )
+
+
+def _validated_checkpoint(identity: _CheckpointIdentity, result: Any) -> _BatchResult:
+    """Restore only a full, successful receipt belonging to the exact request."""
+    invalid = OCRCheckpointError("Stored OCR tile checkpoint is invalid")
+    if not isinstance(result, dict) or set(result) != {
+        "markdown", "telemetry", "served_model", "prompt_template",
+    } or not isinstance(result["markdown"], str):
+        raise invalid
+    telemetry = result["telemetry"]
+    if not isinstance(telemetry, dict) or set(telemetry) != {
+        "tile_ids", "latency_ms", "status_code", "request_id", "payload_bytes", "attempts",
+        "requested_model", "served_model", "usage", "reused",
+    }:
+        raise invalid
+    if telemetry["tile_ids"] != [identity.tile_id] or telemetry["reused"] is not False:
+        raise invalid
+    for key in ("latency_ms", "status_code", "payload_bytes", "attempts"):
+        if type(telemetry[key]) is not int or telemetry[key] < 0:
+            raise invalid
+    if not 200 <= telemetry["status_code"] < 300 or telemetry["attempts"] < 1:
+        raise invalid
+    if not isinstance(telemetry["requested_model"], str) or not telemetry["requested_model"]:
+        raise invalid
+    for value in (telemetry["request_id"], telemetry["served_model"], result["served_model"], result["prompt_template"]):
+        if value is not None and not isinstance(value, str):
+            raise invalid
+    usage = telemetry["usage"]
+    if not isinstance(usage, dict) or any(
+        not isinstance(key, str) or not key or type(value) is not int or value < 0
+        for key, value in usage.items()
+    ):
+        raise invalid
+    if (telemetry["requested_model"], result["prompt_template"]) not in identity.allowed_models:
+        raise invalid
+    expected_served = telemetry["served_model"] if identity.native_remote else telemetry["requested_model"]
+    if result["served_model"] != expected_served:
+        raise invalid
+    return _BatchResult(
+        tile_ids=(identity.tile_id,), markdown=[result["markdown"]],
+        telemetry=OCRBatchTelemetry(
+            tile_ids=(identity.tile_id,),
+            latency_ms=telemetry["latency_ms"],
+            status_code=telemetry["status_code"],
+            request_id=telemetry["request_id"],
+            payload_bytes=telemetry["payload_bytes"],
+            attempts=telemetry["attempts"],
+            requested_model=telemetry["requested_model"],
+            served_model=telemetry["served_model"],
+            usage=usage,
+            reused=False,
+        ),
+        served_model=result["served_model"], prompt_template=result["prompt_template"],
+    )
+
+
+async def _load_checkpoints(
+    checkpoint_store: OCRCheckpointStore,
+    requests: Sequence[OCRRequest],
+    *, settings: Settings, backend: OCRBackendRuntime,
+) -> list[tuple[_CheckpointIdentity, _BatchResult | None]]:
+    restored = []
+    try:
+        for index, request in enumerate(requests):
+            identity = _checkpoint_identity(index, request, settings=settings, backend=backend)
+            saved = await checkpoint_store.load(
+                request_index=index, tile_id=identity.tile_id, tile_sha256=identity.tile_sha256,
+                request_fingerprint=identity.request_fingerprint,
+            )
+            batch = _validated_checkpoint(identity, saved) if saved is not None else None
+            if batch is not None:
+                batch.telemetry.reused = True
+            restored.append((identity, batch))
+    except OCRCheckpointError:
+        raise
+    except Exception as exc:
+        raise OCRCheckpointError("Could not restore durable OCR tile checkpoints") from exc
+    return restored
+
+
+async def _save_checkpoint(
+    checkpoint_store: OCRCheckpointStore, identity: _CheckpointIdentity, batch: _BatchResult,
+) -> None:
+    try:
+        result = {
+            "markdown": batch.markdown[0],
+            "telemetry": {**asdict(batch.telemetry), "tile_ids": list(batch.telemetry.tile_ids)},
+            "served_model": batch.served_model, "prompt_template": batch.prompt_template,
+        }
+        if batch.tile_ids != (identity.tile_id,) or len(batch.markdown) != 1:
+            raise OCRCheckpointError("OCR tile checkpoint has an unexpected response identity")
+        _validated_checkpoint(identity, result)
+        await checkpoint_store.save(
+            request_index=identity.request_index, tile_id=identity.tile_id, tile_sha256=identity.tile_sha256,
+            request_fingerprint=identity.request_fingerprint, result=result,
+        )
+    except OCRCheckpointError:
+        raise
+    except Exception as exc:
+        raise OCRCheckpointError("Could not publish a durable OCR tile checkpoint") from exc
 
 
 async def _submit_batch(

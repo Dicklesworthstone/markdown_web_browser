@@ -336,6 +336,9 @@ class ManifestOCRBatch(BaseModel):
     attempts: int = Field(default=1, ge=1)
     requested_model: str | None = None
     served_model: str | None = None
+    reused: bool = Field(
+        default=False, description="True when this original provider receipt was recovered from a tile checkpoint",
+    )
     usage: dict[str, int] = Field(
         default_factory=dict, description="Provider-reported token counts; absent counters stay absent"
     )
@@ -499,6 +502,9 @@ class ManifestMetadata(BaseModel):
     ocr_batches: list[ManifestOCRBatch] = Field(
         default_factory=list,
         description="Per-request OCR telemetry (request IDs, latency, payload sizes)",
+    )
+    ocr_reused_tiles: int = Field(
+        default=0, ge=0, description="Completed source tiles recovered without another OCR request",
     )
     ocr_quota: ManifestOCRQuota | None = Field(
         default=None,

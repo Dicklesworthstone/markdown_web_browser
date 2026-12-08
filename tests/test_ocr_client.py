@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
-from typing import Iterator
+from typing import Any, Iterator
 
 import httpx
 import pytest
@@ -28,6 +28,7 @@ from app.hardware import (
 )
 from app.ocr_client import (
     OCRRequest,
+    OCRCheckpointError,
     OCRResponseError,
     build_glm_maas_payload,
     build_glm_openai_chat_payload,
@@ -357,6 +358,407 @@ def _mock_local_service_unhealthy(
         return _Status()
 
     monkeypatch.setattr("app.ocr_client.ensure_local_ocr_service", _fake_ensure_local_ocr_service)
+
+
+class _MemoryOCRCheckpoints:
+    """Exercise the asynchronous client contract using serialized provider receipts."""
+
+    def __init__(self) -> None:
+        self.rows: dict[tuple[int, str, str, str], dict[str, Any]] = {}
+
+    async def load(
+        self, *, request_index: int, tile_id: str, tile_sha256: str, request_fingerprint: str,
+    ) -> dict[str, Any] | None:
+        saved = self.rows.get((request_index, tile_id, tile_sha256, request_fingerprint))
+        return json.loads(json.dumps(saved)) if saved is not None else None
+
+    async def save(
+        self, *, request_index: int, tile_id: str, tile_sha256: str,
+        request_fingerprint: str, result: dict[str, Any],
+    ) -> None:
+        self.rows[(request_index, tile_id, tile_sha256, request_fingerprint)] = json.loads(json.dumps(result))
+
+
+@pytest.mark.parametrize("alias,mode,model,endpoint", NATIVE_CASES)
+async def test_checkpoint_recovery_reuses_full_and_empty_native_tiles_without_rebilling(
+    alias, mode, model, endpoint, tmp_path, monkeypatch,
+):
+    settings = _native_settings(alias)
+    settings = replace(
+        settings, storage=replace(settings.storage, db_path=tmp_path / "runs.db"),
+        ocr=replace(settings.ocr, min_concurrency=1, max_concurrency=1, daily_quota_tiles=100),
+    )
+    images = [b"\x89PNG\r\n\x1a\n" + bytes([index]) for index in range(3)]
+    requests = [OCRRequest(f"tile-{index}", image) for index, image in enumerate(images)]
+    outputs = ["# Full receipt\n" + "雪" * 5000, "", "# Last tile"]
+    checkpoint_store = _MemoryOCRCheckpoints()
+    last_started = asyncio.Event()
+    blocked = asyncio.Event()
+    calls: list[tuple[int, int]] = []
+    phase = 1
+
+    async def handle(request):
+        index = images.index(_native_image(json.loads(request.content), mode))
+        calls.append((phase, index))
+        if phase == 1 and index == 2:
+            last_started.set()
+            await blocked.wait()
+        return httpx.Response(
+            200, headers={"x-request-id": f"receipt-{phase}-{index}"},
+            json=_native_response(mode, model, outputs[index]),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        first = asyncio.create_task(submit_tiles(
+            requests=requests, settings=settings, client=client, checkpoint_store=checkpoint_store,
+        ))
+        try:
+            await asyncio.wait_for(last_started.wait(), 5)
+            assert len(checkpoint_store.rows) == 2
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(first, 5)
+        finally:
+            blocked.set()
+            if not first.done():
+                first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
+
+        phase = 2
+        reset_quota_tracker()
+        previews = []
+        fresh_policy_batches = []
+
+        def reevaluate(**kwargs):
+            fresh_policy_batches.extend(kwargs["batches"])
+            return False, None, None
+
+        monkeypatch.setattr(ocr_client_module, "_evaluate_runtime_policy_reevaluation", reevaluate)
+        recovered = await submit_tiles(
+            requests=requests, settings=settings, client=client, checkpoint_store=checkpoint_store,
+            on_preview=lambda event, payload: previews.append((event, payload)),
+        )
+        assert recovered.markdown_chunks == outputs
+        assert recovered.reused_tiles == 2 and recovered.quota.used == 1
+        assert [batch.tile_ids for batch in fresh_policy_batches] == [("tile-2",)]
+        receipts = {batch.tile_ids[0]: batch for batch in recovered.batches}
+        assert receipts["tile-0"].request_id == "receipt-1-0" and receipts["tile-0"].reused
+        assert receipts["tile-1"].request_id == "receipt-1-1" and receipts["tile-1"].reused
+        assert receipts["tile-2"].request_id == "receipt-2-2" and not receipts["tile-2"].reused
+        chunks = [payload for event, payload in previews if event == "markdown-chunk"]
+        assert [chunk["request_index"] for chunk in chunks] == [0, 1, 2]
+        assert chunks[0]["truncated"] is True and chunks[1]["markdown"] == ""
+
+        # A fully saved attempt needs neither credentials nor a healthy circuit.
+        phase = 3
+        backend_id = recovered.backend.backend_id
+        ocr_client_module._circuit_breaker.record_failure(backend_id)
+        ocr_client_module._circuit_breaker.record_failure(backend_id)
+        no_keys = replace(settings, ocr=replace(settings.ocr, remote=replace(
+            settings.ocr.remote, openai_api_key=None, anthropic_api_key=None, gemini_api_key=None,
+        )))
+        complete = await submit_tiles(
+            requests=requests, settings=no_keys, checkpoint_store=checkpoint_store,
+        )
+        assert complete.markdown_chunks == outputs and complete.reused_tiles == 3
+        assert complete.quota.used == 1 and len(fresh_policy_batches) == 1
+        assert ocr_client_module._circuit_breaker.is_open(backend_id)
+    assert calls == [(1, 0), (1, 1), (1, 2), (2, 2)]
+
+
+@pytest.mark.parametrize("change", ["image", "model", "endpoint", "prompt", "reasoning", "tokens", "protocol"])
+async def test_checkpoint_fingerprint_rejects_changed_effective_native_request(change, tmp_path, monkeypatch):
+    import app.remote_ocr as remote_ocr
+
+    settings = _native_settings("haiku")
+    settings = replace(settings, storage=replace(settings.storage, db_path=tmp_path / "runs.db"))
+    request = OCRRequest("same-tile", b"\x89PNG\r\n\x1a\nimage-one")
+    checkpoint_store = _MemoryOCRCheckpoints()
+    calls = []
+
+    def handle(http_request):
+        payload = json.loads(http_request.content)
+        calls.append(payload)
+        return httpx.Response(200, json=_native_response(
+            "anthropic-messages", payload["model"], f"# Result {len(calls)}",
+        ))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        await submit_tiles(requests=[request], settings=settings, client=client, checkpoint_store=checkpoint_store)
+        if change == "image":
+            request = replace(request, tile_bytes=b"\x89PNG\r\n\x1a\nimage-two")
+        elif change == "model":
+            request = replace(request, model="claude-other-exact-model")
+        elif change == "endpoint":
+            settings = replace(settings, ocr=replace(settings.ocr, remote=replace(
+                settings.ocr.remote, anthropic_base_url="https://other-provider.example/v1",
+            )))
+        elif change == "prompt":
+            monkeypatch.setattr(remote_ocr, "OCR_PROMPT", remote_ocr.OCR_PROMPT + " Preserve punctuation.")
+        elif change in {"reasoning", "tokens"}:
+            options = {"reasoning_effort": "high"} if change == "reasoning" else {"max_output_tokens": 4096}
+            settings = replace(settings, ocr=replace(settings.ocr, remote=replace(settings.ocr.remote, **options)))
+        else:
+            monkeypatch.setattr(remote_ocr, "_protocol_headers", lambda mode: {"anthropic-version": "fixture-revision"})
+        result = await submit_tiles(
+            requests=[request], settings=settings, client=client, checkpoint_store=checkpoint_store,
+        )
+    assert result.markdown_chunks == ["# Result 2"] and result.reused_tiles == 0
+    assert len(calls) == 2 and len(checkpoint_store.rows) == 2
+
+
+def _checkpoint_local_settings(tmp_path):
+    settings = get_settings()
+    return replace(
+        settings, storage=replace(settings.storage, db_path=tmp_path / "runs.db"),
+        ocr=replace(
+            settings.ocr, local_url="http://localhost:8001/v1", server_url="https://remote.example/v1",
+            model="glm-ocr", remote_provider=None, backend="auto", min_concurrency=1, max_concurrency=1,
+        ),
+    )
+
+
+@pytest.mark.parametrize("reported_model", [None, "provider-reported-revision"])
+async def test_checkpoint_preserves_actual_alias_and_independent_provider_model(
+    reported_model, tmp_path, monkeypatch,
+):
+    settings = _checkpoint_local_settings(tmp_path)
+    settings = replace(settings, ocr=replace(settings.ocr, model="zai-org/GLM-4.1V-9B-Thinking"))
+    _mock_local_service_ready(monkeypatch)
+    checkpoint_store = _MemoryOCRCheckpoints()
+    request = OCRRequest("alias-tile", b"png")
+    models = []
+
+    def handle(http_request):
+        payload = json.loads(http_request.content)
+        models.append(payload["model"])
+        if len(models) == 1:
+            return httpx.Response(404, json={"error": "model not found"})
+        body = {"choices": [{"message": {"content": "# Local result"}}]}
+        if reported_model is not None:
+            body["model"] = reported_model
+        return httpx.Response(200, headers={"x-request-id": "original-local-receipt"}, json=body)
+
+    async def unavailable(**kwargs):
+        raise AssertionError("A fully saved local result must not require model startup")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        initial = await submit_tiles(
+            requests=[request], settings=settings, client=client, checkpoint_store=checkpoint_store,
+        )
+        monkeypatch.setattr(ocr_client_module, "ensure_local_ocr_service", unavailable)
+        restored = await submit_tiles(requests=[request], settings=settings, checkpoint_store=checkpoint_store)
+    assert models == ["zai-org/GLM-4.1V-9B-Thinking", "GLM-4.1V-9B-Thinking"]
+    assert initial.served_model == restored.served_model == models[-1]
+    assert restored.markdown_chunks == ["# Local result"] and restored.reused_tiles == 1
+    assert restored.batches[0].requested_model == models[-1]
+    assert restored.batches[0].served_model == reported_model
+    assert restored.batches[0].request_id == "original-local-receipt"
+
+
+async def test_checkpoint_fingerprints_deepinfra_rewrite_without_recording_credentials(tmp_path):
+    settings = _checkpoint_local_settings(tmp_path)
+    settings = replace(settings, ocr=replace(
+        settings.ocr, local_url=None, server_url="https://api.deepinfra.com/v1/openai",
+        model="olmOCR-2-7B-1025-FP8", api_key="fixture-secret-never-persist",
+    ))
+    checkpoint_store = _MemoryOCRCheckpoints()
+    calls = []
+
+    def handle(request):
+        calls.append(json.loads(request.content)["model"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": "# Rewritten model"}}]})
+
+    requests = [OCRRequest("rewrite-tile", b"png")]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        await submit_tiles(requests=requests, settings=settings, client=client, checkpoint_store=checkpoint_store)
+        rotated = replace(settings, ocr=replace(settings.ocr, api_key="rotated-fixture-secret"))
+        restored = await submit_tiles(requests=requests, settings=rotated, checkpoint_store=checkpoint_store)
+    assert calls == ["allenai/olmOCR-2-7B-1025"]
+    assert restored.reused_tiles == 1 and restored.batches[0].requested_model == calls[0]
+    assert "fixture-secret" not in repr(checkpoint_store.rows)
+
+
+async def test_checkpoint_failover_never_mixes_saved_local_and_remote_outputs(tmp_path, monkeypatch):
+    settings = _checkpoint_local_settings(tmp_path)
+    _mock_local_service_ready(monkeypatch)
+    checkpoint_store = _MemoryOCRCheckpoints()
+    requests = [OCRRequest(f"tile-{index}", bytes([index])) for index in range(3)]
+    calls = []
+
+    def handle(request):
+        payload = json.loads(request.content)
+        encoded = payload["messages"][0]["content"][1]["image_url"]["url"].split(",", 1)[1]
+        index = base64.b64decode(encoded)[0]
+        backend = "local" if request.url.host == "localhost" else "remote"
+        calls.append((backend, index))
+        if backend == "local" and index == 1:
+            return httpx.Response(200, json={"choices": [{"finish_reason": "length", "message": {"content": "partial"}}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": f"# {backend} {index}"}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        first = await submit_tiles(
+            requests=requests, settings=settings, client=client, checkpoint_store=checkpoint_store,
+        )
+        assert first.markdown_chunks == [f"# remote {index}" for index in range(3)]
+        assert first.reused_tiles == 0 and len(checkpoint_store.rows) == 4
+        reset_circuit_breakers()
+        calls.clear()
+        recovered = await submit_tiles(
+            requests=requests, settings=settings, client=client, checkpoint_store=checkpoint_store,
+        )
+    assert calls == [("local", 1)]
+    assert recovered.markdown_chunks == first.markdown_chunks and recovered.reused_tiles == 3
+    assert all(batch.reused for batch in recovered.batches)
+    assert recovered.backend.backend_id.endswith("-remote-openai")
+
+
+@pytest.mark.parametrize("damage", ["identity", "cardinality", "counter", "nonfinite", "model", "preview", "reused"])
+async def test_invalid_checkpoint_refuses_before_another_provider_request(damage, tmp_path, monkeypatch):
+    settings = _native_settings("luna")
+    settings = replace(settings, storage=replace(settings.storage, db_path=tmp_path / "runs.db"))
+    checkpoint_store = _MemoryOCRCheckpoints()
+    requests = [OCRRequest("verified-tile", b"\x89PNG\r\n\x1a\n")]
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(200, json=_native_response("openai-responses", "gpt-6-luna", "# Verified"))
+
+    def failover(*args):
+        raise AssertionError("Invalid saved output is not evidence of a provider failure")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        await submit_tiles(requests=requests, settings=settings, client=client, checkpoint_store=checkpoint_store)
+        saved = next(iter(checkpoint_store.rows.values()))
+        if damage == "identity":
+            saved["telemetry"]["tile_ids"] = ["different-tile"]
+        elif damage == "cardinality":
+            saved["telemetry"]["tile_ids"] *= 2
+        elif damage == "counter":
+            saved["telemetry"]["attempts"] = True
+        elif damage == "nonfinite":
+            saved["telemetry"]["usage"]["input_tokens"] = float("nan")
+        elif damage == "model":
+            saved["telemetry"]["requested_model"] = "another-provider-model"
+        elif damage == "preview":
+            saved["truncated"] = True
+        else:
+            saved["telemetry"]["reused"] = True
+        monkeypatch.setattr(ocr_client_module._circuit_breaker, "record_failure", failover)
+        with pytest.raises(OCRCheckpointError, match="invalid"):
+            await submit_tiles(requests=requests, settings=settings, client=client, checkpoint_store=checkpoint_store)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("operation", ["load", "save"])
+async def test_checkpoint_storage_failure_never_bills_fallback_provider(operation, tmp_path, monkeypatch):
+    settings = _checkpoint_local_settings(tmp_path)
+    _mock_local_service_ready(monkeypatch)
+    checkpoint_store = _MemoryOCRCheckpoints()
+    calls = []
+
+    async def broken(**kwargs):
+        raise OSError("private-storage-diagnostic")
+
+    def failover(*args):
+        raise AssertionError("Storage errors must not trigger provider failover")
+
+    def handle(request):
+        calls.append(request.url.host)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "# Valid response"}}]})
+
+    monkeypatch.setattr(checkpoint_store, operation, broken)
+    monkeypatch.setattr(ocr_client_module._circuit_breaker, "record_failure", failover)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        with pytest.raises(OCRCheckpointError) as caught:
+            await submit_tiles(
+                requests=[OCRRequest("tile", b"png")], settings=settings, client=client,
+                checkpoint_store=checkpoint_store,
+            )
+    assert "private-storage-diagnostic" not in str(caught.value)
+    assert calls == ([] if operation == "load" else ["localhost"])
+
+
+async def test_checkpoint_save_finishes_before_preview_and_progress(tmp_path):
+    settings = _native_settings("luna")
+    settings = replace(settings, storage=replace(settings.storage, db_path=tmp_path / "runs.db"))
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class GatedCheckpointStore(_MemoryOCRCheckpoints):
+        async def save(self, **kwargs):
+            entered.set()
+            await release.wait()
+            await super().save(**kwargs)
+
+    checkpoint_store = GatedCheckpointStore()
+    chunks, progress = [], []
+
+    def preview(event, payload):
+        if event == "markdown-chunk":
+            assert checkpoint_store.rows
+            chunks.append(payload)
+
+    def handle(request):
+        return httpx.Response(200, json=_native_response("openai-responses", "gpt-6-luna", "# Durable result"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        submission = asyncio.create_task(submit_tiles(
+            requests=[OCRRequest("tile", b"\x89PNG\r\n\x1a\n")], settings=settings, client=client,
+            checkpoint_store=checkpoint_store, on_preview=preview,
+            on_progress=lambda done, total, metadata: progress.append(done),
+        ))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            assert not submission.done() and chunks == [] and progress == []
+            release.set()
+            result = await asyncio.wait_for(submission, 5)
+        finally:
+            release.set()
+            if not submission.done():
+                submission.cancel()
+            await asyncio.gather(submission, return_exceptions=True)
+    assert result.markdown_chunks == ["# Durable result"]
+    assert len(chunks) == 1 and progress == [1]
+
+
+async def test_checkpoint_survives_cancellation_during_post_response_autotune(tmp_path, monkeypatch):
+    settings = _native_settings("luna")
+    settings = replace(settings, storage=replace(settings.storage, db_path=tmp_path / "runs.db"))
+    checkpoint_store = _MemoryOCRCheckpoints()
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+    original_record = ocr_client_module._AdaptiveLimiter.record
+
+    async def hold_autotune(self, telemetry):
+        entered.set()
+        await release.wait()
+        return await original_record(self, telemetry)
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(200, json=_native_response("openai-responses", "gpt-6-luna", "# Saved before autotune"))
+
+    monkeypatch.setattr(ocr_client_module._AdaptiveLimiter, "record", hold_autotune)
+    requests = [OCRRequest("tile", b"\x89PNG\r\n\x1a\n")]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        submission = asyncio.create_task(submit_tiles(
+            requests=requests, settings=settings, client=client, checkpoint_store=checkpoint_store,
+        ))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            assert len(checkpoint_store.rows) == 1
+            submission.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(submission, 5)
+        finally:
+            release.set()
+            if not submission.done():
+                submission.cancel()
+            await asyncio.gather(submission, return_exceptions=True)
+        restored = await submit_tiles(requests=requests, settings=settings, checkpoint_store=checkpoint_store)
+    assert len(calls) == 1 and restored.reused_tiles == 1
+    assert restored.markdown_chunks == ["# Saved before autotune"]
 
 
 def test_normalize_glm_file_reference_wraps_raw_base64() -> None:
@@ -1825,8 +2227,9 @@ async def test_empty_submission_does_not_publish_preview():
     assert events == []
 
 
+@pytest.mark.parametrize("publication", ["preview", "checkpoint"])
 async def test_preview_publication_failure_takes_precedence_over_concurrent_provider_failure(
-    monkeypatch,
+    monkeypatch, publication,
 ):
     settings = _native_settings("luna")
     images = [create_real_test_image(width=256, height=192, text=str(i)) for i in range(2)]
@@ -1862,6 +2265,10 @@ async def test_preview_publication_failure_takes_precedence_over_concurrent_prov
             published.append(payload["tile_id"])
             raise RuntimeError("controlled publication failure")
 
+    class BrokenCheckpointStore(_MemoryOCRCheckpoints):
+        async def save(self, **kwargs):
+            raise RuntimeError("controlled checkpoint failure")
+
     def record_provider_failure(*args):
         raise AssertionError("A concurrent preview failure must prevent provider failover")
 
@@ -1889,19 +2296,22 @@ async def test_preview_publication_failure_takes_precedence_over_concurrent_prov
                 OCRRequest("provider", images[0]),
                 OCRRequest("publisher", images[1]),
             ],
-            settings=settings, client=client, on_preview=preview,
+            settings=settings, client=client,
+            on_preview=preview if publication == "preview" else None,
+            checkpoint_store=BrokenCheckpointStore() if publication == "checkpoint" else None,
         ))
         try:
             await asyncio.wait_for(ready.wait(), 2)
             release.set()
-            with pytest.raises(ocr_client_module.OCRPreviewError, match="publication failed"):
+            expected = ocr_client_module.OCRPreviewError if publication == "preview" else OCRCheckpointError
+            with pytest.raises(expected):
                 await asyncio.wait_for(job, 2)
         finally:
             release.set()
             if not job.done():
                 job.cancel()
             await asyncio.gather(job, return_exceptions=True)
-    assert published == ["publisher"]
+    assert published == (["publisher"] if publication == "preview" else [])
 
 
 async def test_ocr_global_budget_across_processes_and_fifty_tiles(tmp_path):

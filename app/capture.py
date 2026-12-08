@@ -172,6 +172,7 @@ class CaptureManifest:
     source_checkpoint_sha256: str | None = None
     source_capture_job_id: str | None = None
     capture_reused: bool = False
+    ocr_reused_tiles: int = 0
     backend_id: str | None = None
     backend_mode: str | None = None
     hardware_path: str | None = None

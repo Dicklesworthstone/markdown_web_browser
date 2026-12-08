@@ -285,6 +285,374 @@ async def test_completed_source_survives_worker_kill_and_redelivery(
         await store.aclose()
 
 
+_OCR_TILE_CHUNKS = (
+    "# Northern observations\nOrion ledger entry 7319 is complete.",
+    "## Central observations\nVega spectroscopy calibration is 8821.",
+    "## Southern observations\nAndromeda telescope measurement is 9917.",
+)
+
+
+def _tile_checkpoint_settings(settings):
+    return replace(
+        settings,
+        browser=replace(
+            settings.browser, viewport_width=64, viewport_height=64, device_scale_factor=1,
+            long_side_px=64, viewport_overlap_px=0, tile_overlap_px=0,
+            scroll_settle_ms=300, max_viewport_sweeps=3,
+        ),
+        ocr=replace(
+            settings.ocr, server_url="https://ocr.example/v1", api_key=None,
+            local_url=None, local_autostart=False, remote_provider=None,
+            model="olmOCR-2-7B-1025-FP8", backend="auto", use_fp8=True,
+            min_concurrency=1, max_concurrency=1,
+        ),
+        embedders=replace(settings.embedders, default_model="hash-bucket-v1"),
+    )
+
+
+async def _tile_checkpoint_source(root: Path):
+    import io
+    from PIL import Image
+    from app.tiler import TileSlice
+    from tests.test_job_manager import _checkpoint_fixture
+
+    source = await _checkpoint_fixture(root, _CHECKPOINT_URL)
+    tiles = []
+    for index, color in enumerate(((17, 34, 51), (60, 80, 100), (120, 140, 160))):
+        output = io.BytesIO()
+        Image.new("RGB", (64, 64), color).save(output, format="PNG")
+        png = output.getvalue()
+        tiles.append(TileSlice(
+            index=index, png_bytes=png, sha256=hashlib.sha256(png).hexdigest(),
+            width=64, height=64, scale=1.0, device_scale_factor=1.0,
+            viewport_y_offset=float(index * 64), source_y_offset=float(index * 64),
+            overlap_px=0, top_overlap_sha256=None, bottom_overlap_sha256=None,
+        ))
+    source.tiles = tiles
+    source.abandoned_tiles = []
+    source.dom_snapshot = b"<html><body><p>Retained astronomical observations.</p></body></html>"
+    source.dom_overlay = []
+    source.document_url = _CHECKPOINT_URL
+    source.manifest.viewport_width = source.manifest.viewport_height = 64
+    source.manifest.device_scale_factor = 1
+    source.manifest.long_side_px = 64
+    source.manifest.tiles_total = len(tiles)
+    source.manifest.scroll_policy = replace(
+        source.manifest.scroll_policy, max_steps=len(tiles), viewport_overlap_px=0, viewport_step_px=64,
+    )
+    source.manifest.sweep_stats = replace(
+        source.manifest.sweep_stats, sweep_count=len(tiles), total_scroll_height=len(tiles) * 64,
+    )
+    source.manifest.seam_markers = []
+    source.manifest.ocr_batches = []
+    return source
+
+
+def _tile_request_index(request, source):
+    import base64
+
+    payload = json.loads(request.content)
+    image = payload["messages"][0]["content"][1]["image_url"]["url"]
+    png = base64.b64decode(image.split(",", 1)[1], validate=True)
+    index = [tile.png_bytes for tile in source.tiles].index(png)
+    assert payload["model"] == "olmOCR-2-7B-1025-FP8"
+    return index, payload["model"]
+
+
+async def _tile_checkpoint_process(_unused_port: int, root: Path, mode: str, job_id: str):
+    """A real local job, source journal, OCR client, and tile journal in a new process."""
+    import copy
+    import httpx
+    from app import jobs
+    from app.auth import current_owner
+    from app.ocr_client import submit_tiles
+
+    assert mode in {"start", "recover", "control"}
+    root.mkdir(parents=True, exist_ok=True)
+
+    class InterruptedStore(Store):
+        def write_ocr_tile_checkpoint(self, **kwargs):
+            super().write_ocr_tile_checkpoint(**kwargs)
+            if mode == "start" and kwargs["tile_index"] == 0:
+                record = self.fetch_run(job_id)
+                assert record is not None
+                ready = {key: value for key, value in kwargs.items() if key != "result"}
+                ready["root"] = record.cache_path
+                ready["request_id"] = kwargs["result"]["telemetry"]["request_id"]
+                temporary = root / "tile-checkpoint-ready.tmp"
+                temporary.write_text(json.dumps(ready), encoding="utf-8")
+                temporary.rename(root / "tile-checkpoint-ready.json")
+                Event().wait()  # The parent kills this process after the SQLite commit.
+
+    store = InterruptedStore(StorageConfig(root / "cache", root / "runs.db"))
+    if mode == "recover":
+        identity = store.capture_source_identity(job_id=job_id, owner=_LOCAL_OWNER)
+        assert identity is not None
+        source = store.read_capture_source(job_id=job_id, owner=_LOCAL_OWNER, request_identity=identity)
+        assert source is not None
+    else:
+        source = await _tile_checkpoint_source(root)
+
+    async def capture(config):
+        assert mode != "recover", "An OCR checkpoint must resume its original browser source"
+        assert current_owner() == _LOCAL_OWNER
+        with (root / "tile-browser-calls.jsonl").open("a", encoding="utf-8") as output:
+            output.write(json.dumps({"job_id": job_id, "mode": mode}) + "\n")
+        return copy.deepcopy(source)
+
+    async def handle(request):
+        assert current_owner() == _LOCAL_OWNER
+        index, model = _tile_request_index(request, source)
+        with (root / "tile-provider-calls.jsonl").open("a", encoding="utf-8") as output:
+            output.write(json.dumps({"index": index, "mode": mode}) + "\n")
+        return httpx.Response(
+            200, headers={"x-request-id": f"{mode}-tile-{index}"},
+            json={"model": model, "choices": [{"message": {"content": _OCR_TILE_CHUNKS[index]}}]},
+        )
+
+    async def controlled_submit(**kwargs):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            return await submit_tiles(client=client, **kwargs)
+
+    with (
+        patch.object(jobs, "global_settings", _tile_checkpoint_settings(jobs.global_settings)),
+        patch.object(jobs, "capture_tiles", capture),
+        patch.object(jobs, "submit_tiles", controlled_submit),
+        patch.object(jobs, "append_warning_log", lambda **kwargs: None),
+    ):
+        manager = JobManager(store=store, job_timeout_seconds=0)
+        try:
+            if mode == "recover":
+                await manager.recover_dispatches()
+            else:
+                with queued_owner(_LOCAL_OWNER):
+                    await manager.ensure_crawl_child(
+                        job_id, JobCreateRequest(
+                            url=_CHECKPOINT_URL, reuse_cache=False, semantic_post_enabled=False,
+                            ocr_policy="olmOCR-2-7B-1025-FP8", viewport_width=64,
+                            viewport_height=64, device_scale_factor=1, long_side_px=64,
+                        ), owner=_LOCAL_OWNER,
+                    )
+            if mode == "start":
+                await asyncio.Event().wait()
+            else:
+                final = await _local_terminal(manager, job_id, timeout=20)
+                assert final["state"] == "DONE", final.get("error")
+                await manager.wait_for_job_cleanup(job_id)
+        finally:
+            await manager.shutdown()
+            await store.aclose()
+
+
+async def test_committed_tile_ocr_survives_process_death_without_resubmission(tmp_path):
+    """A committed provider response is reusable even when its caller never returns."""
+    from app.queue import capture_writer_lock
+
+    job_id = "durable-tile-checkpoint"
+    config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store = Store(config)
+    first = replacement = None
+    control = None
+    try:
+        first = await _child(
+            "tests.test_capture_redelivery", "_tile_checkpoint_process", 0, tmp_path, "start", job_id,
+        )
+        ready_path = tmp_path / "tile-checkpoint-ready.json"
+        async with asyncio.timeout(45):
+            while not ready_path.exists():
+                assert first.returncode is None, "worker exited before committing its first OCR tile"
+                with queued_owner(_LOCAL_OWNER):
+                    record = await asyncio.to_thread(store.fetch_run, job_id)
+                if record is not None:
+                    assert record.status not in {"DONE", "FAILED", "CANCELLED"}, (
+                        f"worker reached {record.status} before committing its first OCR tile"
+                    )
+                await asyncio.sleep(0.03)
+        ready = json.loads(ready_path.read_text(encoding="utf-8"))
+        identity = {key: ready[key] for key in (
+            "job_id", "owner", "source_sha256", "tile_index", "tile_sha256", "request_sha256",
+        )}
+        saved = store.read_ocr_tile_checkpoint(**identity)
+        assert saved is not None and saved["markdown"] == _OCR_TILE_CHUNKS[0]
+        assert saved["telemetry"]["request_id"] == "start-tile-0"
+        with pytest.raises(Retry), capture_writer_lock(store.db_path, job_id, retry_delay=1):
+            pytest.fail("the interrupted capture released its writer before process death")
+        first.kill()
+        assert await asyncio.wait_for(first.wait(), 5) != 0
+        with capture_writer_lock(store.db_path, job_id, retry_delay=1):
+            pass
+        await store.aclose()
+        store = Store(config)
+        replacement = await _child(
+            "tests.test_capture_redelivery", "_tile_checkpoint_process", 0, tmp_path, "recover", job_id,
+        )
+        assert await asyncio.wait_for(replacement.wait(), 45) == 0
+        calls = [json.loads(line) for line in (tmp_path / "tile-provider-calls.jsonl").read_text().splitlines()]
+        assert calls == [
+            {"index": 0, "mode": "start"}, {"index": 1, "mode": "recover"},
+            {"index": 2, "mode": "recover"},
+        ]
+        assert len((tmp_path / "tile-browser-calls.jsonl").read_text().splitlines()) == 1
+        with queued_owner(_LOCAL_OWNER):
+            record = store.fetch_run(job_id)
+            assert record is not None and record.status == "DONE" and record.owner_key == _LOCAL_OWNER
+            assert record.cache_path != ready["root"] and Path(ready["root"]).is_dir()
+            assert store.capture_source_digest(job_id=job_id, owner=_LOCAL_OWNER) == ready["source_sha256"]
+            manifest = store.read_manifest(job_id)
+            assert manifest["capture_reused"] and manifest["ocr_reused_tiles"] == 1
+            assert manifest["source_checkpoint_sha256"] == ready["source_sha256"]
+            batches = {batch["tile_ids"][0]: batch for batch in manifest["ocr_batches"]}
+            assert len(batches) == 3
+            reused = batches[f"{job_id}-tile-0000"]
+            assert reused["reused"] and reused["request_id"] == "start-tile-0"
+            assert all(not batches[f"{job_id}-tile-{index:04d}"]["reused"] for index in (1, 2))
+            events = store.read_job_events(job_id, owner=_LOCAL_OWNER)
+            assert sum(event.get("snapshot", {}).get("state") == "DONE" for event in events) == 1
+            summary = next(event["data"] for event in events if event.get("event") == "ocr_telemetry")
+            assert summary["total_batches"] == 2 and summary["reused_batches"] == summary["reused_tiles"] == 1
+            assert summary["total_payload_bytes"] == sum(
+                batches[f"{job_id}-tile-{index:04d}"]["payload_bytes"] for index in (1, 2)
+            )
+            assert summary["last_request_id"] == "recover-tile-2"
+            markdown = store.read_markdown(job_id)
+        # Run the complete pipeline independently under the same public job ID;
+        # the recovered output must equal an uninterrupted canonical capture.
+        control_root = tmp_path / "uninterrupted"
+        await _tile_checkpoint_process(0, control_root, "control", job_id)
+        control = Store(StorageConfig(control_root / "cache", control_root / "runs.db"))
+        with queued_owner(_LOCAL_OWNER):
+            assert control.read_markdown(job_id) == markdown
+            assert control.read_manifest(job_id)["ocr_reused_tiles"] == 0
+        assert [json.loads(line)["index"] for line in (control_root / "tile-provider-calls.jsonl").read_text().splitlines()] == [0, 1, 2]
+    finally:
+        for process in (first, replacement):
+            if process is not None and process.returncode is None:
+                process.kill()
+                await process.wait()
+        if control is not None:
+            await control.aclose()
+        await store.aclose()
+
+
+async def test_cancelled_tile_checkpoint_write_retains_native_writer_and_io_admission(tmp_path):
+    from dataclasses import asdict
+    from app.jobs import _CaptureOCRCheckpointStore
+    from app.ocr_client import OCRBatchTelemetry
+    from app.queue import capture_writer_lock
+    from tests.test_store_manifest import _capture_checkpoint_fixture
+
+    entered, release, completed, next_started = (Event() for _ in range(4))
+
+    class GatedStore(Store):
+        def write_ocr_tile_checkpoint(self, **kwargs):
+            entered.set()
+            assert release.wait(5), "tile checkpoint write was not released"
+            super().write_ocr_tile_checkpoint(**kwargs)
+            completed.set()
+
+    config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store = GatedStore(config)
+    _, identity, source = _capture_checkpoint_fixture(store)
+    digest = store.write_capture_source(job_id="checkpoint", capture=source, request_identity=identity)
+    adapter = _CaptureOCRCheckpointStore(
+        store=store, job_id="checkpoint", owner="alice", source_sha256=digest, capture=source,
+    )
+    tile_id = "checkpoint-tile-0000"
+    payload = {
+        "markdown": "# Exact tile response\n" + "Retained in full. " * 800,
+        "telemetry": asdict(OCRBatchTelemetry(
+            tile_ids=(tile_id,), latency_ms=11, status_code=200,
+            request_id="native-checkpoint", payload_bytes=len(source.tiles[0].png_bytes), attempts=1,
+            requested_model="olmOCR-2-7B-1025-FP8", served_model="olmOCR-2-7B-1025-FP8",
+        )),
+        "served_model": "olmOCR-2-7B-1025-FP8", "prompt_template": "generic_ocr",
+    }
+    store._io_semaphore = asyncio.Semaphore(1)
+
+    async def save_with_writer_fence():
+        with capture_writer_lock(store.db_path, "checkpoint", retry_delay=1):
+            await adapter.save(
+                request_index=0, tile_id=tile_id, tile_sha256=source.tiles[0].sha256,
+                request_fingerprint="d" * 64, result=payload,
+            )
+
+    with queued_owner("alice"):
+        task = asyncio.create_task(save_with_writer_fence())
+    following = None
+    reopened = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        following = asyncio.create_task(store._run_file_io(next_started.set))
+        await asyncio.sleep(0.03)
+        assert not task.done() and not completed.is_set() and not next_started.is_set()
+        assert store._io_semaphore.locked()
+        with pytest.raises(Retry), capture_writer_lock(store.db_path, "checkpoint", retry_delay=1):
+            pytest.fail("cancelled checkpoint released its writer while native persistence was active")
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+        await following
+        assert completed.is_set() and next_started.is_set() and not store._io_semaphore.locked()
+        with capture_writer_lock(store.db_path, "checkpoint", retry_delay=1):
+            pass
+        reopened = Store(config)
+        stored = reopened.read_ocr_tile_checkpoint(
+            job_id="checkpoint", owner="alice", source_sha256=digest, tile_index=0,
+            tile_sha256=source.tiles[0].sha256, request_sha256="d" * 64,
+        )
+        assert stored is not None and stored["markdown"] == payload["markdown"]
+        assert len(stored["markdown"].encode()) > 8192
+        assert stored["telemetry"]["request_id"] == "native-checkpoint"
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        if following is not None:
+            await following
+        if reopened is not None:
+            await reopened.aclose()
+        await store.aclose()
+
+
+@pytest.mark.parametrize("mismatch", ["owner", "source"])
+async def test_tile_checkpoint_identity_refusal_never_reaches_ocr_provider(tmp_path, monkeypatch, mismatch):
+    import httpx
+    from app import jobs
+    from app.ocr_client import OCRCheckpointError, submit_tiles
+    from tests.test_store_manifest import _capture_checkpoint_fixture
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    request, identity, source = _capture_checkpoint_fixture(store)
+    digest = store.write_capture_source(job_id="checkpoint", capture=source, request_identity=identity)
+    adapter = jobs._CaptureOCRCheckpointStore(
+        store=store, job_id="checkpoint", owner="mallory" if mismatch == "owner" else "alice",
+        source_sha256="f" * 64 if mismatch == "source" else digest, capture=source,
+    )
+    provider_calls = []
+
+    async def forbidden_provider(request):
+        provider_calls.append(str(request.url))
+        raise AssertionError("An unverified checkpoint must not be treated as an OCR cache miss")
+
+    async def controlled_submit(**kwargs):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(forbidden_provider)) as client:
+            return await submit_tiles(client=client, **kwargs)
+
+    monkeypatch.setattr(jobs, "global_settings", _tile_checkpoint_settings(jobs.global_settings))
+    monkeypatch.setattr(jobs, "submit_tiles", controlled_submit)
+    try:
+        with queued_owner("alice"), pytest.raises(OCRCheckpointError, match="could not be verified"):
+            await jobs._run_ocr_pipeline(
+                job_id="checkpoint", capture_result=source, request=JobCreateRequest.model_validate(request),
+                capacity_db_path=store.db_path, checkpoint_store=adapter,
+            )
+        assert provider_calls == []
+    finally:
+        await store.aclose()
+
+
 async def test_pre_execution_rejection_releases_durable_capacity(redis_queue, tmp_path):
     from arq.constants import retry_key_prefix
     from app import store as storage

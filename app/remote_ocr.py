@@ -99,6 +99,14 @@ def remote_health_url(*, settings: OCRSettings, backend_mode: str) -> str:
     return f"{_base_url(settings, backend_mode)}/models"
 
 
+def _protocol_headers(backend_mode: str) -> dict[str, str]:
+    if backend_mode == "anthropic-messages":
+        return {"anthropic-version": "2023-06-01"}
+    if backend_mode == "gemini-interactions":
+        return {"Api-Revision": "2026-05-20"}
+    return {}
+
+
 def remote_headers(*, settings: OCRSettings, backend_mode: str) -> dict[str, str]:
     _, key, _ = _provider(settings, backend_mode)
     if (
@@ -112,16 +120,14 @@ def remote_headers(*, settings: OCRSettings, backend_mode: str) -> dict[str, str
         raise RemoteOCRError(f"Missing or invalid API key for {backend_mode}; configure {variable}")
     headers = {
         "User-Agent": USER_AGENT, "Accept": "application/json", "Content-Type": "application/json",
-        "Accept-Encoding": "identity",
+        "Accept-Encoding": "identity", **_protocol_headers(backend_mode),
     }
     if backend_mode == "openai-responses":
         headers["Authorization"] = f"Bearer {key.strip()}"
     elif backend_mode == "anthropic-messages":
         headers["x-api-key"] = key.strip()
-        headers["anthropic-version"] = "2023-06-01"
     else:
         headers["x-goog-api-key"] = key.strip()
-        headers["Api-Revision"] = "2026-05-20"
     return headers
 
 
@@ -214,6 +220,21 @@ def _payload(tile_bytes: bytes, model: str, settings: OCRSettings, backend_mode:
     if len(payload) > limit:
         raise RemoteOCRError("Native OCR request exceeds the configured byte limit")
     return payload
+
+
+def remote_request_identity(*, model: str, settings: OCRSettings, backend_mode: str) -> dict[str, Any]:
+    """Describe effective request semantics for hashing, without provider credentials.
+
+    The caller binds the actual PNG digest separately. Using the same payload
+    builder keeps prompt, generation options and provider wire shape in sync.
+    """
+    return {
+        "endpoint": remote_endpoint(settings=settings, backend_mode=backend_mode),
+        "payload": json.loads(_payload(b"\x89PNG\r\n\x1a\n", model, settings, backend_mode)),
+        "protocol_headers": _protocol_headers(backend_mode),
+        "transport": settings.remote.transport,
+        "runtime_binary": settings.remote.runtime_binary if settings.remote.transport == "asupersync" else None,
+    }
 
 
 def _objects(value: object, label: str) -> list[dict[str, Any]]:

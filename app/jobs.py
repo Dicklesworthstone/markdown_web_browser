@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+from functools import partial
 from importlib import metadata
 from pathlib import Path
 import time
@@ -63,7 +64,10 @@ from app.egress import (
     network_policy,
     validate_network_url,
 )
-from app.ocr_client import OCRRequest, SubmitTilesResult, resolve_ocr_backend, submit_tiles
+from app.ocr_client import (
+    OCRCheckpointError, OCRCheckpointStore, OCRRequest, SubmitTilesResult,
+    resolve_ocr_backend, submit_tiles,
+)
 from app.ocr_policy import resolve_model_policy, settings_for_policy
 from app.profiles import read_profile
 from app.schemas import JobCreateRequest, JobReprocessRequest, ManifestMetadata
@@ -3338,6 +3342,68 @@ class JobManager:
                 LOGGER.error("Webhook task failed: error=%s", type(error).__name__)
 
 
+class _CaptureOCRCheckpointStore:
+    """Bind provider receipts to one admitted capture's immutable source tiles."""
+
+    def __init__(
+        self, *, store: Store, job_id: str, owner: str | None,
+        source_sha256: str, capture: CaptureResult,
+    ) -> None:
+        self.store = store
+        self.job_id = job_id
+        self.owner = owner
+        self.source_sha256 = source_sha256
+        self.tiles = tuple(
+            (tile.index, f"{job_id}-tile-{tile.index:04d}", tile.sha256)
+            for tile in capture.tiles
+        )
+
+    def _identity(
+        self, *, request_index: int, tile_id: str, tile_sha256: str,
+        request_fingerprint: str,
+    ) -> dict[str, Any]:
+        if type(request_index) is not int or not 0 <= request_index < len(self.tiles):
+            raise OCRCheckpointError("OCR checkpoint has an invalid tile position")
+        index, expected_id, expected_sha256 = self.tiles[request_index]
+        if tile_id != expected_id or tile_sha256 != expected_sha256:
+            raise OCRCheckpointError("OCR checkpoint does not match its saved source tile")
+        return {
+            "job_id": self.job_id, "owner": self.owner,
+            "source_sha256": self.source_sha256, "tile_index": index,
+            "tile_sha256": tile_sha256, "request_sha256": request_fingerprint,
+        }
+
+    async def load(
+        self, *, request_index: int, tile_id: str, tile_sha256: str,
+        request_fingerprint: str,
+    ) -> dict[str, Any] | None:
+        identity = self._identity(
+            request_index=request_index, tile_id=tile_id, tile_sha256=tile_sha256,
+            request_fingerprint=request_fingerprint,
+        )
+        try:
+            return await self.store._run_file_io(partial(
+                self.store.read_ocr_tile_checkpoint, **identity,
+            ))
+        except Exception as exc:
+            raise OCRCheckpointError("Saved tile OCR could not be verified") from exc
+
+    async def save(
+        self, *, request_index: int, tile_id: str, tile_sha256: str,
+        request_fingerprint: str, result: dict[str, Any],
+    ) -> None:
+        identity = self._identity(
+            request_index=request_index, tile_id=tile_id, tile_sha256=tile_sha256,
+            request_fingerprint=request_fingerprint,
+        )
+        try:
+            await self.store._run_file_io(partial(
+                self.store.write_ocr_tile_checkpoint, **identity, result=result,
+            ))
+        except Exception as exc:
+            raise OCRCheckpointError("Completed tile OCR could not be saved durably") from exc
+
+
 async def execute_capture_job(
     *,
     job_id: str,
@@ -3429,6 +3495,10 @@ async def execute_capture_job(
             request=request,
             config=capture_config,
             capacity_db_path=storage.db_path,
+            checkpoint_store=_CaptureOCRCheckpointStore(
+                store=storage, job_id=job_id, owner=owner,
+                source_sha256=checkpoint_sha256, capture=capture_result,
+            ),
         )
         capture_result.manifest.ocr_ms = ocr_ms
         capture_result.manifest.stitch_ms = stitch_ms
@@ -3516,6 +3586,7 @@ def _apply_reprocess_identity(*, capture: CaptureResult, identity: Mapping[str, 
     capture.manifest.requested_ocr_policy = identity["request"].get("ocr_policy")
     capture.manifest.capture_reused = True
     capture.manifest.cache_hit = False
+    capture.manifest.ocr_reused_tiles = 0
     # The immutable source describes the original browser capture. Only this
     # hydrated attempt may claim the new OCR result and its actual backend.
     for name in (
@@ -3786,6 +3857,7 @@ async def _run_ocr_pipeline(
     request: JobCreateRequest | None = None,
     config: CaptureConfig | None = None,
     capacity_db_path: Path | None = None,
+    checkpoint_store: OCRCheckpointStore | None = None,
 ) -> tuple[str, int | None, int | None, Sequence[LinkRecord]]:
     """Submit tiles to the selected OCR/vision API and stitch the Markdown."""
 
@@ -3880,14 +3952,16 @@ async def _run_ocr_pipeline(
 
     if config:
         config.report_stage("OCR_WAITING", 0, total_tiles)
-    preview_options: dict[str, Any] = {}
+    submission_options: dict[str, Any] = {}
     if config is not None and config.preview_callback is not None:
-        preview_options["on_preview"] = report_preview
+        submission_options["on_preview"] = report_preview
+    if checkpoint_store is not None:
+        submission_options["checkpoint_store"] = checkpoint_store
     ocr_output = await submit_tiles(
         requests=requests,
         settings=effective_settings,
         on_progress=report_progress,
-        **preview_options,
+        **submission_options,
     )
     capture_result.manifest.requested_ocr_policy = request.ocr_policy if request else None
     capture_result.manifest.selected_ocr_model = effective_settings.ocr.model
@@ -4000,6 +4074,7 @@ async def _run_ocr_pipeline(
 def _apply_ocr_metadata(manifest: CaptureManifest, result: SubmitTilesResult) -> None:
     """Embed OCR telemetry + quota data into the capture manifest."""
 
+    manifest.ocr_reused_tiles = result.reused_tiles
     manifest.ocr_batches = [
         {
             "tile_ids": list(batch.tile_ids),
@@ -4011,6 +4086,7 @@ def _apply_ocr_metadata(manifest: CaptureManifest, result: SubmitTilesResult) ->
             "requested_model": batch.requested_model,
             "served_model": batch.served_model,
             "usage": dict(batch.usage),
+            "reused": batch.reused,
         }
         for batch in result.batches
     ]
@@ -4408,6 +4484,8 @@ def _summarize_ocr_batches(manifest: CaptureManifest) -> dict[str, Any] | None:
     batches = getattr(manifest, "ocr_batches", None)
     if not batches:
         return None
+    reused = [batch for batch in batches if batch.get("reused") is True]
+    batches = [batch for batch in batches if batch.get("reused") is not True]
     latencies = [
         batch.get("latency_ms")
         for batch in batches
@@ -4425,6 +4503,8 @@ def _summarize_ocr_batches(manifest: CaptureManifest) -> dict[str, Any] | None:
     )
     summary: dict[str, Any] = {
         "total_batches": len(batches),
+        "reused_batches": len(reused),
+        "reused_tiles": sum(len(batch.get("tile_ids", [])) for batch in reused),
         "non_2xx_batches": non_2xx,
         "backend_id": getattr(manifest, "backend_id", None),
         "backend_mode": getattr(manifest, "backend_mode", None),

@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, BinaryIO, Callable, Genera
 import aiosqlite
 import sqlite_vec
 import zstandard as zstd
-from sqlalchemy import Column, String, UniqueConstraint, event, func, or_, text, update
+from sqlalchemy import Column, LargeBinary, String, UniqueConstraint, event, func, or_, text, update
 from sqlalchemy.dialects.sqlite import JSON as SQLITE_JSON
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
@@ -70,6 +70,7 @@ DEFAULT_JOB_STATE = "BROWSER_STARTING"
 # artifact and must not be used for exports, retrieval, citations, or cache hits.
 PREVIEW_TILE_LIMIT = 64
 PREVIEW_TILE_BYTES = 8192
+OCR_TILE_CHECKPOINT_MAX_BYTES = 20 * 1024 * 1024
 
 # Outstanding deliveries are bounded independently of the retained delivery
 # receipts. Overflow is a durable, inspectable failure, never a hidden drop.
@@ -189,6 +190,22 @@ class CaptureSourceCheckpoint(SQLModel, table=True):
     artifact_root: str
     descriptor_sha256: str
     descriptor_size: int
+    created_at: datetime
+
+
+class OCRTileCheckpoint(SQLModel, table=True):
+    """One complete OCR response bound to immutable pixels and an exact request."""
+
+    __tablename__ = "ocr_tile_checkpoints"
+    job_id: str = Field(primary_key=True, foreign_key="runs.id")
+    source_sha256: str = Field(primary_key=True)
+    request_sha256: str = Field(primary_key=True)
+    tile_index: int = Field(primary_key=True)
+    owner_key: str | None = None
+    tile_sha256: str
+    result_sha256: str
+    result_size: int
+    result_json: bytes = Field(sa_column=Column(LargeBinary, nullable=False))
     created_at: datetime
 
 
@@ -811,34 +828,218 @@ class Store:
     def _capture_source_checkpoint(
         self, *, job_id: str, owner: str | None,
     ) -> CaptureSourceCheckpoint | None:
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN")
+            return self._capture_source_checkpoint_in_session(session, job_id=job_id, owner=owner)
+
+    def _capture_source_checkpoint_in_session(
+        self, session: Session, *, job_id: str, owner: str | None,
+    ) -> CaptureSourceCheckpoint | None:
+        """Check a source pointer within the caller's read or write transaction."""
         scope = current_owner()
         if scope is not None and scope != owner:
             raise KeyError(f"Run {job_id} not found")
+        run = session.get(RunRecord, job_id)
+        if run is None or run.owner_key != owner:
+            raise KeyError(f"Run {job_id} not found")
+        checkpoint = session.get(CaptureSourceCheckpoint, job_id)
+        if checkpoint is not None and (
+            checkpoint.owner_key != owner or checkpoint.url != run.url
+            or checkpoint.profile_id != run.profile_id
+        ):
+            raise ValueError("Capture source checkpoint conflicts with its admitted run")
+        identity = self._capture_source_identity_from_checkpoint(checkpoint) if checkpoint else None
+        dispatch = session.get(CaptureDispatch, job_id)
+        reprocess_digest = dispatch.reprocess_source_sha256 if dispatch is not None else None
+        if reprocess_digest is not None and (
+            checkpoint is None or checkpoint.descriptor_sha256 != reprocess_digest
+            or identity is None or identity.get("reprocess_source_sha256") != reprocess_digest
+        ):
+            raise ValueError("Reprocessing requires its admitted capture source checkpoint")
+        if (
+            identity is not None and "reprocess_source_sha256" in identity
+            and reprocess_digest is None
+        ):
+            raise ValueError("Capture source reprocessing admission is missing")
+        return checkpoint
+
+    @staticmethod
+    def _ocr_checkpoint_json(result: Mapping[str, Any], *, tile_id: str) -> bytes:
+        """Validate complete provider output before retaining bounded canonical bytes."""
+        if not isinstance(result, Mapping) or set(result) != {
+            "markdown", "telemetry", "served_model", "prompt_template",
+        }:
+            raise ValueError("Invalid OCR checkpoint result fields")
+        markdown, telemetry = result["markdown"], result["telemetry"]
+        if not isinstance(markdown, str):
+            raise ValueError("OCR checkpoint Markdown must be a complete string")
+        if len(markdown) > OCR_TILE_CHECKPOINT_MAX_BYTES:
+            raise ValueError("OCR checkpoint result exceeds the 20 MiB limit")
+        if not isinstance(telemetry, Mapping) or set(telemetry) != {
+            "tile_ids", "latency_ms", "status_code", "request_id", "payload_bytes",
+            "attempts", "requested_model", "served_model", "usage", "reused",
+        }:
+            raise ValueError("Invalid OCR checkpoint telemetry fields")
+        if (
+            not isinstance(telemetry["tile_ids"], (list, tuple))
+            or list(telemetry["tile_ids"]) != [tile_id] or telemetry["reused"] is not False
+        ):
+            raise ValueError("OCR checkpoint telemetry does not describe this original request")
+        for name, minimum in (("latency_ms", 0), ("payload_bytes", 0), ("attempts", 1)):
+            if type(telemetry[name]) is not int or telemetry[name] < minimum:
+                raise ValueError("Invalid OCR checkpoint request counters")
+        if type(telemetry["status_code"]) is not int or not 200 <= telemetry["status_code"] < 300:
+            raise ValueError("OCR checkpoint requires a successful provider response")
+        requested = telemetry["requested_model"]
+        if not isinstance(requested, str) or not requested.strip():
+            raise ValueError("OCR checkpoint requires the requested model")
+        for value in (
+            result["served_model"], result["prompt_template"], telemetry["served_model"], telemetry["request_id"],
+        ):
+            if value is not None and not isinstance(value, str):
+                raise ValueError("Invalid OCR checkpoint provider metadata")
+        usage = telemetry["usage"]
+        if not isinstance(usage, Mapping) or any(
+            not isinstance(key, str) or type(value) is not int or value < 0
+            for key, value in usage.items()
+        ):
+            raise ValueError("Invalid OCR checkpoint usage metadata")
+        try:
+            encoded = bytearray()
+            for part in json.JSONEncoder(
+                sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+            ).iterencode(dict(result)):
+                encoded.extend(part.encode("utf-8"))
+                if len(encoded) > OCR_TILE_CHECKPOINT_MAX_BYTES:
+                    raise ValueError("OCR checkpoint result exceeds the 20 MiB limit")
+            return bytes(encoded)
+        except (TypeError, UnicodeError, RecursionError):
+            raise ValueError("OCR checkpoint must contain bounded UTF-8 JSON") from None
+
+    def _validate_ocr_checkpoint_source(
+        self, session: Session, *, job_id: str, owner: str | None, source_sha256: str,
+        tile_index: int, tile_sha256: str, request_sha256: str, writing: bool = False,
+    ) -> None:
+        if type(tile_index) is not int or tile_index < 0 or any(
+            not isinstance(value, str) or re.fullmatch(r"[a-f0-9]{64}", value) is None
+            for value in (source_sha256, tile_sha256, request_sha256)
+        ):
+            raise ValueError("Invalid OCR checkpoint identity")
+        checkpoint = self._capture_source_checkpoint_in_session(session, job_id=job_id, owner=owner)
+        grant = session.get(ResourceOwner, f"job:{job_id}")
+        if (grant is None and owner is not None) or (grant is not None and grant.owner_key != owner):
+            raise KeyError(f"Run {job_id} not found")
+        if checkpoint is None or checkpoint.descriptor_sha256 != source_sha256:
+            raise ValueError("OCR checkpoint does not match the saved capture source")
+        if (
+            type(checkpoint.descriptor_size) is not int
+            or not 0 < checkpoint.descriptor_size <= OCR_TILE_CHECKPOINT_MAX_BYTES
+        ):
+            raise ValueError("OCR checkpoint source descriptor exceeds the 20 MiB limit")
+        if writing:
+            run = session.get(RunRecord, job_id)
+            dispatch = session.get(CaptureDispatch, job_id)
+            cancellation = dispatch.cancel_reason if dispatch is not None else self._local_cancel_reason(session, job_id)
+            if run is None or run.status in {"DONE", "FAILED", "CANCELLED"} or cancellation is not None:
+                raise ValueError("OCR checkpoint publication lost its active capture")
+        try:
+            root = self._capture_source_file(self.config.cache_root.resolve(), checkpoint.artifact_root)
+            payload = self._read_capture_source_file(
+                self._capture_source_file(root, "capture.json"),
+                size=checkpoint.descriptor_size, sha256=source_sha256,
+            )
+            descriptor = json.loads(payload)
+            tiles = descriptor["capture"]["tiles"]
+            tile = tiles[tile_index]
+            relative = f"tiles/{tile_index:06d}.png"
+            if (
+                not isinstance(tiles, list) or type(tile["index"]) is not int
+                or tile["index"] != tile_index or tile["sha256"] != tile_sha256
+                or tile["png_path"] != relative
+            ):
+                raise ValueError("OCR checkpoint does not match its captured tile")
+            receipts = [row for row in descriptor["artifacts"] if row["path"] == relative]
+            if len(receipts) != 1 or receipts[0]["sha256"] != tile_sha256:
+                raise ValueError("OCR checkpoint captured tile receipt disagrees")
+        except (OSError, KeyError, IndexError, TypeError, UnicodeError, RecursionError):
+            raise ValueError("OCR checkpoint capture source is unavailable or invalid") from None
+
+    def _read_ocr_checkpoint_result(
+        self, session: Session, *, job_id: str, owner: str | None, source_sha256: str,
+        tile_index: int, tile_sha256: str, request_sha256: str,
+    ) -> tuple[dict[str, Any], bytes] | None:
+        """Check the stored byte count before fetching or parsing the result blob."""
+        params = (job_id, source_sha256, request_sha256, tile_index)
+        connection = session.connection()
+        row = connection.exec_driver_sql(
+            "SELECT owner_key, tile_sha256, result_sha256, result_size, length(result_json), typeof(result_json) "
+            "FROM ocr_tile_checkpoints WHERE job_id = ? AND source_sha256 = ? "
+            "AND request_sha256 = ? AND tile_index = ?", params,
+        ).first()
+        if row is None:
+            return None
+        saved_owner, saved_tile, digest, size, actual_size, storage_type = row
+        if (
+            saved_owner != owner or saved_tile != tile_sha256
+            or not isinstance(digest, str) or re.fullmatch(r"[a-f0-9]{64}", digest) is None
+            or type(size) is not int or not 0 < size <= OCR_TILE_CHECKPOINT_MAX_BYTES
+            or storage_type != "blob" or type(actual_size) is not int or actual_size != size
+        ):
+            raise ValueError("OCR checkpoint receipt changed")
+        payload = connection.exec_driver_sql(
+            "SELECT result_json FROM ocr_tile_checkpoints WHERE job_id = ? AND source_sha256 = ? "
+            "AND request_sha256 = ? AND tile_index = ?", params,
+        ).scalar_one()
+        if not isinstance(payload, bytes) or hashlib.sha256(payload).hexdigest() != digest:
+            raise ValueError("OCR checkpoint result digest changed")
+        try:
+            result = json.loads(payload)
+            if self._ocr_checkpoint_json(result, tile_id=f"{job_id}-tile-{tile_index:04d}") != payload:
+                raise ValueError("OCR checkpoint result is not canonical")
+        except (TypeError, UnicodeError, RecursionError):
+            raise ValueError("OCR checkpoint result is invalid") from None
+        return result, payload
+
+    def read_ocr_tile_checkpoint(
+        self, *, job_id: str, owner: str | None, source_sha256: str, tile_index: int,
+        tile_sha256: str, request_sha256: str,
+    ) -> dict[str, Any] | None:
+        """Restore one complete matching response; published corruption is not a miss."""
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN")
-            run = session.get(RunRecord, job_id)
-            if run is None or run.owner_key != owner:
-                raise KeyError(f"Run {job_id} not found")
-            checkpoint = session.get(CaptureSourceCheckpoint, job_id)
-            if checkpoint is not None and (
-                checkpoint.owner_key != owner or checkpoint.url != run.url
-                or checkpoint.profile_id != run.profile_id
-            ):
-                raise ValueError("Capture source checkpoint conflicts with its admitted run")
-            identity = self._capture_source_identity_from_checkpoint(checkpoint) if checkpoint else None
-            dispatch = session.get(CaptureDispatch, job_id)
-            reprocess_digest = dispatch.reprocess_source_sha256 if dispatch is not None else None
-            if reprocess_digest is not None and (
-                checkpoint is None or checkpoint.descriptor_sha256 != reprocess_digest
-                or identity is None or identity.get("reprocess_source_sha256") != reprocess_digest
-            ):
-                raise ValueError("Reprocessing requires its admitted capture source checkpoint")
-            if (
-                identity is not None and "reprocess_source_sha256" in identity
-                and reprocess_digest is None
-            ):
-                raise ValueError("Capture source reprocessing admission is missing")
-            return checkpoint
+            identity: dict[str, Any] = {
+                "job_id": job_id, "owner": owner, "source_sha256": source_sha256,
+                "tile_index": tile_index, "tile_sha256": tile_sha256, "request_sha256": request_sha256,
+            }
+            self._validate_ocr_checkpoint_source(session, **identity)
+            saved = self._read_ocr_checkpoint_result(session, **identity)
+            return saved[0] if saved is not None else None
+
+    def write_ocr_tile_checkpoint(
+        self, *, job_id: str, owner: str | None, source_sha256: str, tile_index: int,
+        tile_sha256: str, request_sha256: str, result: Mapping[str, Any],
+    ) -> None:
+        """Commit a validated immutable response before its progress is acknowledged."""
+        payload = self._ocr_checkpoint_json(result, tile_id=f"{job_id}-tile-{tile_index:04d}")
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            identity: dict[str, Any] = {
+                "job_id": job_id, "owner": owner, "source_sha256": source_sha256,
+                "tile_index": tile_index, "tile_sha256": tile_sha256, "request_sha256": request_sha256,
+            }
+            self._validate_ocr_checkpoint_source(session, **identity, writing=True)
+            saved = self._read_ocr_checkpoint_result(session, **identity)
+            if saved is not None:
+                if saved[1] != payload:
+                    raise ValueError("A published OCR tile checkpoint cannot be replaced")
+                return
+            session.add(OCRTileCheckpoint(
+                job_id=job_id, owner_key=owner, source_sha256=source_sha256,
+                request_sha256=request_sha256, tile_index=tile_index, tile_sha256=tile_sha256,
+                result_sha256=hashlib.sha256(payload).hexdigest(), result_size=len(payload),
+                result_json=payload, created_at=datetime.now(timezone.utc),
+            ))
+            session.commit()
 
     def has_capture_source(self, *, job_id: str, owner: str | None) -> bool:
         """Presence prevents a later cache result from replacing the captured page."""
@@ -3411,6 +3612,7 @@ class Store:
             )
             session.exec(_delete(WebhookRecord).where(col(WebhookRecord.job_id) == job_id))
             session.exec(_delete(CaptureDispatch).where(col(CaptureDispatch.job_id) == job_id))
+            session.exec(_delete(OCRTileCheckpoint).where(col(OCRTileCheckpoint.job_id) == job_id))
             session.exec(_delete(CaptureSourceCheckpoint).where(col(CaptureSourceCheckpoint.job_id) == job_id))
             session.exec(
                 _delete(ResourceOwner).where(col(ResourceOwner.resource) == f"job:{job_id}")

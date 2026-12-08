@@ -16,7 +16,7 @@ from sqlmodel import Session, SQLModel, create_engine, select
 import zstandard as zstd
 
 from app.store import (
-    CaptureDispatch, CaptureSourceCheckpoint, DispatchCapacityError, LinkRecord, RunRecord,
+    CaptureDispatch, CaptureSourceCheckpoint, DispatchCapacityError, LinkRecord, OCRTileCheckpoint, RunRecord,
     StorageConfig, Store,
     _build_runtime_cache_key,
 )
@@ -533,7 +533,7 @@ def _reserve_capture_dispatch(store: Store, job_id: str, *, backend: str = "redi
     return request
 
 
-def _capture_checkpoint_fixture(store: Store, *, backend: str = "local", profile_id=None):
+def _capture_checkpoint_fixture(store: Store, *, backend: str = "local", profile_id=None, owner="alice"):
     import pyvips
 
     from app.capture import CaptureManifest, CaptureResult, ScrollPolicy, SweepStats
@@ -549,12 +549,12 @@ def _capture_checkpoint_fixture(store: Store, *, backend: str = "local", profile
         "profile_state_sha256": "a" * 64 if profile_id else None,
     }
     store.reserve_dispatch(
-        job_id="checkpoint", owner="alice", request=request, cache_key="c" * 64,
+        job_id="checkpoint", owner=owner, request=request, cache_key="c" * 64,
         snapshot={"id": "checkpoint", "url": request["url"], "state": "QUEUED"},
         limit=10, backend=backend,
     )
     assert store.claim_dispatch(
-        job_id="checkpoint", owner="alice", request=request,
+        job_id="checkpoint", owner=owner, request=request,
         recover_interrupted=False, expected_backend=backend,
     )
     image = (pyvips.Image.black(160, 250, bands=3) + [17, 34, 51]).cast("uchar")
@@ -579,6 +579,279 @@ def _capture_checkpoint_fixture(store: Store, *, backend: str = "local", profile
         document_url="https://example.com/final/article#original",
     )
     return request, identity, capture
+
+
+def _ocr_checkpoint_fixture(store, *, owner="alice", backend="local", markdown="Captured text"):
+    request, identity, capture = _capture_checkpoint_fixture(store, owner=owner, backend=backend)
+    digest = store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
+    key = {
+        "job_id": "checkpoint", "owner": owner, "source_sha256": digest,
+        "tile_index": 0, "tile_sha256": capture.tiles[0].sha256, "request_sha256": "e" * 64,
+    }
+    result = {
+        "markdown": markdown,
+        "telemetry": {
+            "tile_ids": ("checkpoint-tile-0000",), "latency_ms": 12,
+            "status_code": 200, "request_id": "original-request", "payload_bytes": 321,
+            "attempts": 2, "requested_model": "requested-model", "served_model": None,
+            "usage": {"input_tokens": 7, "output_tokens": 5}, "reused": False,
+        },
+        "served_model": "requested-model", "prompt_template": "generic-ocr",
+    }
+    return request, capture, key, result
+
+
+@pytest.mark.parametrize("backend", ["local", "redis"])
+@pytest.mark.parametrize("owner", ["alice", None])
+async def test_ocr_tile_checkpoint_survives_restart_without_preview_truncation(tmp_path, backend, owner):
+    store = _storage(tmp_path)
+    markdown = "# Complete OCR\n" + "Long retained text: λ文字.\n" * 1000
+    request, capture, key, result = _ocr_checkpoint_fixture(
+        store, owner=owner, backend=backend, markdown=markdown,
+    )
+    assert store.read_ocr_tile_checkpoint(**key) is None
+    store.write_ocr_tile_checkpoint(**key, result=result)
+    original = store.fetch_run("checkpoint")
+    assert original is not None
+    original_root = original.cache_path
+    await store.aclose()
+    reopened = Store(store.config)
+    try:
+        assert reopened.claim_dispatch(
+            job_id="checkpoint", owner=owner, request=request,
+            recover_interrupted=True, expected_backend=backend,
+        )
+        current = reopened.fetch_run("checkpoint")
+        assert current is not None and current.cache_path != original_root
+        expected = json.loads(json.dumps(result))
+        restored = reopened.read_ocr_tile_checkpoint(**key)
+        assert restored is not None
+        assert restored == expected and restored["markdown"] == markdown
+        assert restored["served_model"] == "requested-model"
+        assert restored["telemetry"]["served_model"] is None
+        restored["telemetry"]["usage"]["input_tokens"] = 999
+        assert reopened.read_ocr_tile_checkpoint(**key) == expected
+        # A different request fingerprint or tile is a miss, never borrowed output.
+        assert reopened.read_ocr_tile_checkpoint(
+            job_id=key["job_id"], owner=owner, source_sha256=key["source_sha256"],
+            tile_index=0, tile_sha256=capture.tiles[0].sha256, request_sha256="f" * 64,
+        ) is None
+        assert len(capture.tiles) > 1
+        assert reopened.read_ocr_tile_checkpoint(
+            job_id=key["job_id"], owner=owner, source_sha256=key["source_sha256"],
+            tile_index=1, tile_sha256=capture.tiles[1].sha256,
+            request_sha256=key["request_sha256"],
+        ) is None
+        with reopened.session() as session:
+            rows = session.exec(select(OCRTileCheckpoint)).all()
+            assert len(rows) == 1
+            row = rows[0]
+            assert row.owner_key == owner and row.source_sha256 == key["source_sha256"]
+            assert row.result_size == len(row.result_json) > 8192
+            assert row.result_sha256 == hashlib.sha256(row.result_json).hexdigest()
+    finally:
+        await reopened.aclose()
+
+
+async def test_ocr_tile_checkpoint_publication_is_idempotent_and_immutable(tmp_path):
+    store = _storage(tmp_path)
+    _, _, key, result = _ocr_checkpoint_fixture(store, markdown="")
+    try:
+        # Concurrent identical successful receipts must converge on one row.
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            futures = [workers.submit(store.write_ocr_tile_checkpoint, **key, result=result) for _ in range(2)]
+            for future in futures:
+                future.result(timeout=10)
+        store.write_ocr_tile_checkpoint(**key, result=dict(reversed(list(result.items()))))
+        changed = {**result, "markdown": "A different provider response"}
+        with pytest.raises(ValueError, match="cannot be replaced"):
+            store.write_ocr_tile_checkpoint(**key, result=changed)
+        assert store.read_ocr_tile_checkpoint(**key) == json.loads(json.dumps(result))
+        with store.session() as session:
+            assert len(session.exec(select(OCRTileCheckpoint)).all()) == 1
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.parametrize("mismatch", ["foreign_owner", "anonymous_owner", "missing_grant", "changed_grant"])
+async def test_ocr_tile_checkpoint_rechecks_ownership_on_every_operation(tmp_path, mismatch):
+    from app.auth import ResourceOwner
+
+    store = _storage(tmp_path)
+    _, _, key, result = _ocr_checkpoint_fixture(store)
+    try:
+        store.write_ocr_tile_checkpoint(**key, result=result)
+        if mismatch in {"foreign_owner", "anonymous_owner"}:
+            key["owner"] = "other-owner" if mismatch == "foreign_owner" else None
+        else:
+            with store.session() as session:
+                grant = session.get(ResourceOwner, "job:checkpoint")
+                assert grant is not None
+                if mismatch == "missing_grant":
+                    session.delete(grant)
+                else:
+                    grant.owner_key = "other-owner"
+                    session.add(grant)
+                session.commit()
+        with pytest.raises(KeyError):
+            store.read_ocr_tile_checkpoint(**key)
+        with pytest.raises(KeyError):
+            store.write_ocr_tile_checkpoint(**key, result=result)
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.parametrize("mismatch", ["source", "tile", "tile_index", "descriptor", "cancelled", "terminal"])
+async def test_ocr_tile_checkpoint_rechecks_source_and_publication_intent(tmp_path, mismatch):
+    store = _storage(tmp_path)
+    _, _, key, result = _ocr_checkpoint_fixture(store)
+    try:
+        store.write_ocr_tile_checkpoint(**key, result=result)
+        if mismatch in {"source", "tile", "tile_index"}:
+            field = {"source": "source_sha256", "tile": "tile_sha256", "tile_index": "tile_index"}[mismatch]
+            key[field] = 999 if mismatch == "tile_index" else "f" * 64
+        elif mismatch == "descriptor":
+            with store.session() as session:
+                checkpoint = session.get(CaptureSourceCheckpoint, "checkpoint")
+                assert checkpoint is not None
+                path = store.config.cache_root / checkpoint.artifact_root / "capture.json"
+            path.write_bytes(path.read_bytes() + b" ")
+        elif mismatch == "cancelled":
+            assert store.request_dispatch_cancel(job_id="checkpoint", owner="alice", reason="User cancelled")
+        else:
+            with store.session() as session:
+                run = session.get(RunRecord, "checkpoint")
+                assert run is not None
+                run.status = "DONE"
+                session.add(run)
+                session.commit()
+        if mismatch in {"cancelled", "terminal"}:
+            # Existing evidence remains readable; late writes cannot revive the job.
+            assert store.read_ocr_tile_checkpoint(**key) == json.loads(json.dumps(result))
+            key["request_sha256"] = "f" * 64
+        else:
+            with pytest.raises(ValueError):
+                store.read_ocr_tile_checkpoint(**key)
+        with pytest.raises(ValueError):
+            store.write_ocr_tile_checkpoint(**key, result=result)
+        with store.session() as session:
+            assert len(session.exec(select(OCRTileCheckpoint)).all()) == 1
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.parametrize("corruption", ["digest", "invalid_json", "size", "text_blob", "owner", "tile"])
+async def test_ocr_tile_checkpoint_corruption_is_not_a_cache_miss(tmp_path, corruption):
+    from sqlalchemy import event
+
+    store = _storage(tmp_path)
+    _, _, key, result = _ocr_checkpoint_fixture(store)
+    queries = []
+
+    def observe(connection, cursor, statement, parameters, context, executemany):
+        queries.append(statement)
+
+    try:
+        store.write_ocr_tile_checkpoint(**key, result=result)
+        with store.session() as session:
+            row = session.exec(select(OCRTileCheckpoint)).one()
+            if corruption == "digest":
+                row.result_sha256 = "0" * 64
+            elif corruption == "invalid_json":
+                row.result_json = b"{}"
+                row.result_size = 2
+                row.result_sha256 = hashlib.sha256(row.result_json).hexdigest()
+            elif corruption == "size":
+                row.result_size = 20 * 1024 * 1024 + 1
+            elif corruption == "owner":
+                row.owner_key = "other-owner"
+            elif corruption == "tile":
+                row.tile_sha256 = "f" * 64
+            if corruption == "text_blob":
+                session.connection().exec_driver_sql(
+                    "UPDATE ocr_tile_checkpoints SET result_json = CAST(result_json AS TEXT)",
+                )
+            else:
+                session.add(row)
+            session.commit()
+        event.listen(store.engine, "before_cursor_execute", observe)
+        with pytest.raises(ValueError):
+            store.read_ocr_tile_checkpoint(**key)
+        with pytest.raises(ValueError):
+            store.write_ocr_tile_checkpoint(**key, result=result)
+        if corruption in {"size", "text_blob", "owner", "tile"}:
+            assert not any(query.startswith("SELECT result_json FROM ocr_tile_checkpoints") for query in queries)
+    finally:
+        event.remove(store.engine, "before_cursor_execute", observe)
+        await store.aclose()
+
+
+async def test_ocr_tile_checkpoint_failed_commit_rolls_back_the_entire_receipt(tmp_path, monkeypatch):
+    store = _storage(tmp_path)
+    _, _, key, result = _ocr_checkpoint_fixture(store)
+    original_commit = Session.commit
+
+    def interrupted_commit(session):
+        if any(isinstance(row, OCRTileCheckpoint) for row in session.new):
+            session.flush()
+            raise OSError("simulated loss before OCR commit")
+        return original_commit(session)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(Session, "commit", interrupted_commit)
+            with pytest.raises(OSError, match="before OCR commit"):
+                store.write_ocr_tile_checkpoint(**key, result=result)
+        assert store.read_ocr_tile_checkpoint(**key) is None
+        assert store.capture_source_digest(job_id="checkpoint", owner="alice") == key["source_sha256"]
+        store.write_ocr_tile_checkpoint(**key, result=result)
+        assert store.read_ocr_tile_checkpoint(**key) == json.loads(json.dumps(result))
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.parametrize("malformation", ["utf8_size", "reused", "bool_attempts", "failed_response", "foreign_tile"])
+async def test_ocr_tile_checkpoint_rejects_incomplete_or_oversize_results(tmp_path, monkeypatch, malformation):
+    store = _storage(tmp_path)
+    _, _, key, result = _ocr_checkpoint_fixture(store)
+    try:
+        if malformation == "utf8_size":
+            # The cap is on encoded bytes, not characters, and refuses instead of truncating.
+            monkeypatch.setattr("app.store.OCR_TILE_CHECKPOINT_MAX_BYTES", 64 * 1024)
+            result["markdown"] = "文" * 32_000
+        elif malformation == "reused":
+            result["telemetry"]["reused"] = True
+        elif malformation == "bool_attempts":
+            result["telemetry"]["attempts"] = True
+        elif malformation == "failed_response":
+            result["telemetry"]["status_code"] = 500
+        else:
+            result["telemetry"]["tile_ids"] = ["another-job-tile-0000"]
+        with pytest.raises(ValueError):
+            store.write_ocr_tile_checkpoint(**key, result=result)
+        with store.session() as session:
+            assert not session.exec(select(OCRTileCheckpoint)).all()
+    finally:
+        await store.aclose()
+
+
+async def test_ocr_tile_checkpoint_deletion_removes_receipts_without_removing_source_files(tmp_path):
+    store = _storage(tmp_path)
+    _, _, key, result = _ocr_checkpoint_fixture(store)
+    try:
+        store.write_ocr_tile_checkpoint(**key, result=result)
+        with store.session() as session:
+            source = session.get(CaptureSourceCheckpoint, "checkpoint")
+            assert source is not None
+            descriptor = store.config.cache_root / source.artifact_root / "capture.json"
+        assert store.delete_run("checkpoint")
+        with store.session() as session:
+            assert not session.exec(select(OCRTileCheckpoint)).all()
+            assert session.get(CaptureSourceCheckpoint, "checkpoint") is None
+            assert session.get(RunRecord, "checkpoint") is None
+        assert descriptor.is_file()
+    finally:
+        await store.aclose()
 
 
 @pytest.mark.parametrize("backend", ["local", "redis"])

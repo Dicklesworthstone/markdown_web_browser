@@ -3623,7 +3623,7 @@ async def test_ocr_postprocessing_keeps_health_and_stream_live_and_drains_capaci
         result.manifest.url = config.url
         return result
 
-    async def fixture_ocr(*, requests, settings, on_progress, on_preview=None):
+    async def fixture_ocr(*, requests, settings, on_progress, on_preview=None, checkpoint_store=None):
         on_progress(1, 1)
         return SubmitTilesResult(
             markdown_chunks=["# Invoice\n\nInvoice 7319: 42.\n\n[Guide](/guide)"],

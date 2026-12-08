@@ -442,6 +442,34 @@ fresh artifact directory after obtaining the exclusive writer lock. An active
 peer process is never treated as an abandoned capture merely because its last
 event is old.
 
+### Resume completed OCR tiles after a crash
+
+For HTTP OCR backends, each validated tile response is saved durably before its
+completion is published. Recovery of the same admitted job reuses those complete
+responses and submits only missing tiles. Saved responses retain the full text
+and original provider request metadata; the limited live Markdown preview is
+not the recovery source. Recovered and newly completed tiles are assembled in
+their original screenshot order before stitching.
+
+A tile receipt is bound to the job owner, immutable screenshot checkpoint, tile
+index and SHA-256, and the effective provider request identity. That identity
+includes the backend, endpoint, model and alias policy, prompt, and output
+options. Another backend's partial output is never mixed into a failover result.
+Changed inputs cannot reuse an incompatible receipt, and corrupt receipts stop
+recovery with an explicit checkpoint error. Each complete receipt is limited to
+20 MiB of serialized JSON; output is never truncated to make it reusable.
+
+The final manifest reports `ocr_reused_tiles`, and `ocr_batches[].reused` marks
+original provider receipts recovered by this attempt. Reused receipts do not
+increase this attempt's OCR request, payload, latency, or quota accounting. A
+response lost before its checkpoint commits can still require another provider
+request; checkpointing does not provide exactly-once execution at the provider.
+
+Recovery is automatic for interrupted jobs. Explicit `/reprocess` creates a new
+job with its own OCR receipts and performs the requested new processing. The
+local `focr` CLI currently returns only a complete batch, so it does not yet
+resume individual completed tiles.
+
 ### Health Check
 
 ```http
