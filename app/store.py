@@ -3242,12 +3242,17 @@ class Store:
         return bundle_path
 
     @staticmethod
-    def load_bundle(bundle_path: Path, *, require_tiles: bool = False) -> dict[str, Any]:
+    def load_bundle(
+        bundle_path: Path, *, require_tiles: bool = False, replay_pixels: bool = False
+    ) -> dict[str, Any]:
         """Inspect and verify a ``bundle.tar.zst`` archive for independent replay."""
         if not bundle_path.exists():
             raise FileNotFoundError(bundle_path)
         documents: dict[str, bytes] = {}
         inventory: dict[str, dict[str, Any]] = {}
+        pixels: dict[str, bytes] = {}
+        retained_bytes = 0
+        require_tiles = require_tiles or replay_pixels
         try:
             dctx = zstd.ZstdDecompressor()
             with open(bundle_path, "rb") as fh:
@@ -3263,9 +3268,14 @@ class Store:
                             rel = "/".join(parts[1:]) if len(parts) > 1 else member.name
                             if rel in inventory:
                                 raise ValueError(f"Duplicate bundle member: {rel}")
-                            if rel in {"manifest.json", "out.md", "links.json", "artifact/artifacts.json"}:
-                                documents[rel] = extracted.read()
-                                digest = hashlib.sha256(documents[rel]).hexdigest()
+                            keep_tile = replay_pixels and re.fullmatch(r"artifact/tiles/tile_[0-9]{4,}\.png", rel)
+                            if keep_tile or rel in {"manifest.json", "out.md", "links.json", "artifact/artifacts.json"}:
+                                retained_bytes += member.size
+                                if replay_pixels and retained_bytes > 256 * 1024 * 1024:
+                                    raise ValueError("Archived OCR inputs exceed the 256 MiB replay limit")
+                                data = extracted.read()
+                                (pixels if keep_tile else documents)[rel] = data
+                                digest = hashlib.sha256(data).hexdigest()
                             else:
                                 digest = hashlib.file_digest(extracted, "sha256").hexdigest()
                             inventory[rel] = {"path": rel, "size": member.size, "sha256": digest}
@@ -3299,6 +3309,7 @@ class Store:
                     raise ValueError(f"Bundle capture file missing or SHA256 mismatch: {path}")
 
         declared: set[str] = set()
+        artifacts_list = []
         tiles_verified = 0
         if "artifact/artifacts.json" in documents:
             try:
@@ -3347,6 +3358,7 @@ class Store:
             "links": links,
             "files": [inventory[rel] for rel in sorted(inventory)],
             "tiles_verified": tiles_verified,
+            **({"pixels": pixels, "tiles": artifacts_list} if replay_pixels else {}),
         }
 
     def upsert_embeddings(

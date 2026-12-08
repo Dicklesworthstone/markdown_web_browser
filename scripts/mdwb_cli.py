@@ -5575,6 +5575,25 @@ def jobs_ocr_metrics(
     _print_ocr_metrics(manifest, output_format=resolved_format)
 
 
+@jobs_replay_cli.command("bundle")
+def jobs_replay_bundle(
+    bundle: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
+    out: Path = typer.Option(..., "--out", help="Destination for the newly recognized Markdown."),
+    model: Optional[str] = typer.Option(None, "--model", help="Installed focr model. Defaults to MDWB_FOCR_MODEL."),
+) -> None:
+    """Run local focr on the bundle's verified screenshot tiles and print a JSON receipt."""
+    from app.bundle_replay import replay_bundle
+    from app.focr import FocrError
+    from PIL import Image
+
+    try:
+        receipt = replay_bundle(bundle, out, model)
+    except (OSError, ValueError, FocrError, Image.DecompressionBombError, SyntaxError) as exc:
+        typer.echo(f"Bundle replay failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(json.dumps(receipt))
+
+
 @jobs_replay_cli.command("manifest")
 def jobs_replay_manifest(
     manifest_path: Path = typer.Argument(

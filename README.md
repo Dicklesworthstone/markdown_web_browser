@@ -549,6 +549,12 @@ uv run python scripts/mdwb_cli.py warnings --count 25
 # Download a job's tar bundle (tiles + markdown + manifest)
 uv run python scripts/mdwb_cli.py jobs bundle <job-id> --out path/to/bundle.tar.zst
 
+# Check the downloaded evidence and print the Markdown and manifest digests.
+mdwb jobs artifacts verify path/to/bundle.tar.zst
+
+# Recognize the original screenshots again with an installed local focr model.
+mdwb jobs replay bundle path/to/bundle.tar.zst --model got-ocr2 --out replayed.md
+
 # Run nightly smoke for docs/articles only (dry run)
 uv run python scripts/run_smoke.py --date $(date -u +%Y-%m-%d) --category docs_articles --dry-run
 ```

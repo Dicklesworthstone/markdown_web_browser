@@ -21,6 +21,8 @@ Set `MDWB_FOCR_MODEL` on the API and worker, then submit `{"url": "https://examp
 
 Run `mdwb ocr-doctor --ocr-policy focr` on the worker to verify the CLI version. Add `--inference` to load the model and run a generated image through the same batch adapter. This second check can take as long as the batch timeout.
 
+For a downloaded full capture, `mdwb jobs replay bundle CAPTURE.tar.zst --model got-ocr2 --out replayed.md` runs the same local OCR adapter on the archived PNGs in their recorded order. It verifies their hashes and dimensions before inference and stitches the new Markdown with tile provenance. The JSON receipt includes both Markdown revisions and the ordered tile digests. The command uses the locally installed model, works without the API server or original website, and retains up to 256 MiB of decompressed replay inputs. Omit `--model` to use `MDWB_FOCR_MODEL`.
+
 The manifest records the requested model, CLI version, decode mode, tile IDs, and batch diagnostics. A successful local batch records the process exit status as `ocr_batches[].status_code=0`. The v0.10.0 batch protocol omits the loaded weights and tokenizer identity, so each capture runs OCR independently, including when `reuse_cache` is enabled.
 
 ## HTML and PDF exports
