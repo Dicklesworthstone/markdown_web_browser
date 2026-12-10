@@ -618,3 +618,166 @@ def test_stitch_closes_final_code_before_generated_appendix() -> None:
     soup = BeautifulSoup(html, "html.parser")
     assert soup.select_one("code").get_text() == "example\n"
     assert soup.select_one("h2").get_text() == "Links Appendix"
+
+
+@pytest.mark.parametrize(("opener", "closer"), [("$$", "$$"), (r"\[", r"\]")])
+def test_display_math_continuations_preserve_changed_operators_and_sources(
+    opener: str, closer: str,
+) -> None:
+    tiles = [_tile(0, 0, bottom_sha="same"), _tile(1, 400, top_sha="same")]
+    for index, tile in enumerate(tiles):
+        tile.sha256 = f"{index:064x}"
+    first = "f(x) = numerator + correction\ng(x) = denominator + correction"
+    second = "f(x) = numerator - correction\ng(x) = denominator - correction"
+    result = stitch_markdown(
+        [opener + "\n" + first, second + "\n" + closer],
+        tiles, deduplicate_overlaps=True,
+    )
+
+    # Similar-looking equations can express different facts. The shared pixel
+    # strip does not justify dropping a changed operator from either tile.
+    assert first in result.markdown
+    assert second in result.markdown
+    assert sum(event.lines_removed for event in result.dedup_events) == 0
+    evidence = _source_evidence(
+        result.markdown, known_sources={(tile.index, tile.sha256) for tile in tiles},
+    )
+    for index, equations in enumerate((first, second)):
+        for equation in equations.splitlines():
+            start = result.markdown.index(equation)
+            marker = next(marker for a, b, marker, _ in evidence.regions if a <= start < b)
+            assert f"source: tile_{index:04d}," in marker
+            assert any(a <= start and start + len(equation) <= b for a, b in evidence.visible)
+    assert not any(line.startswith("%") for line in result.markdown.splitlines())
+
+
+@pytest.mark.parametrize("wrap", ["`{}`", "``{}``", "${}$", r"\({}\)"])
+def test_inline_literal_overlap_keeps_distinct_operators(wrap: str) -> None:
+    tiles = [_tile(0, 0, bottom_sha="same"), _tile(1, 400, top_sha="same")]
+    first = "\n".join(
+        f"Use {wrap.format(expression)} when calculating the payment."
+        for expression in ("amount + adjustment", "amount >= threshold")
+    )
+    second = "\n".join(
+        f"Use {wrap.format(expression)} when calculating the payment."
+        for expression in ("amount - adjustment", "amount <= threshold")
+    )
+    result = stitch_markdown([first, second], tiles, deduplicate_overlaps=True)
+    assert first in result.markdown
+    assert second in result.markdown
+    assert all(event.lines_removed == 0 for event in result.dedup_events)
+
+    repeated = stitch_markdown([first, first], tiles, deduplicate_overlaps=True)
+    for line in first.splitlines():
+        assert repeated.markdown.count(line) == 1
+    assert sum(event.lines_removed for event in repeated.dedup_events) == 2
+
+
+@pytest.mark.parametrize(("opener", "closer"), [("$$", "$$"), (r"\[", r"\]")])
+def test_display_math_still_deduplicates_identical_interior_lines(
+    opener: str, closer: str,
+) -> None:
+    tiles = [_tile(0, 0, bottom_sha="same"), _tile(1, 400, top_sha="same")]
+    repeated = "f(x) = numerator + correction\ng(x) = denominator + correction"
+    result = stitch_markdown(
+        [opener + "\n" + repeated, repeated + "\nh(x) = total\n" + closer],
+        tiles, deduplicate_overlaps=True,
+    )
+    for equation in repeated.splitlines():
+        assert result.markdown.count(equation) == 1
+    assert "h(x) = total" in result.markdown
+    assert sum(event.lines_removed for event in result.dedup_events) == 2
+
+
+def test_deduplication_cannot_remove_an_unpaired_math_delimiter() -> None:
+    tiles = [_tile(0, 0, bottom_sha="same"), _tile(1, 400, top_sha="same")]
+    # The previous expression's closing delimiter and following prose happen
+    # to match the next expression's opening delimiter and first TeX line.
+    result = stitch_markdown(
+        ["$$\nx = c\n$$\nShared label", "$$\nShared label\nx = d\n$$"],
+        tiles, deduplicate_overlaps=True,
+    )
+    assert result.markdown.count("$$") == 4
+    assert "$$\nShared label\nx = d\n$$" in result.markdown
+    assert all(event.lines_removed == 0 for event in result.dedup_events)
+
+
+def test_dom_assist_cannot_replace_math_or_inline_code_with_plain_text() -> None:
+    tile = _tile(0, 0)
+    lines = [
+        "$$", "R3venue = total", "$$",
+        "Use `R3venue`", "Use ``R3venue ` literal``", "Use $R3venue$", r"Use \(R3venue\)",
+        "R3venue",
+    ]
+    overlays = [
+        DomTextOverlay(
+            text=text, normalized=normalize_heading_text(text), source="paragraph", y=5, height=10,
+        )
+        for text in [
+            "Revenue = total", "Use Revenue", "Use Revenue ` literal",
+            "Use Revenue", "Use Revenue", "Revenue",
+        ]
+    ]
+    result = stitch_markdown(["\n".join(lines)], [tile], dom_overlays=overlays)
+    assert "\n".join(lines[:-1]) in result.markdown
+    assert result.markdown.endswith("\nRevenue")
+    assert len(result.dom_assists) == 1
+    assert result.dom_assists[0].original_text == "R3venue"
+
+
+@pytest.mark.parametrize("price", ["$20 or $30", r"\$20 or \$30", "$unclosed", "a ` lone tick"])
+def test_currency_and_unmatched_inline_delimiters_do_not_disable_prose_repair(price: str) -> None:
+    overlays = [
+        DomTextOverlay(
+            text="Revenue", normalized="revenue", source="paragraph", y=5, height=10,
+        ),
+    ]
+    result = stitch_markdown(
+        [f"Quoted cost: {price}.\nR3venue"], [_tile(0, 0)], dom_overlays=overlays,
+    )
+    assert f"Quoted cost: {price}." in result.markdown
+    assert result.markdown.endswith("\nRevenue")
+    assert len(result.dom_assists) == 1
+
+
+@pytest.mark.parametrize("price", ["$20 or $30", r"\$20 or \$30", "$unclosed"])
+def test_currency_and_unmatched_dollars_keep_normal_prose_deduplication(price: str) -> None:
+    tiles = [_tile(0, 0, bottom_sha="same"), _tile(1, 400, top_sha="same")]
+    first = f"Plans cost {price} depending on the subscription.\nRegular membership renews annually."
+    second = f"Plans cost {price} depending on the subscrlption.\nRegular membership renews annually."
+    result = stitch_markdown([first, second], tiles, deduplicate_overlaps=True)
+    assert first in result.markdown
+    assert "subscrlption" not in result.markdown
+    assert sum(event.lines_removed for event in result.dedup_events) == 2
+
+
+def test_display_math_state_preserves_continuation_and_ends_before_article_heading() -> None:
+    result = stitch_markdown(
+        ["\\[\n\\begin{aligned}\n##### Literal formula", "null", "\\end{aligned}\n\\]\n###### Article"],
+        [_tile(0, 0), _tile(1, 400), _tile(2, 800)],
+    )
+    assert "##### Literal formula" in result.markdown
+    assert "\nnull\n" in result.markdown
+    assert result.markdown.count(r"\[") == 1
+    assert result.markdown.count(r"\]") == 1
+    assert result.markdown.endswith("\n## Article")
+    assert "normalized-heading: ##### Literal formula" not in result.markdown
+
+
+def test_math_markers_in_code_do_not_protect_following_article_prose() -> None:
+    result = stitch_markdown(
+        ["```text\n$$\n\\[\n```\n###### Article"], [_tile(0, 0)],
+    )
+    assert "```text\n$$\n\\[\n```" in result.markdown
+    assert result.markdown.endswith("\n## Article")
+
+
+def test_inline_literal_heading_can_still_follow_the_dom_outline() -> None:
+    result = stitch_markdown(
+        ["###### Use `reader()` or $f(x)$"], [_tile(0, 0)],
+        dom_headings=[DomHeading(
+            text="Use `reader()` or $f(x)$", level=3,
+            normalized=normalize_heading_text("Use `reader()` or $f(x)$"),
+        )],
+    )
+    assert result.markdown.endswith("### Use `reader()` or $f(x)$")

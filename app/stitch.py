@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 import difflib
 import math
 import re
-from typing import Sequence
+from typing import Iterator, Sequence
 from urllib.parse import quote_plus
 
 from app.dedup import (
@@ -27,6 +27,8 @@ _BLOCKQUOTE_PREFIX_RE = re.compile(r"^\s*>+\s*")
 _LEADING_WS_RE = re.compile(r"^\s+")
 _SPACED_LETTERS_RE = re.compile(r"(?:[A-Za-z]\s+){3,}[A-Za-z]")
 _FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_DISPLAY_MATH_RE = re.compile(r"^ {0,3}(\$\$(?!\$)|\\\[)")
+_BACKTICK_RUN_RE = re.compile(r"`+")
 
 _OLMOCR_FRONTMATTER_KEYS = frozenset(
     {
@@ -319,23 +321,96 @@ class _Fence:
     delimiter: str
 
 
-def _literal_code_lines(
-    lines: list[str], fence: _Fence | None,
-) -> tuple[set[int], _Fence | None]:
-    """Track top-level CommonMark fences across OCR tiles and protect indented code."""
-    literal: set[int] = set()
+def _is_escaped(text: str, index: int) -> bool:
+    start = index
+    while start and text[start - 1] == "\\":
+        start -= 1
+    return (index - start) % 2 == 1
+
+
+def _math_delimiters(text: str, delimiter: str, start: int = 0) -> Iterator[int]:
+    """Find exact, unescaped delimiter runs, without treating currency as a block."""
+    while (index := text.find(delimiter, start)) >= 0:
+        start = index + len(delimiter)
+        if _is_escaped(text, index):
+            continue
+        if delimiter.startswith("$") and (
+            (index and text[index - 1] == "$")
+            or (start < len(text) and text[start] == "$")
+        ):
+            continue
+        yield index
+
+
+def _has_inline_literal(line: str) -> bool:
+    # CommonMark code spans require equal-length runs. A backslash can escape
+    # an opener, but cannot escape a closing run inside an existing code span.
+    opening_lengths: set[int] = set()
+    for run in _BACKTICK_RUN_RE.finditer(line):
+        size = run.end() - run.start()
+        if size in opening_lengths:
+            return True
+        if not _is_escaped(line, run.start()):
+            opening_lengths.add(size)
+
+    for opener, closer in ((r"\(", r"\)"), ("$$", "$$")):
+        start = next(_math_delimiters(line, opener), None)
+        if start is not None and next(
+            _math_delimiters(line, closer, start + len(opener)), None,
+        ) is not None:
+            return True
+
+    # Inline math must close on this line. Whitespace-delimited or unmatched
+    # dollars and prices such as "$20 or $30" must not protect later prose.
+    opened: int | None = None
+    for index in _math_delimiters(line, "$"):
+        if (
+            opened is not None and index > opened + 1
+            and not line[index - 1].isspace()
+            and (index + 1 == len(line) or not line[index + 1].isdigit())
+        ):
+            return True
+        if opened is None and index + 1 < len(line) and not line[index + 1].isspace():
+            opened = index
+    return False
+
+
+def _literal_lines(
+    lines: list[str], fence: _Fence | None, math_delimiter: str | None,
+) -> tuple[set[int], set[int], _Fence | None, str | None]:
+    """Track block literals across tiles and protect inline expressions locally.
+
+    Block literals cannot be heading-normalized. Any line containing literal
+    content also cannot be replaced by DOM text or approximately deduplicated:
+    one changed operator can change a formula or a program's meaning.
+    """
+    blocks: set[int] = set()
+    protected: set[int] = set()
     for index, line in enumerate(lines):
+        if math_delimiter is not None:
+            blocks.add(index)
+            protected.add(index)
+            if next(_math_delimiters(line, math_delimiter), None) is not None:
+                math_delimiter = None
+            continue
         marker = _FENCE_RE.match(line)
         if fence is not None:
-            literal.add(index)
+            blocks.add(index)
             if marker and marker[1].startswith(fence.delimiter) and not marker[2].strip():
                 fence = None
         elif marker and (marker[1][0] != "`" or "`" not in marker[2]):
-            literal.add(index)
+            blocks.add(index)
             fence = _Fence(line, marker[1])
         elif line.startswith(("    ", "\t")):
-            literal.add(index)
-    return literal, fence
+            blocks.add(index)
+        elif display := _DISPLAY_MATH_RE.match(line):
+            blocks.add(index)
+            closer = "$$" if display[1] == "$$" else r"\]"
+            if next(_math_delimiters(line, closer, display.end()), None) is None:
+                math_delimiter = closer
+        if index in blocks or _has_inline_literal(line):
+            protected.add(index)
+    return blocks, protected, fence, math_delimiter
 
 
 def stitch_markdown(
@@ -365,6 +440,7 @@ def stitch_markdown(
     previous_lines: list[str] = []
     previous_literal: set[int] = set()
     fence: _Fence | None = None
+    math_delimiter: str | None = None
     heading_guide = HeadingGuide(dom_headings) if dom_headings else None
     overlay_index = DomOverlayIndex(dom_overlays)
     dom_assists: list[DomAssistEntry] = []
@@ -372,15 +448,21 @@ def stitch_markdown(
     dedup_events: list[DeduplicationResult] = []
 
     for idx, raw_chunk in enumerate(chunks):
-        # A continuation may consist entirely of literal code such as "null".
-        chunk = raw_chunk if fence is not None else clean_ocr_chunk(raw_chunk)
+        # A continuation may consist entirely of literal content such as "null".
+        chunk = (
+            raw_chunk if fence is not None or math_delimiter is not None
+            else clean_ocr_chunk(raw_chunk)
+        )
         lines = _split_lines(chunk)
         tile = tiles[idx] if tiles and idx < len(tiles) else None
 
         raw_lines = lines
         incoming_fence = fence
-        raw_literal, fence = _literal_code_lines(lines, incoming_fence)
-        literal = raw_literal
+        incoming_math = math_delimiter
+        literal, raw_protected, fence, math_delimiter = _literal_lines(
+            lines, incoming_fence, incoming_math,
+        )
+        protected = raw_protected
         markers: list[str] = []
         # A repeated table header is structure. Comparing the entire table as
         # prose can discard distinct cells along with its repeated header.
@@ -413,11 +495,16 @@ def stitch_markdown(
             )
 
             removed = dedup_result.lines_removed
-            if removed and (
+            changed_literal = removed and (
                 any(index >= len(previous_lines) - removed for index in previous_literal)
-                or any(data_start <= index < data_start + removed for index in literal)
-            ) and previous_lines[-removed:] != lines[data_start:data_start + removed]:
-                # One changed operator or whitespace can change the meaning of code.
+                or any(data_start <= index < data_start + removed for index in protected)
+            ) and previous_lines[-removed:] != lines[data_start:data_start + removed]
+            changed_context = removed and _literal_lines(
+                lines[:data_start + removed], incoming_fence, incoming_math,
+            )[2:] != (incoming_fence, incoming_math)
+            if changed_literal or changed_context:
+                # Exact interior lines can be duplicates. A changed expression
+                # or an unmatched opening/closing delimiter cannot be discarded.
                 remaining = lines[data_start:]
                 dedup_result = replace(
                     dedup_result, lines_removed=0, method="no_match", similarity=None,
@@ -430,7 +517,9 @@ def stitch_markdown(
                 lines = lines[:data_start] + remaining
 
             if dedup_result.lines_removed:
-                literal, fence = _literal_code_lines(lines, incoming_fence)
+                literal, protected, fence, math_delimiter = _literal_lines(
+                    lines, incoming_fence, incoming_math,
+                )
 
             # Track all overlap deduplication attempts on overlapping tile pairs
             if dedup_result.method not in ("disabled", "no_overlap"):
@@ -446,7 +535,7 @@ def stitch_markdown(
             lines, assists = _apply_dom_overlays(
                 lines,
                 overlay_index,
-                literal=literal,
+                literal=protected,
                 tile_index=tile.index if tile else idx,
                 tile=tile,
             )
@@ -508,10 +597,10 @@ def stitch_markdown(
                 markers.append(body)
             if markers:
                 processed.append(separator + "\n\n".join(markers))
-        last_table_signature = None if fence else _ending_table_signature(lines)
+        last_table_signature = None if fence or math_delimiter else _ending_table_signature(lines)
         previous_tile = tile
         previous_lines = raw_lines
-        previous_literal = raw_literal
+        previous_literal = raw_protected
 
     if fence:
         # The capture pipeline may append generated content after stitching.

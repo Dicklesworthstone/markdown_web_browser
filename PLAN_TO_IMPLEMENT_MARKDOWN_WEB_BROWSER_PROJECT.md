@@ -108,6 +108,7 @@ _2025-11-08 — RedBear (bd-x6v) is tracking the content-addressed cache reuse/d
 ### 3.4 Markdown Stitching
 - Concatenate tile Markdown with deterministic boundary markers `\n\n<!-- tile:{i} offset:{y} -->\n\n`, upgrading to `source:` comments per Section 19.4.3.
 - Trim duplicate fragments in overlaps by fuzzy matching the last N lines of tile *i* with the first N lines of tile *i+1*, assisted by SSIM on the ≈120 px overlap strips.
+- Preserve exact literal content across seams: inline code, balanced inline math, and top-level `$$` / `\[` display math cannot be approximately deduplicated or replaced by DOM prose. Identical overlap lines remain removable when their removal preserves delimiter state.
 - Normalize heading levels using the DOM heading outline so `DOM: h2 -> OCR: ####` becomes a canonical H2 while preserving the original text in an HTML comment for provenance.
 - Merge tables that span tiles only when header rows repeat and overlap SSIM stays high; otherwise keep them separate to avoid over-merging.
 - Apply conservative hyphenation fixes (`word-\nbreaks` → `wordbreaks`) when the next line begins with lowercase characters.
