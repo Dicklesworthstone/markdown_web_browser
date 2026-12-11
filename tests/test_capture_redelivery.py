@@ -359,21 +359,28 @@ def _tile_request_index(request, source):
     return index, payload["model"]
 
 
-async def _tile_checkpoint_process(_unused_port: int, root: Path, mode: str, job_id: str):
+async def _tile_checkpoint_process(
+    _unused_port: int, root: Path, mode: str, job_id: str, scenario: str = "partial",
+):
     """A real local job, source journal, OCR client, and tile journal in a new process."""
     import copy
     import httpx
-    from app import jobs
+    from types import SimpleNamespace
+    from app import jobs, ocr_client
     from app.auth import current_owner
     from app.ocr_client import submit_tiles
 
     assert mode in {"start", "recover", "control"}
+    fallback = scenario == "complete-fallback"
+    settings = _tile_checkpoint_settings(jobs.global_settings)
+    if fallback:
+        settings = replace(settings, ocr=replace(settings.ocr, local_url="http://localhost:8001/v1"))
     root.mkdir(parents=True, exist_ok=True)
 
     class InterruptedStore(Store):
         def write_ocr_tile_checkpoint(self, **kwargs):
             super().write_ocr_tile_checkpoint(**kwargs)
-            if mode == "start" and kwargs["tile_index"] == 0:
+            if mode == "start" and kwargs["tile_index"] == (2 if fallback else 0):
                 record = self.fetch_run(job_id)
                 assert record is not None
                 ready = {key: value for key, value in kwargs.items() if key != "result"}
@@ -403,19 +410,28 @@ async def _tile_checkpoint_process(_unused_port: int, root: Path, mode: str, job
     async def handle(request):
         assert current_owner() == _LOCAL_OWNER
         index, model = _tile_request_index(request, source)
+        local = request.url.host == "localhost"
         with (root / "tile-provider-calls.jsonl").open("a", encoding="utf-8") as output:
-            output.write(json.dumps({"index": index, "mode": mode}) + "\n")
+            output.write(json.dumps({"index": index, "mode": mode, "local": local}) + "\n")
+        if local and index == 1:
+            return httpx.Response(200, json={"choices": [{"finish_reason": "length", "text": "partial"}]})
+        content = "# Discarded local attempt" if local else _OCR_TILE_CHUNKS[index]
         return httpx.Response(
             200, headers={"x-request-id": f"{mode}-tile-{index}"},
-            json={"model": model, "choices": [{"message": {"content": _OCR_TILE_CHUNKS[index]}}]},
+            json={"model": model, "choices": [{"message": {"content": content}}]},
         )
+
+    async def ensure_local(**kwargs):
+        assert fallback and mode != "recover", "Complete fallback receipts must bypass local startup"
+        return SimpleNamespace(healthy=True, to_dict=lambda: {"healthy": True})
 
     async def controlled_submit(**kwargs):
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
             return await submit_tiles(client=client, **kwargs)
 
     with (
-        patch.object(jobs, "global_settings", _tile_checkpoint_settings(jobs.global_settings)),
+        patch.object(jobs, "global_settings", settings),
+        patch.object(ocr_client, "ensure_local_ocr_service", ensure_local),
         patch.object(jobs, "capture_tiles", capture),
         patch.object(jobs, "submit_tiles", controlled_submit),
         patch.object(jobs, "append_warning_log", lambda **kwargs: None),
@@ -444,18 +460,21 @@ async def _tile_checkpoint_process(_unused_port: int, root: Path, mode: str, job
             await store.aclose()
 
 
-async def test_committed_tile_ocr_survives_process_death_without_resubmission(tmp_path):
+@pytest.mark.parametrize("scenario", ["partial", "complete-fallback"])
+async def test_committed_tile_ocr_survives_process_death_without_resubmission(tmp_path, scenario):
     """A committed provider response is reusable even when its caller never returns."""
     from app.queue import capture_writer_lock
 
     job_id = "durable-tile-checkpoint"
+    fallback = scenario == "complete-fallback"
+    reused_count = 3 if fallback else 1
     config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
     store = Store(config)
     first = replacement = None
     control = None
     try:
         first = await _child(
-            "tests.test_capture_redelivery", "_tile_checkpoint_process", 0, tmp_path, "start", job_id,
+            "tests.test_capture_redelivery", "_tile_checkpoint_process", 0, tmp_path, "start", job_id, scenario,
         )
         ready_path = tmp_path / "tile-checkpoint-ready.json"
         async with asyncio.timeout(45):
@@ -473,8 +492,8 @@ async def test_committed_tile_ocr_survives_process_death_without_resubmission(tm
             "job_id", "owner", "source_sha256", "tile_index", "tile_sha256", "request_sha256",
         )}
         saved = store.read_ocr_tile_checkpoint(**identity)
-        assert saved is not None and saved["markdown"] == _OCR_TILE_CHUNKS[0]
-        assert saved["telemetry"]["request_id"] == "start-tile-0"
+        assert saved is not None and saved["markdown"] == _OCR_TILE_CHUNKS[reused_count - 1]
+        assert saved["telemetry"]["request_id"] == f"start-tile-{reused_count - 1}"
         with pytest.raises(Retry), capture_writer_lock(store.db_path, job_id, retry_delay=1):
             pytest.fail("the interrupted capture released its writer before process death")
         first.kill()
@@ -484,13 +503,14 @@ async def test_committed_tile_ocr_survives_process_death_without_resubmission(tm
         await store.aclose()
         store = Store(config)
         replacement = await _child(
-            "tests.test_capture_redelivery", "_tile_checkpoint_process", 0, tmp_path, "recover", job_id,
+            "tests.test_capture_redelivery", "_tile_checkpoint_process", 0, tmp_path, "recover", job_id, scenario,
         )
         assert await asyncio.wait_for(replacement.wait(), 45) == 0
         calls = [json.loads(line) for line in (tmp_path / "tile-provider-calls.jsonl").read_text().splitlines()]
-        assert calls == [
-            {"index": 0, "mode": "start"}, {"index": 1, "mode": "recover"},
-            {"index": 2, "mode": "recover"},
+        local_attempt = [{"index": i, "mode": "start", "local": True} for i in (0, 1)] if fallback else []
+        assert calls == local_attempt + [
+            {"index": i, "mode": "start" if i < reused_count else "recover", "local": False}
+            for i in range(3)
         ]
         assert len((tmp_path / "tile-browser-calls.jsonl").read_text().splitlines()) == 1
         with queued_owner(_LOCAL_OWNER):
@@ -499,31 +519,43 @@ async def test_committed_tile_ocr_survives_process_death_without_resubmission(tm
             assert record.cache_path != ready["root"] and Path(ready["root"]).is_dir()
             assert store.capture_source_digest(job_id=job_id, owner=_LOCAL_OWNER) == ready["source_sha256"]
             manifest = store.read_manifest(job_id)
-            assert manifest["capture_reused"] and manifest["ocr_reused_tiles"] == 1
+            assert manifest["capture_reused"] and manifest["ocr_reused_tiles"] == reused_count
             assert manifest["source_checkpoint_sha256"] == ready["source_sha256"]
             batches = {batch["tile_ids"][0]: batch for batch in manifest["ocr_batches"]}
             assert len(batches) == 3
             reused = batches[f"{job_id}-tile-0000"]
             assert reused["reused"] and reused["request_id"] == "start-tile-0"
-            assert all(not batches[f"{job_id}-tile-{index:04d}"]["reused"] for index in (1, 2))
+            for index in (1, 2):
+                batch = batches[f"{job_id}-tile-{index:04d}"]
+                assert batch["reused"] is fallback
+                assert batch["request_id"] == f"{'start' if fallback else 'recover'}-tile-{index}"
             events = store.read_job_events(job_id, owner=_LOCAL_OWNER)
             assert sum(event.get("snapshot", {}).get("state") == "DONE" for event in events) == 1
             summary = next(event["data"] for event in events if event.get("event") == "ocr_telemetry")
-            assert summary["total_batches"] == 2 and summary["reused_batches"] == summary["reused_tiles"] == 1
-            assert summary["total_payload_bytes"] == sum(
-                batches[f"{job_id}-tile-{index:04d}"]["payload_bytes"] for index in (1, 2)
-            )
-            assert summary["last_request_id"] == "recover-tile-2"
+            assert summary["total_batches"] == 3 - reused_count
+            assert summary["reused_batches"] == summary["reused_tiles"] == reused_count
+            if fallback:
+                assert "total_payload_bytes" not in summary and "last_request_id" not in summary
+                assert manifest["backend_id"] == "olmocr-remote-openai"
+                assert summary["failover"]["backend_failures"] == 0
+            else:
+                assert summary["total_payload_bytes"] == sum(
+                    batches[f"{job_id}-tile-{index:04d}"]["payload_bytes"] for index in (1, 2)
+                )
+                assert summary["last_request_id"] == "recover-tile-2"
             markdown = store.read_markdown(job_id)
         # Run the complete pipeline independently under the same public job ID;
         # the recovered output must equal an uninterrupted canonical capture.
         control_root = tmp_path / "uninterrupted"
-        await _tile_checkpoint_process(0, control_root, "control", job_id)
+        await _tile_checkpoint_process(0, control_root, "control", job_id, scenario)
         control = Store(StorageConfig(control_root / "cache", control_root / "runs.db"))
         with queued_owner(_LOCAL_OWNER):
             assert control.read_markdown(job_id) == markdown
             assert control.read_manifest(job_id)["ocr_reused_tiles"] == 0
-        assert [json.loads(line)["index"] for line in (control_root / "tile-provider-calls.jsonl").read_text().splitlines()] == [0, 1, 2]
+        control_calls = (control_root / "tile-provider-calls.jsonl").read_text().splitlines()
+        assert [json.loads(line)["index"] for line in control_calls] == (
+            [0, 1, 0, 1, 2] if fallback else [0, 1, 2]
+        )
     finally:
         for process in (first, replacement):
             if process is not None and process.returncode is None:

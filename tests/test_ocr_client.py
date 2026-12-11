@@ -579,7 +579,10 @@ async def test_checkpoint_fingerprints_deepinfra_rewrite_without_recording_crede
     assert "fixture-secret" not in repr(checkpoint_store.rows)
 
 
-async def test_checkpoint_failover_never_mixes_saved_local_and_remote_outputs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fallback_state", ["complete", "partial", "corrupt"])
+async def test_checkpoint_failover_never_mixes_saved_local_and_remote_outputs(
+    tmp_path, monkeypatch, fallback_state,
+):
     settings = _checkpoint_local_settings(tmp_path)
     _mock_local_service_ready(monkeypatch)
     checkpoint_store = _MemoryOCRCheckpoints()
@@ -594,7 +597,10 @@ async def test_checkpoint_failover_never_mixes_saved_local_and_remote_outputs(tm
         calls.append((backend, index))
         if backend == "local" and index == 1:
             return httpx.Response(200, json={"choices": [{"finish_reason": "length", "message": {"content": "partial"}}]})
-        return httpx.Response(200, json={"choices": [{"message": {"content": f"# {backend} {index}"}}]})
+        return httpx.Response(
+            200, headers={"x-request-id": f"{backend}-{index}"},
+            json={"choices": [{"message": {"content": f"# {backend} {index}"}}]},
+        )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         first = await submit_tiles(
@@ -604,13 +610,44 @@ async def test_checkpoint_failover_never_mixes_saved_local_and_remote_outputs(tm
         assert first.reused_tiles == 0 and len(checkpoint_store.rows) == 4
         reset_circuit_breakers()
         calls.clear()
+        previews, progress = [], []
+        last = next(key for key in checkpoint_store.rows if key[0] == 2)
+        if fallback_state == "partial":
+            checkpoint_store.rows.pop(last)
+        else:
+            async def refuse_probe(**kwargs):
+                pytest.fail("A completed fallback must be verified before probing earlier providers")
+
+            monkeypatch.setattr(ocr_client_module, "ensure_local_ocr_service", refuse_probe)
+        if fallback_state == "corrupt":
+            checkpoint_store.rows[last]["telemetry"]["tile_ids"] = ["another-tile"]
+            with pytest.raises(OCRCheckpointError, match="invalid"):
+                await submit_tiles(
+                    requests=requests, settings=settings, client=client, checkpoint_store=checkpoint_store,
+                    on_preview=lambda event, data: previews.append((event, data)),
+                )
+            assert not calls and not previews
+            return
         recovered = await submit_tiles(
             requests=requests, settings=settings, client=client, checkpoint_store=checkpoint_store,
+            on_preview=lambda event, data: previews.append((event, data)),
+            on_progress=lambda done, total: progress.append((done, total)),
         )
-    assert calls == [("local", 1)]
-    assert recovered.markdown_chunks == first.markdown_chunks and recovered.reused_tiles == 3
-    assert all(batch.reused for batch in recovered.batches)
+    assert recovered.markdown_chunks == first.markdown_chunks
     assert recovered.backend.backend_id.endswith("-remote-openai")
+    assert [batch.request_id for batch in recovered.batches] == ["remote-0", "remote-1", "remote-2"]
+    if fallback_state == "complete":
+        assert calls == [] and recovered.reused_tiles == 3
+        assert all(batch.reused for batch in recovered.batches)
+        assert progress == [(1, 3), (2, 3), (3, 3)]
+        assert all(data["backend_id"] == recovered.backend.backend_id for _, data in previews)
+        assert [event.event for event in recovered.failover_events] == ["backend_skipped", "backend_selected"]
+        assert recovered.failover_events[0].reason_code == "runtime.failover.complete-checkpoint"
+        assert recovered.failover_events[0].next_backend_id == recovered.backend.backend_id
+    else:
+        assert calls == [("local", 1), ("remote", 2)]
+        assert recovered.reused_tiles == 2
+        assert [batch.reused for batch in recovered.batches] == [True, True, False]
 
 
 @pytest.mark.parametrize("damage", ["identity", "cardinality", "counter", "nonfinite", "model", "preview", "reused"])

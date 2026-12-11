@@ -68,6 +68,7 @@ _POLICY_HYSTERESIS_DEFAULTS = OCRHysteresisSettings()
 REASON_FAILOVER_SUBMISSION_FAILED = "runtime.failover.submission-failed"
 REASON_FAILOVER_LOCAL_UNHEALTHY = "runtime.failover.local-unhealthy"
 REASON_FAILOVER_CIRCUIT_OPEN = "runtime.failover.circuit-open"
+REASON_FAILOVER_COMPLETE_CHECKPOINT = "runtime.failover.complete-checkpoint"
 REASON_FAILOVER_PROMOTED = "runtime.failover.promoted"
 OCR_PREVIEW_TILE_LIMIT = 64
 OCR_PREVIEW_TILE_BYTES = 8 * 1024
@@ -1056,8 +1057,10 @@ async def submit_tiles(
     or cancelled final attempt leaves its last preview explicitly provisional.
 
     An optional job-scoped checkpoint store retains full validated HTTP tile
-    results before progress is published. Recovery requests only missing tiles
-    from the same backend and request identity. Local ``focr`` returns one whole
+    results before progress is published. A complete saved attempt takes
+    precedence over new provider work, even when it came from a fallback.
+    Otherwise recovery requests only missing tiles from the same backend
+    and request identity. Local ``focr`` returns one whole
     batch and does not support tile checkpoints through this interface.
     """
 
@@ -1199,17 +1202,51 @@ async def submit_tiles(
             local_service=batch.diagnostics,
         )
 
-    for idx, candidate_id in enumerate(chain):
-        candidate = _runtime_for_backend_candidate(
+    candidates = [
+        _runtime_for_backend_candidate(
             selected=backend,
             candidate_id=candidate_id,
             capabilities=capabilities_snapshot,
         )
+        for candidate_id in chain
+    ]
+    # A worker can die after committing the last fallback response, before
+    # stitching or publishing the manifest. Never run the primary again just
+    # to rediscover that a complete, verified attempt is already available.
+    resume_index = 0
+    initial_checkpoints = None
+    if checkpoint_store is not None:
+        for idx, candidate in enumerate(candidates):
+            saved = await _load_checkpoints(
+                checkpoint_store, requests, settings=cfg, backend=candidate,
+                complete_only=idx > 0,
+            )
+            if saved is None:
+                continue
+            initial_checkpoints = saved
+            if all(batch is not None for _, batch in saved):
+                resume_index = idx
+                break
+
+    for idx, candidate in enumerate(candidates):
         next_backend_id = chain[idx + 1] if idx + 1 < len(chain) else None
-        checkpoints = (
-            await _load_checkpoints(checkpoint_store, requests, settings=cfg, backend=candidate)
-            if checkpoint_store is not None else None
-        )
+        if idx < resume_index:
+            failover_events.append(OCRFailoverEvent(
+                event="backend_skipped",
+                backend_id=candidate.backend_id,
+                backend_mode=candidate.backend_mode,
+                hardware_path=candidate.hardware_path,
+                reason_code=REASON_FAILOVER_COMPLETE_CHECKPOINT,
+                from_backend_id=previous_backend_id,
+                next_backend_id=next_backend_id,
+            ))
+            previous_backend_id = candidate.backend_id
+            continue
+        checkpoints = initial_checkpoints
+        if idx > resume_index and checkpoint_store is not None:
+            checkpoints = await _load_checkpoints(
+                checkpoint_store, requests, settings=cfg, backend=candidate,
+            )
         fully_reused = checkpoints is not None and all(batch is not None for _, batch in checkpoints)
 
         if not fully_reused and _circuit_breaker.is_open(candidate.backend_id):
@@ -1737,8 +1774,8 @@ def _validated_checkpoint(identity: _CheckpointIdentity, result: Any) -> _BatchR
 async def _load_checkpoints(
     checkpoint_store: OCRCheckpointStore,
     requests: Sequence[OCRRequest],
-    *, settings: Settings, backend: OCRBackendRuntime,
-) -> list[tuple[_CheckpointIdentity, _BatchResult | None]]:
+    *, settings: Settings, backend: OCRBackendRuntime, complete_only: bool = False,
+) -> list[tuple[_CheckpointIdentity, _BatchResult | None]] | None:
     restored = []
     try:
         for index, request in enumerate(requests):
@@ -1747,6 +1784,10 @@ async def _load_checkpoints(
                 request_index=index, tile_id=identity.tile_id, tile_sha256=identity.tile_sha256,
                 request_fingerprint=identity.request_fingerprint,
             )
+            if saved is None and complete_only:
+                # A cold fallback needs just one lookup. If failover becomes
+                # necessary, load its partial results under its own identity.
+                return None
             batch = _validated_checkpoint(identity, saved) if saved is not None else None
             if batch is not None:
                 batch.telemetry.reused = True
