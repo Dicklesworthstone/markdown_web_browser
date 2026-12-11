@@ -167,6 +167,7 @@ from app.settings import settings
 from app.store import (
     BundleNotReadyError, CaptureAdmissionConflict, CaptureAdmissionGone, RunPaths, build_store,
     WebhookRegistrationUnavailableError,
+    MAX_SEARCH_WINDOW, SearchCursorError, SearchPage,
 )
 from app.retrieval import RetrievalRequest, RetrievalResponse, find_occurrences, read_article_page, retrieve
 from app.warning_log import summarize_dom_assists
@@ -1437,6 +1438,13 @@ async def diff_jobs(job_id: str, request: JobDiffRequest, http_request: Request)
     )
 
 
+def _search_cursor_error(error: SearchCursorError) -> HTTPException:
+    return HTTPException(
+        status_code=409 if error.stale else 400,
+        detail={"code": "stale_search" if error.stale else "invalid_cursor", "message": str(error)},
+    )
+
+
 @app.post("/jobs/search", response_model=JobSearchResponse | RetrievalResponse)
 async def search_jobs(
     request: JobSearchRequest,
@@ -1445,6 +1453,14 @@ async def search_jobs(
     """Search the complete owned corpus with exact, revision-bound excerpts."""
     active_store = _active_store()
     owner = get_request_owner(http_request)
+    scope = request.model_dump(exclude={"cursor"})
+    if request.mode != "lexical":
+        scope["model"] = request.model or settings.embedders.default_model
+        scope["state"] = request.state or "DONE"
+    try:
+        page = SearchPage(owner=owner, scope=scope, cursor=request.cursor)
+    except SearchCursorError as exc:
+        raise _search_cursor_error(exc) from exc
     if request.crawl_id is not None:
         try:
             # Refuse inaccessible collections before asking an embedding backend
@@ -1469,19 +1485,19 @@ async def search_jobs(
                 status_code=503,
                 detail={"code": "embedding-unavailable", "model": model},
             ) from exc
-        options = request.model_dump()
-        options["model"] = model
-        options["state"] = request.state or "DONE"
         try:
             return await retrieve(
                 active_store,
-                RetrievalRequest.model_validate(options),
+                RetrievalRequest.model_validate(scope),
                 owner=owner,
                 query_vector=vector,
                 embedding_space=space,
+                page=page,
             )
         except CrawlNotFoundError as exc:
             raise HTTPException(status_code=404, detail="Crawl not found") from exc
+        except SearchCursorError as exc:
+            raise _search_cursor_error(exc) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=400, detail={"code": "invalid-retrieval", "message": str(exc)}
@@ -1498,9 +1514,13 @@ async def search_jobs(
             limit=request.limit,
             context_chars=request.context_chars,
             distinct_revisions=request.distinct_revisions,
+            page=page,
+            rank_window=request.rank_window or MAX_SEARCH_WINDOW,
         )
     except CrawlNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Crawl not found") from exc
+    except SearchCursorError as exc:
+        raise _search_cursor_error(exc) from exc
     return JobSearchResponse.model_validate(result)
 
 

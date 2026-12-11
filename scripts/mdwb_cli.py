@@ -2500,6 +2500,10 @@ def search(
     ),
     tag: Optional[str] = typer.Option(None, "--tag"),
     limit: int = typer.Option(25, "--limit"),
+    cursor: Optional[str] = typer.Option(None, "--cursor", help="Resume the same ranked search page"),
+    rank_window: Optional[int] = typer.Option(
+        None, "--rank-window", help="Fixed candidate budget per ranking tier (200–2000)"
+    ),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     json_output: bool = typer.Option(False, "--json"),
     http2: bool = typer.Option(True, "--http2/--no-http2"),
@@ -2512,7 +2516,7 @@ def search(
         body = JobSearchRequest.model_validate({
             "query": query, "mode": mode, "model": model, "job_id": job_id, "crawl_id": crawl_id,
             "limit": limit, "state": state, "url_contains": url_contains, "tag": tag,
-            "distinct_revisions": distinct_revisions,
+            "distinct_revisions": distinct_revisions, "cursor": cursor, "rank_window": rank_window,
         }).model_dump(mode="json", exclude_none=True)
     except ValueError as exc:
         raise typer.BadParameter("Invalid search query, mode, or filters.") from exc
@@ -2535,6 +2539,10 @@ def search(
         )
     for warning in data.get("warnings", []):
         console.print(f"[yellow]{warning}[/]")
+    if data.get("next_cursor"):
+        typer.echo(f"Next page: repeat the same search with --cursor {data['next_cursor']}")
+    if data.get("rank_window_exhausted"):
+        typer.echo(_SEARCH_WINDOW_WARNING, err=True)
 
 
 agent_cli = typer.Typer(help="Agent commands with versioned JSON results.")
@@ -2698,12 +2706,23 @@ def _agent_command(*arguments: str) -> str:
     return shlex.join(["mdwb", "agent", *arguments])
 
 
+_SEARCH_WINDOW_WARNING = (
+    "The ranking window was exhausted. Restart with a larger --rank-window (up to 2000) "
+    "or narrow the search filters."
+)
+
+
 def _agent_search_command(request: Mapping[str, Any], *, mode: str | None = None) -> str:
     """Retain the exact retrieval scope in retries and explicit lexical fallbacks."""
     selected_mode = mode or request["mode"]
     arguments = ["search", "--mode", selected_mode]
-    for name in ("model", "crawl_id", "job_id", "tag", "state", "url_contains", "limit", "context_chars"):
+    for name in (
+        "model", "crawl_id", "job_id", "tag", "state", "url_contains", "limit",
+        "context_chars", "rank_window", "cursor",
+    ):
         value = request.get(name)
+        if name == "cursor" and selected_mode != request["mode"]:
+            continue
         if name == "state" and value is None and selected_mode == "lexical" and request["mode"] != "lexical":
             # Semantic search defaults to DONE. Lexical's broader default must
             # not introduce unfinished captures into the fallback corpus.
@@ -2977,6 +2996,10 @@ def agent_search(
         help="Group repeated captures of the same URL and exact Markdown revision.",
     ),
     limit: int = typer.Option(25, "--limit", min=1, max=200),
+    cursor: Optional[str] = typer.Option(None, "--cursor", help="Resume the same ranked search"),
+    rank_window: Optional[int] = typer.Option(
+        None, "--rank-window", help="Fixed candidate budget per ranking tier (200–2000)"
+    ),
     context_chars: int = typer.Option(80, "--context-chars", min=0, max=400),
     tag: Optional[str] = typer.Option(None, "--tag"),
     state: Optional[str] = typer.Option(None, "--state"),
@@ -2993,7 +3016,7 @@ def agent_search(
                 "query": query, "mode": mode, "model": model, "job_id": job_id, "crawl_id": crawl_id,
                 "limit": limit, "context_chars": context_chars, "tag": tag,
                 "state": state, "url_contains": url_contains,
-                "distinct_revisions": distinct_revisions,
+                "distinct_revisions": distinct_revisions, "cursor": cursor, "rank_window": rank_window,
             })
         except ValueError as exc:
             raise _AgentFailure("invalid_request", "Invalid search query or filters.") from exc
@@ -3010,6 +3033,8 @@ def agent_search(
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code in {408, 429} or exc.response.status_code >= 500:
                 outcome["next_actions"] = [retry]
+            elif cursor and _agent_http_error(exc.response)["code"] == "stale_search":
+                outcome["next_actions"] = [_agent_search_command({**body, "cursor": None})]
             raise
         except httpx.RequestError:
             outcome["next_actions"] = [retry]
@@ -3047,10 +3072,23 @@ def agent_search(
                         find_actions.append(command)
         outcome["next_actions"].extend(find_actions)
         outcome["next_actions"].extend(dict.fromkeys(read_actions))
+        if data.get("next_cursor"):
+            continuation = {**body, "cursor": data["next_cursor"]}
+            if request.mode != "lexical" and data.get("model"):
+                continuation["model"] = data["model"]
+            outcome["next_actions"].append(_agent_search_command(continuation))
         if outcome["status"] == "partial":
             outcome["next_actions"].append(retry)
             if request.mode != "lexical":
                 outcome["next_actions"].append(_agent_search_command(body, mode="lexical"))
+        if data.get("rank_window_exhausted"):
+            outcome["status"] = "partial"
+            outcome["warnings"].append(_SEARCH_WINDOW_WARNING)
+            current_window = data.get("candidate_limit") or request.rank_window or 2000
+            if current_window < 2000:
+                outcome["next_actions"].append(_agent_search_command({
+                    **body, "cursor": None, "rank_window": min(2000, 2 * current_window),
+                }))
     _run_agent("search", operation, json_output=json_output, api_base=api_base)
 
 

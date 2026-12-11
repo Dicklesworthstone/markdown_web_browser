@@ -32,7 +32,7 @@ from app.schemas import (
     ARTICLE_READ_MAX_SPANS, ArticleReadPage, ArticleReadRequest, ArticleReadSpan, FindMatch, FindRequest, FindResponse,
 )
 from app.store import (
-    EmbeddingSectionLimitError, RunRecord, Store, _HitGroup, _SearchWindow,
+    EmbeddingSectionLimitError, RunRecord, SearchPage, Store, _HitGroup, _SearchWindow,
     _extract_sections_for_embedding,
 )
 
@@ -85,6 +85,7 @@ class RetrievalRequest(BaseModel):
     tag: str | None = None
     url_contains: str | None = None
     limit: int = Field(default=25, ge=1, le=200)
+    rank_window: int | None = Field(default=None, ge=200, le=2000)
     context_chars: int = Field(default=80, ge=0, le=400)
     distinct_revisions: bool = False
 
@@ -134,6 +135,8 @@ class RetrievalResponse(BaseModel):
     incompatible: int = 0
     partial: bool = False
     candidate_limit: int
+    next_cursor: str | None = None
+    rank_window_exhausted: bool = False
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -432,6 +435,7 @@ def _retrieve(
     query_vector: Sequence[float] | None,
     embedding_space: str | None,
     cancelled: threading.Event,
+    page: SearchPage | None = None,
 ) -> RetrievalResponse:
     vector_mode = request.mode != "lexical"
     if vector_mode:
@@ -443,15 +447,19 @@ def _retrieve(
     patterns = _patterns(request.query)
     # RRF operates on explicitly bounded ranked windows. This bounds retained
     # quotes independently of corpus size; the corpus scan itself is complete.
-    window = max(100, request.limit * 4)
+    # This budget must stay fixed on every page. Expanding the RRF windows
+    # with the offset could promote later hits ahead of already emitted ones.
+    window = request.rank_window or max(100, request.limit * 4)
     response = RetrievalResponse(
         query=request.query, mode=request.mode, candidate_limit=window,
         model=request.model if vector_mode else None,
         dimension=len(query_vector) if vector_mode and query_vector is not None else None,
         embedding_space=embedding_space if vector_mode else None,
     )
-    lexical = _SearchWindow[_Candidate](window)
-    vectors = _SearchWindow[_Candidate](window)
+    lexical = _SearchWindow[_Candidate](window + 1)
+    vectors = _SearchWindow[_Candidate](window + 1)
+    if page is not None:
+        page.observe(embedding_space, response.dimension, window)
     with store.session() as session:
         session.connection().exec_driver_sql("BEGIN")
         statement = store._search_run_statement(
@@ -462,6 +470,8 @@ def _retrieve(
             if cancelled.is_set():
                 break
             response.total_scanned += 1
+            if page is not None:
+                page.observe(run.id, run.url, run.status)
             try:
                 markdown = _read_markdown(store, run.id, record=run)
             except UnicodeError:
@@ -475,6 +485,8 @@ def _retrieve(
                 response.unreadable += 1
                 continue
             digest = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+            if page is not None:
+                page.observe(digest)
             evidence = _source_evidence(markdown)
             sections = _extract_sections_for_embedding(markdown, job_id=run.id, evidence=evidence)
             by_id = {str(section["section_id"]): section for section in sections}
@@ -517,6 +529,10 @@ def _retrieve(
                 response.unindexed += int(bool(sections) and (unindexed or bool(missing_sections)))
                 response.stale += int(stale)
                 response.incompatible += int(incompatible)
+                if page is not None:
+                    # Scores are rounded exactly as in ranking. A reindex or
+                    # query-vector change that reorders hits invalidates a page.
+                    page.observe(scores, unindexed or bool(missing_sections), stale, incompatible)
             for section in sections:
                 if cancelled.is_set():
                     break
@@ -557,7 +573,7 @@ def _retrieve(
     # Identical Markdown has identical lexical evidence. If only one copy has
     # a compatible vector, return that concrete job with its verified binding.
     for ranking, kind in ((vectors, "vector"), (lexical, "lexical")):
-        for rank, (_, group, candidate) in enumerate(ranking.entries, start=1):
+        for rank, (_, group, candidate) in enumerate(ranking.entries[:window], start=1):
             hit = merged.setdefault(group, candidate.hit)
             if kind == "lexical":
                 hit.lexical_rank = rank
@@ -569,11 +585,20 @@ def _retrieve(
                 hit.score = float(candidate.lexical_score or 0.0)
             else:
                 hit.score = float(candidate.similarity or 0.0)
+    offset = page.offset if page is not None else 0
+    end = offset + request.limit
     response.matches = sorted(
         merged.values(),
         key=lambda hit: (-hit.score, hit.job_id, hit.section_id, hit.match_start),
-    )[:request.limit]
+    )[offset:end]
     response.returned = len(response.matches)
+    if page is not None:
+        page.observe(response.unreadable, response.oversized)
+        response.next_cursor = page.finish(returned=response.returned, has_more=len(merged) > end)
+        response.rank_window_exhausted = (
+            response.next_cursor is None
+            and (len(lexical.entries) > window or len(vectors.entries) > window)
+        )
     response.partial = bool(
         response.unreadable or response.unindexed or response.stale or response.incompatible
     )
@@ -597,11 +622,12 @@ async def retrieve(
     owner: str | None,
     query_vector: Sequence[float] | None = None,
     embedding_space: str | None = None,
+    page: SearchPage | None = None,
 ) -> RetrievalResponse:
     """Keep the Store IO permit until every cancelled scan has actually stopped."""
     cancelled = threading.Event()
     worker = asyncio.create_task(store._run_file_io(
-        partial(_retrieve, store, request, owner, query_vector, embedding_space, cancelled)
+        partial(_retrieve, store, request, owner, query_vector, embedding_space, cancelled, page)
     ))
     try:
         return await asyncio.shield(worker)

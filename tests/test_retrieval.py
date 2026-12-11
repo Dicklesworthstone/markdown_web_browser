@@ -1168,6 +1168,135 @@ def test_distinct_search_groups_before_both_rank_windows(store, monkeypatch):
             assert second["score"] == pytest.approx(2 / 62)
 
 
+@pytest.mark.parametrize("mode", ["lexical", "vector", "hybrid"])
+def test_public_search_pages_keep_scoped_ranks_and_reject_changed_sources(
+    store, monkeypatch, mode,
+):
+    client = _search_client(store, monkeypatch)
+    article = "# Topic\nneedle source\n"
+    for job in ("a", "b", "c", "d", "e"):
+        _capture(store, job, article, tags=["docs"], index=True)
+    _capture(store, "z-copy", article, url="https://example.com/a", tags=["docs"], index=True)
+    _capture(store, "unrelated", article, tags=["other"], index=True)
+    request = {
+        "query": "needle", "mode": mode, "limit": 2, "tag": "docs",
+        "url_contains": "example.com", "distinct_revisions": True, "context_chars": 5,
+    }
+    first = client.post("/jobs/search", json=request).json()
+    assert [hit["job_id"] for hit in first["matches"]] == ["a", "b"]
+    assert first["total_scanned"] == first["total_matched"] == 6
+    assert first["next_cursor"] and not first["rank_window_exhausted"]
+
+    # The result set excludes other tags, so changes there do not break paging.
+    store._paths_for_job("unrelated").markdown_path.write_text("changed", encoding="utf-8")
+    second_request = {**request, "cursor": first["next_cursor"]}
+    second = client.post("/jobs/search", json=second_request).json()
+    assert [hit["job_id"] for hit in second["matches"]] == ["c", "d"]
+    assert second["next_cursor"] and second["next_cursor"] != first["next_cursor"]
+    third = client.post("/jobs/search", json={**request, "cursor": second["next_cursor"]}).json()
+    assert [hit["job_id"] for hit in third["matches"]] == ["e"]
+    assert not third["rank_window_exhausted"] and third["next_cursor"] is None
+    combined = first["matches"] + second["matches"] + third["matches"]
+    whole = client.post("/jobs/search", json={**request, "limit": 25}).json()
+    assert combined == whole["matches"]
+    for hit in combined:
+        assert article[hit["match_start"]:hit["match_end"]] == hit["quote"]
+    for changes in (
+        {"tag": "other"}, {"query": "source"}, {"limit": 3}, {"context_chars": 0},
+        {"distinct_revisions": False}, {"cursor": "invalid"},
+        {"rank_window": 200}, {"state": "FAILED"}, {"job_id": "a"},
+    ):
+        refused = client.post("/jobs/search", json={**second_request, **changes})
+        assert refused.status_code == 400 and refused.json()["detail"]["code"] == "invalid_cursor"
+    # Changing even a later hit would otherwise silently duplicate or skip hits.
+    store._paths_for_job("e").markdown_path.write_text("changed", encoding="utf-8")
+    stale = client.post("/jobs/search", json=second_request)
+    assert stale.status_code == 409 and stale.json()["detail"]["code"] == "stale_search"
+
+
+@pytest.mark.parametrize("mode", ["vector", "hybrid"])
+def test_fixed_rank_window_ends_honestly_and_can_expand_on_a_fresh_search(
+    store, monkeypatch, mode,
+):
+    client = _search_client(store, monkeypatch)
+    _capture(store, "long", "# Topic\nneedle\n\n" * 203, index=True)
+    request = {"query": "needle", "mode": mode, "limit": 25}
+    combined = []
+    for page_number in range(4):
+        result = client.post("/jobs/search", json=request).json()
+        assert result["candidate_limit"] == 100 and result["total_matched"] == 203
+        assert result["rank_window_exhausted"] is (page_number == 3)
+        combined += result["matches"]
+        request["cursor"] = result["next_cursor"]
+    assert request["cursor"] is None
+    assert [hit["vector_rank"] for hit in combined] == list(range(1, 101))
+    assert len({hit["section_id"] for hit in combined}) == 100
+    wide = {"query": "needle", "mode": mode, "limit": 200, "rank_window": 250}
+    first = client.post("/jobs/search", json=wide).json()
+    assert first["candidate_limit"] == 250 and first["next_cursor"]
+    last = client.post("/jobs/search", json={**wide, "cursor": first["next_cursor"]}).json()
+    assert last["returned"] == 3 and last["next_cursor"] is None
+    assert not last["rank_window_exhausted"]
+    assert len({hit["section_id"] for hit in first["matches"] + last["matches"]}) == 203
+
+
+@pytest.mark.parametrize("mode", ["vector", "hybrid"])
+def test_search_cursor_detects_changed_vector_ranking_with_unchanged_markdown(
+    store, monkeypatch, mode,
+):
+    client = _search_client(store, monkeypatch)
+    article = "# Topic\nneedle source\n"
+    for name in ("a", "b"):
+        _capture(store, name, article, index=True)
+    request = {"query": "needle", "mode": mode, "limit": 1}
+    first = client.post("/jobs/search", json=request).json()
+    assert first["next_cursor"]
+    _bind(store, "a", _vector(0, 1))
+    stale = client.post("/jobs/search", json={**request, "cursor": first["next_cursor"]})
+    assert stale.status_code == 409 and stale.json()["detail"]["code"] == "stale_search"
+
+
+def test_search_cursor_owner_scope_and_position_rejected_before_query_embedding(
+    store, monkeypatch,
+):
+    import app.main as main
+    from app.auth import create_api_key
+
+    client = _search_client(store, monkeypatch, require_key=True)
+    with store.session() as session:
+        alice, _ = create_api_key(session, "Alice", owner="alice", rate_limit=1000)
+        bob, _ = create_api_key(session, "Bob", owner="bob", rate_limit=1000)
+    for job in ("a", "b"):
+        _capture(store, job, "# Topic\nneedle\n", owner="owner:alice", index=True)
+    request = {"query": "needle", "mode": "hybrid", "limit": 1}
+    headers = {main.settings.API_KEY_HEADER: alice}
+    first = client.post("/jobs/search", json=request, headers=headers).json()
+    token = first["next_cursor"]
+    assert token and "alice" not in token
+    calls = []
+
+    async def forbidden_embedding(model, texts):
+        calls.append(model)
+        raise AssertionError("Invalid continuation must not send another provider request")
+
+    monkeypatch.setattr(main, "_embed_texts", forbidden_embedding)
+    for key, options in (
+        (bob, {"cursor": token}),
+        (alice, {"cursor": token, "crawl_id": "broaden-scope"}),
+        (alice, {"cursor": token, "mode": "vector"}),
+        (alice, {"cursor": token, "model": "sentence-transformers"}),
+        (alice, {"cursor": token.replace("s1.1.", "s1.2.")}),
+    ):
+        refused = client.post("/jobs/search", json={**request, **options}, headers={
+            main.settings.API_KEY_HEADER: key,
+        })
+        assert refused.status_code == 400 and refused.json()["detail"]["code"] == "invalid_cursor"
+    for options in ({"cursor": "x" * 161}, {"rank_window": 199}, {"rank_window": 2001}):
+        refused = client.post("/jobs/search", json={**request, **options}, headers=headers)
+        assert refused.status_code == 422
+    assert calls == []
+
+
 @pytest.mark.asyncio
 async def test_group_keeps_the_vector_evidence_of_the_best_concrete_copy(store):
     article = "# Topic\nneedle\n"
@@ -1427,6 +1556,59 @@ async def test_crawl_scope_uses_the_scan_connection_with_a_single_connection_poo
             assert result.total_scanned == result.returned == 3
     finally:
         await instance.aclose()
+
+
+@pytest.mark.parametrize("mode", ["lexical", "vector", "hybrid"])
+def test_real_agent_search_continues_a_crawl_and_restarts_on_source_change(
+    store, monkeypatch, mode,
+):
+    from contextlib import nullcontext
+    import json
+    import shlex
+
+    from typer.testing import CliRunner
+
+    from app.schemas import AgentEnvelope
+    from scripts import mdwb_cli
+
+    _, pages = _crawl_collection(store)
+    _capture(store, "outside", "# Topic\nneedle\n", tags=["docs"], index=True)
+    client = _search_client(store, monkeypatch)
+    monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *a, **kw: nullcontext(client))
+    monkeypatch.setattr(mdwb_cli, "_client", lambda *a, **kw: nullcontext(client))
+    runner = CliRunner()
+    args = [
+        "search", "needle", "--mode", mode, "--crawl-id", "crawl-docs",
+        "--tag", "docs", "--limit", "2", "--rank-window", "200", "--all-captures",
+    ]
+    first = runner.invoke(mdwb_cli.cli, ["agent", *args])
+    assert first.exit_code == 0, first.output
+    envelope = AgentEnvelope.model_validate_json(first.stdout)
+    continuation, = [shlex.split(action) for action in envelope.next_actions
+                     if shlex.split(action)[2] == "search"]
+    assert "--cursor" in continuation and continuation[-2:] == ["--", "needle"]
+    second = runner.invoke(mdwb_cli.cli, continuation[1:])
+    assert second.exit_code == 0, second.output
+    final_page = AgentEnvelope.model_validate_json(second.stdout)
+    assert not any(shlex.split(action)[2] == "search" for action in final_page.next_actions)
+    combined = envelope.data["matches"] + final_page.data["matches"]
+    assert len(combined) == 3
+    assert {hit["job_id"] for hit in combined} == {
+        pages[name].job_id for name in ("seed", "article", "paused")
+    }
+    assert any(shlex.split(action)[2] == "cite" for action in final_page.next_actions)
+    # The regular CLI accepts the same page token and preserves the exact quotes.
+    plain = runner.invoke(mdwb_cli.cli, [*args, "--cursor", envelope.data["next_cursor"], "--json"])
+    assert plain.exit_code == 0, plain.output
+    assert json.loads(plain.stdout) == final_page.data
+    store._paths_for_job(combined[0]["job_id"]).markdown_path.write_text("changed", encoding="utf-8")
+    stale = runner.invoke(mdwb_cli.cli, continuation[1:])
+    assert stale.exit_code == 1, stale.output
+    failure = AgentEnvelope.model_validate_json(stale.stdout)
+    assert failure.diagnostics.error is not None and failure.diagnostics.error.code == "stale_search"
+    restart, = failure.next_actions
+    assert "--cursor" not in shlex.split(restart)
+    assert "--crawl-id crawl-docs" in restart and "--tag docs" in restart
 
 
 def test_public_crawl_search_only_returns_member_captures_and_keeps_empty_scope_empty(

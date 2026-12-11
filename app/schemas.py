@@ -1139,6 +1139,11 @@ class JobSearchRequest(BaseModel):
         default=None, description="State filter; defaults to DONE for vector/hybrid, any for lexical"
     )
     limit: int = Field(default=25, ge=1, le=200)
+    cursor: str | None = Field(default=None, min_length=1, max_length=160)
+    rank_window: int | None = Field(
+        default=None, ge=200, le=2000,
+        description="Optional fixed rank budget per tier across all pages, from 200 to 2000.",
+    )
     url_contains: str | None = None
     tag: str | None = None
     context_chars: int = Field(default=80, ge=0, le=400)
@@ -1176,6 +1181,8 @@ class JobSearchResponse(BaseModel):
     returned: int
     total_matched: int = Field(default=0, ge=0)
     unreadable: int = Field(default=0, ge=0, description="Runs with absent or unreadable Markdown")
+    next_cursor: str | None = None
+    rank_window_exhausted: bool = False
 
 
 class EmbeddingTextRequest(BaseModel):
@@ -1613,6 +1620,8 @@ class JobSearchTextRequest(BaseModel):
     distinct_revisions: bool = False
     state: str | None = Field(default=None)
     limit: int = Field(default=25, ge=1, le=200)
+    cursor: str | None = Field(default=None, min_length=1, max_length=160)
+    rank_window: int | None = Field(default=None, ge=200, le=2000)
     url_contains: str | None = None
     tag: str | None = None
     context_chars: int = Field(default=80, ge=0, le=400)

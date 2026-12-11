@@ -429,13 +429,49 @@ mdwb search 'tariff fee payment plan' --crawl-id crawl_example --mode hybrid
 mdwb agent search 'tariff fee payment plan' --crawl-id crawl_example --mode hybrid
 ```
 
-The agent command retains revision-bound citation continuations for each returned
-child capture. It exits with status 2 and a `partial` envelope when requested
+The agent command offers revision-bound citation continuations for the first
+five hits on each page. It exits with status 2 and a `partial` envelope when requested
 search coverage is incomplete; its diagnostics identify the omitted indexes or
 sources. Suggested retry and lexical-search commands preserve the crawl and
 other filters. A semantic-to-lexical continuation explicitly retains the default
 `DONE` state filter. These are suggested commands; the requested search mode is
 never changed automatically.
+
+#### Continue a ranked search
+
+Both search endpoints return `next_cursor`. To fetch another page, repeat the
+same request with that token in `cursor`. Keep the query, filters, mode, model,
+revision grouping, `limit` (1–200), `context_chars` and optional `rank_window`
+the same. The server applies ownership and crawl membership on every request.
+Each page scans the current scope again, including a new query embedding for
+vector or hybrid mode. A cursor remains usable after a server restart.
+
+```bash
+mdwb search 'annual fee' --tag research --limit 20 --json
+mdwb search 'annual fee' --tag research --limit 20 --cursor "$next_cursor" --json
+mdwb agent search 'annual fee' --mode hybrid --crawl-id crawl_example --limit 20 --rank-window 500
+```
+
+The agent envelope includes a ready-to-run next-page command with the same
+scope, effective embedding model and ranking options. A successful page exits
+0 even when another page is available. The API returns HTTP 400 with
+`invalid_cursor` if the token does not match this caller or search. It returns
+HTTP 409 with `stale_search` when scoped captures, Markdown revisions or vector
+rankings have changed. Restart without the cursor to see the new ranking.
+The agent supplies that restart command after a stale response.
+
+Follow `next_cursor` until it is null. Duplicate captures can share a single
+ranked result, so `total_matched` cannot tell you whether more pages exist.
+Lexical search defaults to a maximum of 2,000 ranked results. Vector and hybrid
+search retain the best `max(100, 4 × limit)` candidates per ranking tier by
+default. Hybrid search orders the union of its lexical and vector candidates.
+Keeping these windows fixed preserves earlier ranks as you turn pages.
+
+Set `rank_window` or `--rank-window` to 200–2,000 to choose a fixed budget for
+each tier. If a tier dropped candidates, the last available page reports
+`rank_window_exhausted: true` and the agent exits 2 with a warning. A larger
+window requires a fresh search because it can change the fused order. At the
+maximum, use a narrower tag, URL, crawl or job filter to inspect more sources.
 
 ### Rebuild captured search indexes
 

@@ -498,7 +498,8 @@ def test_agent_search_transient_failure_offers_exact_scoped_retry(monkeypatch, f
         "agent", "search", "--mode", "hybrid", "--model", "hash-bucket-v1",
         "--crawl-id", "research-crawl", "--job-id", "capture", "--tag", "financial research",
         "--state", "DONE", "--url-contains", "/earnings?quarter=2", "--limit", "9",
-        "--context-chars", "0", "--all-captures", "--api-base", endpoint, "--", query,
+        "--context-chars", "0", "--cursor", "page-two", "--rank-window", "300",
+        "--all-captures", "--api-base", endpoint, "--", query,
     ])
     payload = AgentEnvelope.model_validate_json(result.stdout)
     assert result.exit_code == 1 and payload.status == "error", result.output
@@ -507,10 +508,35 @@ def test_agent_search_transient_failure_offers_exact_scoped_retry(monkeypatch, f
     command = shlex.split(retry)
     assert command[:5] == ["mdwb", "agent", "search", "--api-base", endpoint]
     assert command[-2:] == ["--", query]
+    assert submitted[0]["cursor"] == "page-two" and submitted[0]["rank_window"] == 300
     resumed = runner.invoke(mdwb_cli.cli, command[1:])
     assert resumed.exit_code == 0, resumed.output
     assert len(submitted) == 2 and submitted[0] == submitted[1]
     assert used_endpoints == [endpoint, endpoint]
+
+
+def test_agent_search_reports_exhaustion_and_offers_a_scoped_larger_ranking_window(monkeypatch):
+    submitted = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        submitted.append(body)
+        return httpx.Response(200, json={
+            "query": "needle", "mode": "hybrid", "matches": [], "candidate_limit": 100,
+            "rank_window_exhausted": True, "next_cursor": None,
+        })
+
+    result, payload = invoke_agent(monkeypatch, handler, [
+        "search", "needle", "--mode", "hybrid", "--cursor", "last-page",
+        "--crawl-id", "research", "--tag", "docs", "--limit", "25",
+    ])
+    assert result.exit_code == 2 and payload["status"] == "partial"
+    assert "ranking window" in payload["warnings"][0]
+    restart, = payload["next_actions"]
+    assert "--cursor" not in shlex.split(restart)
+    invoke_agent(monkeypatch, handler, shlex.split(restart)[2:])
+    expected = {key: value for key, value in submitted[0].items() if key != "cursor"}
+    assert submitted[1] == {**expected, "rank_window": 200}
 
 
 @pytest.mark.parametrize("mode", ["vector", "hybrid"])
@@ -537,7 +563,7 @@ def test_partial_search_continuations_keep_crawl_scope_and_effective_state(
     result, payload = invoke_agent(monkeypatch, handler, [
         "search", "--mode", mode, "--model", "hash-bucket-v1", "--crawl-id", "research-crawl",
         "--job-id", "capture", "--tag", "financial research", "--url-contains", "/earnings?x=1",
-        "--limit", "7", "--context-chars", "0",
+        "--limit", "7", "--context-chars", "0", "--cursor", "page-two",
         *(["--state", state] if state else []), *(["--all-captures"] if all_captures else []),
         "--", query,
     ])
@@ -548,7 +574,8 @@ def test_partial_search_continuations_keep_crawl_scope_and_effective_state(
     assert retried.exit_code == 2 and submitted[1] == submitted[0]
     continued, lexical = invoke_agent(monkeypatch, handler, shlex.split(fallback)[2:])
     assert continued.exit_code == 0 and lexical["status"] == "complete"
-    assert submitted[2] == {**submitted[0], "mode": "lexical", "state": "DONE"}
+    expected = {key: value for key, value in submitted[0].items() if key != "cursor"}
+    assert submitted[2] == {**expected, "mode": "lexical", "state": "DONE"}
 
 
 def rebuild_item(job_id="capture", model="sentence-transformers"):

@@ -193,6 +193,44 @@ def test_text_search_handles_whitespace_queries_and_missing_terms(search_store):
 
 
 @pytest.mark.asyncio
+async def test_lexical_cursor_crosses_200_results_and_reports_a_real_window_cutoff(
+    search_store, monkeypatch,
+):
+    from app import main
+
+    monkeypatch.setattr(main, "store", search_store)
+    monkeypatch.setattr(main, "settings", replace(main.settings, REQUIRE_API_KEY=False))
+    expected = [f"hit-{index:03d}" for index in range(205)]
+    with search_store.session() as session:
+        session.add_all([_run_record(search_store, job, "needle") for job in expected])
+        session.commit()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=main.app), base_url="http://fixture"
+    ) as client:
+        request = {"query": "needle", "limit": 200}
+        first = (await client.post("/jobs/search/text", json=request)).json()
+        assert first["next_cursor"] and not first["rank_window_exhausted"]
+        assert first["total_matched"] == 205 and first["returned"] == 200
+        # A fresh Store can resume the text alias through the canonical endpoint.
+        reopened = Store(search_store.config)
+        monkeypatch.setattr(main, "store", reopened)
+        try:
+            second = (await client.post("/jobs/search", json={
+                **request, "cursor": first["next_cursor"],
+            })).json()
+            assert second["returned"] == 5 and second["next_cursor"] is None
+            assert not second["rank_window_exhausted"]
+            assert [hit["job_id"] for hit in first["matches"] + second["matches"]] == expected
+            bounded = (await client.post("/jobs/search/text", json={
+                **request, "rank_window": 200,
+            })).json()
+            assert bounded["matches"] == first["matches"]
+            assert bounded["next_cursor"] is None and bounded["rank_window_exhausted"]
+        finally:
+            await reopened.aclose()
+
+
+@pytest.mark.asyncio
 async def test_text_search_api_filters_single_job_and_preserves_tenant_isolation(
     search_store, monkeypatch
 ):

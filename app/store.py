@@ -93,6 +93,65 @@ type _SearchRank = tuple[float, int, str, str, int]
 type _HitGroup = tuple[str, str, str, int]
 
 
+MAX_SEARCH_WINDOW = 2000
+
+
+class SearchCursorError(ValueError):
+    """An invalid continuation or a changed search snapshot."""
+
+    def __init__(self, *, stale: bool = False) -> None:
+        self.stale = stale
+        super().__init__(
+            "Search sources or rankings changed. Restart the search without a cursor."
+            if stale else "Invalid search cursor for this owner, query, filters or ranking options."
+        )
+
+
+class SearchPage:
+    """Stateless pagination over a freshly authorized, fully rescanned search.
+
+    The cursor is a consistency check, never a grant. Nothing from it chooses
+    the scope or the model. Offsets are bounded even for fabricated inputs.
+    """
+
+    def __init__(
+        self, *, owner: str | None, scope: Mapping[str, Any], cursor: str | None,
+    ) -> None:
+        self.offset = 0
+        self._expected: str | None = None
+        self._scope = hashlib.sha256(
+            json.dumps([owner, scope], sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        self._snapshot = hashlib.sha256()
+        if cursor is None:
+            return
+        match = re.fullmatch(r"s1\.([1-9][0-9]{0,3})\.([0-9a-f]{64})\.([0-9a-f]{64})", cursor)
+        if not match:
+            raise SearchCursorError()
+        self.offset = int(match[1])
+        self._expected = match[2]
+        # Hybrid results can contain the union of two independent rank windows.
+        if self.offset >= MAX_SEARCH_WINDOW * 2 or self._token(self.offset, match[2]) != cursor:
+            raise SearchCursorError()
+
+    def _token(self, offset: int, snapshot: str) -> str:
+        binding = hashlib.sha256(f"{self._scope}:{offset}:{snapshot}".encode()).hexdigest()
+        return f"s1.{offset}.{snapshot}.{binding}"
+
+    def observe(self, *values: Any) -> None:
+        """Hash rows in stable order, including any source skipped by retrieval."""
+        self._snapshot.update(json.dumps(values, separators=(",", ":"), sort_keys=True).encode())
+        self._snapshot.update(b"\n")
+
+    def finish(self, *, returned: int, has_more: bool) -> str | None:
+        digest = self._snapshot.hexdigest()
+        if self._expected is not None and digest != self._expected:
+            raise SearchCursorError(stale=True)
+        if self.offset and not returned:
+            raise SearchCursorError()
+        return self._token(self.offset + returned, digest) if has_more else None
+
+
 class _SearchWindow[T]:
     """Keep the best concrete hit per group, using memory bounded by the rank window."""
 
@@ -3840,9 +3899,11 @@ class Store:
         limit: int = 25,
         context_chars: int = 80,
         distinct_revisions: bool = False,
+        page: SearchPage | None = None,
+        rank_window: int = MAX_SEARCH_WINDOW,
         cancelled: threading.Event | None = None,
     ) -> dict[str, Any]:
-        """Search every owned capture, retaining only the best limit hits.
+        """Search every owned capture, retaining only the requested rank prefix.
 
         A single streaming SQL result avoids offset-pagination gaps while new
         captures arrive. Disk reads and matching run off the event loop through
@@ -3865,7 +3926,10 @@ class Store:
         if not patterns and crawl_id is None:
             return response
 
-        best = _SearchWindow[dict[str, Any]](limit)
+        offset = page.offset if page is not None else 0
+        end = min(offset + limit, rank_window)
+        # The extra distinct hit proves another page exists after grouping.
+        best = _SearchWindow[dict[str, Any]](end + 1)
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN")
             statement = self._search_run_statement(
@@ -3886,8 +3950,16 @@ class Store:
                         )
                     except (OSError, UnicodeError):
                         response["unreadable"] += 1
+                        if page is not None:
+                            page.observe(record.id, record.url, record.status, None)
                         continue
                     hit = _markdown_search_hit(markdown, patterns, context_chars)
+                    if page is not None:
+                        digest = (
+                            hit["markdown_sha256"] if hit is not None
+                            else hashlib.sha256(markdown.encode()).hexdigest()
+                        )
+                        page.observe(record.id, record.url, record.status, digest)
                     if hit is None:
                         continue
                     response["total_matched"] += 1
@@ -3905,8 +3977,13 @@ class Store:
                     best.offer(group, (-hit["score"], incomplete, record.id, "", 0), hit)
             finally:
                 rows.close()
-        response["matches"] = [hit for _, _, hit in best.entries]
-        response["returned"] = len(best.entries)
+        response["matches"] = [hit for _, _, hit in best.entries[offset:end]]
+        response["returned"] = len(response["matches"])
+        if page is not None:
+            response["rank_window_exhausted"] = end == rank_window and len(best.entries) > end
+            response["next_cursor"] = page.finish(
+                returned=response["returned"], has_more=end < rank_window and len(best.entries) > end,
+            )
         return response
 
     async def asearch_markdown(self, **options: Any) -> dict[str, Any]:
