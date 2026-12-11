@@ -83,6 +83,151 @@ def client(monkeypatch, isolated_store) -> TestClient:
 # ---------------------------------------------------------------------------
 
 
+def test_value_pages_public_api_and_agent_continuations(
+    client, isolated_store, monkeypatch, secured_settings,
+):
+    from contextlib import nullcontext
+    from datetime import datetime, timezone
+    import hashlib
+    import io
+    import json
+    import shlex
+
+    from PIL import Image
+    from typer.testing import CliRunner
+
+    from app.auth import create_api_key
+    from app.schemas import AgentEnvelope, ValuePage
+    from app.stitch import stitch_markdown
+    from app.tiler import TileSlice
+    from scripts import mdwb_cli
+
+    job_id, url = "value-pages", "https://example.org/metrics"
+    with isolated_store.session() as session:
+        alice, _ = create_api_key(session, "author", owner="alice", rate_limit=1000)
+        bob, _ = create_api_key(session, "reader", owner="bob", rate_limit=1000)
+    with grant_capture(isolated_store, secured_settings, alice, job_id):
+        isolated_store.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
+    png = io.BytesIO()
+    Image.new("RGB", (80, 100), "white").save(png, "PNG")
+    tile = TileSlice(
+        index=0, png_bytes=png.getvalue(), sha256=hashlib.sha256(png.getvalue()).hexdigest(),
+        width=80, height=100, scale=1, viewport_y_offset=0, source_y_offset=0, overlap_px=0,
+        top_overlap_sha256=None, bottom_overlap_sha256=None,
+    )
+    body = '# Résultats\n\n[Visible label][ref]\n\n[ref]: https://example.org/999\n "Hidden 888% 2040-12-31"\n\n'
+    body += "\n".join(f"Metric {1000 + index}% on 2026-12-10." for index in range(205))
+    markdown = stitch_markdown([body], [tile], job_id=job_id).markdown.replace("\n", "\r\n")
+    digest = hashlib.sha256(markdown.encode()).hexdigest()
+    isolated_store.write_tiles(job_id=job_id, tiles=[tile])
+    isolated_store.write_manifest(job_id=job_id, manifest={"url": url})
+    isolated_store.write_markdown(job_id=job_id, content=markdown)
+    endpoint = f"/jobs/{job_id}/values"
+    assert client.get(endpoint).status_code == 401
+    assert client.get(endpoint, headers={"X-API-Key": bob}).status_code == 404
+    client.headers["X-API-Key"] = alice
+    active = client.get(endpoint)
+    assert active.status_code == 409 and active.json()["detail"]["code"] == "capture_incomplete"
+    isolated_store.update_status(job_id=job_id, status="DONE")
+
+    response = client.get(endpoint)
+    assert response.status_code == 200, response.text
+    first = ValuePage.model_validate(response.json())
+    assert first.total_values == 410 and len(first.values) == first.next_offset == 25
+    assert first.kind is None and first.markdown_sha256 == digest
+    dates = client.get(endpoint, params={"kind": "date", "offset": 204, "limit": 2}).json()
+    assert dates["total_values"] == 205 and dates["next_offset"] is None
+    assert [value["text"] for value in dates["values"]] == ["2026-12-10"]
+    empty = client.get(endpoint, params={"kind": "number", "offset": 205}).json()
+    assert empty["values"] == [] and empty["next_offset"] is None
+    for params in (
+        {"kind": "currency"}, {"offset": -1}, {"limit": 0}, {"limit": 201},
+        {"markdown_sha256": "invalid"},
+    ):
+        assert client.get(endpoint, params=params).status_code == 422
+
+    monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *a, **kw: nullcontext(client))
+    runner = CliRunner()
+
+    def agent(arguments, expected_exit=0):
+        run = runner.invoke(mdwb_cli.cli, ["agent", *arguments])
+        assert run.exit_code == expected_exit, run.output
+        AgentEnvelope.model_validate_json(run.stdout)
+        return json.loads(run.stdout)
+
+    overview = agent(["extract", job_id], 2)
+    assert overview["data"]["values_truncated"] and len(overview["data"]["values"]) == 200
+    resume = next(shlex.split(action) for action in overview["next_actions"] if "--values" in action)
+    remainder = agent(resume[2:])
+    assert remainder["data"]["offset"] == 200 and remainder["data"]["total_values"] == 410
+    assert remainder["data"]["markdown_sha256"] == digest
+
+    arguments = [
+        "extract", job_id, "--values", "--kind", "number", "--offset", "199", "--limit", "3",
+        "--markdown-sha256", digest.upper(),
+    ]
+    page = agent(arguments)
+    assert page["data"]["total_values"] == 205 and page["data"]["next_offset"] == 202
+    assert [value["text"] for value in page["data"]["values"]] == ["1199%", "1200%", "1201%"]
+    for value in page["data"]["values"]:
+        assert markdown[value["start_char"]:value["end_char"]] == value["text"]
+        assert value["source_line"] == markdown.count("\n", 0, value["start_char"]) + 1
+    continuation = shlex.split(page["next_actions"][0])
+    last = agent(continuation[2:])
+    assert last["data"]["kind"] == "number" and last["data"]["limit"] == 3
+    assert [value["text"] for value in last["data"]["values"]] == ["1202%", "1203%", "1204%"]
+    assert last["data"]["next_offset"] is None
+    citation_command = shlex.split(page["next_actions"][1])
+    citation = agent(citation_command[2:], 2)
+    assert citation["data"]["tile_sha256"] == tile.sha256
+    assert citation["data"]["start_char"] == page["data"]["values"][0]["start_char"]
+
+    isolated_store.write_manifest(job_id=job_id, manifest={
+        "url": url, "sweep_stats": {"truncated_by_max_steps": True},
+    })
+    partial = agent(arguments, 2)
+    assert partial["data"]["partial"] and partial["warnings"]
+    assert partial["data"]["next_offset"] == 202
+    isolated_store.write_markdown(job_id=job_id, content=markdown + "\nRevised capture.\n")
+    stale = agent(continuation[2:], 1)
+    assert stale["diagnostics"]["error"]["code"] == "stale_capture"
+    assert "values" not in stale["data"]
+
+    # Preserve long literal values while bounding each offered quotation and
+    # retaining the exact occurrence offset for every substring.
+    long_value = "8" * 9000
+    long_markdown = stitch_markdown([f"Exact identifier: {long_value}"], [tile], job_id=job_id).markdown
+    isolated_store.write_markdown(job_id=job_id, content=long_markdown)
+    isolated_store.write_manifest(job_id=job_id, manifest={"url": url})
+    long_page = agent(["extract", job_id, "--values"])
+    assert long_page["data"]["values"][0]["text"] == long_value
+    assert len(long_page["next_actions"]) == 2
+    pieces = [agent(shlex.split(action)[2:], 2)["data"] for action in long_page["next_actions"]]
+    assert "".join(piece["span"] for piece in pieces) == long_value
+    assert pieces[1]["start_char"] == pieces[0]["start_char"] + 8192
+
+
+@pytest.mark.parametrize("arguments", [
+    ["--values", "--table", "0"], ["--values", "--full-tables"],
+    ["--values", "--table-preview-rows", "0"], ["--kind", "date"],
+    ["--values", "--kind", "currency"], ["--offset", "1"],
+])
+def test_agent_value_page_rejects_incompatible_options(monkeypatch, arguments):
+    import json
+
+    from typer.testing import CliRunner
+
+    from scripts import mdwb_cli
+
+    def unexpected_client(*args, **kwargs):
+        pytest.fail("Invalid extraction options must be rejected before making HTTP requests")
+
+    monkeypatch.setattr(mdwb_cli, "_client_ctx", unexpected_client)
+    result = CliRunner().invoke(mdwb_cli.cli, ["agent", "extract", "capture", *arguments])
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.stdout)["diagnostics"]["error"]["code"] == "invalid_request"
+
+
 def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secured_settings):
     from contextlib import nullcontext
     from datetime import datetime, timezone

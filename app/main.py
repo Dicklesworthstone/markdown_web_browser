@@ -14,7 +14,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
-from typing import Annotated, Any, AsyncIterator, Mapping, cast
+from typing import Annotated, Any, AsyncIterator, Literal, Mapping, cast
 
 from fastapi import FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import (
@@ -39,7 +39,7 @@ from app.queue import JobQueue
 from app.crawler import CrawlStatus, get_crawler
 from app.crawl_store import CrawlNotFoundError
 from app.dom_links import blend_dom_with_ocr, demo_dom_links, demo_ocr_links, serialize_links
-from app.extraction import TextExtraction, extract_markdown, extract_source_todos, extract_table_page, summarize_source
+from app.extraction import TextExtraction, extract_markdown, extract_source_todos, extract_table_page, extract_value_page, summarize_source
 from app.profiles import (
     MAX_PROFILE_STATE_BYTES,
     ProfileError,
@@ -129,6 +129,7 @@ from app.schemas import (
     ExtractedLink,
     ExtractResponse,
     TablePage,
+    ValuePage,
     LinkLookupResponse,
     AdminStatsResponse,
     AdminPruneRequest,
@@ -901,6 +902,7 @@ async def schema_discovery() -> dict[str, Any]:
                 "GET /jobs/{id}/result.md": "Final Markdown output (raw text/markdown).",
                 "GET /jobs/{id}/summary": "Extract first article sentences with Markdown revision and exact source spans; accepts sentences=1..12.",
                 "GET /jobs/{id}/tables/{table_index}": "Page through table cells with revision-bound quotes. Accepts offset, limit, and markdown_sha256.",
+                "GET /jobs/{id}/values": "Page through visible numbers and dates with exact source offsets. Accepts kind, offset, limit, and markdown_sha256.",
                 "GET /jobs/{id}/todos": "Extract unfinished source tasks with revision-bound spans; accepts limit=1..200 and reports omitted tasks.",
                 "POST /jobs/{id}/find": "Page through literal occurrences in one capture with context, offsets and revision-pinned continuation.",
                 "POST /jobs/{id}/cite": "Resolve a unique literal span to its verified tile and available DOM element bounds.",
@@ -952,6 +954,7 @@ async def schema_discovery() -> dict[str, Any]:
             "mdwb agent cite <job_id> <span>": "Resolve a Markdown quotation to its source tile.",
             "mdwb agent summarize <job_id> [--sentences 5]": "Source-grounded extractive summary with exact citation continuations.",
             "mdwb agent todos <job_id> [--limit 8]": "Source tasks with exact citation continuations and explicit partial coverage.",
+            "mdwb agent extract <job_id> --values [--kind number|date] [--offset 0] [--limit 25]": "Bounded numeric/date extraction with revision-pinned paging and citation commands.",
             "mdwb jobs bundle <job_id> --out file.tar.zst": "Tar+compress job artifacts.",
             "mdwb jobs artifacts manifest <job_id>": "List artifact paths.",
             "mdwb jobs agents bead-summary <plan.md>": "Convert checklist to bead summaries.",
@@ -2760,6 +2763,26 @@ async def job_table_page(
         raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": str(exc)}) from exc
 
 
+@app.get("/jobs/{job_id}/values", response_model=ValuePage)
+async def job_value_page(
+    job_id: str,
+    offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=200),
+    kind: Literal["number", "date"] | None = Query(None),
+    markdown_sha256: str | None = Query(None, pattern=r"^[a-fA-F0-9]{64}$"),
+) -> ValuePage:
+    """Page through visible values with exact offsets and an optional revision pin."""
+    _, url, markdown, manifest = await _article_extraction_input(job_id)
+    try:
+        page = await asyncio.to_thread(
+            extract_value_page, markdown, job_id=job_id, url=url, offset=offset,
+            limit=limit, kind=kind, markdown_sha256=markdown_sha256,
+        )
+    except CitationError as exc:
+        raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": str(exc)}) from exc
+    _article_capture_warnings(page, manifest)
+    return page
+
+
 @app.get("/jobs/{job_id}/links/{query:path}", response_model=LinkLookupResponse)
 async def job_links_lookup(job_id: str, query: str) -> LinkLookupResponse:
     """Fuzzy link lookup by text or anchor substring.
@@ -2998,7 +3021,7 @@ async def _article_extraction_input(job_id: str) -> tuple[Any, str, str, dict[st
     return active_store, record.url, markdown, manifest if isinstance(manifest, dict) else {}
 
 
-def _article_capture_warnings(result: TextExtraction | FindResponse | ArticleReadPage, manifest: dict[str, Any]) -> None:
+def _article_capture_warnings(result: TextExtraction | FindResponse | ArticleReadPage | ValuePage, manifest: dict[str, Any]) -> None:
     sweeps = manifest.get("sweep_stats")
     if isinstance(sweeps, dict) and sweeps.get("truncated_by_max_steps"):
         result.partial = True

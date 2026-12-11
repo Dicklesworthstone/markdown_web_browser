@@ -517,6 +517,48 @@ and the maximum is 100. Set `case_sensitive` to true for case-sensitive matching
 mdwb agent find <job-id> "annual fee" --limit 10
 ```
 
+### Page through extracted numbers and dates
+
+`GET /jobs/{id}/values` returns visible numeric and date occurrences from a
+completed capture, in source order. It uses the same visibility rules as
+citation resolution: hidden link destinations and titles, reference definitions,
+source comments, and the generated links appendix cannot become extracted facts.
+Code examples are excluded from numeric/date extraction. Values are literal
+source text, without inferred units or normalization.
+
+| Query | Default | Meaning |
+|---|---|---|
+| `offset` | `0` | Zero-based occurrence index within the selected kind |
+| `limit` | `25` | Maximum returned occurrences, from 1 to 200 |
+| `kind` | omitted | All values, or only `number` or `date` |
+| `markdown_sha256` | omitted | Require this exact captured revision |
+
+The response contains `job_id`, `url`, `markdown_sha256`, the effective `kind`,
+`offset`, `limit`, exact `total_values`, `values`, and `next_offset`. Each value
+includes `kind`, literal `text`, one-based `source_line`, and inclusive
+`start_char` / exclusive `end_char` Unicode offsets in the original Markdown.
+Repeated values remain separate occurrences. An offset at or beyond the end
+returns an empty page; `next_offset: null` indicates exhaustion. Paging retains
+only the requested value payloads while counting all eligible occurrences.
+
+```bash
+mdwb agent extract <job-id> --values --limit 25
+mdwb agent extract <job-id> --values --kind date --offset 25 --limit 25
+```
+
+CLI `next_actions` preserve the kind, page size, and Markdown digest, and offer
+an exact citation command for each returned value. Pass the returned digest on
+subsequent requests: a changed capture returns `409 stale_capture`. An unfinished
+capture returns `409 capture_incomplete`. Authorization is the same as for other
+capture artifacts.
+
+The overview at `/jobs/{id}/extract` still returns at most 200 values and reports
+`values_truncated`. Its CLI continuation now resumes through `/values` after
+those 200 occurrences. A complete value page exits 0 even when more pages remain;
+source capture truncation or validation failures set `partial`, include warnings,
+and cause the CLI to exit 2. Request failures exit 1. Select `--values` separately
+from table preview or `--table` options.
+
 ### Citations from exact captured occurrences
 
 `POST /jobs/{id}/cite` accepts a literal span and optional occurrence and revision checks:

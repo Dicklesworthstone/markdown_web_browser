@@ -3268,26 +3268,32 @@ def agent_todos(
 def agent_extract(
     job_id: str = typer.Argument(..., help="Completed capture to inspect"),
     table: Optional[int] = typer.Option(None, "--table", min=0, help="Read this zero-based table index."),
+    values: bool = typer.Option(False, "--values", help="Page through numeric and date occurrences."),
+    kind: Optional[str] = typer.Option(None, "--kind", help="Filter --values to number or date."),
     table_preview_rows: Optional[int] = typer.Option(
         None, "--table-preview-rows", min=0, max=200, help="Overview rows per table (default 3; 0 for headers).",
     ),
     full_tables: bool = typer.Option(False, "--full-tables", help="Include all rows of the overview tables."),
-    offset: int = typer.Option(0, "--offset", min=0, help="First body row of the selected table."),
-    limit: int = typer.Option(25, "--limit", min=1, max=200, help="Body rows per page."),
-    markdown_sha256: Optional[str] = typer.Option(None, "--markdown-sha256", help="Require this table revision."),
+    offset: int = typer.Option(0, "--offset", min=0, help="First table row or filtered value occurrence."),
+    limit: int = typer.Option(25, "--limit", min=1, max=200, help="Table rows or value occurrences per page."),
+    markdown_sha256: Optional[str] = typer.Option(None, "--markdown-sha256", help="Require this captured revision."),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
     """Extract tables, links, code and revision-bound numeric or date spans."""
     def operation(outcome: dict[str, Any]) -> None:
-        from app.schemas import ExtractResponse, TablePage
+        from app.schemas import ExtractResponse, TablePage, ValuePage
 
+        if values and (table is not None or table_preview_rows is not None or full_tables):
+            raise _AgentFailure("invalid_request", "Choose --values or table extraction options.")
+        if kind is not None and (not values or kind not in {"number", "date"}):
+            raise _AgentFailure("invalid_request", "Use --kind number or --kind date with --values.")
         if table_preview_rows is not None and full_tables:
             raise _AgentFailure("invalid_request", "Choose --table-preview-rows or --full-tables.")
         if table is not None and (table_preview_rows is not None or full_tables):
             raise _AgentFailure("invalid_request", "Preview options apply to the table overview.")
-        if table is None and (markdown_sha256 is not None or offset or limit != 25):
-            raise _AgentFailure("invalid_request", "Select a table with --table before supplying page options.")
+        if table is None and not values and (markdown_sha256 is not None or offset or limit != 25):
+            raise _AgentFailure("invalid_request", "Select --table or --values before supplying page options.")
         if markdown_sha256 is not None and not re.fullmatch(r"[a-fA-F0-9]{64}", markdown_sha256):
             raise _AgentFailure("invalid_request", "Expected a 64-character hexadecimal Markdown digest.")
 
@@ -3302,7 +3308,7 @@ def agent_extract(
                 outcome["status"] = "partial"
                 outcome["warnings"].append("Capture is still active; extraction is not ready.")
                 return
-            if table is None:
+            if table is None and not values:
                 overview_params = {} if full_tables else {
                     "table_preview_rows": 3 if table_preview_rows is None else table_preview_rows,
                 }
@@ -3311,22 +3317,36 @@ def agent_extract(
                 params: dict[str, str | int] = {"offset": offset, "limit": limit}
                 if markdown_sha256 is not None:
                     params["markdown_sha256"] = markdown_sha256
-                data = _agent_json(client.get(f"{path}/tables/{table}", params=params), TablePage)
-                if data["table_index"] != table or data["offset"] != offset or (
+                if values:
+                    if kind is not None:
+                        params["kind"] = kind
+                    data = _agent_json(client.get(f"{path}/values", params=params), ValuePage)
+                    if data["kind"] != kind or data["limit"] != limit:
+                        raise ValueError("Value page selection changed")
+                else:
+                    data = _agent_json(client.get(f"{path}/tables/{table}", params=params), TablePage)
+                    if data["table_index"] != table:
+                        raise ValueError("Table page selection changed")
+                if data["offset"] != offset or (
                     markdown_sha256 is not None and data["markdown_sha256"] != markdown_sha256.lower()
                 ):
-                    raise ValueError("Table page identity changed")
+                    raise ValueError("Extraction page identity changed")
             if data["job_id"] != job_id:
                 raise ValueError("Extraction identity changed")
             outcome["data"] = data
             outcome["diagnostics"].update(_agent_observed_diagnostics(snapshot))
             _agent_capture_warnings(outcome, snapshot)
+            if data.get("partial"):
+                outcome["status"] = "partial"
+            for warning in data.get("warnings", []):
+                if warning not in outcome["warnings"]:
+                    outcome["warnings"].append(warning)
             if data.get("values_truncated"):
                 outcome["status"] = "partial"
-                outcome["warnings"].append("Value extraction reached its limit; inspect result.md for additional values.")
+                outcome["warnings"].append("The overview contains the first 200 values; use --values to continue.")
             outcome["next_actions"] = []
             digest = data.get("markdown_sha256")
-            if table is None and digest:
+            if table is None and not values and digest:
                 for index, preview in enumerate(data["tables"]):
                     args = ["extract", "--table", str(index), "--markdown-sha256", digest]
                     outcome["next_actions"].append(_agent_command(*args, "--", job_id))
@@ -3341,6 +3361,27 @@ def agent_extract(
                     outcome["next_actions"].append(_agent_command(
                         "extract", "--table", str(len(data["tables"])), "--markdown-sha256", digest, "--", job_id,
                     ))
+                if data["values"]:
+                    value_offset = len(data["values"]) if data["values_truncated"] else 0
+                    outcome["next_actions"].append(_agent_command(
+                        "extract", "--values", "--offset", str(value_offset),
+                        "--markdown-sha256", digest, "--", job_id,
+                    ))
+            elif values:
+                if data["next_offset"] is not None:
+                    args = [
+                        "extract", "--values", "--offset", str(data["next_offset"]),
+                        "--limit", str(limit), "--markdown-sha256", data["markdown_sha256"],
+                    ]
+                    if kind is not None:
+                        args.extend(["--kind", kind])
+                    outcome["next_actions"].append(_agent_command(*args, "--", job_id))
+                for value in data["values"]:
+                    for start in range(0, len(value["text"]), 8192):
+                        outcome["next_actions"].append(_agent_command(
+                            "cite", "--markdown-sha256", data["markdown_sha256"], "--start-char",
+                            str(value["start_char"] + start), "--", job_id, value["text"][start:start + 8192],
+                        ))
             elif table is not None:
                 if data.get("next_offset") is not None:
                     outcome["next_actions"].append(_agent_command(

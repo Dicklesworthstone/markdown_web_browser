@@ -1765,6 +1765,45 @@ class ExtractedValue(BaseModel):
     end_char: int = Field(gt=0, description="Exclusive Unicode character offset in result.md")
 
 
+class ValuePage(BaseModel):
+    """One bounded page of visible numeric/date occurrences in source order."""
+
+    job_id: str
+    url: str
+    markdown_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    kind: Literal["number", "date"] | None = None
+    offset: int = Field(ge=0)
+    limit: int = Field(ge=1, le=200)
+    total_values: int = Field(ge=0)
+    values: list[ExtractedValue] = Field(default_factory=list, max_length=200)
+    partial: bool = False
+    warnings: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def valid_page(self) -> ValuePage:
+        expected = min(self.limit, max(0, self.total_values - self.offset))
+        if len(self.values) != expected:
+            raise ValueError("Value page must contain the requested slice of its occurrence count")
+        previous_end = 0
+        for value in self.values:
+            if self.kind is not None and value.kind != self.kind:
+                raise ValueError("Value page contains an occurrence outside its kind filter")
+            if (
+                not value.text or value.source_line < 1
+                or value.end_char != value.start_char + len(value.text)
+                or value.start_char < previous_end
+            ):
+                raise ValueError("Value occurrences must have exact, ordered source spans")
+            previous_end = value.end_char
+        return self
+
+    @computed_field
+    @property
+    def next_offset(self) -> int | None:
+        next_offset = self.offset + len(self.values)
+        return next_offset if next_offset < self.total_values else None
+
+
 class ExtractResponse(BaseModel):
     """Response for GET /jobs/{id}/extract."""
 

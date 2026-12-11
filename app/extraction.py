@@ -7,7 +7,7 @@ import re
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterator, Literal, Sequence
 
 from mistune import InlineParser, InlineState
 
@@ -22,14 +22,15 @@ from app.schemas import (
     GroundedText,
     TableCell,
     TablePage,
+    ValuePage,
 )
 
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _TABLE_DELIMITER = re.compile(r":?-+:?")
-# Exclude syntax whose digits describe a destination, markup or code instead of article text.
-_INLINE_SYNTAX = re.compile(
-    r"`+[^\n`]*`+|\]\((?:[^()\n]|\([^()\n]*\))*\)|<[^<>\n]*>|https?://[^\s<>]+"
-    r"|^\s{0,3}\d+[.)](?=\s)|^\s{0,3}\[[^\]]*\]:.*$",
+# Link metadata and code are masked by the shared Markdown evidence parser.
+# Visible URLs, HTML tags and ordered-list markers are not article quantities.
+_NON_VALUE_SYNTAX = re.compile(
+    r"<[^<>\n]*>|https?://[^\s<>]+|^\s{0,3}\d+[.)](?=\s)",
     re.IGNORECASE,
 )
 _MONTH = r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
@@ -341,26 +342,15 @@ def _valid_date(text: str) -> bool:
         return False
 
 
-def _hide_comments(line: str, in_comment: bool) -> tuple[str, bool]:
-    """Mask comment text in place so original character offsets remain valid."""
-    pieces: list[str] = []
-    pos = 0
-    while pos < len(line):
-        if in_comment:
-            end = line.find("-->", pos)
-            if end < 0:
-                pieces.append(" " * (len(line) - pos))
-                return "".join(pieces), True
-            pieces.append(" " * (end + 3 - pos))
-            pos, in_comment = end + 3, False
+def _value_matches(line: str) -> Iterator[tuple[Literal["number", "date"], re.Match[str]]]:
+    """Yield literal values from a visibility-masked line without building payloads."""
+    visible = _NON_VALUE_SYNTAX.sub(lambda match: " " * len(match[0]), line)
+    for match in _VALUE.finditer(visible):
+        if match["date"] is not None:
+            if _valid_date(match[0]):
+                yield "date", match
         else:
-            start = line.find("<!--", pos)
-            if start < 0:
-                pieces.append(line[pos:])
-                break
-            pieces.append(line[pos:start])
-            pos, in_comment = start, True
-    return "".join(pieces), in_comment
+            yield "number", match
 
 
 @dataclass
@@ -388,17 +378,25 @@ def _table_cells(line: str) -> list[tuple[int, int]]:
     return list(zip(starts[first:last], ends[first:last], strict=True))
 
 
-def _extraction_parts(markdown: str) -> Iterator[ExtractedCodeBlock | _TableRow | tuple[int, int, str]]:
-    """Identify articles, tables and fenced blocks once, in original document order."""
+def _extraction_parts(source: _ArticleSource) -> Iterator[ExtractedCodeBlock | _TableRow | tuple[int, int, str]]:
+    """Read structures from parsed article visibility, retaining canonical offsets.
+
+    Hidden link titles can span lines and contain apparent tables or fences.
+    Literal code can contain apparent comments or generated appendix markers.
+    The same parser used by citations decides these boundaries before this
+    line-oriented structure pass sees any content.
+    """
+    markdown = source.markdown
     offset = 0
-    in_comment = False
     possible_header: _TableRow | None = None
     in_table = False
     fence_marker = ""
     fence_start = 0
     fence_line = 0
     language: str | None = None
-    previous_heading = False
+    block_code = sorted(source.evidence.block_code)
+    block_index = 0
+    document_end = source.evidence.regions[-1][1]
 
     def code_block(end: int) -> ExtractedCodeBlock:
         return ExtractedCodeBlock(
@@ -408,6 +406,8 @@ def _extraction_parts(markdown: str) -> Iterator[ExtractedCodeBlock | _TableRow 
 
     for line_no, raw in enumerate(markdown.splitlines(keepends=True), 1):
         start = offset
+        if start >= document_end:
+            break
         offset += len(raw)
         line = raw.rstrip("\r\n")
         fence = _FENCE.match(line)
@@ -416,21 +416,23 @@ def _extraction_parts(markdown: str) -> Iterator[ExtractedCodeBlock | _TableRow 
                 yield code_block(start)
                 fence_marker = ""
             continue
-        if fence and not in_comment:
+        while block_index < len(block_code) and block_code[block_index][1] <= start:
+            block_index += 1
+        if (
+            fence and block_index < len(block_code)
+            and block_code[block_index][0] <= start + fence.start(1) < block_code[block_index][1]
+        ):
             fence_marker, fence_line, fence_start = fence[1], line_no, offset
             info = fence[2].strip().split(maxsplit=1)
             language = info[0] if info else None
-            possible_header, in_table, previous_heading = None, False, False
-            continue
-        if previous_heading and line.startswith("<!-- links-appendix:"):
-            break
-        indented = not in_comment and line.startswith(("    ", "\t"))
-        line, in_comment = _hide_comments(line, in_comment)
-        previous_heading = line == "## Links Appendix"
-        if indented:
             possible_header, in_table = None, False
             continue
-        cells = _table_cells(line)
+        end = start + len(line)
+        line = source.visible[start:end]
+        control = source.control[start:end]
+        # Hidden destinations/titles cannot define columns, and a literal code
+        # example cannot declare a table. Keep visible cell content intact.
+        cells = _table_cells(line) if "|" in control else []
         row = _TableRow(line_no, start, line, cells)
         if in_table and cells:
             yield row
@@ -444,7 +446,7 @@ def _extraction_parts(markdown: str) -> Iterator[ExtractedCodeBlock | _TableRow 
         else:
             in_table = False
         possible_header = row if cells else None
-        yield line_no, start, line
+        yield line_no, start, control
     if fence_marker:
         yield code_block(len(markdown))
 
@@ -458,7 +460,8 @@ def extract_markdown(
         job_id=job_id, url=url, links=links, table_preview_rows=table_preview_rows,
         markdown_sha256=hashlib.sha256(markdown.encode()).hexdigest(),
     )
-    for part in _extraction_parts(markdown):
+    source = _ArticleSource(markdown)
+    for part in _extraction_parts(source):
         if isinstance(part, ExtractedCodeBlock):
             if len(result.code_blocks) < 50:
                 result.code_blocks.append(part)
@@ -477,17 +480,13 @@ def extract_markdown(
         line_no, start, line = part
         if result.values_truncated:
             continue
-        visible = _INLINE_SYNTAX.sub(lambda m: " " * len(m[0]), line)
-        for match in _VALUE.finditer(visible):
-            is_date = match["date"] is not None
-            if is_date and not _valid_date(match[0]):
-                continue
+        for kind, match in _value_matches(line):
             if len(result.values) >= _MAX_VALUES:
                 result.values_truncated = True
                 break
             result.values.append(
                 ExtractedValue(
-                    kind="date" if is_date else "number",
+                    kind=kind,
                     text=match[0],
                     source_line=line_no,
                     start_char=start + match.start(),
@@ -495,6 +494,46 @@ def extract_markdown(
                 )
             )
     return result
+
+
+def extract_value_page(
+    markdown: str, *, job_id: str, url: str, offset: int, limit: int,
+    kind: Literal["number", "date"] | None = None, markdown_sha256: str | None = None,
+) -> ValuePage:
+    """Page through visible occurrences, building payloads only for the requested slice.
+
+    Offsets and totals refer to the filtered occurrence stream, in source order.
+    Reading all matches makes the count exact without retaining omitted values.
+    """
+    if offset < 0:
+        raise ValueError("Value offset must be non-negative")
+    if not 1 <= limit <= _MAX_VALUES:
+        raise ValueError(f"Value limit must be between 1 and {_MAX_VALUES}")
+    if kind not in (None, "number", "date"):
+        raise ValueError("Value kind must be number or date")
+    digest = hashlib.sha256(markdown.encode()).hexdigest()
+    if markdown_sha256 is not None and digest != markdown_sha256.lower():
+        raise CitationError(409, "stale_capture", "Captured Markdown changed since value extraction")
+    values = []
+    total_values = 0
+    source = _ArticleSource(markdown)
+    for part in _extraction_parts(source):
+        if not isinstance(part, tuple):
+            continue
+        line_no, start, line = part
+        for value_kind, match in _value_matches(line):
+            if kind is not None and value_kind != kind:
+                continue
+            if offset <= total_values < offset + limit:
+                values.append(ExtractedValue(
+                    kind=value_kind, text=match[0], source_line=line_no,
+                    start_char=start + match.start(), end_char=start + match.end(),
+                ))
+            total_values += 1
+    return ValuePage(
+        job_id=job_id, url=url, markdown_sha256=digest, kind=kind,
+        offset=offset, limit=limit, total_values=total_values, values=values,
+    )
 
 
 def _ground_table_cells(source: _ArticleSource, row: _TableRow) -> list[TableCell]:
@@ -535,9 +574,10 @@ def extract_table_page(
     digest = hashlib.sha256(markdown.encode()).hexdigest()
     if markdown_sha256 is not None and digest != markdown_sha256.lower():
         raise CitationError(409, "stale_capture", "Captured Markdown changed since table extraction")
+    source = _ArticleSource(markdown)
     index = -1
     page = None
-    for part in _extraction_parts(markdown):
+    for part in _extraction_parts(source):
         if not isinstance(part, _TableRow):
             continue
         if part.header:
@@ -545,7 +585,6 @@ def extract_table_page(
             if index > table_index:
                 break
             if index == table_index:
-                source = _ArticleSource(markdown)
                 page = TablePage(
                     job_id=job_id, url=url, markdown_sha256=digest, table_index=index,
                     source_line=part.line_no, headers=_ground_table_cells(source, part),

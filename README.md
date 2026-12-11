@@ -446,6 +446,14 @@ For table data, `mdwb agent extract <job-id>` shows the headers and first three 
 
 Run `mdwb agent extract <job-id> --table 0 --offset 0 --limit 25` to read a page of cells with exact source spans. The corresponding HTTP endpoint is `GET /jobs/{job_id}/tables/{table_index}`. Table and row indices start at zero. Continuation commands pin the Markdown SHA-256 when paging or citing a header or body cell.
 
+Run `mdwb agent extract <job-id> --values --limit 25` to page through all visible
+numbers and dates, including values beyond the overview's first 200. Use
+`--kind number` or `--kind date` to filter. The HTTP endpoint is
+`GET /jobs/{job_id}/values`; each page reports the exact filtered total and a
+continuation offset. Paging and citation commands retain the Markdown digest
+and exact occurrence offsets. Hidden link metadata and code examples do not
+become numeric facts.
+
 ## Prerequisites & environment
 - **Chrome for Testing pin:** Install the exact `CFT_VERSION` build from [official CfT artifacts](https://github.com/GoogleChromeLabs/chrome-for-testing). Set `CFT_EXECUTABLE` to its executable, or on Linux place it at `~/.cache/mdwb/cft/<four-part-build>/chrome-linux64/chrome`. The capture launcher refuses missing or mismatched builds before OCR; stock Chrome is a separate, explicitly unqualified channel. `.env` remains operator-owned; the installer only removes the colored log lines that installers before 2026-10-14 wrote into it (and resets the `CFT_VERSION` they garbled to the pin), keeping the original as `.env.bak-legacy-cft-<timestamp>`.
 - **Transport + viewport:** Defaults (`PLAYWRIGHT_TRANSPORT=cdp`, viewport 1280×2000, DPR 2) live in `app/settings.py` and must align with PLAN §§3, 19.
