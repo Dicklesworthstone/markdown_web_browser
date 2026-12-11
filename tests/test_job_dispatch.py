@@ -1290,6 +1290,8 @@ async def test_cache_clone_writer_keeps_health_and_existing_events_responsive(
         assert states[-1] == expected
         if cancelled:
             assert "DONE" not in states
+            assert store.dispatch_cancel_reason(clone_id) == "cancelled during cache admission"
+            assert states.count("CANCELLED") == 1
         source_record = store.fetch_run(source_id)
         assert source_record is not None and source_record.status == "DONE"
         assert store.read_markdown(source_id) == source_markdown
@@ -1302,6 +1304,78 @@ async def test_cache_clone_writer_keeps_health_and_existing_events_responsive(
         connection.close()
         await manager.shutdown()
         await store.aclose()
+
+
+async def test_shutdown_during_immediate_cache_clone_resumes_the_same_job(tmp_path, monkeypatch):
+    """A service restart drains the clone write and leaves the reservation recoverable."""
+    import app.jobs as jobs
+
+    base = jobs.global_settings
+    monkeypatch.setattr(jobs, "global_settings", replace(base, ocr=replace(base.ocr, local_url="")))
+    config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store = Store(config)
+    manager = JobManager(store=store, runner=_fake_runner)
+    request = JobCreateRequest(url="https://example.com/recover-immediate-clone")
+    source = await manager.create_job(request)
+    await manager._tasks[source["id"]]
+    register = store.register_cached_run
+    committed, release = Event(), Event()
+    clone_ids = []
+
+    def pause_after_commit(**kwargs):
+        register(**kwargs)
+        clone_ids.append(kwargs["job_id"])
+        committed.set()
+        assert release.wait(5), "the test must release the admitted native writer"
+
+    async def refuse_recapture(**kwargs):
+        pytest.fail("Recovery must finish the cache clone without executing a new capture")
+
+    monkeypatch.setattr(store, "register_cached_run", pause_after_commit)
+    attempt = asyncio.create_task(manager.create_job(request))
+    shutdown = None
+    try:
+        assert await asyncio.to_thread(committed.wait, 3)
+        clone_id, = clone_ids
+        shutdown = asyncio.create_task(manager.shutdown())
+        await asyncio.sleep(0)
+        assert not shutdown.done() and not attempt.done()
+        release.set()
+        await asyncio.wait_for(shutdown, 5)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(attempt, 3)
+        clone = store.fetch_run(clone_id)
+        assert clone is not None and clone.status == "CAPTURING" and clone.finished_at is None
+        assert store.dispatch_cancel_reason(clone_id) is None
+        assert not any(
+            event.get("snapshot", {}).get("state") in {"DONE", "CANCELLED", "FAILED"}
+            for event in store.read_job_events(clone_id, owner=None)
+        )
+    finally:
+        release.set()
+        await manager.shutdown()
+        await asyncio.gather(attempt, return_exceptions=True)
+        if shutdown is not None:
+            await asyncio.gather(shutdown, return_exceptions=True)
+        await store.aclose()
+
+    reopened = Store(config)
+    replacement = JobManager(store=reopened, runner=refuse_recapture)
+    try:
+        await replacement.recover_dispatches()
+        await replacement.wait_for_job_cleanup(clone_id)
+        recovered = reopened.fetch_run(clone_id)
+        assert recovered is not None and recovered.status == "DONE" and recovered.cache_hit
+        assert recovered.cache_source_job_id == source["id"]
+        assert reopened.read_markdown(clone_id) == reopened.read_markdown(source["id"])
+        states = [
+            event.get("snapshot", {}).get("state")
+            for event in reopened.read_job_events(clone_id, owner=None)
+        ]
+        assert states.count("DONE") == 1 and "CANCELLED" not in states and "FAILED" not in states
+    finally:
+        await replacement.shutdown()
+        await reopened.aclose()
 
 
 async def test_cancelled_inflight_cache_clone_cannot_publish_late_done(tmp_path, monkeypatch):

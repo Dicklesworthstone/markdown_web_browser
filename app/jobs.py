@@ -612,7 +612,7 @@ class JobManager:
         return record if record is not None and self._cache_record_reusable(record) else None
 
     async def _finish_local_admission_error(
-        self, job_id: str, state: JobState, message: str
+        self, job_id: str, state: JobState, message: str, *, cancel_dispatch: bool = False,
     ) -> None:
         """Finish an interrupted local admission after its storage work drains."""
         async def finish() -> None:
@@ -621,6 +621,14 @@ class JobManager:
                 return
             reason = await asyncio.to_thread(self.store.local_cancel_reason, job_id)
             if job_id in self._resumable_jobs:
+                if cancel_dispatch:
+                    # A live caller cancelled its immediate clone. Record that
+                    # intent while the writer is still fenced, so another
+                    # worker cannot revive it if terminal publication crashes.
+                    await asyncio.to_thread(
+                        self.store.request_dispatch_cancel, job_id=job_id,
+                        owner=self._job_owners.get(job_id), reason=message,
+                    )
                 durable_reason = await asyncio.to_thread(self.store.dispatch_cancel_reason, job_id)
                 if state == JobState.CANCELLED and durable_reason is None:
                     # Shutdown interrupts a durable cache/follower operation;
@@ -647,6 +655,7 @@ class JobManager:
         cache_record: Any,
         owner: str | None = None,
         tags: list[str] | None = None,
+        immediate_admission: bool = False,
     ) -> None:
         """Commit a cached clone off-loop before publishing its completed snapshot."""
         def persist() -> tuple[dict[str, Any], list[dict[str, object]]]:
@@ -679,7 +688,8 @@ class JobManager:
                 raise asyncio.CancelledError
         except asyncio.CancelledError:
             await self._finish_local_admission_error(
-                job_id, JobState.CANCELLED, "cancelled during cache admission"
+                job_id, JobState.CANCELLED, "cancelled during cache admission",
+                cancel_dispatch=immediate_admission and not self._shutdown,
             )
             raise
         except Exception as exc:
@@ -1479,6 +1489,7 @@ class JobManager:
                     cache_record=cache_record,
                     owner=owner,
                     tags=list(combined_tags) if combined_tags else None,
+                    immediate_admission=not preallocated and local_options is not None,
                 )
 
             if preallocated:
