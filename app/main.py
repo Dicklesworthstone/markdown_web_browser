@@ -2369,12 +2369,17 @@ async def job_heading(job_id: str, heading: str) -> HeadingBodyResponse:
 @app.get("/jobs/{job_id}/follow", response_model=FollowResponse)
 async def job_follow(
     job_id: str,
-    anchor: str,
+    anchor: Annotated[str, Query(min_length=1, max_length=8192)],
+    markdown_sha256: Annotated[str | None, Query(pattern=r"^[a-fA-F0-9]{64}$")] = None,
 ) -> FollowResponse:
-    """Resolve an in-page anchor (e.g. #section-1) to the link it points at.
+    """Resolve a fragment in article links without navigating or executing forms."""
+    from urllib.parse import unquote, urlsplit
 
-    Walks the Markdown looking for the corresponding ``[text](url#anchor)`` link.
-    """
+    from app.citations import inline_markdown_links
+
+    fragment = unquote(anchor.removeprefix("#"))
+    if not fragment:
+        raise HTTPException(status_code=422, detail="Expected a non-empty link fragment")
     active_store = _active_store()
     try:
         md = (await _async_read_markdown(active_store, job_id)) or ""
@@ -2382,32 +2387,37 @@ async def job_follow(
         if await _async_get_snapshot(job_id) is None:
             raise HTTPException(status_code=404, detail="Job not found") from exc
         md = ""
-    except Exception:
-        md = ""
-    import re as _re
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Captured Markdown is not available") from exc
 
-    candidates: list = []
-    resolved_href: str | None = None
-    resolved_text: str | None = None
-    if md:
-        # Find links whose URL ends with the anchor
-        for m in _re.finditer(r"\[([^\]]+)\]\(([^)]+)\)", md):
-            text, target = m.group(1), m.group(2)
-            if target.endswith(f"#{anchor}"):
-                if resolved_href is None:
-                    resolved_href = target
-                    resolved_text = text
-                else:
-                    candidates.append(target)
-            elif f"#{anchor}" in target:
-                candidates.append(target)
-    return FollowResponse(
-        job_id=job_id,
-        anchor=anchor,
-        resolved_href=resolved_href,
-        resolved_text=resolved_text,
-        candidates=candidates,
-    )
+    def resolve() -> FollowResponse:
+        digest = hashlib.sha256(md.encode("utf-8")).hexdigest()
+        if markdown_sha256 is not None and markdown_sha256.lower() != digest:
+            raise HTTPException(status_code=409, detail={
+                "code": "stale_capture", "message": "Captured Markdown changed. Read the new revision first.",
+            })
+        result = FollowResponse(job_id=job_id, anchor=anchor, markdown_sha256=digest)
+        seen: set[str] = set()
+        for link in inline_markdown_links(md):
+            if link.href in seen or "#" not in link.href:
+                continue
+            try:
+                parts = urlsplit(link.href)
+            except ValueError:
+                continue
+            if parts.scheme not in {"", "http", "https"} or parts.username is not None:
+                continue
+            target = unquote(parts.fragment)
+            if not target.startswith(fragment):
+                continue
+            seen.add(link.href)
+            if target == fragment and result.resolved_href is None:
+                result.resolved_href, result.resolved_text = link.href, link.label
+            else:
+                result.candidates.append(link.href)
+        return result
+
+    return await asyncio.to_thread(resolve)
 
 
 @app.get("/jobs/{job_id}/export.md", response_model=ExportMdResponse)

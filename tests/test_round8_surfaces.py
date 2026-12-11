@@ -68,6 +68,33 @@ def test_follow_resolves_anchor(monkeypatch: pytest.MonkeyPatch, client: TestCli
     assert body["resolved_text"] == "our pricing"
 
 
+def test_follow_uses_visible_references_and_complete_markdown_destinations(monkeypatch, client):
+    import hashlib
+
+    markdown = (
+        "`[fake](https://example.org/code#rate)`\n\n"
+        "![image](https://example.org/image#rate)\n\n"
+        "[**Real** rate][fees] and [Alternative](../a_(b)#rate \"Rates\").\n\n"
+        "[fees]: https://example.org/price_(net)#rate \"Annual rate\"\n\n"
+        "~~~md\n[other](https://example.org/other#rate)\n~~~\n\n"
+        "[Local](#r%C3%A9sum%C3%A9)\n\n"
+        "## Links Appendix\n<!-- links-appendix: 1 -->\n[duplicate](https://example.org/dup#rate)\n"
+    )
+    monkeypatch.setattr(type(main_mod.store), "read_markdown", lambda self, jid: markdown)
+    digest = hashlib.sha256(markdown.encode()).hexdigest()
+    found = client.get("/jobs/abc/follow", params={"anchor": "#rate", "markdown_sha256": digest})
+    assert found.status_code == 200
+    data = found.json()
+    assert data["resolved_href"] == "https://example.org/price_(net)#rate"
+    assert data["resolved_text"] == "Real rate"
+    assert data["markdown_sha256"] == digest
+    assert data["candidates"] == ["../a_(b)#rate"]
+    local = client.get("/jobs/abc/follow", params={"anchor": "résumé"})
+    assert local.json()["resolved_href"] == "#r%C3%A9sum%C3%A9"
+    stale = client.get("/jobs/abc/follow", params={"anchor": "rate", "markdown_sha256": "0" * 64})
+    assert stale.status_code == 409 and stale.json()["detail"]["code"] == "stale_capture"
+
+
 def test_export_strips_provenance(monkeypatch: pytest.MonkeyPatch, client: TestClient) -> None:
     md = "# Title\n\nBody text.\n<!-- source: tile_0000, y=0, sha256=abc -->\nMore body.\n"
 

@@ -1940,6 +1940,7 @@ class FollowResponse(BaseModel):
 
     job_id: str
     anchor: str
+    markdown_sha256: str | None = None
     resolved_href: str | None = None
     resolved_text: str | None = None
     candidates: list[str] = Field(
