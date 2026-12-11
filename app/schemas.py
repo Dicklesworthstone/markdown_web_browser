@@ -44,7 +44,10 @@ class AgentEnvelope(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     schema_name: Literal["mdwb.agent.v1"] = Field(default="mdwb.agent.v1", alias="schema")
-    verb: Literal["capture", "watch", "search", "reindex", "find", "read", "summarize", "todos", "extract", "cite"]
+    verb: Literal[
+        "capture", "watch", "search", "reindex", "find", "read", "links", "follow",
+        "summarize", "todos", "extract", "cite",
+    ]
     ok: bool
     status: Literal["complete", "partial", "error"]
     started_at: datetime
@@ -1310,6 +1313,49 @@ class JobLinksResponse(BaseModel):
     counts: dict[str, int] = Field(default_factory=dict)
     total: int
     anchors: list[dict] = Field(default_factory=list)
+
+
+LinkSource = Literal["dom", "ocr", "both", "other"]
+
+
+class NavigationLink(BaseModel):
+    """A stored link identified by its position in the unfiltered snapshot."""
+
+    index: int = Field(ge=0, strict=True)
+    href: str
+    text: str | None = None
+    source: LinkSource
+    target_url: str | None = None
+
+
+class LinkPage(BaseModel):
+    """A filtered slice with stable absolute link indices for subsequent navigation."""
+
+    job_id: str
+    url: str
+    links_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    offset: int = Field(ge=0, strict=True)
+    limit: int = Field(ge=1, le=100, strict=True)
+    total: int = Field(ge=0, strict=True)
+    next_offset: int | None = Field(default=None, ge=0, strict=True)
+    links: list[NavigationLink] = Field(max_length=100)
+    partial: bool = False
+    warnings: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def valid_page(self) -> LinkPage:
+        size = min(self.limit, max(0, self.total - self.offset))
+        if len(self.links) != size:
+            raise ValueError("Link count does not match the requested page")
+        after = self.offset + size
+        if self.next_offset != (after if after < self.total else None):
+            raise ValueError("Link continuation does not match the filtered total")
+        previous = self.offset - 1
+        for link in self.links:
+            if link.index <= previous:
+                raise ValueError("Absolute link indices must preserve source order")
+            previous = link.index
+        return self
 
 
 class JobEventsJsonResponse(BaseModel):

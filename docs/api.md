@@ -567,6 +567,33 @@ mdwb agent read <job-id> --max-chars 2000
 mdwb agent watch <job-id> --once --read-chars 2000
 ```
 
+### Browse the links in a saved capture
+
+`GET /jobs/{id}/navigation` lists links from a completed capture without
+visiting any destination. Filter with `q` for a substring in a label or URL,
+and `source` for `dom`, `ocr`, `both` or `other`. The default page size is
+25 and `limit` accepts 1–100.
+
+Each link has an absolute, zero-based `index` in the original list. The page's
+`offset`, `total` and `next_offset` count filtered links. To continue, repeat
+the filters and supply `offset=next_offset` and the returned `links_sha256`.
+A null `next_offset` ends the list. To inspect one selected link, omit the
+filters and send its absolute index as `offset` with `limit=1` and the same
+digest.
+
+The digest covers the job, requested and effective document URLs, and the
+full stored link data. Any change, even in a row outside the current filter,
+causes HTTP 409 `stale_links` on a pinned request. Restart the list and review
+the selection again. A nonzero offset without a digest returns HTTP 422.
+
+`target_url` resolves relative HTTP(S) links against the captured document URL.
+It is null for forms, ordinary local fragments and unsupported destinations.
+Capture still applies its normal network policy when visiting a target.
+For a fragment lookup in the article itself, use
+`GET /jobs/{id}/follow?anchor=pricing`. That endpoint returns the original
+Markdown destination and accepts `markdown_sha256` to pin the article revision.
+It skips examples, images and the generated links appendix.
+
 ### Find every occurrence in one capture
 
 `POST /jobs/{id}/find` searches the visible Markdown of a completed capture in document order.

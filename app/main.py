@@ -38,7 +38,11 @@ from app.rate_limit import consume_shared
 from app.queue import JobQueue
 from app.crawler import CrawlStatus, get_crawler
 from app.crawl_store import CrawlNotFoundError
-from app.dom_links import blend_dom_with_ocr, demo_dom_links, demo_ocr_links, serialize_links
+from app.dom_links import (
+    _http_source_url, blend_dom_with_ocr, demo_dom_links, demo_ocr_links, is_hash_route,
+    serialize_links, source_identity,
+)
+from app.egress import validate_network_url
 from app.extraction import TextExtraction, extract_markdown, extract_source_todos, extract_table_page, extract_value_page, summarize_source
 from app.profiles import (
     MAX_PROFILE_STATE_BYTES,
@@ -133,6 +137,9 @@ from app.schemas import (
     TablePage,
     ValuePage,
     LinkLookupResponse,
+    LinkPage,
+    LinkSource,
+    NavigationLink,
     AdminStatsResponse,
     AdminPruneRequest,
     AdminPruneResponse,
@@ -902,6 +909,7 @@ async def schema_discovery() -> dict[str, Any]:
             },
             "artifacts": {
                 "GET /jobs/{id}/links.json": "DOM-harvested anchors/forms/headings.",
+                "GET /jobs/{id}/navigation": "Inspect a completed capture's links with q and source filters. Keep links_sha256 for paging and absolute indices for following.",
                 "GET /jobs/{id}/manifest.json": "Full CfT + timings + OCR telemetry + autotune + warnings.",
                 "GET /jobs/{id}/result.md": "Final Markdown output (raw text/markdown).",
                 "GET /jobs/{id}/summary": "Extract first article sentences with Markdown revision and exact source spans; accepts sentences=1..12.",
@@ -955,6 +963,8 @@ async def schema_discovery() -> dict[str, Any]:
             "mdwb jobs ocr-metrics <job_id>": "OCR batch telemetry.",
             "mdwb jobs embeddings search <job_id>": "sqlite-vec section search.",
             "mdwb agent find <job_id> <query>": "Read each visible literal occurrence with revision-pinned pagination and citation commands.",
+            "mdwb agent links <job_id> [--query TEXT] [--source dom|ocr|both|other]": "Page through stored links and obtain exact follow commands without navigating.",
+            "mdwb agent follow <job_id> <index> --links-sha256 DIGEST": "Check the selected link against the saved snapshot before submitting a new capture.",
             "mdwb agent cite <job_id> <span>": "Resolve a Markdown quotation to its source tile.",
             "mdwb agent summarize <job_id> [--sentences 5]": "Source-grounded extractive summary with exact citation continuations.",
             "mdwb agent todos <job_id> [--limit 8]": "Source tasks with exact citation continuations and explicit partial coverage.",
@@ -2772,6 +2782,134 @@ async def job_value_page(
     return page
 
 
+def _link_source(raw: object) -> LinkSource:
+    value = str(raw or "").strip().lower()
+    if value == "dom":
+        return "dom"
+    if value == "ocr":
+        return "ocr"
+    if value in {"both", "dom+ocr", "hybrid"}:
+        return "both"
+    return "other"
+
+
+def _navigation_target(href: str, base: str) -> str | None:
+    """Resolve recorded HTTP links without DNS, network access or capture admission."""
+    raw = href.strip()
+    if raw.startswith("///") or (raw.startswith("#") and not is_hash_route(raw)):
+        return None
+    target = _http_source_url(raw, base)
+    if not target:
+        return None
+    # A section of this same document is already in the captured article.
+    if "#" in target and not is_hash_route(target) and target.partition("#")[0] == base.partition("#")[0]:
+        return None
+    try:
+        validate_network_url(target)
+    except ValueError:
+        return None
+    return target
+
+
+def _link_page(
+    job_id: str, url: str, manifest: dict[str, Any], payload: Any, *,
+    offset: int, limit: int, q: str | None, source: LinkSource | None, links_sha256: str | None,
+) -> LinkPage:
+    recorded = source_identity(url, manifest).get("document_url")
+    base = _http_source_url(recorded) or url
+    # Include the complete, unfiltered stored payload. A change to a hidden
+    # row, a capture alias or the redirect base must invalidate every selection.
+    canonical = json.dumps(
+        [job_id, url, base, payload], sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False, allow_nan=False,
+    ).encode("utf-8")
+    digest = hashlib.sha256(canonical).hexdigest()
+    if links_sha256 is not None and links_sha256.lower() != digest:
+        raise HTTPException(409, detail={
+            "code": "stale_links", "message": "Captured links changed. List them again before following.",
+        })
+    rows = payload
+    if isinstance(payload, dict):
+        rows = payload.get("anchors") or payload.get("links") or []
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("Invalid captured links")
+    selected: list[NavigationLink] = []
+    total = 0
+    needle = q.strip().casefold() if q is not None else None
+    for index, entry in enumerate(_normalize_links_anchors(payload)):
+        origin = _link_source(entry.get("source"))
+        if source is not None and origin != source:
+            continue
+        href = entry.get("href")
+        text = entry.get("text")
+        if not isinstance(href, str):
+            href = ""
+        if not isinstance(text, str):
+            text = None
+        # Links and their labels can contain the same credential-bearing URL.
+        # Withhold both before matching to avoid exposing credentials via q.
+        if re.search(r"//[^/?#]*@", href):
+            href, text = "", None
+        elif text and re.search(r"//[^/?#]*@", text):
+            text = None
+        if needle and needle not in href.casefold() and needle not in (text or "").casefold():
+            continue
+        if offset <= total < offset + limit:
+            is_form = str(entry.get("kind") or "").strip().casefold() == "form"
+            selected.append(NavigationLink(
+                index=index, href=href, text=text, source=origin,
+                target_url=None if is_form else _navigation_target(href, base),
+            ))
+        total += 1
+    after = offset + len(selected)
+    page = LinkPage(
+        job_id=job_id, url=url, links_sha256=digest, offset=offset, limit=limit,
+        total=total, next_offset=after if after < total else None, links=selected,
+    )
+    _article_capture_warnings(page, manifest)
+    return page
+
+
+@app.get("/jobs/{job_id}/navigation", response_model=LinkPage)
+async def job_links_page(
+    job_id: str, offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100),
+    q: str | None = Query(None, min_length=1, max_length=512, pattern=r"\S"),
+    source: LinkSource | None = Query(None),
+    links_sha256: str | None = Query(None, pattern=r"^[a-fA-F0-9]{64}$"),
+) -> LinkPage:
+    """List stored links in capture order without accessing any destination."""
+    if offset and links_sha256 is None:
+        raise HTTPException(422, detail={
+            "code": "missing_links_sha256", "message": "Supply links_sha256 to resume a link list.",
+        })
+    active_store = _active_store()
+    record = await _async_fetch_run(active_store, job_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if record.status != "DONE":
+        raise HTTPException(409, detail={
+            "code": "capture_incomplete", "message": "Links require a completed capture.",
+        })
+    try:
+        payload = await _async_read_links(active_store, job_id)
+        try:
+            manifest = await _async_read_manifest(active_store, job_id)
+        except FileNotFoundError:
+            manifest = {}
+        if not isinstance(manifest, dict):
+            raise ValueError("Invalid capture manifest")
+        return await asyncio.to_thread(
+            _link_page, job_id, record.url, manifest, payload, offset=offset, limit=limit,
+            q=q, source=source, links_sha256=links_sha256,
+        )
+    except (KeyError, FileNotFoundError) as exc:
+        raise HTTPException(404, detail="Capture links not found") from exc
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise HTTPException(422, detail={
+            "code": "invalid_links", "message": "Stored links or capture metadata are invalid.",
+        }) from exc
+
+
 @app.get("/jobs/{job_id}/links/{query:path}", response_model=LinkLookupResponse)
 async def job_links_lookup(job_id: str, query: str) -> LinkLookupResponse:
     """Fuzzy link lookup by text or anchor substring.
@@ -3010,7 +3148,10 @@ async def _article_extraction_input(job_id: str) -> tuple[Any, str, str, dict[st
     return active_store, record.url, markdown, manifest if isinstance(manifest, dict) else {}
 
 
-def _article_capture_warnings(result: TextExtraction | FindResponse | ArticleReadPage | ValuePage, manifest: dict[str, Any]) -> None:
+def _article_capture_warnings(
+    result: TextExtraction | FindResponse | ArticleReadPage | ValuePage | LinkPage,
+    manifest: dict[str, Any],
+) -> None:
     sweeps = manifest.get("sweep_stats")
     if isinstance(sweeps, dict) and sweeps.get("truncated_by_max_steps"):
         result.partial = True
@@ -3394,15 +3535,7 @@ async def job_links_structured(job_id: str) -> JobLinksResponse:
     for entry in anchors:
         if not isinstance(entry, dict):
             continue
-        raw_src = str(entry.get("source") or "").strip().lower()
-        if raw_src == "dom":
-            src = "dom"
-        elif raw_src == "ocr":
-            src = "ocr"
-        elif raw_src in {"both", "dom+ocr", "hybrid"}:
-            src = "both"
-        else:
-            src = "other"
+        src = _link_source(entry.get("source"))
         by_source[src].append(
             {
                 "href": entry.get("href") or "",
