@@ -68,6 +68,7 @@ class IndexWriteSource:
     cache_path: str
     manifest_path: str
     markdown_sha256: str | None
+    markdown_bytes: int
     sections: list[dict[str, Any]]
 
 
@@ -170,6 +171,7 @@ def read_index_source(
         session.connection().exec_driver_sql("BEGIN")
         record = store._owned_index_record(session, job_id=job_id, owner=owner)
         digest = None
+        markdown_bytes = 0
         if sections:
             if len(sections) > MAX_INDEX_REBUILD_SECTIONS:
                 raise IndexRebuildError(
@@ -189,11 +191,13 @@ def read_index_source(
                     })
         else:
             markdown = _read_markdown(store, job_id, record=record)
-            digest = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+            encoded = markdown.encode("utf-8")
+            markdown_bytes = len(encoded)
+            digest = hashlib.sha256(encoded).hexdigest()
             specs = _rebuild_sections(markdown, job_id=job_id)
         return IndexWriteSource(
             job_id=record.id, started_at=record.started_at, cache_path=record.cache_path,
-            manifest_path=record.manifest_path, markdown_sha256=digest, sections=specs,
+            manifest_path=record.manifest_path, markdown_sha256=digest, markdown_bytes=markdown_bytes, sections=specs,
         )
 
 

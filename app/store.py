@@ -3799,7 +3799,7 @@ class Store:
         try:
             self.index_markdown(job_id=job_id, markdown=content, model=embed_model)
         except Exception as exc:  # pragma: no cover - defensive logging
-            LOGGER.warning("Auto-indexing markdown for %s failed: %s", job_id, exc)
+            LOGGER.warning("Auto-indexing markdown for %s failed: %s", job_id, type(exc).__name__)
         return paths.markdown_path
 
     def index_markdown(
@@ -3810,49 +3810,63 @@ class Store:
         model: str | None = None,
         tiles_total: int | None = None,
     ) -> int:
-        """Extract sections from ``markdown`` and persist their embeddings for ``job_id``."""
+        """Embed the saved capture without holding a transaction during inference."""
         from app.embedders import get_embedder
-        from .embeddings import (
-            DEFAULT_EMBEDDING_MODEL, EmbeddingSource, SectionEmbedding, embedding_space_id,
-        )
+        from app.embeddings import DEFAULT_EMBEDDING_MODEL, embedding_space_id
+        from app.retrieval import IndexRebuildError, IndexWriteSource, build_rebuild_embeddings
 
-        sections = _extract_sections_for_embedding(
-            markdown,
-            job_id=job_id,
-            tiles_total=tiles_total,
+        def capture(session: Session) -> tuple[RunRecord, str | None]:
+            # A worker may be indexing an internally allocated run without
+            # an HTTP owner context. Pin its actual owner and any existing
+            # grant, including when the same ID is allocated a second time.
+            record = session.get(RunRecord, job_id)
+            grant = session.get(ResourceOwner, f"job:{job_id}")
+            actor = current_owner()
+            # Direct allocations can publish the first index before the
+            # grant exists. A durable dispatch already committed its grant.
+            if (
+                record is None or (actor is not None and record.owner_key != actor)
+                or (grant is not None and grant.owner_key != record.owner_key)
+                or (grant is None and record.owner_key is not None and session.get(CaptureDispatch, job_id) is not None)
+            ):
+                raise IndexRebuildError("capture_not_found", "Capture not found", 404)
+            return record, grant.owner_key if grant else None
+
+        encoded = markdown.encode("utf-8")
+        digest = hashlib.sha256(encoded).hexdigest()
+        size = len(encoded)
+        del encoded
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN")
+            record, grant = capture(session)
+            owner = record.owner_key
+            self._check_index_markdown(record, digest, size)
+            started_at, cache_path, manifest_path = record.started_at, record.cache_path, record.manifest_path
+        source = IndexWriteSource(
+            job_id=job_id, started_at=started_at, cache_path=cache_path,
+            manifest_path=manifest_path, markdown_sha256=digest, markdown_bytes=size,
+            sections=_extract_sections_for_embedding(markdown, job_id=job_id, tiles_total=tiles_total),
         )
-        if not sections:
-            self.delete_section_embeddings(job_id=job_id)
-            return 0
         target_model = model or DEFAULT_EMBEDDING_MODEL
-        embedder = get_embedder(target_model)
-        vectors = embedder.embed_batch([entry["text"] for entry in sections])
-        section_embeddings: list[SectionEmbedding] = []
-        document_sha256 = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
-        for entry, vec in zip(sections, vectors, strict=True):
-            section_embeddings.append(
-                SectionEmbedding(
-                    section_id=entry["section_id"],
-                    tile_start=entry["tile_start"],
-                    tile_end=entry["tile_end"],
-                    vector=vec,
-                    model=target_model,
-                    dim=len(vec),
-                    source=EmbeddingSource(
-                        markdown_sha256=document_sha256,
-                        start_char=entry["start_char"],
-                        end_char=entry["end_char"],
-                        text_sha256=hashlib.sha256(entry["text"].encode("utf-8")).hexdigest(),
-                        embedding_space=embedding_space_id(target_model, embedder, dim=len(vec)),
-                    ),
-                )
+        sections = []
+        if source.sections:
+            embedder = get_embedder(target_model)
+            vectors = embedder.embed_batch([entry["text"] for entry in source.sections])
+            if not vectors:
+                raise ValueError("Embedding provider returned no vectors")
+            sections = build_rebuild_embeddings(
+                source, model=target_model, vectors=vectors,
+                embedding_space=embedding_space_id(target_model, embedder, dim=len(vectors[0])),
             )
-        self.upsert_embeddings(
-            run_id=job_id,
-            sections=section_embeddings,
-            model=target_model,
-        )
-        return len(section_embeddings)
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            record, current_grant = capture(session)
+            if owner != record.owner_key or grant != current_grant:
+                raise IndexRebuildError("capture_not_found", "Capture not found", 404)
+            self._check_index_source(record, source)
+            self._write_index(session, record, sections, model=target_model, replace_run=True)
+            session.commit()
+        return len(sections)
 
     def read_artifacts(self, job_id: str) -> list[dict[str, Any]]:
         paths = self._paths_for_job(job_id)
@@ -4877,30 +4891,45 @@ class Store:
         session.add(record)
         return removed
 
+    def _check_index_markdown(self, record: RunRecord, digest: str, size: int) -> None:
+        from app.retrieval import IndexRebuildError
+
+        try:
+            # Hash the canonical bytes directly. Reject a replacement of a
+            # different size before streaming it under the SQLite writer lock.
+            path = self._paths_for_record(record).markdown_path
+            with path.open("rb") as handle:
+                matched = (
+                    os.fstat(handle.fileno()).st_size == size
+                    and hashlib.file_digest(handle, "sha256").hexdigest() == digest
+                )
+        except (OSError, ValueError) as exc:
+            raise IndexRebuildError(
+                "source_changed", "Canonical Markdown became unavailable during indexing", 409,
+            ) from exc
+        if not matched:
+            raise IndexRebuildError("source_changed", "Canonical Markdown changed during indexing", 409)
+
+    def _check_index_source(self, record: RunRecord, source: IndexWriteSource) -> None:
+        from app.retrieval import IndexRebuildError
+
+        if (
+            record.started_at != source.started_at or record.cache_path != source.cache_path
+            or record.manifest_path != source.manifest_path
+        ):
+            raise IndexRebuildError("source_changed", "Capture changed during indexing", 409)
+        if source.markdown_sha256 is not None:
+            self._check_index_markdown(record, source.markdown_sha256, source.markdown_bytes)
+
     def publish_index_embeddings(
         self, source: IndexWriteSource, *, owner: str | None, sections: Sequence[SectionEmbedding],
         model: str, replace_run: bool,
     ) -> int:
         """Publish only if the authorized capture still matches the provider input."""
-        from app.retrieval import IndexRebuildError, _read_markdown
-
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             record = self._owned_index_record(session, job_id=source.job_id, owner=owner)
-            if (
-                record.started_at != source.started_at or record.cache_path != source.cache_path
-                or record.manifest_path != source.manifest_path
-            ):
-                raise IndexRebuildError("source_changed", "Capture changed during indexing", 409)
-            if source.markdown_sha256 is not None:
-                try:
-                    markdown = _read_markdown(self, source.job_id, record=record)
-                except (OSError, ValueError) as exc:
-                    raise IndexRebuildError(
-                        "source_changed", "Canonical Markdown became unavailable during indexing", 409,
-                    ) from exc
-                if hashlib.sha256(markdown.encode("utf-8")).hexdigest() != source.markdown_sha256:
-                    raise IndexRebuildError("source_changed", "Canonical Markdown changed during indexing", 409)
+            self._check_index_source(record, source)
             removed = self._write_index(session, record, sections, model=model, replace_run=replace_run)
             session.commit()
             return removed

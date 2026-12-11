@@ -310,6 +310,62 @@ def _stored_index(store: Store, job_id: str) -> tuple:
         )
 
 
+@pytest.mark.parametrize("race", ["source", "deleted", "revoked", "reused-id", "stale-input"])
+def test_automatic_indexing_never_publishes_for_a_superseded_capture(
+    store: Store, monkeypatch: pytest.MonkeyPatch, race: str,
+) -> None:
+    import app.embedders as embedders
+    from app.auth import ResourceOwner, queued_owner
+    from app.retrieval import IndexRebuildError
+    from app.store import RunRecord
+
+    article = "# Old revision\nOutdated rates.\n"
+    store.write_markdown(job_id="first", content=article)
+    if race == "revoked":
+        with store.session() as session:
+            record = session.get(RunRecord, "first")
+            assert record
+            record.owner_key = "owner:alice"
+            session.add(record)
+            session.add(ResourceOwner(resource="job:first", owner_key=record.owner_key))
+            session.commit()
+    current = [_stored_index(store, "first")]
+
+    class RacingEmbedder(HashBucketEmbedder):
+        def embed_batch(self, texts):
+            if race == "source":
+                # A same-size replacement must still invalidate this result.
+                store.write_markdown(job_id="first", content=article.replace("Old", "New"), index_sections=False)
+                store.upsert_embeddings(
+                    run_id="first", sections=[SectionEmbedding("new", 0, 0, _vector(1, 0))],
+                )
+            elif race == "revoked":
+                with store.session() as session:
+                    grant = session.get(ResourceOwner, "job:first")
+                    assert grant
+                    session.delete(grant)
+                    session.commit()
+            elif race == "stale-input":
+                pytest.fail("Do not send stale Markdown to the embedding provider")
+            else:
+                assert store.delete_run("first")
+                if race == "reused-id":
+                    store.allocate_run(
+                        job_id="first", url="https://example.com/new", started_at=datetime.now(timezone.utc),
+                    )
+                    store.write_markdown(job_id="first", content=article, index_sections=False)
+            current.append(_stored_index(store, "first"))
+            return [_vector(0, 1) for _ in texts]
+
+    monkeypatch.setitem(embedders._EMBEDDERS, "hash-bucket-v1", RacingEmbedder())
+    with queued_owner("owner:alice" if race == "revoked" else None):
+        with pytest.raises(IndexRebuildError) as changed:
+            store.index_markdown(job_id="first", markdown="wrong" if race == "stale-input" else article)
+    assert changed.value.status_code == (404 if race in {"revoked", "deleted"} else 409)
+    assert len(current) == (1 if race == "stale-input" else 2)
+    assert _stored_index(store, "first") == current[-1]
+
+
 @pytest.mark.parametrize("replace", [False, True])
 @pytest.mark.parametrize("race", ["source", "deleted", "revoked", "reused-id"])
 def test_http_index_publication_rechecks_current_run_and_revision(
