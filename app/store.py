@@ -84,6 +84,7 @@ WEBHOOK_REGISTRATIONS_PER_JOB = 32
 WEBHOOK_MAX_ATTEMPTS = 5
 WEBHOOK_DELIVERY_SLOTS = 4
 BUNDLE_SOURCE_FINGERPRINT_HEADER = "mdwb.source-fingerprint.v1"
+BUNDLE_TILE_MODE_HEADER = "mdwb.tile-mode.v1"
 TILE_MANIFEST = "tiles.manifest.jsonl"
 
 _TIMESTAMP_FORMAT = "%Y-%m-%d_%H%M%S"
@@ -477,6 +478,16 @@ class StorageConfig:
         cache_root = Path(cfg("CACHE_ROOT", default=".cache"))
         db_path = Path(cfg("RUNS_DB_PATH", default="runs.db"))
         return cls(cache_root=cache_root, db_path=db_path)
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject ambiguous receipts rather than silently taking the last field."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON field: {key}")
+        result[key] = value
+    return result
 
 
 def _tile_manifest_lines(artifacts: Sequence[Mapping[str, Any]]) -> Iterable[bytes]:
@@ -4702,13 +4713,18 @@ class Store:
         return (
             relative_path.name not in {"bundle.tar.zst", "bundle-no-tiles.tar.zst"}
             and relative_path.parts[:1] != ("capture-source",)
-            and (include_tiles or relative_path.parts[:2] != ("artifact", "tiles"))
+            and (include_tiles or relative_path.parts[:2] not in {("artifact", "tiles"), ("artifact", "abandoned")})
         )
 
     @classmethod
     def _bundle_source_fingerprint(cls, root: Path, *, include_tiles: bool) -> str:
+        return cls._bundle_source_fingerprints(root, include_tiles=include_tiles)[0]
+
+    @classmethod
+    def _bundle_source_fingerprints(cls, root: Path, *, include_tiles: bool) -> tuple[str, str]:
         """Identify archived sources without relying on wall-clock ordering."""
-        digest = hashlib.sha256(b"mdwb.bundle-source.v1\0" + bytes([include_tiles]))
+        digest = hashlib.sha256(b"mdwb.bundle-source.v2\0" + bytes([include_tiles]))
+        capture = digest.copy()
         pending = [root]
         while pending:
             path = pending.pop()
@@ -4728,8 +4744,11 @@ class Store:
                 ])
                 if stat.S_ISLNK(metadata.st_mode):
                     entry.append(os.readlink(path))
-            digest.update(json.dumps(entry, separators=(",", ":")).encode("utf-8") + b"\n")
-        return digest.hexdigest()
+            encoded = json.dumps(entry, separators=(",", ":")).encode("utf-8") + b"\n"
+            digest.update(encoded)
+            if relative.parts[:1] != ("exports",):
+                capture.update(encoded)
+        return digest.hexdigest(), capture.hexdigest()
 
     @staticmethod
     def _bundle_recorded_fingerprint(bundle: Path) -> str | None:
@@ -4756,10 +4775,12 @@ class Store:
 
         def _filter(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
             relative = Path(member.name).relative_to(arcname)
+            if not member.isfile() and not member.isdir():
+                return None
             return member if self._bundle_includes(relative, include_tiles=include_tiles) else None
 
         compressor = zstd.ZstdCompressor(level=compression_level)
-        fingerprint = self._bundle_source_fingerprint(paths.root, include_tiles=include_tiles)
+        fingerprint, capture = self._bundle_source_fingerprints(paths.root, include_tiles=include_tiles)
         # Stage beside the run, outside the directory being archived. Readers
         # keep the last complete archive until compression and close succeed.
         with tempfile.TemporaryDirectory(dir=paths.root.parent) as staging:
@@ -4768,11 +4789,17 @@ class Store:
                 with compressor.stream_writer(bundle_handle) as zstd_stream:
                     with tarfile.open(
                         mode="w|", fileobj=cast(BinaryIO, zstd_stream), format=tarfile.PAX_FORMAT,
-                        pax_headers={BUNDLE_SOURCE_FINGERPRINT_HEADER: fingerprint},
+                        pax_headers={
+                            BUNDLE_SOURCE_FINGERPRINT_HEADER: fingerprint,
+                            BUNDLE_TILE_MODE_HEADER: "full" if include_tiles else "compact",
+                        },
                     ) as tar:
                         tar.add(paths.root, arcname=arcname, filter=_filter)
-            # The receipt describes sources before traversal. A concurrent
-            # publication makes the next resolve conservatively rebuild once.
+            # Independent exports can arrive late and trigger a refresh on the
+            # next download. Never publish a mixture of two capture revisions.
+            _, after = self._bundle_source_fingerprints(paths.root, include_tiles=include_tiles)
+            if capture != after:
+                raise BundleNotReadyError("The capture changed during bundle creation")
             staged.replace(bundle_path)
         return bundle_path
 
@@ -4786,23 +4813,39 @@ class Store:
         documents: dict[str, bytes] = {}
         inventory: dict[str, dict[str, Any]] = {}
         pixels: dict[str, bytes] = {}
+        member_paths: set[str] = set()
+        root: str | None = None
         retained_bytes = 0
         require_tiles = require_tiles or replay_pixels
         try:
             dctx = zstd.ZstdDecompressor()
             with open(bundle_path, "rb") as fh:
                 with dctx.stream_reader(fh) as reader:
-                    with tarfile.open(mode="r|", fileobj=reader, stream=True) as tar:
+                    with tarfile.open(mode="r|", fileobj=cast(BinaryIO, reader), stream=True) as tar:
+                        mode = tar.pax_headers.get(BUNDLE_TILE_MODE_HEADER)
+                        if mode not in {None, "full", "compact"}:
+                            raise ValueError("Invalid bundle tile mode")
                         for member in tar:
-                            if not member.isfile():
+                            path = PurePosixPath(member.name)
+                            if (not path.parts or path.is_absolute() or ".." in path.parts
+                                    or "\\" in member.name or path.as_posix() != member.name):
+                                raise ValueError(f"Invalid bundle path: {member.name}")
+                            if root is None:
+                                # Legacy flat bundles may open with manifest.json.
+                                root = "" if len(path.parts) == 1 and member.isfile() else path.parts[0]
+                            if root and path.parts[0] != root:
+                                raise ValueError("Bundle combines multiple capture roots")
+                            rel = path.relative_to(root).as_posix() if root else path.as_posix()
+                            if rel in member_paths:
+                                raise ValueError(f"Duplicate bundle member: {rel}")
+                            member_paths.add(rel)
+                            if member.isdir():
                                 continue
+                            if not member.isfile() or rel == ".":
+                                raise ValueError(f"Unsupported bundle member: {rel}")
                             extracted = tar.extractfile(member)
                             if extracted is None:
-                                continue
-                            parts = Path(member.name).parts
-                            rel = "/".join(parts[1:]) if len(parts) > 1 else member.name
-                            if rel in inventory:
-                                raise ValueError(f"Duplicate bundle member: {rel}")
+                                raise ValueError(f"Unreadable bundle member: {rel}")
                             keep_tile = replay_pixels and re.fullmatch(r"artifact/tiles/tile_[0-9]{4,}\.png", rel)
                             if keep_tile or rel in {"manifest.json", "out.md", "links.json", "artifact/artifacts.json"}:
                                 retained_bytes += member.size
@@ -4814,13 +4857,18 @@ class Store:
                             else:
                                 digest = hashlib.file_digest(extracted, "sha256").hexdigest()
                             inventory[rel] = {"path": rel, "size": member.size, "sha256": digest}
+                        # A second tar after the end marker can hide a conflicting
+                        # manifest from consumers that stop at the first archive.
+                        while padding := tar.fileobj.read(64 * 1024):
+                            if any(padding):
+                                raise ValueError("Unexpected data after bundle end marker")
         except Exception as exc:
             raise ValueError(f"Corrupt bundle archive {bundle_path}: {exc}") from exc
 
         if "manifest.json" not in documents:
             raise ValueError(f"Bundle {bundle_path} is missing manifest.json")
         try:
-            manifest = json.loads(documents["manifest.json"].decode("utf-8"))
+            manifest = json.loads(documents["manifest.json"].decode("utf-8"), object_pairs_hook=_unique_fields)
         except Exception as exc:
             raise ValueError(f"Corrupt manifest.json inside bundle {bundle_path}: {exc}") from exc
         if not isinstance(manifest, Mapping):
@@ -4832,29 +4880,41 @@ class Store:
         _verify_capture_hashes(manifest, {path: row["sha256"] for path, row in inventory.items()})
 
         declared: set[str] = set()
+        included = {rel for rel in inventory if rel.startswith("artifact/tiles/")}
+        if mode == "compact" and (included or any(rel.startswith("artifact/abandoned/") for rel in inventory)):
+            raise ValueError("Compact bundle contains screenshot tiles")
         artifacts_list = []
         tiles_verified = 0
         if "artifact/artifacts.json" in documents:
             try:
-                artifacts_list = json.loads(documents["artifact/artifacts.json"].decode("utf-8"))
+                artifacts_list = json.loads(
+                    documents["artifact/artifacts.json"].decode("utf-8"), object_pairs_hook=_unique_fields,
+                )
             except Exception as exc:
                 raise ValueError(f"Corrupt artifacts.json inside bundle {bundle_path}: {exc}") from exc
             if not isinstance(artifacts_list, list):
                 raise ValueError("Invalid bundle tile inventory: expected a list")
-            for item in artifacts_list:
+            for index, item in enumerate(artifacts_list):
                 if not isinstance(item, Mapping):
                     raise ValueError("Invalid bundle tile inventory entry")
                 rel = str(item.get("path") or "").replace("\\", "/").strip()
                 if not rel or rel in declared:
                     raise ValueError(f"Empty or duplicate tile path in bundle inventory: {rel!r}")
+                # Older inventories identify a tile by path alone. If both
+                # identities exist, they must agree with the published order.
+                ordinal = item.get("index", index)
+                if type(ordinal) is not int or ordinal != index or rel != f"artifact/tiles/tile_{index:04d}.png":
+                    raise ValueError(f"Invalid bundle tile order or path: {rel!r}")
                 declared.add(rel)
                 tile = inventory.get(rel)
-                if tile is None:
-                    if require_tiles:
-                        raise ValueError(f"Missing declared bundle tile: {rel}")
-                    continue
                 expected_sha = item.get("sha256")
-                if (require_tiles or expected_sha) and tile["sha256"] != expected_sha:
+                if tile is None:
+                    if require_tiles or mode == "full" or included:
+                        raise ValueError(f"Missing declared bundle tile: {rel}")
+                    if TILE_MANIFEST in inventory and not re.fullmatch(r"[a-f0-9]{64}", str(expected_sha)):
+                        raise ValueError(f"Invalid SHA256 for compact bundle tile: {rel}")
+                    continue
+                if (require_tiles or TILE_MANIFEST in inventory or expected_sha) and tile["sha256"] != expected_sha:
                     raise ValueError(
                         f"Bundle tile SHA256 mismatch for {rel}: "
                         f"expected {expected_sha}, got {tile['sha256']}"
@@ -4867,14 +4927,18 @@ class Store:
                 artifacts_list if "artifact/artifacts.json" in documents else None,
                 inventory[TILE_MANIFEST]["sha256"],
             )
-        if require_tiles and "tiles_total" in manifest and manifest["tiles_total"] != len(declared):
-            raise ValueError("Bundle tile count does not match manifest.tiles_total")
+        if require_tiles or "artifact/artifacts.json" in documents:
+            if included - declared:
+                raise ValueError("Bundle contains undeclared screenshot tiles")
+            total = manifest.get("tiles_total")
+            if total is not None and (type(total) is not int or total != len(declared)):
+                raise ValueError("Bundle tile count does not match manifest.tiles_total")
 
         markdown = documents.get("out.md", b"").decode("utf-8")
         links: list[dict[str, Any]] = []
         if "links.json" in documents:
             try:
-                raw_links = json.loads(documents["links.json"].decode("utf-8"))
+                raw_links = json.loads(documents["links.json"].decode("utf-8"), object_pairs_hook=_unique_fields)
                 if isinstance(raw_links, list):
                     links = [dict(x) for x in raw_links if isinstance(x, Mapping)]
             except Exception as exc:

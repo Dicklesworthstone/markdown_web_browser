@@ -2,13 +2,15 @@
 import hashlib
 import io
 import json
+import tarfile
 from datetime import datetime, timezone
 
 import pytest
+import zstandard
 from PIL import Image
 from typer.testing import CliRunner
 
-from app.store import StorageConfig, Store
+from app.store import BundleNotReadyError, StorageConfig, Store
 from app.tiler import TileSlice
 from scripts.mdwb_cli import cli
 
@@ -107,7 +109,87 @@ def test_verify_downloaded_evidence(retained_capture, damaged):
         assert receipt["markdown_sha256"] == hashlib.sha256(b"# Original output").hexdigest()
 
 
-@pytest.mark.parametrize("case", ["ok", "corrupt-png", "failed-inference", "input-as-output"])
+@pytest.mark.parametrize("include_tiles", [False, True])
+def test_changed_capture_never_replaces_last_good_archive(retained_capture, monkeypatch, include_tiles):
+    store, job, paths = retained_capture
+    archive = store.build_bundle(job_id=job, include_tiles=include_tiles)
+    previous = archive.read_bytes()
+    real_add = tarfile.TarFile.add
+
+    def change_during_archive(tar, name, *args, **kwargs):
+        result = real_add(tar, name, *args, **kwargs)
+        if name == str(paths.manifest_path):
+            # manifest.json was archived. out.md would now belong to another revision.
+            paths.markdown_path.write_text("# Revised output")
+        return result
+
+    monkeypatch.setattr(tarfile.TarFile, "add", change_during_archive)
+    with pytest.raises(BundleNotReadyError, match="capture changed"):
+        store.build_bundle(job_id=job, include_tiles=include_tiles)
+    assert archive.read_bytes() == previous
+    assert store.load_bundle(archive)["markdown"] == "# Original output"
+
+
+def test_full_and_compact_bundles_distinguish_missing_from_omitted_tiles(retained_capture):
+    store, job, paths = retained_capture
+    paths.tiles_dir.rename(paths.artifacts_dir / "abandoned")
+    with pytest.raises(ValueError, match="Missing declared bundle tile"):
+        store.load_bundle(store.build_bundle(job_id=job))
+    archive = store.build_bundle(job_id=job, include_tiles=False)
+    compact = store.load_bundle(archive)
+    assert not any(row["path"].endswith(".png") for row in compact["files"])
+    with pytest.raises(ValueError, match="Missing declared bundle tile"):
+        store.load_bundle(archive, require_tiles=True)
+
+
+@pytest.mark.parametrize(("case", "error"), [
+    ("legacy", None),
+    ("cross-root", "multiple capture roots"),
+    ("duplicate-member", "Duplicate bundle member"),
+    ("duplicate-field", "Duplicate JSON field"),
+    ("wrong-path", "tile order or path"),
+    ("wrong-index", "tile order or path"),
+    ("extra-pixels", "undeclared screenshot tiles"),
+    ("trailing-archive", "after bundle end"),
+])
+def test_external_bundles_bind_each_declared_tile_once(tmp_path, case, error):
+    pixels = b"retained bytes"
+    tile = "artifact/tiles/tile_0000.png"
+    row = {"path": tile, "sha256": hashlib.sha256(pixels).hexdigest()}
+    if case == "wrong-path":
+        row["path"] = "out.md"
+    if case == "wrong-index":
+        row["index"] = 2
+    manifest = b'{"tiles_total":1}' if case != "duplicate-field" else b'{"tiles_total":2,"tiles_total":1}'
+    files = [
+        ("run/manifest.json", manifest),
+        ("other/out.md" if case == "cross-root" else "run/out.md", pixels),
+        ("run/artifact/artifacts.json", json.dumps([row]).encode()),
+        ("run/" + tile, pixels),
+    ]
+    if case == "duplicate-member":
+        files.append(files[0])
+    if case == "extra-pixels":
+        files.append(("run/artifact/tiles/tile_0001.png", pixels))
+    payload = io.BytesIO()
+    with tarfile.open(fileobj=payload, mode="w") as tar:
+        for name, data in files:
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    path = tmp_path / "external.tar.zst"
+    data = payload.getvalue()
+    if case == "trailing-archive":
+        data += data
+    path.write_bytes(zstandard.ZstdCompressor().compress(data))
+    if error is None:
+        assert Store.load_bundle(path, require_tiles=True)["tiles_verified"] == 1
+    else:
+        with pytest.raises(ValueError, match=error):
+            Store.load_bundle(path, require_tiles=True)
+
+
+@pytest.mark.parametrize("case", ["ok", "corrupt-png", "not-png", "failed-inference", "input-as-output"])
 def test_replay_bundle_uses_retained_pixels_and_preserves_input(retained_capture, tmp_path, monkeypatch, case):
     from dataclasses import replace
 
@@ -137,6 +219,16 @@ print(json.dumps({"schema_version": 1, "command": "ocr-batch", "count": len(name
     hashes = [row["sha256"] for row in store.read_artifacts(job)]
     if case == "corrupt-png":
         (paths.tiles_dir / "tile_0001.png").write_bytes(b"truncated")
+    if case == "not-png":
+        # Even internally consistent digests do not make damaged pixels decodable.
+        damaged = b"not a PNG"
+        (paths.tiles_dir / "tile_0001.png").write_bytes(damaged)
+        rows = store.read_artifacts(job)
+        rows[1]["sha256"] = hashlib.sha256(damaged).hexdigest()
+        store._write_artifacts_manifest(paths, rows)
+        manifest = store.read_manifest(job)
+        manifest["artifact_sha256"] = store.capture_file_hashes(job)
+        store.write_manifest(job_id=job, manifest=manifest)
     archive = store.build_bundle(job_id=job)
     original = archive.read_bytes()
     out = tmp_path / "replayed.md"
