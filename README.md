@@ -454,6 +454,13 @@ continuation offset. Paging and citation commands retain the Markdown digest
 and exact occurrence offsets. Hidden link metadata and code examples do not
 become numeric facts.
 
+For Redis-backed captures, select `--priority critical|high|normal|low` on
+`fetch`, `agent capture`, `batch`, or `crawl`. The default is `normal`. Saved
+priorities survive queue delivery failures and service restarts; batch and
+crawl children inherit the parent's choice. Retry, rerun, replay, and
+reprocessing inherit the source choice unless overridden. Worker admission
+rotates among ready queues, and existing captures are not interrupted.
+
 ## Prerequisites & environment
 - **Chrome for Testing pin:** Install the exact `CFT_VERSION` build from [official CfT artifacts](https://github.com/GoogleChromeLabs/chrome-for-testing). Set `CFT_EXECUTABLE` to its executable, or on Linux place it at `~/.cache/mdwb/cft/<four-part-build>/chrome-linux64/chrome`. The capture launcher refuses missing or mismatched builds before OCR; stock Chrome is a separate, explicitly unqualified channel. `.env` remains operator-owned; the installer only removes the colored log lines that installers before 2026-10-14 wrote into it (and resets the `CFT_VERSION` they garbled to the pin), keeping the original as `.env.bak-legacy-cft-<timestamp>`.
 - **Transport + viewport:** Defaults (`PLAYWRIGHT_TRANSPORT=cdp`, viewport 1280×2000, DPR 2) live in `app/settings.py` and must align with PLAN §§3, 19.

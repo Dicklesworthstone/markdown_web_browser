@@ -46,6 +46,7 @@ from rich.table import Table
 import zstandard as zstd
 
 from scripts.run_server import app as server_cli
+from app.schemas import CapturePriority
 
 class _DefaultTimeout:
     """Distinguish an omitted timeout from explicitly disabling timeouts."""
@@ -1499,6 +1500,7 @@ def fetch(
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     profile: Optional[str] = typer.Option(None, "--profile", help="Browser profile identifier"),
     ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy", help="OCR policy/model id"),
+    priority: CapturePriority = typer.Option("normal", "--priority", help="Redis queue for this capture."),
     idempotency_key: Optional[str] = typer.Option(
         None, "--idempotency-key", help="Recover the same admission after a lost response; generated when omitted.",
     ),
@@ -1624,6 +1626,8 @@ def fetch(
     from app.schemas import JobCreateRequest
 
     payload: dict[str, Any] = {"url": url, "reuse_cache": cache}
+    if priority != "normal":
+        payload["priority"] = priority
     if profile:
         payload["profile_id"] = profile
     if semantic_post:
@@ -1946,6 +1950,7 @@ def crawl(
     ),
     profile: Optional[str] = typer.Option(None, "--profile"),
     ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy"),
+    priority: CapturePriority = typer.Option("normal", "--priority", help="Redis queue for every captured page."),
     watch: bool = typer.Option(
         True,
         "--watch/--no-watch",
@@ -1984,6 +1989,8 @@ def crawl(
         payload["profile_id"] = profile
     if ocr_policy:
         payload["ocr_policy"] = ocr_policy
+    if priority != "normal":
+        payload["priority"] = priority
     try:
         payload = CrawlRequest.model_validate(payload).model_dump(mode="json", exclude_unset=True)
     except ValueError as exc:
@@ -1995,7 +2002,7 @@ def crawl(
         arguments.append("--domain-allowlist=" + ",".join(payload["domain_allowlist"]))
     arguments.append("--respect-robots" if payload["respect_robots_txt"] else "--no-respect-robots")
     arguments.append("--reuse-cache" if payload["reuse_cache"] else "--no-cache")
-    for option, field in (("--profile", "profile_id"), ("--ocr-policy", "ocr_policy")):
+    for option, field in (("--profile", "profile_id"), ("--ocr-policy", "ocr_policy"), ("--priority", "priority")):
         if payload.get(field) is not None:
             arguments.append(f"{option}={payload[field]}")
     arguments.extend(["--watch" if watch else "--no-watch", "--poll-interval", str(poll_interval), payload["url"]])
@@ -2387,6 +2394,7 @@ def rerun(
     job_id: str = typer.Argument(..., help="Job to re-capture (URL + profile + tags persist)"),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     reuse_cache: bool = typer.Option(False, "--reuse-cache/--no-cache"),
+    priority: Optional[CapturePriority] = typer.Option(None, "--priority", help="Override the source job's Redis queue."),
     watch: bool = typer.Option(True, "--watch/--no-watch"),
     http2: bool = typer.Option(True, "--http2/--no-http2"),
     json_output: bool = typer.Option(False, "--json"),
@@ -2394,6 +2402,8 @@ def rerun(
     """Re-capture the same URL with the same profile + tags (POST /jobs/{id}/rerun)."""
     api_root = _resolve_settings(api_base).base_url
     params = {"reuse_cache": "true" if reuse_cache else "false"}
+    if priority is not None:
+        params["priority"] = priority
     with _client(_resolve_settings(api_root), http2=http2, timeout=30.0) as client:
         response = client.post(f"{api_root}/jobs/{job_id}/rerun", params=params)
         response.raise_for_status()
@@ -2862,6 +2872,7 @@ def agent_capture(
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     profile: Optional[str] = typer.Option(None, "--profile"),
     ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy"),
+    priority: CapturePriority = typer.Option("normal", "--priority", help="Redis queue for this capture."),
     idempotency_key: Optional[str] = typer.Option(
         None, "--idempotency-key", help="Recover a prior admission; generated when omitted.",
     ),
@@ -2881,7 +2892,8 @@ def agent_capture(
         _agent_validate_wait_options(timeout, poll_interval)
         try:
             request = JobCreateRequest(
-                url=url, profile_id=profile, ocr_policy=ocr_policy, reuse_cache=reuse_cache
+                url=url, profile_id=profile, ocr_policy=ocr_policy, reuse_cache=reuse_cache,
+                priority=priority,
             )
             admission_key = _admission_key(idempotency_key)
         except ValueError as exc:
@@ -2895,6 +2907,8 @@ def agent_capture(
             arguments.extend(["--profile", profile])
         if ocr_policy is not None:
             arguments.extend(["--ocr-policy", ocr_policy])
+        if priority != "normal":
+            arguments.extend(["--priority", priority])
         if read_chars is not None:
             arguments.extend(["--read-chars", str(read_chars)])
         arguments.extend(["--", url])
@@ -4162,6 +4176,7 @@ def batch(
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     profile: Optional[str] = typer.Option(None, "--profile"),
     ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy"),
+    priority: CapturePriority = typer.Option("normal", "--priority", help="Redis queue for every batch item."),
     tag: Optional[list[str]] = typer.Option(
         None, "--tag", help="Tag applied to every job (repeat for multiple)."
     ),
@@ -4211,6 +4226,8 @@ def batch(
         body["profile_id"] = profile
     if ocr_policy:
         body["ocr_policy"] = ocr_policy
+    if priority != "normal":
+        body["priority"] = priority
     if tag:
         body["tags"] = list(tag)
     try:
@@ -4220,7 +4237,7 @@ def batch(
     recovery_args = ["mdwb", "batch", f"--idempotency-key={admission_key}"]
     recovery_args.extend(f"--url={url}" for url in body["urls"])
     recovery_args.append("--reuse-cache" if reuse_cache else "--no-cache")
-    for option, field in (("--profile", "profile_id"), ("--ocr-policy", "ocr_policy")):
+    for option, field in (("--profile", "profile_id"), ("--ocr-policy", "ocr_policy"), ("--priority", "priority")):
         if body.get(field) is not None:
             recovery_args.append(f"{option}={body[field]}")
     for label in body.get("tags", []):
@@ -6209,6 +6226,7 @@ def jobs_reprocess(
     ocr_policy: Optional[str] = typer.Option(
         None, "--ocr-policy", help="Override the source job's OCR policy/model id",
     ),
+    priority: Optional[CapturePriority] = typer.Option(None, "--priority", help="Override the source job's Redis queue."),
     semantic_post: Optional[bool] = typer.Option(
         None, "--semantic-post/--no-semantic-post",
         help="Enable or disable semantic post-processing; omitted inherits the source job",
@@ -6232,6 +6250,8 @@ def jobs_reprocess(
     body: dict[str, Any] = {}
     if ocr_policy is not None:
         body["ocr_policy"] = ocr_policy
+    if priority is not None:
+        body["priority"] = priority
     if semantic_post is not None:
         body["semantic_post_enabled"] = semantic_post
     if semantic_post_max_chars is not None:
@@ -6313,6 +6333,7 @@ def jobs_retry(
     reuse_cache: bool = typer.Option(True, "--reuse-cache/--no-cache"),
     profile: Optional[str] = typer.Option(None, "--profile"),
     ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy"),
+    priority: Optional[CapturePriority] = typer.Option(None, "--priority", help="Override the source job's Redis queue."),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     watch: bool = typer.Option(True, "--watch/--no-watch"),
     json_output: bool = typer.Option(False, "--json"),
@@ -6325,6 +6346,8 @@ def jobs_retry(
         body["profile_id"] = profile
     if ocr_policy:
         body["ocr_policy"] = ocr_policy
+    if priority is not None:
+        body["priority"] = priority
     with _client(_resolve_settings(api_root), http2=http2, timeout=30.0) as client:
         response = client.post(f"{api_root}/jobs/{job_id}/replay", json=body)
         response.raise_for_status()
@@ -6420,6 +6443,7 @@ def jobs_replay_manifest(
         help="Path to manifest.json",
     ),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
+    priority: Optional[CapturePriority] = typer.Option(None, "--priority", help="Override the manifest's Redis queue."),
     http2: bool = typer.Option(
         True, "--http2/--no-http2", help="Use HTTP/2 for the replay request."
     ),
@@ -6438,8 +6462,11 @@ def jobs_replay_manifest(
         ) from exc
 
     settings = _resolve_settings(api_base)
+    body = {"manifest": manifest_payload}
+    if priority is not None:
+        body["priority"] = priority
     with _client_ctx(settings, http2=http2) as client:
-        response = client.post("/replay", json={"manifest": manifest_payload})
+        response = client.post("/replay", json=body)
         if response.status_code >= 400:
             detail = _extract_detail(response) or response.text or f"HTTP {response.status_code}"
             resolved_format = _resolve_output_format(json_output, output_format)

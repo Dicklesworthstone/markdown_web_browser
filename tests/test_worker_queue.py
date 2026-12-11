@@ -172,6 +172,7 @@ async def test_worker_rebuilds_expired_delivery_from_reserved_request(redis_queu
     owner = "owner:delivery-expiry"
     options = JobCreateRequest(
         url="https://example.com/expired", viewport_width=704, tags=["preserved"], reuse_cache=False,
+        priority="high",
     )
     with queued_owner(owner):
         good = (await api.create_job(options))["id"]
@@ -199,6 +200,7 @@ async def test_worker_rebuilds_expired_delivery_from_reserved_request(redis_queu
     monkeypatch.setattr(storage, "build_store", lambda: storage.Store(config))
     worker = create_arq_worker(
         replace(redis_queue.config, keep_result=keep_result), handle_signals=False, poll_delay=0.02,
+        priority=JobPriority.HIGH,
         capacity_db_path=store.db_path,
     )
     service = asyncio.create_task(worker.async_run())
@@ -620,6 +622,154 @@ async def test_registered_worker_delivers_persisted_signed_callback_before_exit(
         await server.wait_closed()
         if received.done() and not received.cancelled() and received.exception() is None:
             await asyncio.wait_for(handler_finished.wait(), 5)
+        await store.aclose()
+
+
+async def test_public_priority_routes_survive_receipt_replay_and_redis_recovery(
+    redis_queue, tmp_path, monkeypatch,
+):
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    import httpx
+    from arq.constants import job_key_prefix
+    from app import main as api
+    from app.auth import create_api_key
+    from app.crawler import CrawlOrchestrator
+    from app.crawl_store import CrawlStore
+    from app.jobs import JobManager
+    from app.store import StorageConfig, Store
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = JobManager(store=store, dispatch_queue=redis_queue, max_active_jobs=4, max_waiting_jobs=60)
+    crawler = CrawlOrchestrator(job_manager=manager)
+    owner = "owner:priority-test"
+    monkeypatch.setattr(api, "store", store)
+    monkeypatch.setattr(api, "JOB_MANAGER", manager)
+    monkeypatch.setattr(api, "_crawler", crawler)
+    monkeypatch.setattr(api, "settings", replace(api.settings, REQUIRE_API_KEY=True))
+    with store.session() as session:
+        key, _ = create_api_key(session, name="priority-test", owner="priority-test", rate_limit=1000)
+    pool = await redis_queue.get_pool()
+
+    async def assert_priority(job_id, priority):
+        saved = store.fetch_dispatch(job_id, owner=owner)
+        assert saved is not None and saved[0].get("priority", "normal") == priority
+        async with asyncio.timeout(5):
+            while await pool.zscore(f"queue:{priority}", job_id) is None:
+                await asyncio.sleep(0.02)
+        for candidate in ("critical", "high", "normal", "low"):
+            assert (await pool.zscore(f"queue:{candidate}", job_id) is not None) == (candidate == priority)
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api.app), base_url="http://test",
+            headers={api.settings.API_KEY_HEADER: key},
+        ) as client:
+            jobs = {}
+            for priority in ("critical", "high", "normal", "low"):
+                payload = {"url": f"https://example.com/{priority}", "priority": priority, "reuse_cache": False}
+                headers = {"Idempotency-Key": f"priority-{priority}"}
+                response = await client.post("/jobs", json=payload, headers=headers)
+                assert response.status_code == 202, response.text
+                job_id = response.json()["id"]
+                jobs[priority] = job_id
+                await assert_priority(job_id, priority)
+                repeated = await client.post("/jobs", json=payload, headers=headers)
+                assert repeated.status_code == 202 and repeated.json()["id"] == job_id
+                changed = await client.post(
+                    "/jobs", json={**payload, "priority": "low" if priority != "low" else "high"}, headers=headers,
+                )
+                assert changed.status_code == 409
+                if priority == "normal":
+                    payload.pop("priority")
+                    legacy = await client.post("/jobs", json=payload, headers=headers)
+                    assert legacy.status_code == 202 and legacy.json()["id"] == job_id
+
+            # Rebuild a lost delivery and a request accepted during a transport outage.
+            await pool.delete(job_key_prefix + jobs["high"])
+            await pool.zrem("queue:high", jobs["high"])
+            with patch.object(redis_queue, "enqueue", AsyncMock(side_effect=ConnectionError("offline"))):
+                offline = await client.post("/jobs", json={
+                    "url": "https://example.com/offline", "priority": "low", "reuse_cache": False,
+                })
+                assert offline.status_code == 202, offline.text
+            await manager.recover_dispatches()
+            await assert_priority(jobs["high"], "high")
+            await assert_priority(offline.json()["id"], "low")
+
+            for keyed, priority in ((False, "critical"), (True, "low")):
+                payload = {
+                    "urls": [f"https://example.com/batch-{keyed}-{n}" for n in range(2)],
+                    "priority": priority, "reuse_cache": False,
+                }
+                response = await client.post(
+                    "/jobs/batch", json=payload, headers={"Idempotency-Key": "priority-batch"} if keyed else {},
+                )
+                assert response.status_code == 202, response.text
+                batch = response.json()
+                if keyed:
+                    async with asyncio.timeout(5):
+                        while any(item["admission_status"] == "pending" for item in batch["items"]):
+                            await asyncio.sleep(0.02)
+                            response = await client.get(f"/batches/{batch['batch_id']}")
+                            assert response.status_code == 200, response.text
+                            batch = response.json()
+                for item in batch["items"]:
+                    await assert_priority(item["job_id"], priority)
+
+            for priority in ("normal", "high"):
+                payload = {
+                    "url": f"https://example.com/crawl-{priority}", "max_depth": 0, "max_pages": 1,
+                    "respect_robots_txt": False, "crawl_delay_ms": 0, "reuse_cache": False, "priority": priority,
+                }
+                headers = {"Idempotency-Key": f"priority-crawl-{priority}"}
+                response = await client.post("/jobs/crawl", json=payload, headers=headers)
+                assert response.status_code == 202, response.text
+                crawl_id = response.json()["crawl_id"]
+                repeated = await client.post("/jobs/crawl", json=payload, headers=headers)
+                assert repeated.status_code == 202 and repeated.json()["crawl_id"] == crawl_id
+                changed = await client.post("/jobs/crawl", json={**payload, "priority": "low"}, headers=headers)
+                assert changed.status_code == 409
+                saved = CrawlStore(store).get(crawl_id, owner=owner)
+                assert saved is not None and saved.options.get("priority", "normal") == priority
+                async with asyncio.timeout(5):
+                    while True:
+                        response = await client.get(f"/crawl/{crawl_id}")
+                        assert response.status_code == 200, response.text
+                        children = [row["job_id"] for row in response.json()["results"] if row.get("job_id")]
+                        if children and store.fetch_dispatch(children[0], owner=owner) is not None:
+                            break
+                        await asyncio.sleep(0.02)
+                await assert_priority(children[0], priority)
+
+            # A queued source has no manifest yet. Its durable request is sufficient.
+            source = jobs["high"]
+            for operation in ("rerun", "replay"):
+                for override in (None, "normal"):
+                    response = await client.post(
+                        f"/jobs/{source}/{operation}",
+                        params={"priority": override} if operation == "rerun" and override else {},
+                        json={"priority": override} if operation == "replay" and override else {},
+                    )
+                    assert response.status_code == 202, response.text
+                    await assert_priority(response.json()["new_job_id"], override or "high")
+            manifest = {"url": "https://example.com/manifest", "request_options": {
+                "url": "https://example.com/manifest", "priority": "critical", "reuse_cache": False,
+            }}
+            for override in (None, "normal"):
+                body = {"manifest": manifest, **({"priority": override} if override else {})}
+                response = await client.post("/replay", json=body)
+                assert response.status_code == 202, response.text
+                await assert_priority(response.json()["id"], override or "critical")
+                events = store.read_job_events(response.json()["id"], owner=owner)
+                assert events[-1]["event"] == "replay_request"
+                assert store.read_job_events(response.json()["id"], owner=None) == []
+            rejected = await client.post("/jobs", json={"url": "https://example.com/bad", "priority": "urgent"})
+            assert rejected.status_code == 422
+    finally:
+        await crawler.shutdown()
+        await manager.shutdown()
         await store.aclose()
 
 

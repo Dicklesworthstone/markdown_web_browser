@@ -80,13 +80,15 @@ def matches_crawl_child(
     if (normalize_capture_url(url), profile_id) != (expected_url, crawl.options.get("profile_id")):
         return False
     if request is None:
-        return True
+        return crawl.options.get("priority", "normal") == "normal"
     if not isinstance(request.get("url"), str) or normalize_capture_url(request["url"]) != expected_url:
+        return False
+    if request.get("priority", "normal") != crawl.options.get("priority", "normal"):
         return False
     return all(
         request.get(key) == value
         for key, value in crawl.options.items()
-        if value is not None and key not in {"url", "reuse_cache", "tags"}
+        if value is not None and key not in {"url", "reuse_cache", "tags", "priority"}
     )
 
 
@@ -336,13 +338,20 @@ class CrawlStore:
                     "ocr_policy": options.get("ocr_policy"),
                     "reuse_cache": options.get("reuse_cache", True),
                 }
+                priority = options.get("priority", "normal")
+                expected_options = {"profile_id", "ocr_policy", "reuse_cache"}
+                if "priority" in options:
+                    expected_options.add("priority")
+                if priority != "normal":
+                    expected_request["priority"] = priority
                 request_payload = self._admission_json({
                     "operation": "crawl", "source_job_id": None, "request": admission_request,
                 })
                 if (
                     admission_request != expected_request
                     or hashlib.sha256(request_payload).hexdigest() != admission.request_sha256
-                    or set(options) != {"profile_id", "ocr_policy", "reuse_cache"}
+                    or set(options) != expected_options
+                    or priority not in {"critical", "high", "normal", "low"}
                 ):
                     raise ValueError("Crawl configuration conflicts with its admission request")
                 frozen = json.loads(self._admission_json({"config": config, "options": options}))

@@ -104,6 +104,35 @@ submission. Bulk capture and crawl admission use the same key namespace with
 the collection semantics described below. Replay endpoints do not accept this
 contract.
 
+### Capture priority
+
+`POST /jobs`, `POST /jobs/batch`, and `POST /jobs/crawl` accept `priority` with
+one of `critical`, `high`, `normal`, or `low`. The default is `normal`. A batch
+or crawl applies its selection to every child capture, including children
+admitted after restart or temporary queue pressure.
+
+```json
+{"url":"https://example.com/urgent-report","priority":"high","reuse_cache":false}
+```
+
+The Redis backend dispatches each uncached job to its selected Arq queue. Workers
+consume all four queues by default and rotate among ready queues to avoid
+starving low-priority work; priority does not interrupt running captures. Local
+execution retains its existing admission order. Queue selection is recorded
+with the durable request and survives delivery failures and restart recovery.
+It does not change the captured content's cache identity. Cache hits retain the
+new job's accepted priority independently of the shared source artifacts.
+
+Reprocessing and replay accept an optional `priority` override in their JSON
+body. Rerun accepts the same override as a query parameter. Omitting it inherits
+the source job's saved priority; explicitly selecting `normal` resets it. The
+CLI exposes `--priority` on `fetch`, `agent capture`, `batch`, `crawl`, `rerun`,
+`jobs retry`, `jobs reprocess`, and `jobs replay manifest`.
+
+Priority participates in idempotent admission: repeating a key with a different
+priority returns `409 idempotency-key-conflict`. Omitting the default and
+explicitly selecting `normal` identify the same capture, batch, or crawl request.
+
 ### Durable bulk capture
 
 Send `Idempotency-Key` to `POST /jobs/batch` to persist the entire ordered request
@@ -129,7 +158,7 @@ limit; a new batch can receive 503 when that many accessible batches still have
 pending items. Retrying an existing batch remains possible at that limit.
 
 Repeat the same ordered request and key to recover the original batch. Changes
-to URL order, duplicate positions, profile, cache preference, OCR policy, or tags
+to URL order, duplicate positions, profile, cache preference, OCR policy, priority, or tags
 conflict with 409. A key already used for single capture, reprocessing, or crawl admission also
 conflicts. The parent and all positions are committed together; each child is
 then linked to its position in the same transaction that admits its durable

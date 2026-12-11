@@ -16,7 +16,7 @@ from app.auth import ResourceOwner, create_api_key, queued_owner
 from app.crawler import CrawlConfig, CrawlOrchestrator
 from app.crawl_store import CrawlNotFoundError, CrawlStore
 from app.jobs import JobManager
-from app.queue import JobQueue
+from app.queue import JobPriority, JobQueue
 from app.schemas import JobCreateRequest
 from app.store import StorageConfig, Store
 from tests.test_job_manager import _fake_runner
@@ -442,12 +442,14 @@ async def test_remote_crawl_restart_keeps_dispatch_and_reuses_worker_result(tmp_
     crawler, after = CrawlOrchestrator(job_manager=manager), CrawlOrchestrator(job_manager=peer)
     try:
         with queued_owner("alice"):
-            crawl_id = await crawler.start_crawl(crawl_config(max_depth=0), reuse_cache=False)
+            crawl_id = await crawler.start_crawl(crawl_config(max_depth=0), reuse_cache=False, priority="high")
             await asyncio.wait_for(queue.enqueued.wait(), 5)
         await crawler.shutdown()
         await after.recover_pending()
         delivery = queue.deliveries[0]
         assert delivery["request_options"]["reuse_cache"] is False
+        assert delivery["request_options"]["priority"] == "high"
+        assert delivery["priority"] == JobPriority.HIGH
         with queued_owner("alice"):
             await worker.run_queued_capture(
                 delivery["job_id"],
@@ -468,6 +470,61 @@ async def test_remote_crawl_restart_keeps_dispatch_and_reuses_worker_result(tmp_
         await store.aclose()
         await peer_store.aclose()
         await worker_store.aclose()
+
+
+@pytest.mark.parametrize("original,replacement", [("normal", "high"), ("high", "normal")])
+async def test_stable_crawl_child_cannot_change_priority(tmp_path, original, replacement):
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    queue = RecordingQueue()
+    manager = JobManager(store=store, dispatch_queue=cast(JobQueue, queue))
+    request = JobCreateRequest(url="https://example.com/", reuse_cache=False, priority=original)
+    try:
+        with queued_owner("alice"):
+            first = await manager.ensure_crawl_child("priority-child", request, owner="alice")
+            same = await manager.ensure_crawl_child("priority-child", request, owner="alice")
+            assert same["id"] == first["id"]
+            with pytest.raises(ValueError, match="priority conflicts"):
+                await manager.ensure_crawl_child(
+                    "priority-child", request.model_copy(update={"priority": replacement}), owner="alice",
+                )
+            assert len(queue.deliveries) == 1
+            assert queue.deliveries[0]["priority"] == JobPriority[original.upper()]
+            saved = store.fetch_dispatch("priority-child", owner="alice")
+            assert saved is not None and saved[0].get("priority", "normal") == original
+    finally:
+        await manager.shutdown()
+        await store.aclose()
+
+
+@pytest.mark.parametrize("parent_priority,child_priority,expected", [
+    (None, None, True), ("normal", None, True), (None, "normal", True),
+    ("normal", "normal", True), ("high", "high", True),
+    (None, "high", False), ("high", None, False),
+    ("normal", "high", False), ("high", "normal", False),
+])
+async def test_crawl_recovery_compares_normalized_priority(tmp_path, parent_priority, child_priority, expected):
+    from app.crawl_store import matches_crawl_child
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    journal = CrawlStore(store)
+    options = {"reuse_cache": False}
+    if parent_priority is not None:
+        options["priority"] = parent_priority
+    request = {"url": "https://example.com/", "reuse_cache": False}
+    if child_priority is not None:
+        request["priority"] = child_priority
+    try:
+        crawl = journal.create(
+            crawl_id="priority-identity", owner=None, config=asdict(crawl_config()), options=options, limit=1,
+        )
+        page = journal.activate_page(crawl.crawl_id, request["url"], owner=None)
+        assert page is not None
+        assert matches_crawl_child(crawl, page, url=page.url, profile_id=None, request=request) is expected
+        assert matches_crawl_child(crawl, page, url=page.url, profile_id=None, request=None) is (
+            parent_priority in {None, "normal"}
+        )
+    finally:
+        await store.aclose()
 
 
 async def test_cancel_persisted_identity_before_admission_never_creates_capture(tmp_path):
@@ -559,14 +616,23 @@ async def test_pause_during_cached_child_admission_drains_clone_and_reuses_it(
             return register(**kwargs)
 
         monkeypatch.setattr(store, "register_cached_run", gated_clone)
-        crawl_id = await crawler.start_crawl(crawl_config(max_depth=0), reuse_cache=True)
+        crawl_id = await crawler.start_crawl(crawl_config(max_depth=0), reuse_cache=True, priority="high")
         assert await asyncio.to_thread(entered.wait, 3)
+        pending = await crawler.aget_crawl_status(crawl_id)
+        assert pending is not None
+        admitted_id = pending["results"][0]["job_id"]
         shutdown = asyncio.create_task(
             crawler.wait_for_crawl(crawl_id) if cancelled_waiter else crawler.shutdown()
         )
         if cancelled_waiter:
             await asyncio.sleep(0)
             shutdown.cancel()
+            # The clone now owns a durable reservation before native copying.
+            # Make cancellation win before releasing that admitted write.
+            async with asyncio.timeout(3):
+                while await asyncio.to_thread(store.dispatch_cancel_reason, admitted_id) is None:
+                    await asyncio.sleep(0.01)
+            assert store.dispatch_cancel_reason(admitted_id) == "crawl cancelled"
         await asyncio.sleep(0.03)
         assert not shutdown.done(), "pausing must drain a stable cache clone before releasing its parent"
         if cancelled_waiter:
@@ -582,8 +648,23 @@ async def test_pause_during_cached_child_admission_drains_clone_and_reuses_it(
         await after.recover_pending()
         result = await wait_status(after, crawl_id, status="cancelled" if cancelled_waiter else "completed")
         child_id = result["results"][0]["job_id"]
+        assert child_id == admitted_id
         child = peer_store.fetch_run(child_id)
-        assert child is not None and child.status == "DONE" and child.cache_hit
+        expected = "CANCELLED" if cancelled_waiter else "DONE"
+        assert child is not None and child.status == expected and child.cache_hit
+        assert child.cache_source_job_id == source["id"]
+        source_record = peer_store.fetch_run(source["id"])
+        assert source_record is not None and source_record.status == "DONE"
+        saved = peer_store.fetch_dispatch(child_id, owner=None)
+        assert saved is not None and saved[0]["priority"] == "high"
+        repeated = await peer.ensure_crawl_child(
+            child_id, JobCreateRequest(url=source["url"], priority="high"), owner=None,
+        )
+        assert repeated["state"] == expected
+        states = [event.get("snapshot", {}).get("state") for event in peer_store.read_job_events(child_id, owner=None)]
+        assert states[-1] == expected
+        if cancelled_waiter:
+            assert "DONE" not in states
         assert child_id != source["id"]
         assert calls == [source["id"]]
         assert peer_store.read_markdown(child_id) == "# Cached crawl page\n"

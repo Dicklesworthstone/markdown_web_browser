@@ -1238,6 +1238,69 @@ async def test_job_manager_reuses_cache(tmp_path: Path, monkeypatch: pytest.Monk
     assert second["id"] not in manager._tasks
 
 
+@pytest.mark.parametrize("remote", [False, True], ids=["local", "redis"])
+async def test_cache_clones_retain_their_own_priority_after_restart(tmp_path, monkeypatch, remote):
+    from unittest.mock import create_autospec
+    from app import main
+    from app.auth import queued_owner
+    from app.queue import JobQueue
+
+    settings = jobs_module.global_settings
+    monkeypatch.setattr(jobs_module, "global_settings", replace(settings, ocr=replace(settings.ocr, local_url="")))
+    config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store = Store(config)
+
+    async def runner(**kwargs):
+        result, artifacts = await _fake_runner(**kwargs)
+        result.manifest.request_options = kwargs["request"].model_dump(mode="json")
+        store.write_manifest(job_id=kwargs["job_id"], manifest=result.manifest)
+        return result, artifacts
+
+    source_manager = JobManager(store=store, runner=runner)
+    queue = create_autospec(JobQueue, instance=True) if remote else None
+    manager = JobManager(store=store, runner=runner, dispatch_queue=queue)
+    recovered_store = Store(config)
+    recovered = JobManager(store=recovered_store, runner=runner, dispatch_queue=queue)
+    monkeypatch.setattr(main, "store", recovered_store)
+    monkeypatch.setattr(main, "JOB_MANAGER", recovered)
+    clones = []
+    try:
+        with queued_owner("owner:alice"):
+            source = await source_manager.create_job(JobCreateRequest(
+                url="https://example.com/priority-cache", priority="high", reuse_cache=False,
+            ))
+            await source_manager._tasks[source["id"]]
+            for priority in ("normal", "low"):
+                clone = await manager.create_job(JobCreateRequest(url=source["url"], priority=priority))
+                assert clone["state"] == "DONE" and clone["cache_hit"]
+                assert clone["cache_source_job_id"] in {source["id"], *(item[0]["id"] for item in clones)}
+                assert clone["id"] != source["id"]
+                assert store.dispatch_backend(job_id=clone["id"]) == "local"
+                assert store.read_manifest(clone["id"])["request_options"]["priority"] == "high"
+                clones.append((clone, priority))
+            await manager.shutdown()
+            for clone, priority in clones:
+                saved = recovered_store.fetch_dispatch(clone["id"], owner="owner:alice")
+                assert saved is not None and saved[0].get("priority", "normal") == priority
+                assert recovered_store.fetch_dispatch(clone["id"], owner="owner:bob") is None
+                await recovered.restore_job_history(clone["id"])
+                snapshot = recovered.get_snapshot(clone["id"])
+                assert snapshot is not None and snapshot["state"] == "DONE"
+                replay = await main._request_for_recapture(
+                    clone["id"], snapshot, owner="owner:alice", reuse_cache=False,
+                )
+                assert replay.priority == priority
+                assert replay.reuse_cache is False
+        if queue is not None:
+            queue.enqueue.assert_not_awaited()
+    finally:
+        await source_manager.shutdown()
+        await manager.shutdown()
+        await recovered.shutdown()
+        await recovered_store.aclose()
+        await store.aclose()
+
+
 @pytest.mark.parametrize("artifact", ["out.md", "links.json", "artifact/artifacts.json", "artifact/tiles/tile_0000.png"])
 @pytest.mark.parametrize("missing", [False, True])
 async def test_damaged_evidence_falls_back_to_intact_capture_then_recaptures(tmp_path, monkeypatch, artifact, missing):
@@ -4897,6 +4960,7 @@ async def test_global_stream_is_bounded_and_owner_scoped(tmp_path: Path, monkeyp
 def test_manifest_replay_preserves_capture_and_policy_options():
     options = JobCreateRequest(
         url="https://example.com/options",
+        priority="high",
         profile_id="research",
         viewport_width=800,
         viewport_height=900,
@@ -4920,6 +4984,45 @@ def test_manifest_replay_preserves_capture_and_policy_options():
     ):
         with pytest.raises(ValueError):
             jobs_module.request_from_manifest(invalid)
+
+
+def test_priority_preserves_default_request_identity_and_content_cache():
+    from pydantic import ValidationError
+    from app.schemas import (
+        BatchJobRequest, CrawlRequest, JobReplayRequest, JobReprocessRequest, ReplayRequest,
+    )
+
+    url = "https://example.com/priority"
+    settings = jobs_module.global_settings
+    keys = set()
+    for priority in ("critical", "high", "normal", "low"):
+        request = JobCreateRequest(url=url, priority=priority)
+        serialized = request.model_dump(mode="json")
+        assert serialized.get("priority", "normal") == priority
+        assert ("priority" in serialized) == (priority != "normal")
+        config = jobs_module._build_capture_config(request, settings)
+        keys.add(jobs_module._build_cache_key(config=config, settings=settings))
+    assert len(keys) == 1
+    for model, body in (
+        (JobCreateRequest, {"url": url}),
+        (BatchJobRequest, {"urls": [url]}),
+        (CrawlRequest, {"url": url}),
+    ):
+        omitted = model.model_validate(body)
+        explicit = model.model_validate({**body, "priority": "normal"})
+        assert omitted.model_dump_json() == explicit.model_dump_json()
+        assert "priority" not in omitted.model_dump(mode="json")
+        with pytest.raises(ValidationError):
+            model.model_validate({**body, "priority": "urgent"})
+    for model, body in (
+        (ReplayRequest, {"manifest": {"url": url}}),
+        (JobReplayRequest, {}),
+        (JobReprocessRequest, {}),
+    ):
+        assert "priority" not in model.model_validate(body).model_dump(mode="json")
+        assert "priority" not in model.model_validate({**body, "priority": None}).model_dump(mode="json")
+        reset = model.model_validate({**body, "priority": "normal"})
+        assert reset.model_dump(mode="json")["priority"] == "normal"
 
 
 def test_semantic_processing_changes_cache_identity():

@@ -258,6 +258,7 @@ def test_agent_capture_retry_action_recovers_exact_admission_without_credentials
     result, uncertain = invoke_agent(monkeypatch, handler, [
         "capture", "https://example.org/article", "--idempotency-key", key,
         "--profile", "research", "--ocr-policy", "luna", "--no-cache", "--no-wait",
+        "--priority", "high",
         "--read-chars", "31", "--timeout", "7.5", "--poll-interval", "0.25",
         "--api-base", "https://user:private-token@api.example/v1?token=hidden-token#fragment",
     ])
@@ -270,6 +271,7 @@ def test_agent_capture_retry_action_recovers_exact_admission_without_credentials
     assert command[command.index("--idempotency-key") + 1] == key
     assert command[command.index("--timeout") + 1] == "7.5"
     assert command[command.index("--poll-interval") + 1] == "0.25"
+    assert command[command.index("--priority") + 1] == "high"
     assert "--no-wait" in command
 
     retried, acknowledged = invoke_agent(monkeypatch, handler, command[2:])
@@ -280,6 +282,7 @@ def test_agent_capture_retry_action_recovers_exact_admission_without_credentials
     assert len({request.content for request in calls}) == 1
     request = JobCreateRequest.model_validate_json(calls[0].content)
     assert request.profile_id == "research" and request.ocr_policy == "luna"
+    assert request.priority == "high"
     assert request.reuse_cache is False
     watch, = acknowledged["next_actions"]
     watch_arguments = shlex.split(watch)

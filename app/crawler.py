@@ -36,7 +36,7 @@ from app.settings import get_settings
 
 if TYPE_CHECKING:
     from app.jobs import JobManager
-    from app.schemas import CrawlRequest
+    from app.schemas import CapturePriority, CrawlRequest
     from app.store import CaptureAdmission, RunRecord
 
 LOGGER = logging.getLogger(__name__)
@@ -903,7 +903,7 @@ class CrawlOrchestrator:
         )
         return await self.start_crawl(
             config, profile_id=request.profile_id, ocr_policy=request.ocr_policy,
-            reuse_cache=request.reuse_cache, admission=identity,
+            reuse_cache=request.reuse_cache, priority=request.priority, admission=identity,
             admission_request=request.model_dump(mode="json") if identity is not None else None,
         )
 
@@ -915,6 +915,7 @@ class CrawlOrchestrator:
         profile_id: str | None = None,
         ocr_policy: str | None = None,
         reuse_cache: bool = True,
+        priority: CapturePriority = "normal",
         admission: CaptureAdmission | None = None,
         admission_request: dict[str, Any] | None = None,
     ) -> str:
@@ -935,16 +936,15 @@ class CrawlOrchestrator:
             # Validate replayable child options before committing the parent.
             child = JobCreateRequest(
                 url=config.seed_url, profile_id=profile_id, ocr_policy=ocr_policy,
-                reuse_cache=reuse_cache,
+                reuse_cache=reuse_cache, priority=priority,
             )
             crawl_id = f"crawl_{uuid.uuid4().hex}"
             self._start_recovery()
             creation = asyncio.create_task(asyncio.to_thread(
                 self._durable.create, crawl_id=crawl_id, owner=current_owner(),
-                config=asdict(config), options={
-                    "profile_id": child.profile_id, "ocr_policy": child.ocr_policy,
-                    "reuse_cache": child.reuse_cache,
-                }, limit=self._max_active_crawls,
+                config=asdict(config), options=child.model_dump(
+                    mode="json", include={"profile_id", "ocr_policy", "reuse_cache", "priority"},
+                ), limit=self._max_active_crawls,
                 admission=admission, admission_request=admission_request,
             ))
             self._admissions.add(creation)
@@ -1379,6 +1379,7 @@ async def submit_and_wait_for_job(
     profile_id: str | None = None,
     ocr_policy: str | None = None,
     reuse_cache: bool = True,
+    priority: CapturePriority = "normal",
     owner: str | None = None,
     poll_interval_s: float = 0.05,
     timeout_s: float = 600.0,
@@ -1392,6 +1393,7 @@ async def submit_and_wait_for_job(
         profile_id=profile_id,
         ocr_policy=ocr_policy,
         reuse_cache=reuse_cache,
+        priority=priority,
     )
 
     observed_child_state: str | None = None
@@ -1507,6 +1509,7 @@ async def run_crawl(
     *,
     job_manager: JobManager | None = None,
     max_concurrency: int = 1,
+    priority: CapturePriority = "normal",
 ) -> Dict:
     """Run a simple crawl and wait for completion.
 
@@ -1543,7 +1546,7 @@ async def run_crawl(
     crawler = CrawlOrchestrator(job_manager=manager)
 
     try:
-        crawl_id = await crawler.start_crawl(config)
+        crawl_id = await crawler.start_crawl(config, priority=priority)
         return await crawler.wait_for_crawl(crawl_id)
     finally:
         try:

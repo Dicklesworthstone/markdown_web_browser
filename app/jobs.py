@@ -77,7 +77,7 @@ from app.store import (
     CaptureAdmissionReceipt, DispatchCapacityError, PreparedCaptureSourceAdmission, Store,
     WEBHOOK_DELIVERY_SLOTS, WEBHOOK_REGISTRATIONS_PER_JOB, WebhookDelivery, build_store,
 )
-from app.queue import JobQueue
+from app.queue import JobPriority, JobQueue
 from app.semantic_post import SemanticPostSettings, apply_semantic_post
 from app.stitch import StitchResult, stitch_markdown
 from app.warning_log import append_warning_log, summarize_dom_assists
@@ -838,7 +838,7 @@ class JobManager:
                             child = JobCreateRequest(
                                 url=url, profile_id=request.profile_id,
                                 reuse_cache=request.reuse_cache, ocr_policy=request.ocr_policy,
-                                tags=request.tags,
+                                tags=request.tags, priority=request.priority,
                             )
                         except ValueError:
                             items.append({
@@ -1330,10 +1330,14 @@ class JobManager:
             )
         local_options: dict[str, Any] | None = None
         inflight_job_id: str | None = None
-        if self.dispatch_queue is None and job_id is None and cache_record is None:
-            if reuse_cache:
+        if job_id is None and (self.dispatch_queue is None or cache_record is not None):
+            # Cache clones need their own accepted request too. The shared
+            # artifact manifest describes the source capture, not this job's
+            # scheduling choice. Keep immediate cache completion local while
+            # retaining its durable request for recovery and later replay.
+            if reuse_cache and cache_record is None:
                 inflight_job_id = self._inflight_cache_source(cache_key, current_owner())
-            job_id = uuid4().hex
+            job_id = stable_dispatch_id or uuid4().hex
             await self._dispatch_capture(
                 request, capture_config, cache_key, active_settings, tags,
                 job_id=job_id, backend="local", source_job_id=inflight_job_id,
@@ -1442,7 +1446,7 @@ class JobManager:
                 self._resumable_jobs.add(job_id)
                 await complete_cache()
             else:
-                await self._run_local_capture(job_id, complete_cache)
+                await self._run_local_capture(job_id, complete_cache, durable_request=local_options)
             self._cache_keys.pop(job_id, None)
             await self.flush_events()
             return self._snapshot_payload(job_id)
@@ -1737,8 +1741,11 @@ class JobManager:
                     owner, request.url, request.profile_id
                 ):
                     raise ValueError("Crawl child conflicts with the existing run")
+                saved_priority = saved[0].get("priority", "normal") if saved is not None else "normal"
+                if saved_priority != request.priority:
+                    raise ValueError("Crawl child priority conflicts with the existing run")
                 if saved is not None:
-                    requested = request.model_dump(mode="json", exclude={"reuse_cache", "tags"})
+                    requested = request.model_dump(mode="json", exclude={"reuse_cache", "tags", "priority"})
                     if any(
                         value is not None and saved[0].get(key) != value
                         for key, value in requested.items()
@@ -1793,6 +1800,7 @@ class JobManager:
             url=options["url"],
             request_options=options,
             cache_key=cache_key,
+            priority=JobPriority[options.get("priority", "normal").upper()],
             existing_ok=True,
         )
 
@@ -2062,6 +2070,9 @@ class JobManager:
         snapshot = await self.create_job(request_from_manifest(manifest))
         metadata = _build_replay_metadata(manifest)
         if metadata:
+            # Redis admission persists ownership without populating this
+            # process's live snapshot. Restore it before journaling provenance.
+            await self.restore_job_history(snapshot["id"])
             self._record_custom_event(snapshot["id"], "replay_request", metadata)
             await self.flush_events()
         return snapshot

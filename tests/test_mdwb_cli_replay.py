@@ -55,11 +55,11 @@ def test_jobs_replay_success(monkeypatch, tmp_path: Path):
     client = _monkeypatch_client(monkeypatch, StubResponse(200, payload={"id": "job-123"}))
     monkeypatch.setattr(mdwb_cli, "_resolve_settings", lambda base: _fake_settings())
 
-    result = _invoke_cli(manifest)
+    result = _invoke_cli(manifest, "--priority", "normal")
 
     assert result.exit_code == 0
     assert client.posts[-1][0] == "/replay"
-    assert client.posts[-1][1] == {"manifest": {"url": "https://example.com"}}
+    assert client.posts[-1][1] == {"manifest": {"url": "https://example.com"}, "priority": "normal"}
     assert "Replay submitted" in result.output
     assert "job-123" in result.output
 

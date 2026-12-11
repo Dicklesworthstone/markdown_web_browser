@@ -54,6 +54,8 @@ def install_http(monkeypatch):
 
 @pytest.mark.parametrize("arguments,body", [
     ([], {}),
+    (["--priority", "normal"], {"priority": "normal"}),
+    (["--priority", "critical"], {"priority": "critical"}),
     (["--no-semantic-post"], {"semantic_post_enabled": False}),
     (["--semantic-post"], {"semantic_post_enabled": True}),
     (["--ocr-policy", "luna", "--semantic-post-max-chars", "25000"],

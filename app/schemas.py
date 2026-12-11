@@ -14,7 +14,9 @@ from pydantic import (
     computed_field,
     Field,
     HttpUrl,
+    SerializerFunctionWrapHandler,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -75,14 +77,32 @@ def validate_profile_id(value: str) -> str:
 
 ProfileId = Annotated[str, AfterValidator(validate_profile_id)]
 OCRPolicyId = Annotated[str, AfterValidator(validate_ocr_policy)]
+CapturePriority = Literal["critical", "high", "normal", "low"]
 
 
-class JobCreateRequest(BaseModel):
+class _PriorityRequest(BaseModel):
+    """Serialize scheduling changes without changing existing default receipts."""
+
+    @model_serializer(mode="wrap")
+    def _serialize_priority(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        result = handler(self)
+        # Normal admission and an omitted priority have the same identity. An
+        # override's default is None, so explicit normal still resets a source.
+        if result.get("priority") == type(self).model_fields["priority"].default:
+            result.pop("priority", None)
+        return result
+
+
+class JobCreateRequest(_PriorityRequest):
     """Payload clients submit to kick off a capture job."""
 
     model_config = ConfigDict(extra="forbid")
     ocr_policy: OCRPolicyId | None = None
     tags: list[str] = Field(default_factory=list, max_length=100)
+    priority: CapturePriority = Field(
+        default="normal",
+        description="Redis capture queue; local execution retains admission order",
+    )
 
     url: str = Field(description="Target URL to capture")
 
@@ -149,11 +169,14 @@ class JobCreateRequest(BaseModel):
     )
 
 
-class ReplayRequest(BaseModel):
+class ReplayRequest(_PriorityRequest):
     """Payload for replaying a stored manifest."""
 
     model_config = ConfigDict(extra="forbid")
     manifest: dict[str, Any] = Field(description="Manifest JSON to replay")
+    priority: CapturePriority | None = Field(
+        default=None, description="Queue override; omitted or null inherits the manifest request",
+    )
 
     @field_validator("manifest")
     @classmethod
@@ -757,7 +780,7 @@ class WebhookDeleteRequest(BaseModel):
         return self
 
 
-class BatchJobRequest(BaseModel):
+class BatchJobRequest(_PriorityRequest):
     """Submit N URLs in one round-trip; each becomes its own job.
 
     Agents use this for "process this list of pages" workflows so they don't
@@ -772,6 +795,7 @@ class BatchJobRequest(BaseModel):
     profile_id: ProfileId | None = Field(default=None)
     reuse_cache: bool = True
     ocr_policy: OCRPolicyId | None = None
+    priority: CapturePriority = Field(default="normal", description="Redis queue for every child capture")
     tags: list[str] = Field(
         default_factory=list,
         description="Free-form labels (e.g. 'dataset:2026-q1', 'team:research') for later /jobs filtering",
@@ -899,7 +923,7 @@ class StructuredResult(BaseModel):
     profile_id: str | None = None
 
 
-class CrawlRequest(BaseModel):
+class CrawlRequest(_PriorityRequest):
     """Request a bounded breadth-first crawl via the existing capture pipeline.
 
     Agents use this to bulk-discover and capture multiple pages sharing a domain in one
@@ -928,6 +952,7 @@ class CrawlRequest(BaseModel):
         default=500, ge=0, le=60_000, description="Minimum spacing between page admissions (ms)"
     )
     reuse_cache: bool = Field(default=True, description="Reuse content-addressed captures")
+    priority: CapturePriority = Field(default="normal", description="Redis queue for every child capture")
     profile_id: ProfileId | None = Field(
         default=None, description="Auth profile id (passed to each child job)"
     )
@@ -1627,10 +1652,13 @@ class EmbedderStatsResponse(BaseModel):
     )
 
 
-class JobReprocessRequest(BaseModel):
+class JobReprocessRequest(_PriorityRequest):
     """OCR-only overrides for a new job using an existing captured source."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
+    priority: CapturePriority | None = Field(
+        default=None, description="Queue override; omitted or null inherits the source request",
+    )
 
     ocr_policy: OCRPolicyId | None = Field(
         default=None, description="OCR policy override; omitted or null inherits the source request.",
@@ -1655,13 +1683,16 @@ class JobReprocessResponse(BaseModel):
     source_checkpoint_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
-class JobReplayRequest(BaseModel):
+class JobReplayRequest(_PriorityRequest):
     """Request for POST /jobs/{id}/replay — re-emit as a fresh run."""
 
     model_config = ConfigDict(extra="forbid")
     reuse_cache: bool = True
     profile_id: ProfileId | None = None
     ocr_policy: OCRPolicyId | None = None
+    priority: CapturePriority | None = Field(
+        default=None, description="Queue override; omitted or null inherits the source request",
+    )
 
 
 class JobReplayResponse(BaseModel):

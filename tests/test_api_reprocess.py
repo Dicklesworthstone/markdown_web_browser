@@ -49,6 +49,8 @@ def reprocess_api(monkeypatch):
 
 @pytest.mark.parametrize("body", [
     {},
+    {"priority": "normal"},
+    {"priority": "critical"},
     {"semantic_post_enabled": False},
     {"ocr_policy": "luna", "semantic_post_enabled": True, "semantic_post_max_chars": 25000},
     {"ocr_policy": None, "semantic_post_enabled": None, "semantic_post_max_chars": None},
@@ -72,6 +74,8 @@ def test_reprocess_admits_once_and_preserves_explicit_overrides(reprocess_api, b
     {"long_side_px": 1024},
     {"reuse_cache": True},
     {"tags": ["changed"]},
+    {"priority": "urgent"},
+    {"priority": 0},
     {"ocr_policy": "unknown-policy"},
     {"semantic_post_enabled": "false"},
     {"semantic_post_enabled": 0},
@@ -150,7 +154,7 @@ def test_reprocess_is_discoverable_with_strict_override_schema(reprocess_api):
     request = openapi["components"]["schemas"]["JobReprocessRequest"]
     assert request["additionalProperties"] is False
     assert set(request["properties"]) == {
-        "ocr_policy", "semantic_post_enabled", "semantic_post_max_chars",
+        "ocr_policy", "semantic_post_enabled", "semantic_post_max_chars", "priority",
     }
     endpoint = openapi["paths"]["/jobs/{job_id}/reprocess"]["post"]
     assert endpoint["responses"]["202"]["content"]["application/json"]["schema"] == {

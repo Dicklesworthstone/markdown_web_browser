@@ -623,8 +623,13 @@ Queue configuration reads `REDIS_URL` and `QUEUE_MAX_JOBS` (10),
 `QUEUE_KEEP_RESULT` (3600 seconds), `QUEUE_MAX_RETRIES` (3), and
 `QUEUE_RETRY_DELAY` (60 seconds). Concurrency and timeout must be positive;
 retention/retry counts/delay must be nonnegative.
-Set `MDWB_JOB_BACKEND=redis` on the API to submit uncached captures to the normal
-Arq queue. Run `uv run --python 3.13 python scripts/run_worker.py` with the same
+Set `MDWB_JOB_BACKEND=redis` on the API to submit uncached captures to the Arq
+queue selected by the request's `priority`: `critical`, `high`, `normal` (the
+default), or `low`. Batch and crawl requests carry their selection through to
+every child, including recovered admissions. Reprocessing and replay inherit
+the saved selection unless overridden. Priority affects Redis dispatch, not
+content cache identity or local execution order.
+Run `uv run --python 3.13 python scripts/run_worker.py` with the same
 Redis URL, SQLite database, cache root, capture settings and profile directory
 as the API. The launcher consumes critical, high, normal and low queues by
 default, rotating admission among ready queues so low-priority jobs progress

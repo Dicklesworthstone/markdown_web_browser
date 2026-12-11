@@ -134,6 +134,7 @@ def test_lost_crawl_receipt_recovery_replays_all_frozen_options_and_safe_api_pat
         "crawl", "https://BÜCHER.example/start?x=1&y=2", "--max-pages", "7", "--max-depth", "2",
         "--max-concurrency", "3", "--crawl-delay-ms", "1200", "--domain-allowlist", "BÜCHER.example.:443,docs.example",
         "--no-respect-robots", "--no-cache", "--profile", "research", "--ocr-policy", "focr",
+        "--priority", "high",
         "--no-watch", "--poll-interval", "0.4", "--no-http2", "--json", "--idempotency-key=--opaque-crawl",
     ])
     assert first.exit_code == 1, first.output
@@ -156,6 +157,7 @@ def test_lost_crawl_receipt_recovery_replays_all_frozen_options_and_safe_api_pat
         "max_concurrency": 3, "domain_allowlist": ["xn--bcher-kva.example", "docs.example"],
         "respect_robots_txt": False, "crawl_delay_ms": 1200, "reuse_cache": False,
         "profile_id": "research", "ocr_policy": "focr",
+        "priority": "high",
     }
     assert sleeps == [0.25, 0.5] and all(option["http2"] is False for option in options)
     assert all(client.is_closed for client in clients)

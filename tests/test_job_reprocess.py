@@ -15,18 +15,19 @@ from sqlmodel import Session
 from app.auth import current_owner, queued_owner
 import app.jobs as jobs
 from app.profiles import import_profile, profile_state_path
-from app.queue import JobQueue
+from app.queue import JobPriority, JobQueue
 from app.schemas import JobCreateRequest, JobReprocessRequest
 from app.store import CaptureSourceCheckpoint, StorageConfig, Store
 from tests.test_capture_profiles import _state
 from tests.test_job_manager import _checkpoint_fixture
 
 
-async def _saved_source(tmp_path, monkeypatch, storage, *, status="DONE", profile=False):
+async def _saved_source(tmp_path, monkeypatch, storage, *, status="DONE", profile=False, priority="normal"):
     url = "https://example.com/frozen-invoice"
     source = await _checkpoint_fixture(tmp_path, url)
     request = JobCreateRequest(
         url=url, profile_id="work" if profile else None, reuse_cache=False,
+        priority=priority,
         ocr_policy="olmOCR-2-7B-1025-FP8", long_side_px=1288,
         tags=["invoice:original"], semantic_post_enabled=True, semantic_post_max_chars=4321,
     )
@@ -78,7 +79,10 @@ def _forbid_browser_and_credentials(monkeypatch, manager):
 
 
 @pytest.mark.parametrize("source_status", ["DONE", "FAILED", "CANCELLED"])
-async def test_reprocess_terminal_source_preserves_pixels_and_uses_new_ocr(tmp_path, monkeypatch, source_status):
+@pytest.mark.parametrize("priority_override", [None, "normal"])
+async def test_reprocess_terminal_source_preserves_pixels_and_uses_new_ocr(
+    tmp_path, monkeypatch, source_status, priority_override,
+):
     profiles = tmp_path / "profiles"
     settings = replace(jobs.global_settings, storage=replace(jobs.global_settings.storage, profiles_root=profiles))
     monkeypatch.setattr(jobs, "global_settings", settings)
@@ -89,7 +93,7 @@ async def test_reprocess_terminal_source_preserves_pixels_and_uses_new_ocr(tmp_p
         try:
             profile = import_profile(profiles, "work", _state("saved-secret"), expected_revision=None)
             request, source, source_identity, digest = await _saved_source(
-                tmp_path, monkeypatch, storage, status=source_status, profile=True,
+                tmp_path, monkeypatch, storage, status=source_status, profile=True, priority="high",
             )
             record = storage.fetch_run("source")
             assert record is not None
@@ -131,6 +135,7 @@ async def test_reprocess_terminal_source_preserves_pixels_and_uses_new_ocr(tmp_p
                 assert target_request.ocr_policy == "olmOCR-2-7B-1025"
                 assert target_request.semantic_post_enabled is False
                 assert target_request.semantic_post_max_chars == 1200
+                assert target_request.priority == (priority_override or "high")
                 entered.set()
                 await release.wait()
                 capture.manifest.backend_id = "new-ocr-backend"
@@ -142,6 +147,7 @@ async def test_reprocess_terminal_source_preserves_pixels_and_uses_new_ocr(tmp_p
             monkeypatch.setattr(jobs, "_run_ocr_pipeline", new_ocr)
             result = await manager.reprocess_job("source", JobReprocessRequest(
                 ocr_policy="olmOCR-2-7B-1025", semantic_post_enabled=False, semantic_post_max_chars=1200,
+                priority=priority_override,
             ))
             target = result["new_job_id"]
             assert result["original_job_id"] == "source" and target != "source"
@@ -225,12 +231,13 @@ async def test_reprocess_redis_admission_owns_evidence_before_delivery(tmp_path,
     manager = jobs.JobManager(store=storage, dispatch_queue=queue)
     worker = jobs.JobManager(store=storage)
     try:
-        request, source, _, digest = await _saved_source(tmp_path, monkeypatch, storage)
+        request, source, _, digest = await _saved_source(tmp_path, monkeypatch, storage, priority="critical")
         _forbid_browser_and_credentials(monkeypatch, manager)
         _forbid_browser_and_credentials(monkeypatch, worker)
 
         async def enqueue(*args, **kwargs):
             target = kwargs["job_id"]
+            assert kwargs["priority"] == JobPriority.CRITICAL
             assert storage.capture_source_digest(job_id=target, owner=None) == digest
             identity = storage.capture_source_identity(job_id=target, owner=None)
             assert identity is not None and identity["request"] == kwargs["request_options"]

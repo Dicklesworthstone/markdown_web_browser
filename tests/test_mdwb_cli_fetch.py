@@ -184,11 +184,29 @@ def test_fetch_cache_flag(monkeypatch):
             "fetch",
             "https://cache.example",
             "--no-cache",
+            "--priority", "high",
         ],
     )
 
     assert result.exit_code == 0
     assert calls and calls[0]["reuse_cache"] is False
+    assert calls[0]["priority"] == "high"
+
+
+@pytest.mark.parametrize("command", [
+    ["fetch", "https://example.com/"],
+    ["crawl", "https://example.com/"],
+    ["batch", "--url", "https://example.com/"],
+    ["agent", "capture", "https://example.com/"],
+    ["rerun", "source"],
+    ["jobs", "retry", "source"],
+    ["jobs", "reprocess", "source"],
+])
+def test_priority_rejects_unknown_values_before_http(monkeypatch, command):
+    monkeypatch.setattr(mdwb_cli, "_client", lambda *args, **kwargs: pytest.fail("Invalid priority reached HTTP"))
+    result = runner.invoke(mdwb_cli.cli, [*command, "--priority", "urgent"])
+    assert result.exit_code == 2
+    assert "urgent" in result.output
 
 
 @pytest.mark.parametrize("policy", [None, "luna", "haiku", "hydrogen"])

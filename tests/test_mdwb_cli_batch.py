@@ -101,6 +101,7 @@ def test_batch_waits_for_every_terminal_outcome(install_http, terminal, json_out
             assert json.loads(request.content) == {
                 "urls": [item["url"] for item in items], "reuse_cache": True,
                 "profile_id": "research", "ocr_policy": "focr", "tags": ["dataset", "review"],
+                "priority": "critical",
             }
             return httpx.Response(202, json=admission)
         assert request.url.path == "/batches/batch-1", "Watch the parent, including not-yet-admitted slots"
@@ -110,6 +111,7 @@ def test_batch_waits_for_every_terminal_outcome(install_http, terminal, json_out
     arguments = [
         "batch", "--url", items[0]["url"], "--url", items[1]["url"], "--watch", "--no-http2",
         "--profile", "research", "--ocr-policy", "focr", "--tag", "dataset", "--tag", "review",
+        "--priority", "critical",
     ]
     if json_output:
         arguments.append("--json")
@@ -187,12 +189,16 @@ def test_rerun_and_retry_report_final_outcome(install_http, command, terminal, j
         if request.method == "POST":
             suffix = "rerun" if command[0] == "rerun" else "replay"
             assert request.url.path == f"/jobs/original/{suffix}"
+            if suffix == "rerun":
+                assert request.url.params["priority"] == "normal"
+            else:
+                assert json.loads(request.content)["priority"] == "normal"
             return httpx.Response(202, json=admission)
         assert request.url.path == "/jobs/replacement"
         return httpx.Response(200, json=_snapshot("replacement", states.pop(0)))
 
     clients, _, _ = install_http(serve)
-    result = CliRunner().invoke(mdwb_cli.cli, command + (["--json"] if json_output else []))
+    result = CliRunner().invoke(mdwb_cli.cli, command + ["--priority", "normal"] + (["--json"] if json_output else []))
     assert result.exit_code == (0 if terminal == "DONE" else 1), result.output
     assert not states and all(client.is_closed for client in clients)
     if json_output:
@@ -439,6 +445,7 @@ def test_lost_batch_receipt_emits_an_exact_recovery_command_without_credentials(
     urls = ["https://example.org/one?x=1&y=2", "https://example.org/two"]
     result = CliRunner().invoke(mdwb_cli.cli, [
         "batch", "-", "--profile", "research", "--ocr-policy", "focr", "--tag", "two words",
+        "--priority", "low",
         "--no-cache", "--no-watch", "--poll-interval", "2", "--no-http2", "--json",
     ], input="\n".join(urls))
     assert result.exit_code == 1, result.output
@@ -452,6 +459,8 @@ def test_lost_batch_receipt_emits_an_exact_recovery_command_without_credentials(
     assert recovery[recovery.index("--api-base") + 1] == "https://api.example/prefix"
     assert "--profile=research" in recovery
     assert "--ocr-policy=focr" in recovery
+    assert "--priority=low" in recovery
+    assert json.loads(calls[0].content)["priority"] == "low"
     assert "--tag=two words" in recovery
     assert {"--no-cache", "--no-watch", "--no-http2", "--json"}.issubset(recovery)
     assert all(secret not in result.output for secret in ("private-key", "secret", "hidden", "fragment"))

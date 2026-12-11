@@ -76,6 +76,7 @@ from app.jobs import (
 from app.schemas import (
     BatchJobItem,
     BatchJobRequest,
+    CapturePriority,
     BatchJobResponse,
     BatchListResponse,
     CitationRequest,
@@ -1157,6 +1158,7 @@ async def batch_create_jobs(request: BatchJobRequest, http_request: Request) -> 
                 profile_id=request.profile_id,
                 reuse_cache=request.reuse_cache,
                 ocr_policy=request.ocr_policy,
+                priority=request.priority,
             )
             snapshot = await _call_create_job(job_request, tags=request.tags, owner=owner)
             cache_hit_flag = bool(snapshot.get("cache_hit"))
@@ -1319,6 +1321,7 @@ async def rerun_job(
     job_id: str,
     http_request: Request,
     reuse_cache: bool = False,
+    priority: CapturePriority | None = Query(None, description="Queue override; omitted inherits the source request"),
 ) -> JobRerunResponse:
     """Re-capture the same URL with the same profile/OCR/tags.
 
@@ -1334,6 +1337,8 @@ async def rerun_job(
         new_request = await _request_for_recapture(
             job_id, snapshot, owner=owner, reuse_cache=reuse_cache,
         )
+        if priority is not None:
+            new_request.priority = priority
         new_snapshot = await _call_create_job(new_request, tags=new_request.tags, owner=owner)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1644,13 +1649,18 @@ async def replay_job(request: ReplayRequest, http_request: Request) -> JobSnapsh
     """Replay a stored manifest by enqueueing a new capture with the same URL/profile."""
     owner = get_request_owner(http_request)
     try:
+        manifest = request.manifest
+        if request.priority is not None:
+            options = request_from_manifest(manifest)
+            options.priority = request.priority
+            manifest = {**manifest, "request_options": options.model_dump(mode="json")}
         if owner is not None:
             try:
-                snapshot = await JOB_MANAGER.replay_job(request.manifest, owner=owner)
+                snapshot = await JOB_MANAGER.replay_job(manifest, owner=owner)
             except TypeError:
-                snapshot = await JOB_MANAGER.replay_job(request.manifest)
+                snapshot = await JOB_MANAGER.replay_job(manifest)
         else:
-            snapshot = await JOB_MANAGER.replay_job(request.manifest)
+            snapshot = await JOB_MANAGER.replay_job(manifest)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return _snapshot_to_response(snapshot)
@@ -3240,6 +3250,8 @@ async def job_replay(
             new_request.profile_id = request.profile_id
         if request.ocr_policy is not None:
             new_request.ocr_policy = request.ocr_policy
+        if request.priority is not None:
+            new_request.priority = request.priority
         new_snapshot = await _call_create_job(new_request, tags=new_request.tags, owner=owner)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
