@@ -297,6 +297,141 @@ def test_http_reembedding_backend_failure_preserves_searchable_index(
         reopened.engine.dispose()
 
 
+def _stored_index(store: Store, job_id: str) -> tuple:
+    from app.store import RunRecord
+
+    with store.session() as session:
+        run = session.get(RunRecord, job_id)
+        return (
+            (run.embedding_model, run.embedding_dim) if run else None,
+            *(tuple(tuple(row) for row in session.connection().exec_driver_sql(
+                f"SELECT * FROM {table} WHERE run_id = ? ORDER BY section_id", (job_id,),
+            )) for table in ("section_embeddings", "section_embedding_meta", "section_embedding_sources")),
+        )
+
+
+@pytest.mark.parametrize("replace", [False, True])
+@pytest.mark.parametrize("race", ["source", "deleted", "revoked", "reused-id"])
+def test_http_index_publication_rechecks_current_run_and_revision(
+    store: Store, monkeypatch: pytest.MonkeyPatch, race: str, replace: bool,
+) -> None:
+    import app.embedders as embedders
+    import app.main as main
+    from app.auth import AuthContext, ResourceOwner
+    from app.store import RunRecord
+
+    store.write_markdown(job_id="first", content="# Guide\nOriginal instructions.\n")
+    if race == "revoked":
+        actor = AuthContext(1, "Alice", "alice", 100, "alice")
+        monkeypatch.setattr(main, "authenticate", lambda *args: actor)
+        with store.session() as session:
+            run = session.get(RunRecord, "first")
+            assert run is not None and actor.owner_key is not None
+            run.owner_key = actor.owner_key
+            session.add(run)
+            session.add(ResourceOwner(resource="job:first", owner_key=actor.owner_key))
+            session.commit()
+    published = []
+
+    class RacingEmbedder(HashBucketEmbedder):
+        def embed_batch(self, texts):
+            # A separate transaction wins while provider input is in flight.
+            if race == "source":
+                store._paths_for_job("first").markdown_path.write_text(
+                    "# Guide\nNew instructions.\n", encoding="utf-8",
+                )
+                store.upsert_embeddings(
+                    run_id="first", sections=[SectionEmbedding("new", 0, 0, _vector(1, 0))],
+                )
+            elif race == "revoked":
+                with store.session() as session:
+                    grant = session.get(ResourceOwner, "job:first")
+                    assert grant is not None
+                    session.delete(grant)
+                    session.commit()
+            else:
+                assert store.delete_run("first")
+                if race == "reused-id":
+                    store.allocate_run(
+                        job_id="first", url="https://example.com/replacement",
+                        started_at=datetime.now(timezone.utc),
+                    )
+            published.append(_stored_index(store, "first"))
+            return [_vector(0, 1) for _ in texts]
+
+    monkeypatch.setattr(main, "store", store)
+    monkeypatch.setitem(embedders._EMBEDDERS, "hash-bucket-v1", RacingEmbedder())
+    payload = {"replace": replace}
+    if race != "source":
+        payload["sections"] = ["Custom input"]
+    response = TestClient(main.app).post("/jobs/first/embeddings/store", json=payload)
+    assert len(published) == 1
+    assert response.status_code == (409 if race in {"source", "reused-id"} else 404), response.text
+    assert _stored_index(store, "first") == published[0]
+
+
+@pytest.mark.parametrize("target", ["missing", "canonical-limit", "custom-limit", "byte-limit"])
+def test_http_index_rejects_missing_or_unbounded_input_before_embedding(
+    store: Store, monkeypatch: pytest.MonkeyPatch, target: str,
+) -> None:
+    import app.main as main
+    import app.retrieval as retrieval
+
+    monkeypatch.setattr(main, "store", store)
+    monkeypatch.setattr(retrieval, "MAX_INDEX_REBUILD_SECTIONS", 2)
+    monkeypatch.setattr(retrieval, "MAX_MARKDOWN_BYTES", 128)
+    store.write_markdown(job_id="first", content="# One\nFirst.\n# Two\nSecond.\n# Three\nThird.\n")
+    before = _stored_index(store, "first")
+    attempted = []
+
+    async def provider(model, texts):
+        attempted.append(texts)
+        return EMBEDDING_DIM, [_vector(1, 0) for _ in texts], "a" * 64
+
+    monkeypatch.setattr(main, "_embed_texts", provider)
+    job_id = "absent" if target == "missing" else "first"
+    sections = {
+        "missing": ["custom"], "canonical-limit": None, "custom-limit": ["a", "b", "c"],
+        "byte-limit": ["é" * 40, "é" * 40],
+    }[target]
+    response = TestClient(main.app).post(
+        f"/jobs/{job_id}/embeddings/store", json={"replace": True, "sections": sections},
+    )
+    assert response.status_code == (404 if target == "missing" else 413), response.text
+    assert attempted == []
+    assert _stored_index(store, "first") == before
+    assert _stored_index(store, "absent") == (None, (), (), ())
+
+
+def test_http_empty_index_replacement_rolls_back_if_run_metadata_cannot_be_cleared(
+    store: Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.main as main
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    monkeypatch.setattr(main, "store", store)
+    store.write_markdown(job_id="first", content="# Guide\nOriginal instructions.\n")
+    before = _stored_index(store, "first")
+    store._paths_for_job("first").markdown_path.write_text("", encoding="utf-8")
+    failed = []
+
+    def reject_metadata(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("UPDATE runs SET embedding_model"):
+            failed.append(statement)
+            raise RuntimeError("injected metadata failure")
+
+    event.listen(Engine, "before_cursor_execute", reject_metadata)
+    try:
+        response = TestClient(main.app, raise_server_exceptions=False).post(
+            "/jobs/first/embeddings/store", json={"replace": True},
+        )
+    finally:
+        event.remove(Engine, "before_cursor_execute", reject_metadata)
+    assert failed and response.status_code == 500
+    assert _stored_index(store, "first") == before
+
+
 @pytest.mark.parametrize("replace", [False, True])
 def test_http_reembedding_honors_append_and_replace(
     store: Store, monkeypatch: pytest.MonkeyPatch, replace: bool

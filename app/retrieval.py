@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import bisect
 from dataclasses import dataclass
+from datetime import datetime
 from functools import partial
 import hashlib
 import re
@@ -55,6 +56,18 @@ class IndexRebuildSource:
     job_id: str
     url: str
     markdown_sha256: str
+    sections: list[dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class IndexWriteSource:
+    """Capture identity and provider inputs for a single-job index write."""
+
+    job_id: str
+    started_at: datetime
+    cache_path: str
+    manifest_path: str
+    markdown_sha256: str | None
     sections: list[dict[str, Any]]
 
 
@@ -146,13 +159,39 @@ def _read_markdown(store: Store, job_id: str, *, record: RunRecord | None = None
     return content.decode("utf-8")
 
 
-def read_index_source(store: Store, job_id: str) -> tuple[str, list[dict[str, Any]]]:
-    """Read the canonical index input off-loop before generating any vectors."""
-    markdown = _read_markdown(store, job_id)
-    return (
-        hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
-        _extract_sections_for_embedding(markdown, job_id=job_id),
-    )
+def read_index_source(
+    store: Store, job_id: str, *, owner: str | None, sections: Sequence[str] | None,
+) -> IndexWriteSource:
+    """Authorize and bound the input before starting potentially remote work."""
+    with store.session() as session:
+        session.connection().exec_driver_sql("BEGIN")
+        record = store._owned_index_record(session, job_id=job_id, owner=owner)
+        digest = None
+        if sections:
+            if len(sections) > MAX_INDEX_REBUILD_SECTIONS:
+                raise IndexRebuildError(
+                    "source_too_large", f"At most {MAX_INDEX_REBUILD_SECTIONS} sections may be indexed", 413,
+                )
+            specs = []
+            remaining = MAX_MARKDOWN_BYTES
+            for i, value in enumerate(sections):
+                if len(value) > remaining or (size := len(value.encode("utf-8"))) > remaining:
+                    raise IndexRebuildError(
+                        "source_too_large", f"Section input exceeds {MAX_MARKDOWN_BYTES} bytes", 413,
+                    )
+                remaining -= size
+                if text := value.strip():
+                    specs.append({
+                        "section_id": f"{job_id}-{i}", "tile_start": i, "tile_end": i + 1, "text": text,
+                    })
+        else:
+            markdown = _read_markdown(store, job_id, record=record)
+            digest = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+            specs = _rebuild_sections(markdown, job_id=job_id)
+        return IndexWriteSource(
+            job_id=record.id, started_at=record.started_at, cache_path=record.cache_path,
+            manifest_path=record.manifest_path, markdown_sha256=digest, sections=specs,
+        )
 
 
 def _read_rebuild_markdown(store: Store, record: RunRecord) -> str:
@@ -198,13 +237,13 @@ def read_rebuild_source(
 
 
 def build_rebuild_embeddings(
-    source: IndexRebuildSource,
+    source: IndexRebuildSource | IndexWriteSource,
     *,
     model: str,
     vectors: Sequence[Sequence[float]],
     embedding_space: str,
 ) -> list[SectionEmbedding]:
-    """Bind every provider result to the exact canonical passage supplied to it."""
+    """Bind only canonical passages. Caller-supplied sections have no captured source."""
     if len(vectors) != len(source.sections):
         raise ValueError("Embedding provider returned an unexpected number of vectors")
     return [
@@ -216,7 +255,7 @@ def build_rebuild_embeddings(
                 start_char=spec["start_char"], end_char=spec["end_char"],
                 text_sha256=hashlib.sha256(spec["text"].encode("utf-8")).hexdigest(),
                 embedding_space=embedding_space,
-            ),
+            ) if source.markdown_sha256 is not None else None,
         )
         for spec, vector in zip(source.sections, vectors, strict=True)
     ]

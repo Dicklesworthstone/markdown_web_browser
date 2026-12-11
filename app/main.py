@@ -2104,6 +2104,7 @@ async def public_share_view(token: str) -> JobSharePublicResponse:
 async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> EmbeddingStoreResponse:
     """Re-compute and persist section embeddings (any model in /embedders)."""
     from app.embedders import list_embedders
+    from app.retrieval import IndexRebuildError, build_rebuild_embeddings, read_index_source
 
     model = request.model or settings.embedders.default_model
     if model not in list_embedders():
@@ -2112,100 +2113,46 @@ async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> Embed
             detail=f"Unknown embedder {model!r}; known: {list_embedders()}",
         )
     active_store = _active_store()
-    section_specs: list[dict[str, Any]] = []
-    document_sha256: str | None = None
-    if request.sections:
-        for i, raw_text in enumerate(request.sections):
-            if str(raw_text).strip():
-                section_specs.append(
-                    {
-                        "section_id": f"{job_id}-{i}",
-                        "tile_start": i,
-                        "tile_end": i + 1,
-                        "text": str(raw_text).strip(),
-                    }
-                )
-    else:
-        from app.retrieval import read_index_source
-
-        try:
-            document_sha256, section_specs = await active_store._run_file_io(
-                read_index_source, active_store, job_id,
-            )
-        except (KeyError, FileNotFoundError) as exc:
-            raise HTTPException(status_code=404, detail="Capture Markdown not found") from exc
-        except UnicodeError as exc:
-            raise HTTPException(status_code=422, detail="Capture Markdown is not UTF-8") from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=413, detail=str(exc)) from exc
-
-    import hashlib
-    from app.embeddings import EmbeddingSource, SectionEmbedding
+    owner = current_owner()
+    try:
+        source = await active_store._run_file_io(partial(
+            read_index_source, active_store, job_id, owner=owner, sections=request.sections,
+        ))
+    except IndexRebuildError as exc:
+        raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
+    except (KeyError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail="Capture Markdown not found") from exc
+    except UnicodeError as exc:
+        raise HTTPException(status_code=422, detail="Capture Markdown is not UTF-8") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
 
     try:
-        dim, vectors, space = await _embed_texts(
-            model, [spec["text"] for spec in section_specs]
-        )
+        dim, vectors, space = await _embed_texts(model, [spec["text"] for spec in source.sections])
+        sections = await active_store._run_file_io(partial(
+            build_rebuild_embeddings, source, model=model, vectors=vectors, embedding_space=space,
+        ))
     except Exception as exc:
-        raise HTTPException(
-            status_code=503, detail=f"embedder {model} failed: {exc}"
-        ) from exc
+        raise HTTPException(status_code=503, detail=f"embedder {model} failed") from exc
 
-    if not section_specs:
-        # An empty canonical replacement still replaces the prior index. Keep
-        # append requests non-destructive and report the vectors actually removed.
-        replaced = (
-            await active_store.adelete_section_embeddings(job_id=job_id) if request.replace else 0
-        )
-        return EmbeddingStoreResponse(
-            job_id=job_id, model=model, stored=0, replaced=replaced, dim=dim
-        )
-    section_objs = [
-        SectionEmbedding(
-            section_id=spec["section_id"],
-            tile_start=spec["tile_start"],
-            tile_end=spec["tile_end"],
-            vector=vector,
-            model=model,
-            dim=len(vector),
-            source=EmbeddingSource(
-                markdown_sha256=document_sha256,
-                start_char=spec["start_char"], end_char=spec["end_char"],
-                text_sha256=hashlib.sha256(spec["text"].encode("utf-8")).hexdigest(),
-                embedding_space=space,
-            ) if document_sha256 is not None else None,
-        )
-        for spec, vector in zip(section_specs, vectors, strict=True)
-    ]
-
-    # The store validates and replaces vectors in one transaction. Never delete
-    # the searchable index before model loading, generation and validation succeed.
     try:
-        if hasattr(active_store, "aupsert_embeddings"):
-            await active_store.aupsert_embeddings(
-                run_id=job_id,
-                sections=section_objs,
-                model=model,
-                replace_run=request.replace,
-            )
-        else:
-            await asyncio.to_thread(
-                active_store.upsert_embeddings,
-                run_id=job_id,
-                sections=section_objs,
-                model=model,
-                replace_run=request.replace,
-            )
+        removed = await active_store._run_file_io(partial(
+            active_store.publish_index_embeddings, source, owner=owner, sections=sections,
+            model=model, replace_run=request.replace,
+        ))
+    except IndexRebuildError as exc:
+        raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:  # pragma: no cover
-        raise HTTPException(status_code=500, detail=f"failed to persist embeddings: {exc}") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail="Failed to persist embeddings") from exc
 
     return EmbeddingStoreResponse(
         job_id=job_id,
         model=model,
-        stored=len(section_objs),
-        replaced=len(section_objs) if request.replace else 0,
+        stored=len(sections),
+        # The single-job endpoint counts replacement writes, or removals for an empty source.
+        replaced=(len(sections) or removed) if request.replace else 0,
         dim=dim,
     )
 

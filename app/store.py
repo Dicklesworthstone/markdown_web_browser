@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from app.capture import CaptureResult
     from app.citations import _SourceEvidence
     from app.embeddings import SectionEmbedding
+    from app.retrieval import IndexWriteSource
 
 LOGGER = logging.getLogger(__name__)
 
@@ -2693,16 +2694,14 @@ class Store:
             connection.exec_driver_sql("BEGIN")
             CrawlStore.validate_search_scope(connection, crawl_id, owner=scoped_owner)
 
-    def _index_rebuild_record(
-        self,
+    @staticmethod
+    def _owned_index_record(
         session: Session,
         *,
         job_id: str,
         owner: str | None,
-        crawl_id: str | None = None,
     ) -> RunRecord:
-        """Authorize the current completed source in the caller's transaction."""
-        from app.crawl_store import CrawlNotFoundError, CrawlStore
+        """Check both the capture and its current access grant in this transaction."""
         from app.retrieval import IndexRebuildError
 
         scoped_owner = current_owner()
@@ -2716,10 +2715,25 @@ class Store:
             or (grant is not None and grant.owner_key != scoped_owner)
         ):
             raise IndexRebuildError("capture_not_found", "Capture not found", 404)
+        return record
+
+    def _index_rebuild_record(
+        self,
+        session: Session,
+        *,
+        job_id: str,
+        owner: str | None,
+        crawl_id: str | None = None,
+    ) -> RunRecord:
+        """Authorize the current completed source in the caller's transaction."""
+        from app.crawl_store import CrawlNotFoundError, CrawlStore
+        from app.retrieval import IndexRebuildError
+
+        record = self._owned_index_record(session, job_id=job_id, owner=owner)
         if crawl_id is not None:
             connection = session.connection()
             try:
-                CrawlStore.validate_search_scope(connection, crawl_id, owner=scoped_owner)
+                CrawlStore.validate_search_scope(connection, crawl_id, owner=record.owner_key)
             except CrawlNotFoundError as exc:
                 raise IndexRebuildError("capture_not_found", "Capture not found in this crawl", 404) from exc
             if connection.exec_driver_sql(
@@ -4756,6 +4770,64 @@ class Store:
                 session.add(run)
             session.commit()
 
+    @staticmethod
+    def _write_index(
+        session: Session, record: RunRecord, sections: Sequence[SectionEmbedding],
+        *, model: str, replace_run: bool,
+    ) -> int:
+        """Write rows and run metadata together inside the caller's immediate transaction."""
+        from app.embeddings import upsert_embeddings as _upsert
+
+        connection = session.connection()
+        removed = 0
+        if replace_run:
+            removed = int(connection.exec_driver_sql(
+                "SELECT count(*) FROM section_embeddings WHERE run_id = ?", (record.id,),
+            ).scalar_one())
+        if sections:
+            metadata = _upsert(
+                session=session, run_id=record.id, sections=sections,
+                model=model, replace_run=replace_run, commit=False,
+            )
+            assert metadata is not None
+            record.embedding_model, record.embedding_dim = metadata
+        elif replace_run:
+            # An empty replacement also clears stale metadata left without vectors.
+            for table in ("section_embeddings", "section_embedding_meta", "section_embedding_sources"):
+                connection.exec_driver_sql(f"DELETE FROM {table} WHERE run_id = ?", (record.id,))
+            record.embedding_model = None
+            record.embedding_dim = None
+        session.add(record)
+        return removed
+
+    def publish_index_embeddings(
+        self, source: IndexWriteSource, *, owner: str | None, sections: Sequence[SectionEmbedding],
+        model: str, replace_run: bool,
+    ) -> int:
+        """Publish only if the authorized capture still matches the provider input."""
+        from app.retrieval import IndexRebuildError, _read_markdown
+
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            record = self._owned_index_record(session, job_id=source.job_id, owner=owner)
+            if (
+                record.started_at != source.started_at or record.cache_path != source.cache_path
+                or record.manifest_path != source.manifest_path
+            ):
+                raise IndexRebuildError("source_changed", "Capture changed during indexing", 409)
+            if source.markdown_sha256 is not None:
+                try:
+                    markdown = _read_markdown(self, source.job_id, record=record)
+                except (OSError, ValueError) as exc:
+                    raise IndexRebuildError(
+                        "source_changed", "Canonical Markdown became unavailable during indexing", 409,
+                    ) from exc
+                if hashlib.sha256(markdown.encode("utf-8")).hexdigest() != source.markdown_sha256:
+                    raise IndexRebuildError("source_changed", "Canonical Markdown changed during indexing", 409)
+            removed = self._write_index(session, record, sections, model=model, replace_run=replace_run)
+            session.commit()
+            return removed
+
     def replace_rebuilt_embeddings(
         self,
         *,
@@ -4767,7 +4839,7 @@ class Store:
         crawl_id: str | None = None,
     ) -> int:
         """Replace one canonical index only while its source and ownership still match."""
-        from app.embeddings import SectionEmbedding, upsert_embeddings as _upsert
+        from app.embeddings import SectionEmbedding
         from app.retrieval import IndexRebuildError, _read_rebuild_markdown, _rebuild_sections
 
         section_list = list(sections)
@@ -4808,26 +4880,7 @@ class Store:
                     raise ValueError("Rebuild embeddings do not match the canonical source")
                 seen.add(section.section_id)
 
-            removed = int(connection.exec_driver_sql(
-                "SELECT count(*) FROM section_embeddings WHERE run_id = ?", (job_id,),
-            ).scalar_one())
-            if section_list:
-                # The shared writer validates every vector and its space before
-                # deleting any previous row, and joins this transaction.
-                metadata = _upsert(
-                    session=session, run_id=job_id, sections=section_list,
-                    model=model, replace_run=True, commit=False,
-                )
-                assert metadata is not None
-                record.embedding_model, record.embedding_dim = metadata
-            else:
-                # Empty canonical input is authoritative, including stale
-                # metadata that survives without any vector rows.
-                for table in ("section_embeddings", "section_embedding_meta", "section_embedding_sources"):
-                    connection.exec_driver_sql(f"DELETE FROM {table} WHERE run_id = ?", (job_id,))
-                record.embedding_model = None
-                record.embedding_dim = None
-            session.add(record)
+            removed = self._write_index(session, record, section_list, model=model, replace_run=True)
             session.commit()
             return removed
 
