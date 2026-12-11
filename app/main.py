@@ -94,6 +94,7 @@ from app.schemas import (
     EmbeddingTextResponse,
     EmbeddingSearchResponse,
     JobCreateRequest,
+    JobSubmissionRequest,
     JobDiffRequest,
     JobDiffResponse,
     JobDiffSection,
@@ -881,7 +882,7 @@ async def schema_discovery() -> dict[str, Any]:
         },
         "endpoints": {
             "capture": {
-                "POST /jobs": "Submit a single URL. Returns 202 + JobSnapshot.",
+                "POST /jobs": "Submit a single URL with optional webhooks [{url, events}]. Callbacks are active from QUEUED. Retain Idempotency-Key to retry the whole submission. Returns 202 + JobSnapshot.",
                 "POST /jobs/batch": "Submit up to 200 ordered URL positions. Include Idempotency-Key for a durable parent that recovers pending work under queue pressure and returns the same child IDs on retry.",
                 "GET /batches": "List this owner's durable batches with bounded limit/offset pagination.",
                 "GET /batches/{id}": "Observe every ordered batch slot, including pending admissions and current child outcomes.",
@@ -1067,7 +1068,7 @@ async def _call_create_job(
 
 
 @app.post("/jobs", response_model=JobSnapshotResponse, status_code=status.HTTP_202_ACCEPTED)
-async def create_job(request: JobCreateRequest, http_request: Request) -> JobSnapshotResponse:
+async def create_job(request: JobSubmissionRequest, http_request: Request) -> JobSnapshotResponse:
     key = _request_idempotency_key(http_request)
     try:
         if key is None:

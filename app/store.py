@@ -2043,8 +2043,11 @@ class Store:
         admission_result: dict[str, Any] | None = None,
         batch_member: tuple[str, int] | None = None,
         batch_request: dict[str, Any] | None = None,
+        webhooks: Sequence[tuple[str, Sequence[str]]] = (),
     ) -> bool:
         """Commit admission once, or reuse an identical stable child reservation."""
+        if len(webhooks) > WEBHOOK_REGISTRATIONS_PER_JOB:
+            raise ValueError("This job has reached its webhook subscription limit")
         if backend not in {"local", "redis"}:
             raise ValueError("Capture backend must be local or redis")
         owner_scope = None
@@ -2248,6 +2251,15 @@ class Store:
             if member is not None:
                 member.admission_status, member.error = "admitted", None
                 session.add(member)
+            # Registration, the job receipt, and any QUEUED deliveries share
+            # the very first commit, even for an immediate cache hit. Existing
+            # admissions return above, so retries never add subscriptions.
+            if webhooks:
+                first_id = self._next_webhook_id(session)
+                for offset, (url, events) in enumerate(webhooks):
+                    session.add(WebhookRecord(
+                        id=first_id + offset, job_id=job_id, url=url, events=list(events),
+                    ))
             session.flush()
             snapshot["manifest_path"] = str(paths.manifest_path)
             self._append_event_in_session(
@@ -3186,6 +3198,14 @@ class Store:
             "enabled": enabled,
         }
 
+    @staticmethod
+    def _next_webhook_id(session: Session) -> int:
+        # Deleted subscriptions retain delivery receipts. Both registration
+        # paths hold BEGIN IMMEDIATE through allocation and commit.
+        last_hook = session.exec(select(func.max(WebhookRecord.id))).one() or 0
+        last_delivery = session.exec(select(func.max(WebhookDelivery.webhook_id))).one() or 0
+        return max(last_hook, last_delivery) + 1
+
     def register_webhook(self, *, job_id: str, url: str, events: Sequence[str]) -> WebhookRecord:
         normalized_events = sorted(set(events))
         owner = current_owner()
@@ -3206,12 +3226,8 @@ class Store:
             if record is None:
                 if len(hooks) >= WEBHOOK_REGISTRATIONS_PER_JOB:
                     raise ValueError("This job has reached its webhook subscription limit")
-                # Deleted subscriptions retain delivery receipts. Do not reuse
-                # their integer identity for a deliberate new subscription.
-                last_hook = session.exec(select(func.max(WebhookRecord.id))).one() or 0
-                last_delivery = session.exec(select(func.max(WebhookDelivery.webhook_id))).one() or 0
                 record = WebhookRecord(
-                    id=max(last_hook, last_delivery) + 1,
+                    id=self._next_webhook_id(session),
                     job_id=job_id, url=url, events=normalized_events,
                 )
                 session.add(record)

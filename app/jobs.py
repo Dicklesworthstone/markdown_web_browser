@@ -70,7 +70,10 @@ from app.ocr_client import (
 )
 from app.ocr_policy import resolve_model_policy, settings_for_policy
 from app.profiles import ProfileError, read_profile
-from app.schemas import BatchJobRequest, CrawlRequest, JobCreateRequest, JobReprocessRequest, ManifestMetadata
+from app.schemas import (
+    BatchJobRequest, CrawlRequest, JobCreateRequest, JobReprocessRequest,
+    JobSubmissionRequest, ManifestMetadata,
+)
 from app.settings import Settings, load_config, resolve_semantic_post_settings, settings as global_settings
 from app.store import (
     PREVIEW_TILE_BYTES, PREVIEW_TILE_LIMIT, CaptureAdmission, CaptureAdmissionGone,
@@ -226,6 +229,20 @@ class JobState(str, Enum):
     CANCELLED = "CANCELLED"
 
 
+type _AdmissionWebhooks = tuple[tuple[str, tuple[str, ...]], ...]
+
+
+def _webhook_events(url: str, events: Sequence[str] | None) -> tuple[str, ...]:
+    validate_network_url(url)
+    if urlparse(url).scheme not in {"http", "https"}:
+        raise ValueError("Webhook URL scheme must be http or https")
+    states = events or (JobState.DONE.value, JobState.FAILED.value)
+    for state in states:
+        if state not in JobState.__members__:
+            raise ValueError(f"Unsupported job state '{state}'")
+    return tuple(sorted(set(states)))
+
+
 class JobCapacityError(RuntimeError):
     """The API process has no remaining capture admission capacity."""
 
@@ -241,10 +258,15 @@ def _capture_admission(
     key: str, operation: str,
     request: JobCreateRequest | JobReprocessRequest | BatchJobRequest | CrawlRequest,
     *, source_job_id: str | None = None, tags: list[str] | None = None,
+    webhooks: _AdmissionWebhooks = (),
 ) -> CaptureAdmission:
     options = request.model_dump(mode="json")
     if isinstance(request, JobCreateRequest):
         options["tags"] = list(dict.fromkeys([*request.tags, *(tags or [])]))
+        if webhooks:
+            # Only this digest binds the receipt to callback destinations.
+            # Hook-free submissions keep their original admission identity.
+            options["webhooks"] = webhooks
     payload = json.dumps(
         {"operation": operation, "source_job_id": source_job_id, "request": options},
         sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
@@ -783,16 +805,24 @@ class JobManager:
         ``tags`` are persisted on the underlying RunRecord so agents can scope
         follow-up queries (e.g. all jobs in dataset:2026-q1) via GET /jobs?tag=...
         """
+        webhooks: _AdmissionWebhooks = ()
+        if isinstance(request, JobSubmissionRequest):
+            webhooks = tuple(sorted({
+                (hook.url, _webhook_events(hook.url, hook.events)) for hook in request.webhooks
+            }))
+            # Keep callback secrets out of queue messages, cache keys, capture
+            # checkpoints, published manifests and any future replay.
+            request = JobCreateRequest.model_validate(request.model_dump(exclude={"webhooks"}))
         if idempotency_key is not None:
             active_owner = current_owner()
             if owner is not None and owner != active_owner:
                 raise ValueError("Capture owner does not match the active owner context")
-            identity = _capture_admission(idempotency_key, "capture", request, tags=tags)
+            identity = _capture_admission(idempotency_key, "capture", request, tags=tags, webhooks=webhooks)
 
             async def submit() -> JobSnapshot:
                 return await self._submit_job(
                     request, tags=tags, owner=active_owner,
-                    stable_dispatch_id=uuid4().hex, admission=identity,
+                    stable_dispatch_id=uuid4().hex, admission=identity, webhooks=webhooks,
                 )
 
             _, snapshot = await self._idempotent_admission(identity, owner=active_owner, submit=submit)
@@ -804,7 +834,9 @@ class JobManager:
         self._submitting += 1
         admission: asyncio.Task[JobSnapshot] | None = None
         try:
-            admission = asyncio.create_task(self._submit_job(request, tags=tags, owner=owner))
+            admission = asyncio.create_task(
+                self._submit_job(request, tags=tags, owner=owner, webhooks=webhooks)
+            )
             self._admission_tasks.add(admission)
             # Cancellation reaches the child, whose admitted storage work drains
             # before it finishes. Shutdown also owns these pre-capture tasks.
@@ -1226,6 +1258,7 @@ class JobManager:
         local_dispatch: bool = False,
         admission: CaptureAdmission | None = None,
         batch_member: tuple[str, int] | None = None,
+        webhooks: _AdmissionWebhooks = (),
     ) -> JobSnapshot:
         def prepare() -> tuple[Settings, CaptureConfig, str, bool]:
             active_settings = settings_for_policy(global_settings, request.ocr_policy)
@@ -1305,7 +1338,7 @@ class JobManager:
             return await self._dispatch_capture(
                 request, capture_config, cache_key, active_settings, tags,
                 job_id=stable_dispatch_id, admission=admission,
-                batch_member=batch_member,
+                batch_member=batch_member, webhooks=webhooks,
             )
         # The CLI cannot attest to the loaded weights and tokenizer.
         # An interrupted job must finish the exact page it already captured.
@@ -1322,7 +1355,7 @@ class JobManager:
         if (is_remote or stable_dispatch_id is not None) and cache_record is None:
             return await self._dispatch_capture(
                 request, capture_config, cache_key, active_settings, tags,
-                job_id=stable_dispatch_id,
+                job_id=stable_dispatch_id, webhooks=webhooks,
             )
         local_options: dict[str, Any] | None = None
         inflight_job_id: str | None = None
@@ -1337,6 +1370,7 @@ class JobManager:
             await self._dispatch_capture(
                 request, capture_config, cache_key, active_settings, tags,
                 job_id=job_id, backend="local", source_job_id=inflight_job_id,
+                webhooks=webhooks,
             )
             saved = await _await_thread_write(
                 self.store.fetch_dispatch, job_id=job_id, owner=current_owner()
@@ -1643,6 +1677,7 @@ class JobManager:
         admission: CaptureAdmission | None = None,
         admission_result: dict[str, Any] | None = None,
         batch_member: tuple[str, int] | None = None,
+        webhooks: _AdmissionWebhooks = (),
     ) -> JobSnapshot:
         job_id = job_id or uuid4().hex
         backend = backend or ("redis" if self.dispatch_queue is not None else "local")
@@ -1679,6 +1714,7 @@ class JobManager:
                 admission_result=(admission_result or {}) if admission is not None else None,
                 batch_member=batch_member,
                 batch_request=request.model_dump(mode="json") if batch_member is not None else None,
+                webhooks=webhooks,
             )
         except DispatchCapacityError as exc:
             raise JobCapacityError(str(exc)) from exc
@@ -3324,17 +3360,7 @@ class JobManager:
         owner = current_owner()
         if owner is not None and not owns_resource(self.store, f"job:{job_id}", owner):
             raise KeyError(f"Job {job_id} not found")
-        validate_network_url(url)
-        if urlparse(url).scheme not in {"http", "https"}:
-            raise ValueError("Webhook URL scheme must be http or https")
-        valid_states = {member.value for member in JobState}
-        normalized: list[str] = []
-        for entry in events or [JobState.DONE.value, JobState.FAILED.value]:
-            if entry not in valid_states:
-                msg = f"Unsupported job state '{entry}'"
-                raise ValueError(msg)
-            normalized.append(entry)
-        normalized = sorted(set(normalized))
+        normalized = list(_webhook_events(url, events))
         entry = {"url": url, "events": normalized}
         try:
             record = self.store.register_webhook(job_id=job_id, url=url, events=normalized)

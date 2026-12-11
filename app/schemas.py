@@ -690,7 +690,8 @@ class EmbeddingSearchResponse(BaseModel):
 class WebhookRegistrationRequest(BaseModel):
     """Webhook callback registration payload."""
 
-    url: str = Field(description="Callback URL to invoke on job events")
+    model_config = ConfigDict(extra="forbid")
+    url: str = Field(max_length=8192, description="Callback URL to invoke on job events")
 
     @field_validator("url")
     @classmethod
@@ -711,7 +712,17 @@ class WebhookRegistrationRequest(BaseModel):
 
     events: list[str] | None = Field(
         default=None,
+        max_length=32,
         description="States that should trigger the webhook (defaults to DONE/FAILED)",
+    )
+
+
+class JobSubmissionRequest(JobCreateRequest):
+    """Subscriptions belong to this admission, never to replayable capture options."""
+
+    webhooks: list[WebhookRegistrationRequest] = Field(
+        default_factory=list, max_length=32,
+        description="Register these callbacks atomically before the first QUEUED snapshot",
     )
 
 

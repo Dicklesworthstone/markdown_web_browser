@@ -134,6 +134,111 @@ async def test_concurrent_public_retries_admit_and_execute_one_capture(capture_a
     assert api.calls == [job_id]
 
 
+@pytest.mark.parametrize("keyed", [True, False])
+async def test_submission_hooks_cover_the_first_event_and_an_immediate_cache_hit(capture_api, keyed):
+    api = capture_api
+    api.release.set()
+    body = {**_BODY, "reuse_cache": True}
+    source = await api.client.post("/jobs", json=body)
+    source_id = source.json()["id"]
+    await _state(api.manager, source_id, "DONE")
+    await api.manager.wait_for_job_cleanup(source_id)
+    sent = []
+
+    async def sender(url, payload):
+        sent.append((url, payload))
+
+    api.manager._webhook_sender = sender
+    callback = "https://hooks.example/complete?token=private-callback"
+    body["webhooks"] = [
+        {"url": "https://hooks.example/admitted", "events": ["QUEUED"]},
+        {"url": callback},
+    ]
+    headers = {"Idempotency-Key": "immediate-webhook"} if keyed else {}
+    response = await api.client.post("/jobs", headers=headers, json=body)
+    assert response.status_code == 202, response.text
+    target = response.json()["id"]
+    result = await _state(api.manager, target, "DONE")
+    assert result["cache_hit"] and result["cache_source_job_id"] == source_id
+    await api.manager.wait_for_job_cleanup(target)
+    await api.manager.wait_for_webhooks()
+    assert api.calls == [source_id]
+    assert {url: payload["state"] for url, payload in sent} == {
+        "https://hooks.example/admitted": "QUEUED", callback: "DONE",
+    }
+    assert len(sent) == 2
+    events = api.store.read_job_events(target, owner=None)
+    for _, payload in sent:
+        assert payload["job_id"] == target
+        assert payload["snapshot"] == events[payload["event_sequence"]]["snapshot"]
+        if payload["state"] == "QUEUED":
+            assert payload["event_sequence"] == 0
+    assert api.store.list_webhooks(source_id) == []
+    assert len(api.store.list_webhooks(target)) == 2
+    saved = api.store.fetch_dispatch(job_id=target, owner=None)
+    assert saved is not None and "webhooks" not in saved[0]
+    assert "private-callback" not in response.text + json.dumps(events) + json.dumps(saved)
+    receipts = await api.client.get(f"/jobs/{target}/webhooks/deliveries")
+    assert receipts.status_code == 200 and receipts.json()["total"] == 2
+    assert {row["status"] for row in receipts.json()["deliveries"]} == {"delivered"}
+    assert "private-callback" not in receipts.text
+
+
+async def test_submission_webhook_retry_restores_job_without_duplicate_or_resurrected_hooks(
+    capture_api, monkeypatch,
+):
+    api = capture_api
+    headers = {"Idempotency-Key": "hooks-once"}
+    hook = {"url": "https://hooks.example/done", "events": ["DONE"]}
+    body = {**_BODY, "webhooks": [hook]}
+    attempts = await asyncio.gather(*(
+        api.client.post("/jobs", headers=headers, json=body) for _ in range(4)
+    ))
+    assert {response.status_code for response in attempts} == {202}
+    ids = {response.json()["id"] for response in attempts}
+    assert len(ids) == 1
+    job_id = ids.pop()
+    await asyncio.wait_for(api.entered.wait(), 3)
+    peer = api.reopen()
+    monkeypatch.setattr(main, "store", peer.store)
+    monkeypatch.setattr(main, "JOB_MANAGER", peer)
+    assert len(peer.store.list_webhooks(job_id)) == 1
+    equivalent = await api.client.post(
+        "/jobs", headers=headers, json={**body, "webhooks": [hook, {**hook, "events": ["DONE", "DONE"]}]},
+    )
+    assert equivalent.status_code == 202 and equivalent.json()["id"] == job_id
+    assert len(peer.store.list_webhooks(job_id)) == 1
+    for changed in ([], [{**hook, "events": ["FAILED"]}], [{**hook, "url": "https://other.example"}]):
+        conflict = await api.client.post("/jobs", headers=headers, json={**body, "webhooks": changed})
+        assert conflict.status_code == 409, conflict.text
+    removed = await api.client.request(
+        "DELETE", f"/jobs/{job_id}/webhooks", json={"url": hook["url"]},
+    )
+    assert removed.status_code == 200 and removed.json()["deleted"] == 1
+    replay = await api.client.post("/jobs", headers=headers, json=body)
+    assert replay.status_code == 202 and replay.json()["id"] == job_id
+    assert peer.store.list_webhooks(job_id) == []
+    api.release.set()
+    await _state(api.manager, job_id, "DONE")
+    assert peer.store.list_webhook_deliveries(job_id)[1] == 0
+    assert api.calls == [job_id]
+
+
+async def test_invalid_callback_set_rejects_the_entire_submission(capture_api):
+    api = capture_api
+    valid = {"url": "https://hooks.example/done"}
+    for hooks, expected in (
+        ([valid, {"url": "https://user:secret@hooks.example/path"}], 400),
+        ([valid, {**valid, "events": ["BAD_STATE"]}], 400),
+        ([valid] * 33, 422),
+    ):
+        response = await api.client.post("/jobs", json={**_BODY, "webhooks": hooks})
+        assert response.status_code == expected, response.text
+        assert "user:secret" not in response.text
+    assert _counts(api.store) == {"runs": 0, "dispatches": 0, "receipts": 0}
+    assert api.calls == []
+
+
 async def test_independent_managers_share_one_owner_scoped_admission(capture_api):
     api = capture_api
     peer = api.reopen()
@@ -378,19 +483,33 @@ async def test_failed_admission_rolls_back_receipt_and_same_key_can_retry(captur
     append = api.store._append_event_in_session
 
     def fail_event(*args, **kwargs):
+        append(*args, **kwargs)
+        args[0].flush()
         raise OSError("The initial event could not commit")
 
     monkeypatch.setattr(api.store, "_append_event_in_session", fail_event)
     headers = {"Idempotency-Key": "atomic-admission"}
-    refused = await api.client.post("/jobs", headers=headers, json=_BODY)
+    body = {**_BODY, "webhooks": [{"url": "https://hooks.example/queued", "events": ["QUEUED"]}]}
+    refused = await api.client.post("/jobs", headers=headers, json=body)
     assert refused.status_code == 503, refused.text
     assert refused.json()["detail"]["code"] == "event-journal-unavailable"
     assert _counts(api.store) == {"runs": 0, "dispatches": 0, "receipts": 0}
+    with api.store.engine.connect() as connection:
+        assert connection.exec_driver_sql("SELECT count(*) FROM webhooks").scalar_one() == 0
+        assert connection.exec_driver_sql("SELECT count(*) FROM webhook_deliveries").scalar_one() == 0
     assert api.calls == []
     monkeypatch.setattr(api.store, "_append_event_in_session", append)
-    accepted = await api.client.post("/jobs", headers=headers, json=_BODY)
+    sent = []
+
+    async def sender(url, payload):
+        sent.append(payload["state"])
+
+    api.manager._webhook_sender = sender
+    accepted = await api.client.post("/jobs", headers=headers, json=body)
     assert accepted.status_code == 202, accepted.text
     _assert_one_admission(api.store, accepted.json()["id"])
+    await api.manager.wait_for_webhooks()
+    assert sent == ["QUEUED"]
 
 
 async def test_keyed_cache_hit_keeps_a_durable_dispatch_and_reusable_receipt(capture_api, monkeypatch):
