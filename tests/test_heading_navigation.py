@@ -49,6 +49,7 @@ def guide(tmp_path, monkeypatch):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     monkeypatch.setattr(main, "store", store)
     monkeypatch.setattr(main.JOB_MANAGER, "store", store)
+    monkeypatch.setattr(main.JOB_MANAGER, "_snapshots", {})
     monkeypatch.setattr(main, "settings", replace(
         main.settings, REQUIRE_API_KEY=True, API_KEY_HEADER="X-API-Key",
     ))

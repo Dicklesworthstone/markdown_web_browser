@@ -969,6 +969,7 @@ async def schema_discovery() -> dict[str, Any]:
             "mdwb agent links <job_id> [--query TEXT] [--source dom|ocr|both|other]": "Page through stored links and obtain exact follow commands without navigating.",
             "mdwb agent follow <job_id> <index> --links-sha256 DIGEST": "Check the selected link against the saved snapshot before submitting a new capture.",
             "mdwb agent cite <job_id> <span>": "Resolve a Markdown quotation to its source tile.",
+            "mdwb agent heading <job_id> <heading> [--occurrence N] [--markdown-sha256 DIGEST]": "Read one section, its outbound links and child headings, with revision-bound continuations.",
             "mdwb agent summarize <job_id> [--sentences 5]": "Source-grounded extractive summary with exact citation continuations.",
             "mdwb agent todos <job_id> [--limit 8]": "Source tasks with exact citation continuations and explicit partial coverage.",
             "mdwb agent extract <job_id> --values [--kind number|date] [--offset 0] [--limit 25]": "Bounded numeric/date extraction with revision-pinned paging and citation commands.",

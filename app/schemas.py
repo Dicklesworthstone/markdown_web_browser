@@ -46,7 +46,7 @@ class AgentEnvelope(BaseModel):
     schema_name: Literal["mdwb.agent.v1"] = Field(default="mdwb.agent.v1", alias="schema")
     verb: Literal[
         "capture", "watch", "search", "reindex", "find", "read", "links", "follow",
-        "summarize", "todos", "extract", "cite",
+        "summarize", "todos", "extract", "cite", "heading",
     ]
     ok: bool
     status: Literal["complete", "partial", "error"]

@@ -3402,6 +3402,66 @@ def agent_read(
     _run_agent("read", operation, json_output=json_output, api_base=api_base)
 
 
+def _heading_lookup(
+    client: httpx.Client, job_id: str, heading: str, occurrence: int,
+    markdown_sha256: str | None, *, require_location: bool,
+) -> dict[str, Any]:
+    from app.schemas import HeadingBodyResponse
+
+    if not heading.strip() or occurrence < 0:
+        raise _AgentFailure("invalid_request", "Provide a heading and a zero-based occurrence.")
+    params = {"occurrence": str(occurrence)}
+    if markdown_sha256 is not None:
+        if not re.fullmatch(r"[a-fA-F0-9]{64}", markdown_sha256):
+            raise _AgentFailure("invalid_request", "Expected a 64-character hexadecimal Markdown digest.")
+        params["markdown_sha256"] = markdown_sha256.lower()
+    encoded = quote(heading, safe="")
+    if encoded in {".", ".."}:
+        encoded = encoded.replace(".", "%2E")
+    response = client.get(f"/jobs/{quote(job_id, safe='')}/headings/{encoded}", params=params)
+    response.raise_for_status()
+    data = response.json(parse_constant=_agent_reject_json_constant, parse_float=_agent_parse_json_float)
+    if (not isinstance(data, dict) or data.get("job_id") != job_id
+            or not isinstance(data.get("heading"), str) or data["heading"].casefold() != heading.casefold()):
+        raise ValueError("Heading response identity changed")
+    # An unpinned human lookup can still display older, unlocated captures.
+    if not require_location and not occurrence and markdown_sha256 is None and "markdown_sha256" not in data:
+        return data
+    section = HeadingBodyResponse.model_validate(data, strict=True)
+    digest = section.markdown_sha256
+    if (not digest or not re.fullmatch(r"[a-f0-9]{64}", digest)
+            or (markdown_sha256 is not None and digest != markdown_sha256.lower())
+            or section.occurrence != occurrence or occurrence >= section.match_count
+            or section.start_char is None or section.body_start_char is None or section.end_char is None
+            or not section.start_char < section.body_start_char <= section.end_char):
+        raise ValueError("Heading occurrence, revision or source location changed")
+    return section.model_dump(mode="json")
+
+
+@agent_cli.command("heading")
+def agent_heading(
+    job_id: str = typer.Argument(..., help="Completed capture to navigate"),
+    heading: str = typer.Argument(..., help="Heading text, matched case-insensitively"),
+    occurrence: int = typer.Option(0, "--occurrence", help="Zero-based match in article order"),
+    markdown_sha256: Optional[str] = typer.Option(None, "--markdown-sha256", help="Require this Markdown revision"),
+    api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
+    json_output: bool = typer.Option(True, "--json/--text"),
+) -> None:
+    """Read one heading, its direct links and subheadings, then visit the next match."""
+    def operation(outcome: dict[str, Any]) -> None:
+        with _client_ctx(_resolve_settings(api_base)) as client:
+            section = _heading_lookup(client, job_id, heading, occurrence, markdown_sha256, require_location=True)
+        outcome["data"] = section
+        digest = section["markdown_sha256"]
+        outcome["next_actions"].append(_agent_read_command(job_id, digest, section["start_char"]))
+        if occurrence + 1 < section["match_count"]:
+            outcome["next_actions"].append(_agent_command(
+                "heading", "--markdown-sha256", digest, "--occurrence", str(occurrence + 1),
+                "--", job_id, heading,
+            ))
+    _run_agent("heading", operation, json_output=json_output, api_base=api_base)
+
+
 @agent_cli.command("find")
 def agent_find(
     job_id: str = typer.Argument(..., help="Completed capture to search"),
@@ -6226,24 +6286,35 @@ def jobs_summary(
 def jobs_headings(
     job_id: str = typer.Argument(..., help="Job identifier"),
     heading: str = typer.Argument(..., help="Heading text to fetch"),
+    occurrence: int = typer.Option(0, "--occurrence", min=0, help="Zero-based match in article order"),
+    markdown_sha256: Optional[str] = typer.Option(None, "--markdown-sha256", help="Require this Markdown revision"),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     json_output: bool = typer.Option(False, "--json"),
     http2: bool = typer.Option(True, "--http2/--no-http2"),
 ) -> None:
     """Get the body + sub-sections for a specific heading (GET /jobs/{id}/headings/{heading})."""
-    api_root = _resolve_settings(api_base).base_url
-    with _client(_resolve_settings(api_root), http2=http2, timeout=15.0) as client:
-        response = client.get(f"{api_root}/jobs/{job_id}/headings/{quote(heading, safe='')}")
-        response.raise_for_status()
-        data = response.json()
+    try:
+        with _client(_resolve_settings(api_base), http2=http2, timeout=15.0) as client:
+            data = _heading_lookup(client, job_id, heading, occurrence, markdown_sha256, require_location=False)
+    except _AgentFailure as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    except httpx.HTTPStatusError as exc:
+        error = _agent_http_error(exc.response)
+        typer.echo(f"{error['code']}: {error['message']}", err=True)
+        raise typer.Exit(1) from exc
+    except ValueError as exc:
+        typer.echo("The response did not identify the requested heading and Markdown revision.", err=True)
+        raise typer.Exit(1) from exc
     if json_output:
         typer.echo(json.dumps(data, indent=2))
         return
-    console.print(f"[bold]{data.get('heading')}[/]  ({data.get('body_chars', 0)} chars)")
+    console.print(f"{data['heading']}  ({data.get('body_chars', 0)} chars)", style="bold", markup=False)
+    if data.get("match_count", 1) > 1:
+        console.print(f"  Match {occurrence + 1} of {data['match_count']} (--occurrence {occurrence})")
     body = (data.get("body") or "").strip()
     if body:
         for line in body.splitlines()[:30]:
-            console.print(f"  {line}")
+            console.print(f"  {line}", markup=False)
         if len(body.splitlines()) > 30:
             console.print("  ... (truncated)")
     subs = data.get("subsections", [])

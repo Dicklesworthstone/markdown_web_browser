@@ -38,6 +38,11 @@ in the saved Markdown. Slice from `start_char` or `body_start_char` up to,
 but excluding, `end_char` to recover the original section with or without
 its heading. The normalized body may omit whitespace and source annotations.
 
+Run `mdwb agent heading JOB_ID "Results" --occurrence 1` to read the second
+match. Its JSON includes commands to open the source passage and, when
+available, read the next matching heading in the same revision. Both
+`mdwb agent heading` and `mdwb jobs headings` accept `--markdown-sha256`.
+
 ## Authentication
 
 All requests require an API key (except health check endpoints).
