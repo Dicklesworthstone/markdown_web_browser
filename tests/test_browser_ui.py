@@ -354,6 +354,49 @@ async def test_navigation_cache_refresh_retry_and_keyboard(browser_page, ui_serv
     assert errors == []
 
 
+async def test_capture_mode_isolated_cache_history_and_retry(browser_page, ui_server):
+    page, errors = browser_page
+    _, state = ui_server
+    mode = page.locator("#capture-mode")
+    url = "https://example.com/report.pdf"
+    await page.evaluate("url => window.mdwbBrowser.loadUrl(url)", url)
+    await mode.select_option("auto")
+    await page.evaluate("url => window.mdwbBrowser.loadUrl(url)", url)
+    assert state["requests"] == [
+        {"url": url, "reuse_cache": True},
+        {"url": url, "reuse_cache": True, "capture_mode": "auto"},
+    ]
+    await page.keyboard.press("Alt+ArrowLeft")
+    await expect(mode).to_have_value("screenshot")
+    assert await page.evaluate("window.mdwbBrowser.state.currentJobId") == "1"
+    await page.keyboard.press("Alt+ArrowRight")
+    await expect(mode).to_have_value("auto")
+    assert await page.evaluate("window.mdwbBrowser.state.currentJobId") == "2"
+    assert len(state["requests"]) == 2
+    await mode.select_option("pdf")
+    state["fail_next"] = True
+    await page.evaluate("url => window.mdwbBrowser.loadUrl(url)", url)
+    await mode.select_option("screenshot")
+    await page.locator("#retry-btn").click()
+    await expect(mode).to_have_value("pdf")
+    await expect(page.locator("#rendered-content")).to_contain_text("Job: 3")
+    assert state["requests"][-1]["capture_mode"] == "pdf"
+    assert state["idempotency_keys"][-1] == state["idempotency_keys"][-2]
+    assert errors == []
+
+
+async def test_dashboard_forwards_explicit_pdf_mode(browser_page, ui_server):
+    page, errors = browser_page
+    base, state = ui_server
+    await page.goto(base + "/")
+    await page.locator("#capture-mode").select_option("pdf")
+    await page.locator("#job-url").fill("https://example.com/download")
+    await page.locator("#run-job").click()
+    await expect(page.locator("[data-run-status]")).to_contain_text("submitted")
+    assert state["requests"][-1]["capture_mode"] == "pdf"
+    assert errors == []
+
+
 def _profile_upload(secret="profile-secret-7319"):
     state = {
         "cookies": [{
@@ -802,12 +845,25 @@ async def test_dashboard_events_resume_by_sequence_and_recover_both_gap_forms(
 
 async def test_xss_negative_control_confirms_browser_oracle(browser_page):
     page, _ = browser_page
-    # Reproduce the former unsanitized boundary with the actual shipped parser.
+    # The viewer guards both the global parser's tokens and clicks on its
+    # output. Use a fresh instance of the shipped parser for this control.
     await page.evaluate(
-        "document.querySelector('#rendered-content').innerHTML = marked.parse('[unsafe](javascript:window.auditMarker=9)')"
+        "document.body.appendChild(document.createElement('div')).innerHTML = new marked.Marked().parse('[unsafe](javascript:window.auditMarker=9)')"
     )
     await page.get_by_text("unsafe", exact=True).click()
     assert await page.evaluate("window.auditMarker") == 9
+
+
+def _fixture_tile(text: str) -> TileSlice:
+    png = io.BytesIO()
+    image = Image.new("RGB", (320, 160), "white")
+    ImageDraw.Draw(image).text((8, 40), text, fill="black")
+    image.save(png, "PNG")
+    return TileSlice(
+        index=0, png_bytes=png.getvalue(), sha256=hashlib.sha256(png.getvalue()).hexdigest(),
+        width=320, height=160, scale=1.0, source_y_offset=0, viewport_y_offset=0,
+        overlap_px=0, top_overlap_sha256=None, bottom_overlap_sha256=None,
+    )
 
 
 async def test_authenticated_browser_uses_real_api_cookie_and_private_cache(tmp_path, monkeypatch):
@@ -839,6 +895,7 @@ async def test_authenticated_browser_uses_real_api_cookie_and_private_cache(tmp_
             started_at=datetime.now(timezone.utc),
             cache_key=cache_key,
         )
+        store.write_tiles(job_id="cached-source", tiles=[_fixture_tile("Invoice")])
         store.write_manifest(
             job_id="cached-source",
             manifest={"url": target_url, "tiles_total": 1, "cache_key": cache_key},
@@ -1008,15 +1065,7 @@ def _persist_search_captures(store: Store, settings):
         for owner in ("alice", "bob"):
             keys[owner], _ = create_api_key(session, owner, owner=owner, rate_limit=1000)
     quote = "The monthly invoice costs $19."
-    png = io.BytesIO()
-    image = Image.new("RGB", (320, 160), "white")
-    ImageDraw.Draw(image).text((8, 40), quote, fill="black")
-    image.save(png, "PNG")
-    tile = TileSlice(
-        index=0, png_bytes=png.getvalue(), sha256=hashlib.sha256(png.getvalue()).hexdigest(),
-        width=320, height=160, scale=1.0, source_y_offset=0, viewport_y_offset=0,
-        overlap_px=0, top_overlap_sha256=None, bottom_overlap_sha256=None,
-    )
+    tile = _fixture_tile(quote)
     authored = {
         "alice-pricing": (
             "alice", "# Plans\n\n" + quote + '\n\n## Examples\n\n```html\n<img src=x onerror="window.searchMarker=7319">\n```',

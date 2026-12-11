@@ -318,6 +318,26 @@ mdwb fetch https://finviz.com --watch
 
 ---
 
+### Capture a PDF or a mix of documents and web pages
+
+Choose **PDF document** in the browser or dashboard for a direct PDF download.
+Choose **Auto (.pdf links)** for links ending in `.pdf`. The default **Web page**
+mode keeps using browser screenshots.
+
+```bash
+mdwb fetch 'https://example.org/download?id=7' --capture-mode pdf
+mdwb agent capture 'https://example.org/report.pdf' --capture-mode auto
+mdwb agent heading JOB_ID 'Results' --occurrence 1
+mdwb agent cite JOB_ID 'Exact sentence from the report'
+```
+
+The same `--capture-mode` option works with `batch`, `crawl` and `agent follow`.
+In auto mode, detection uses the decoded URL path and ignores case, query
+parameters and fragments. Use explicit PDF mode for extensionless downloads.
+PDF inputs require a direct URL accessible without a saved login. Each page
+is rendered independently. Citations include a one-based page number and
+the hash of the page image. See the [API limits](docs/api.md#capturing-pdf-documents).
+
 ## Manual Installation
 1. **Install prerequisites**
    - Python 3.13, uv ≥0.8, and the system deps Playwright requires.

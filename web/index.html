@@ -26,6 +26,14 @@
           <input id="job-url" name="url" type="url" placeholder="https://example.com/article" class="toolbar__input" />
         </div>
         <div class="toolbar__group">
+          <label class="toolbar__label" for="capture-mode">Capture</label>
+          <select id="capture-mode" name="capture_mode" class="toolbar__input" title="PDF capture uses direct downloads without saved logins">
+            <option value="screenshot">Web page</option>
+            <option value="auto">Auto (.pdf links)</option>
+            <option value="pdf">PDF document</option>
+          </select>
+        </div>
+        <div class="toolbar__group">
           <label class="toolbar__label" for="ocr-policy">OCR Policy</label>
           <select id="ocr-policy" name="ocr_policy" class="toolbar__input">
             <option value="" selected>Server default</option>

@@ -2354,6 +2354,7 @@ function initStreamControls(sse) {
   const jobInput = document.getElementById('job-id');
   const profileSelect = document.getElementById('profile');
   const ocrSelect = document.getElementById('ocr-policy');
+  const captureMode = document.getElementById('capture-mode');
   const root = document.querySelector('[data-stream-root]');
   const statusEl = document.querySelector('[data-run-status]');
   if (!runButton || !jobInput || !root || !sse?.connect) {
@@ -2381,6 +2382,9 @@ function initStreamControls(sse) {
     }
 
     const payload = { url: urlValue };
+    if (captureMode?.value && captureMode.value !== 'screenshot') {
+      payload.capture_mode = captureMode.value;
+    }
     if (profileSelect?.value) {
       payload.profile_id = profileSelect.value;
     }

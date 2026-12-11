@@ -352,7 +352,7 @@ class BrowserState {
     constructor() {
         this.history = [];
         this.currentIndex = -1;
-        this.cache = new Map(); // URL -> { markdown, jobId, timestamp }
+        this.cache = new Map(); // [capture mode, URL] -> { markdown, jobId, timestamp }
         this.currentView = 'rendered'; // 'rendered' or 'raw'
         this.currentJobId = null;
         this.currentMarkdown = null;
@@ -387,31 +387,32 @@ class BrowserState {
         return null;
     }
 
-    pushUrl(url) {
+    pushUrl(url, mode) {
         // Remove any forward history when navigating to new URL
         this.history = this.history.slice(0, this.currentIndex + 1);
-        this.history.push(url);
+        this.history.push({ url, mode });
         this.currentIndex = this.history.length - 1;
         this.currentUrl = url;
     }
 
-    getCached(url) {
-        const cached = this.cache.get(url);
+    getCached(url, mode = 'screenshot') {
+        const key = JSON.stringify([mode, url]);
+        const cached = this.cache.get(key);
         if (!cached) return null;
 
         // Optional: Implement cache expiration (e.g., 1 hour)
         const age = Date.now() - cached.timestamp;
         const MAX_CACHE_AGE = 60 * 60 * 1000; // 1 hour
         if (age > MAX_CACHE_AGE) {
-            this.cache.delete(url);
+            this.cache.delete(key);
             return null;
         }
 
         return cached;
     }
 
-    setCached(url, markdown, jobId) {
-        this.cache.set(url, {
+    setCached(url, markdown, jobId, mode = 'screenshot') {
+        this.cache.set(JSON.stringify([mode, url]), {
             markdown,
             jobId,
             timestamp: Date.now()
@@ -440,6 +441,7 @@ const elements = {
     stopCaptureBtn: null,
     captureControlStatus: null,
     profileSelect: null,
+    captureMode: null,
 
     // View toggle
     renderedBtn: null,
@@ -508,6 +510,7 @@ function init() {
     elements.stopCaptureBtn = document.getElementById('stop-capture-btn');
     elements.captureControlStatus = document.getElementById('capture-control-status');
     elements.profileSelect = document.getElementById('profile');
+    elements.captureMode = document.getElementById('capture-mode');
 
     elements.renderedBtn = document.getElementById('rendered-btn');
     elements.rawBtn = document.getElementById('raw-btn');
@@ -642,23 +645,22 @@ function attachEventListeners() {
 // ============================================================================
 
 async function handleBack() {
-    const url = state.goBack();
-    if (url) {
-        await loadUrl(url, { skipHistory: true });
+    const entry = state.goBack();
+    if (entry) {
+        await loadUrl(entry.url, { skipHistory: true, mode: entry.mode });
     }
 }
 
 async function handleForward() {
-    const url = state.goForward();
-    if (url) {
-        await loadUrl(url, { skipHistory: true });
+    const entry = state.goForward();
+    if (entry) {
+        await loadUrl(entry.url, { skipHistory: true, mode: entry.mode });
     }
 }
 
 async function handleRefresh() {
     if (state.currentUrl) {
         // Clear client cache and instruct backend to bypass server cache (reuse_cache: false)
-        state.cache.delete(state.currentUrl);
         await loadUrl(state.currentUrl, { skipHistory: true, reuseCache: false });
     }
 }
@@ -747,6 +749,12 @@ function normalizeInput(input) {
 
 async function loadUrl(url, options = {}) {
     const { skipHistory = false, reuseCache = true, resumeCapture = null } = options;
+    // A lost admission response must recover the original request even when
+    // the selector has since changed. Keep history and the cache on that mode.
+    const mode = resumeCapture ? (resumeCapture.payload.capture_mode || 'screenshot')
+        : (options.mode || elements.captureMode.value);
+    elements.captureMode.value = mode;
+    if (!reuseCache) state.cache.delete(JSON.stringify([mode, url]));
     navigationController?.abort();
     resetCaptureControls();
     const controller = new AbortController();
@@ -764,7 +772,9 @@ async function loadUrl(url, options = {}) {
 
     // Update history
     if (!skipHistory) {
-        state.pushUrl(url);
+        state.pushUrl(url, mode);
+    } else if (state.currentIndex >= 0) {
+        state.history[state.currentIndex] = { url, mode };
     }
     state.currentUrl = url;
 
@@ -777,7 +787,7 @@ async function loadUrl(url, options = {}) {
     // Check cache first
     // Profile state may be refreshed by another tab or capture. Let the server
     // compare the current revision before reusing an authenticated result.
-    const cached = !resumeCapture && reuseCache && !elements.profileSelect?.value ? state.getCached(url) : null;
+    const cached = !resumeCapture && reuseCache && !elements.profileSelect?.value ? state.getCached(url, mode) : null;
     if (cached) {
         state.currentJobId = cached.jobId;
         setStatus(`Loaded from cache: ${url}`);
@@ -794,7 +804,7 @@ async function loadUrl(url, options = {}) {
         // Retain the original options and operation key before the first POST.
         // A lost response is uncertain admission, including an HTTP 5xx from a
         // proxy. Retry must recover this operation without changing cache policy.
-        const operation = resumeCapture || newCaptureOperation(url, reuseCache);
+        const operation = resumeCapture || newCaptureOperation(url, reuseCache, mode);
         state.pendingCapture = operation;
         const jobId = operation.jobId || await submitCaptureJob(operation, signal);
         signal.throwIfAborted();
@@ -814,7 +824,7 @@ async function loadUrl(url, options = {}) {
         signal.throwIfAborted();
 
         // Cache the result
-        state.setCached(url, markdown, jobId);
+        state.setCached(url, markdown, jobId, mode);
 
         // Display
         displayMarkdown(markdown);
@@ -843,8 +853,9 @@ async function loadUrl(url, options = {}) {
 // API CALLS
 // ============================================================================
 
-function newCaptureOperation(url, reuseCache) {
+function newCaptureOperation(url, reuseCache, mode) {
     const payload = { url, reuse_cache: reuseCache };
+    if (mode !== 'screenshot') payload.capture_mode = mode;
     if (elements.profileSelect?.value) payload.profile_id = elements.profileSelect.value;
     const bytes = new Uint8Array(16);
     crypto.getRandomValues(bytes);

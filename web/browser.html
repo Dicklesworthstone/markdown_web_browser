@@ -73,6 +73,12 @@
 
         <!-- Status bar (below chrome, above content) -->
         <div class="profile-controls">
+            <label for="capture-mode">Capture</label>
+            <select id="capture-mode" name="capture_mode" title="PDF capture uses direct downloads without saved logins">
+                <option value="screenshot">Web page</option>
+                <option value="auto">Auto (.pdf links)</option>
+                <option value="pdf">PDF document</option>
+            </select>
             <label for="profile">Saved login</label>
             <select id="profile" name="profile_id"><option value="">No saved login</option></select>
             <div data-profile-manager></div>
