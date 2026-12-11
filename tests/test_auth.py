@@ -300,14 +300,15 @@ def test_webhook_delivery_receipts_are_owner_scoped_paginated_and_redacted(secur
     try:
         store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
         claim_resource(store, f"job:{job_id}")
-        store.register_webhook(
-            job_id=job_id, url="https://example.com/private-hook?token=sensitive", events=["DONE"]
-        )
-        for _ in range(3):
-            store.append_job_event(job_id=job_id, owner="owner:alice", entry={
-                "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z",
-                "snapshot": {"state": "DONE", "private": "private-marker"},
-            })
+        for index in range(3):
+            store.register_webhook(
+                job_id=job_id, url=f"https://example.com/private-hook/{index}?token=sensitive",
+                events=["DONE"],
+            )
+        store.append_job_event(job_id=job_id, owner="owner:alice", entry={
+            "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z",
+            "snapshot": {"state": "DONE", "private": "private-marker"},
+        })
     finally:
         AUTH_CONTEXT.reset(token)
 

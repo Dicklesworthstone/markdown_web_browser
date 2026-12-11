@@ -1602,18 +1602,26 @@ async def test_job_manager_webhook_delivery(tmp_path: Path):
     assert sent[-1]["payload"]["state"] == JobState.DONE.value
 
 
-async def test_webhook_outbox_recovers_committed_event_without_live_manager(tmp_path: Path):
+@pytest.mark.parametrize("late_registration", [False, True])
+async def test_webhook_outbox_recovers_committed_event_without_live_manager(
+    tmp_path: Path, late_registration: bool,
+):
     config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
     original = Store(config)
     job_id = "callback-after-crash"
     original.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
-    original.register_webhook(job_id=job_id, url="https://example.com/hook", events=["DONE"])
+    if not late_registration:
+        original.register_webhook(job_id=job_id, url="https://example.com/hook", events=["DONE"])
+    original.update_status(job_id=job_id, status=JobState.DONE, finished_at=datetime.now())
     event = original.append_job_event(
         job_id=job_id, owner=None, entry={
             "event": "snapshot", "timestamp": "2026-12-02T00:00:00+00:00",
             "snapshot": {"id": job_id, "state": "DONE", "progress": {"done": 7, "total": 7}},
         },
     )
+    if late_registration:
+        assert original.list_webhook_deliveries(job_id) == ([], 0)
+        original.register_webhook(job_id=job_id, url="https://example.com/hook", events=["DONE"])
     before, total = original.list_webhook_deliveries(job_id)
     assert total == 1 and before[0].status == "pending" and before[0].attempts == 0
     delivery_id = before[0].id
@@ -1653,7 +1661,8 @@ async def test_webhook_outbox_is_atomic_with_event_and_reports_overflow(tmp_path
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     job_id = "atomic-callback"
     store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
-    store.register_webhook(job_id=job_id, url="https://example.com/hook", events=["DONE"])
+    for index in range(3):
+        store.register_webhook(job_id=job_id, url=f"https://example.com/hook/{index}", events=["DONE"])
     entry = {"event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"}}
     enqueue = store._enqueue_webhooks_in_session
 
@@ -1668,15 +1677,14 @@ async def test_webhook_outbox_is_atomic_with_event_and_reports_overflow(tmp_path
     assert store.list_webhook_deliveries(job_id) == ([], 0)
     monkeypatch.setattr(store, "_enqueue_webhooks_in_session", enqueue)
     monkeypatch.setattr(store_module, "WEBHOOK_BACKLOG_LIMIT", 2)
-    for _ in range(3):
-        store.append_job_event(job_id=job_id, owner=None, entry=entry)
+    store.append_job_event(job_id=job_id, owner=None, entry=entry)
     rows, total = store.list_webhook_deliveries(job_id)
     assert total == 3
     assert sum(row.status == "pending" for row in rows) == 2
     refused = [row for row in rows if row.status == "failed"]
     assert len(refused) == 1 and refused[0].last_error == "backlog_full"
     assert refused[0].attempts == 0 and refused[0].finished_at is not None
-    assert len(store.read_job_events(job_id, owner=None)) == 3
+    assert len(store.read_job_events(job_id, owner=None)) == 1
     await store.aclose()
 
 
@@ -1728,10 +1736,11 @@ async def test_webhook_outbox_permanent_failures_and_unsubscribe_do_not_retry(tm
         rows, _ = store.list_webhook_deliveries(job_id)
         assert len(calls) == 1 and rows[0].status == "failed"
         assert rows[0].http_status == 403 and rows[0].attempts == 1
+        manager.register_webhook(job_id, url="https://example.com/cancelled", events=["DONE"])
         store.append_job_event(job_id=job_id, owner=None, entry={
             "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"},
         })
-        manager.delete_webhook(job_id, url="https://example.com/refused")
+        manager.delete_webhook(job_id, url="https://example.com/cancelled")
         await manager.wait_for_webhooks()
         rows, total = store.list_webhook_deliveries(job_id)
         assert total == 2 and {row.status for row in rows} == {"cancelled", "failed"}
@@ -1746,11 +1755,11 @@ async def test_webhook_outbox_shared_slots_bound_concurrent_managers(tmp_path):
     stores = [Store(config), Store(config)]
     job_id = "shared-callback-capacity"
     stores[0].allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
-    stores[0].register_webhook(job_id=job_id, url="https://example.com/hook", events=["DONE"])
-    for _ in range(16):
-        stores[0].append_job_event(job_id=job_id, owner=None, entry={
-            "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"},
-        })
+    for index in range(16):
+        stores[0].register_webhook(job_id=job_id, url=f"https://example.com/hook/{index}", events=["DONE"])
+    stores[0].append_job_event(job_id=job_id, owner=None, entry={
+        "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"},
+    })
     release, full = asyncio.Event(), asyncio.Event()
     ids = []
     active = peak = 0
@@ -1923,7 +1932,7 @@ with capture_writer_lock(store.db_path, "webhook-slot:0", retry_delay=1):
         await store.aclose()
 
 
-async def test_webhook_outbox_subscription_id_reuse_preserves_other_jobs_events(tmp_path):
+async def test_webhook_outbox_new_subscription_identity_preserves_other_jobs_events(tmp_path):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     try:
         for job_id in ("old-subscription", "new-subscription"):
@@ -1937,7 +1946,8 @@ async def test_webhook_outbox_subscription_id_reuse_preserves_other_jobs_events(
         new_hook = store.register_webhook(
             job_id="new-subscription", url="https://example.com/hook", events=["DONE"]
         )
-        assert new_hook.id == old_hook.id, "Exercise SQLite's reuse of deleted integer IDs"
+        assert old_hook.id is not None and new_hook.id is not None
+        assert new_hook.id > old_hook.id, "A retained delivery must keep its original subscription identity"
         assert store.append_job_event(job_id="new-subscription", owner=None, entry=entry)["sequence"] == 0
         old_row = store.list_webhook_deliveries("old-subscription")[0][0]
         new_row = store.list_webhook_deliveries("new-subscription")[0][0]
@@ -2011,17 +2021,24 @@ async def test_webhook_subscription_limit_applies_before_run_allocation(tmp_path
     manager = JobManager(store=store)
     job_id = "pending-hook-limit"
     manager._snapshots[job_id] = {"id": job_id, "url": "https://example.com", "state": "QUEUED"}
+    store.append_job_event(job_id=job_id, owner=None, entry={
+        "event": "snapshot", "timestamp": "2026-12-11T01:02:03+00:00",
+        "snapshot": dict(manager._snapshots[job_id]), "data": {"local_admission": True},
+    })
     try:
-        for _ in range(32):
-            manager.register_webhook(job_id, url="https://example.com/hook")
+        for index in range(32):
+            manager.register_webhook(job_id, url=f"https://example.com/hook/{index}")
+        manager.register_webhook(job_id, url="https://example.com/hook/0")
         with pytest.raises(ValueError, match="subscription limit"):
-            manager.register_webhook(job_id, url="https://example.com/hook")
+            manager.register_webhook(job_id, url="https://example.com/overflow")
         assert len(manager._pending_webhooks[job_id]) == 32
         store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
         await manager._persist_pending_webhooks(job_id)
         assert len(store.list_webhooks(job_id)) == 32
+        manager.register_webhook(job_id, url="https://example.com/hook/0")
+        assert len(store.list_webhooks(job_id)) == 32
         with pytest.raises(ValueError, match="subscription limit"):
-            manager.register_webhook(job_id, url="https://example.com/hook")
+            manager.register_webhook(job_id, url="https://example.com/overflow")
     finally:
         await manager.shutdown()
         await store.aclose()
@@ -2100,6 +2117,7 @@ async def test_webhook_drain_waits_for_delivery_and_cancels_on_deadline(tmp_path
         started.clear()
         released.clear()
         closed.clear()
+        manager.register_webhook(job_id, url="https://example.com/second-hook", events=["DONE"])
         manager._set_state(job_id, JobState.DONE)
         await asyncio.wait_for(started.wait(), 2)
         await asyncio.wait_for(manager.wait_for_webhooks(timeout_s=0.05), 2)
@@ -2162,14 +2180,29 @@ async def test_webhook_drain_cancellation_reaps_delivery(tmp_path, during_flush)
         await store.aclose()
 
 
-@pytest.mark.asyncio
-async def test_register_webhook_persists_to_store(tmp_path: Path):
+@pytest.fixture
+async def webhook_metadata_manager(tmp_path: Path):
     config = StorageConfig(cache_root=tmp_path / "cache", db_path=tmp_path / "runs.db")
     store = Store(config)
-    manager = JobManager(store=store, runner=_fake_runner)
+
+    async def sender(url, payload):
+        pass  # Metadata tests acknowledge callbacks locally, without HTTP.
+
+    manager = JobManager(store=store, runner=_fake_runner, webhook_sender=sender)
+    try:
+        yield store, manager
+    finally:
+        await manager.shutdown()
+        await store.aclose()
+
+
+@pytest.mark.asyncio
+async def test_register_webhook_persists_to_store(webhook_metadata_manager):
+    store, manager = webhook_metadata_manager
     snapshot = await manager.create_job(JobCreateRequest(url="https://example.com/web"))
     job_id = snapshot["id"]
     await manager._tasks[job_id]
+    await manager.flush_events()
 
     manager.register_webhook(job_id, url="https://example.com/hook", events=[JobState.DONE.value])
 
@@ -2180,13 +2213,12 @@ async def test_register_webhook_persists_to_store(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_delete_webhook_removes_from_store(tmp_path: Path):
-    config = StorageConfig(cache_root=tmp_path / "cache", db_path=tmp_path / "runs.db")
-    store = Store(config)
-    manager = JobManager(store=store, runner=_fake_runner)
+async def test_delete_webhook_removes_from_store(webhook_metadata_manager):
+    store, manager = webhook_metadata_manager
     snapshot = await manager.create_job(JobCreateRequest(url="https://example.com/web"))
     job_id = snapshot["id"]
     await manager._tasks[job_id]
+    await manager.flush_events()
     manager.register_webhook(job_id, url="https://example.com/hook", events=[JobState.DONE.value])
     records = store.list_webhooks(job_id)
     assert records
@@ -2196,13 +2228,12 @@ async def test_delete_webhook_removes_from_store(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_delete_webhook_after_job_cleanup(tmp_path: Path):
-    config = StorageConfig(cache_root=tmp_path / "cache", db_path=tmp_path / "runs.db")
-    store = Store(config)
-    manager = JobManager(store=store, runner=_fake_runner)
+async def test_delete_webhook_after_job_cleanup(webhook_metadata_manager):
+    store, manager = webhook_metadata_manager
     snapshot = await manager.create_job(JobCreateRequest(url="https://example.com/web"))
     job_id = snapshot["id"]
     await manager._tasks[job_id]
+    await manager.flush_events()
     manager.register_webhook(job_id, url="https://example.com/hook", events=[JobState.DONE.value])
     # simulate job cleanup (no snapshot in memory)
     manager._snapshots.pop(job_id, None)
@@ -2225,15 +2256,14 @@ def test_delete_webhook_removes_records(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_delete_webhook_requires_both_identifiers(tmp_path: Path):
+async def test_delete_webhook_requires_both_identifiers(webhook_metadata_manager):
     """When both id and url are provided, both must match before removal."""
 
-    config = StorageConfig(cache_root=tmp_path / "cache", db_path=tmp_path / "runs.db")
-    store = Store(config)
-    manager = JobManager(store=store, runner=_fake_runner)
+    store, manager = webhook_metadata_manager
     snapshot = await manager.create_job(JobCreateRequest(url="https://example.com/web"))
     job_id = snapshot["id"]
     await manager._tasks[job_id]
+    await manager.flush_events()
     manager.register_webhook(job_id, url="https://example.com/hook", events=[JobState.DONE.value])
     records = store.list_webhooks(job_id)
     assert len(records) == 1
@@ -5267,8 +5297,7 @@ async def test_shutdown_cancels_and_reaps_tracked_webhook_tasks(tmp_path):
     manager = JobManager(store=store, runner=_fake_runner, webhook_sender=sender)
     snapshot = await manager.create_job(JobCreateRequest(url="https://example.com/webhook"))
     await manager._tasks[snapshot["id"]]
-    manager.register_webhook(snapshot["id"], url="https://example.com/hook", events=["DONE"])
-    manager._set_state(snapshot["id"], JobState.DONE)
+    await manager.aregister_webhook(snapshot["id"], url="https://example.com/hook", events=["DONE"])
     await asyncio.wait_for(started.wait(), 5)
     assert len(manager._webhook_tasks) == 1
     await manager.stop_watchdog()

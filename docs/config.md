@@ -678,6 +678,14 @@ arrive. Publishing capture progress or completion never waits for a network
 callback. Transient capture managers drain only their own jobs' callbacks;
 unrelated retries do not hold their worker capacity.
 
+Registering a webhook after a job reaches a subscribed terminal state atomically
+queues the original persisted terminal snapshot, including for immediate cache
+hits and cold API processes. Repeating the same URL and event set reuses the
+subscription and its existing completion delivery. Later terminal metadata
+updates do not generate another completion callback. If no terminal event is
+available yet or the outbox has no capacity, registration returns retryable HTTP
+503 and rolls back a new subscription; the client can safely retry it.
+
 Each database permits 32 subscriptions per job, 1,024 pending/sending deliveries,
 and four simultaneous delivery attempts across processes. Attempts hold stable
 OS file locks until HTTP and SQLite cleanup finishes. Each delivery permits at

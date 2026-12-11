@@ -165,6 +165,7 @@ from app import bundled_path
 from app.settings import settings
 from app.store import (
     BundleNotReadyError, CaptureAdmissionConflict, CaptureAdmissionGone, RunPaths, build_store,
+    WebhookRegistrationUnavailableError,
 )
 from app.retrieval import RetrievalRequest, RetrievalResponse, find_occurrences, read_article_page, retrieve
 from app.warning_log import summarize_dom_assists
@@ -3783,13 +3784,13 @@ async def embeddings_search(
 @app.post("/jobs/{job_id}/webhooks", status_code=status.HTTP_202_ACCEPTED)
 async def register_webhook(job_id: str, payload: WebhookRegistrationRequest) -> dict[str, Any]:
     try:
-        await asyncio.to_thread(
-            JOB_MANAGER.register_webhook, job_id, url=payload.url, events=payload.events
-        )
+        await JOB_MANAGER.aregister_webhook(job_id, url=payload.url, events=payload.events)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Job not found") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except WebhookRegistrationUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc), headers={"Retry-After": "1"}) from exc
     return {"job_id": job_id, "registered": True}
 
 

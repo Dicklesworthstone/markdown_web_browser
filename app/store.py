@@ -120,6 +120,10 @@ class BundleNotReadyError(RuntimeError):
     """The capture can still change the files that would be archived."""
 
 
+class WebhookRegistrationUnavailableError(RuntimeError):
+    """A terminal subscription cannot yet own a durable callback obligation."""
+
+
 class EmbeddingSectionLimitError(ValueError):
     """Canonical extraction exceeded an explicitly requested passage budget."""
 
@@ -3183,19 +3187,55 @@ class Store:
         }
 
     def register_webhook(self, *, job_id: str, url: str, events: Sequence[str]) -> WebhookRecord:
-        normalized_events = list(events)
+        normalized_events = sorted(set(events))
+        owner = current_owner()
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             run = session.get(RunRecord, job_id)
             if not run:
                 raise KeyError(f"Run {job_id} not found")
-            count = session.exec(
-                select(func.count()).select_from(WebhookRecord).where(WebhookRecord.job_id == job_id)
-            ).one()
-            if count >= WEBHOOK_REGISTRATIONS_PER_JOB:
-                raise ValueError("This job has reached its webhook subscription limit")
-            record = WebhookRecord(job_id=job_id, url=url, events=normalized_events)
-            session.add(record)
+            if owner is not None:
+                grant = session.get(ResourceOwner, f"job:{job_id}")
+                if run.owner_key != owner or grant is None or grant.owner_key != owner:
+                    raise PermissionError(f"Run {job_id} not found")
+            hooks = list(session.exec(select(WebhookRecord).where(WebhookRecord.job_id == job_id)))
+            record = next((
+                hook for hook in hooks
+                if hook.url == url and sorted(set(hook.events)) == normalized_events
+            ), None)
+            if record is None:
+                if len(hooks) >= WEBHOOK_REGISTRATIONS_PER_JOB:
+                    raise ValueError("This job has reached its webhook subscription limit")
+                # Deleted subscriptions retain delivery receipts. Do not reuse
+                # their integer identity for a deliberate new subscription.
+                last_hook = session.exec(select(func.max(WebhookRecord.id))).one() or 0
+                last_delivery = session.exec(select(func.max(WebhookDelivery.webhook_id))).one() or 0
+                record = WebhookRecord(
+                    id=max(last_hook, last_delivery) + 1,
+                    job_id=job_id, url=url, events=normalized_events,
+                )
+                session.add(record)
+                session.flush()
+            if run.status in {"DONE", "FAILED", "CANCELLED"} and run.status in normalized_events:
+                # Cache hits and fast captures can finish before the client can
+                # subscribe. Bind the original completion, not a later metadata
+                # snapshot, while holding the same write fence as event append.
+                terminal = session.exec(
+                    select(JobEventRecord).where(
+                        JobEventRecord.job_id == job_id,
+                        JobEventRecord.scope_key == (run.owner_key or ""),
+                        col(JobEventRecord.payload)["event"].as_string() == "snapshot",
+                        col(JobEventRecord.payload)["snapshot"]["state"].as_string() == run.status,
+                    ).order_by(col(JobEventRecord.sequence)).limit(1)
+                ).first()
+                if terminal is None or not isinstance(terminal.payload.get("timestamp"), str):
+                    # A terminal run whose journal has not committed (or legacy
+                    # history cannot be recovered) must remain retryable.
+                    raise WebhookRegistrationUnavailableError("terminal-event-unavailable")
+                self._enqueue_webhooks_in_session(
+                    session, job_id=job_id, owner=run.owner_key, payload=terminal.payload,
+                    subscriptions=[record], require_capacity=True,
+                )
             session.commit()
             session.refresh(record)
             return record
@@ -3213,7 +3253,8 @@ class Store:
             return list(session.exec(statement).all())
 
     def _enqueue_webhooks_in_session(
-        self, session: Session, *, job_id: str, owner: str | None, payload: dict[str, Any]
+        self, session: Session, *, job_id: str, owner: str | None, payload: dict[str, Any],
+        subscriptions: Sequence[WebhookRecord] | None = None, require_capacity: bool = False,
     ) -> None:
         """Commit callback obligations in the same transaction as their event."""
         snapshot = payload.get("snapshot")
@@ -3222,7 +3263,10 @@ class Store:
         state = snapshot.get("state")
         if not isinstance(state, str):
             return
-        hooks = list(session.exec(select(WebhookRecord).where(WebhookRecord.job_id == job_id)))
+        hooks = (
+            list(subscriptions) if subscriptions is not None
+            else list(session.exec(select(WebhookRecord).where(WebhookRecord.job_id == job_id)))
+        )
         hooks = [hook for hook in hooks if state in hook.events]
         if not hooks:
             return
@@ -3233,12 +3277,24 @@ class Store:
         ).one()
         for hook in hooks:
             assert hook.id is not None
+            if state in {"DONE", "FAILED", "CANCELLED"}:
+                previous = session.exec(select(WebhookDelivery.id).where(
+                    WebhookDelivery.webhook_id == hook.id,
+                    WebhookDelivery.job_id == job_id,
+                    WebhookDelivery.state == state,
+                ).limit(1)).first()
+                if previous is not None:
+                    # Tag edits and other later snapshots retain the terminal
+                    # state; they must not redeliver an existing completion.
+                    continue
             delivery_id = uuid5(
                 self._event_namespace, f"webhook:{hook.id}:{job_id}:{payload['sequence']}"
             ).hex
             if session.get(WebhookDelivery, delivery_id) is not None:
                 continue
             overflow = pending >= WEBHOOK_BACKLOG_LIMIT
+            if overflow and require_capacity:
+                raise WebhookRegistrationUnavailableError("webhook-backlog-full")
             session.add(WebhookDelivery(
                 id=delivery_id, webhook_id=hook.id, job_id=job_id,
                 event_sequence=payload["sequence"], owner_key=owner,

@@ -1622,14 +1622,49 @@ async function captureUrl(url) {
 
 ## Webhooks
 
-Configure webhooks to receive notifications when jobs complete.
+Register callbacks for job state changes, including captures that finish before
+the client has time to subscribe.
 
-### Webhook Configuration
+### Register a callback
 
-Set webhook URL via environment variable:
+Send `POST /jobs/{id}/webhooks` with the callback URL and desired job states:
+
+```json
+{
+  "url": "https://your-app.com/webhooks/mdwb",
+  "events": ["DONE", "FAILED", "CANCELLED"]
+}
+```
+
+Omitting `events` subscribes to `DONE` and `FAILED`. A successful registration
+returns HTTP 202 with `{"job_id":"...","registered":true}`. Registering the
+same URL and event set again is idempotent, including when the event names are
+reordered or repeated.
+
+If the job has already finished in a subscribed state, registration atomically
+queues its original persisted terminal snapshot. This covers immediate cache
+hits, fast captures, and registration after an API restart. Later tag changes
+do not create another completion callback for that subscription. A subscription
+to another state does not replay unrelated history.
+
+When the callback backlog is full, terminal registration returns HTTP 503 with
+`{"detail":"webhook-backlog-full"}` and `Retry-After: 1`. If the terminal event
+has not yet been persisted or cannot be recovered from legacy history, it returns
+503 with `{"detail":"terminal-event-unavailable"}`. A new subscription is not
+saved in either case; retry the same registration after the condition clears.
+A service already shutting down returns 503 with
+`{"detail":"webhook-service-unavailable"}` before admitting a registration.
+
+Inspect subscriptions with `GET /jobs/{id}/webhooks`, and delivery status with
+`GET /jobs/{id}/webhooks/deliveries?limit=100&offset=0`. These endpoints are scoped
+to the job's owner. To deliberately request a new completion delivery, delete
+the subscription and register it again; the previous delivery receipts remain
+available. The CLI registers the same subscriptions through
+`mdwb fetch <url> --webhook-url https://your-app.com/webhooks/mdwb`.
+
+Configure the server's signing secret:
 
 ```bash
-WEBHOOK_URL=https://your-app.com/webhooks/mdwb
 WEBHOOK_SECRET=your_secret_key
 ```
 
@@ -1637,16 +1672,31 @@ WEBHOOK_SECRET=your_secret_key
 
 ```json
 {
-  "event": "job.completed",
+  "delivery_id": "d036a69589c850e299cb304d193b0227",
   "job_id": "job_abc123",
-  "url": "https://example.com/article",
   "state": "DONE",
-  "timestamp": "2024-11-09T12:01:23Z",
-  "signature": "sha256=abc123..."
+  "event_sequence": 12,
+  "timestamp": "2026-12-11T12:01:23Z",
+  "snapshot": {
+    "id": "job_abc123",
+    "url": "https://example.com/article",
+    "state": "DONE"
+  }
 }
 ```
 
+The snapshot contains the fields saved with the subscribed event. Each attempt
+for the same delivery uses the same `delivery_id`, also sent in the
+`X-MDWB-Delivery-ID` header. Deduplicate by that ID: a receiver may see a retry
+after accepting a request if the sender could not persist its acknowledgment.
+Use `event_sequence` to order events, since concurrent deliveries can arrive out
+of order. See [delivery limits and retries](config.md#api-access) for
+the bounded retry and backlog behavior.
+
 ### Signature Verification
+
+Verify `X-MDWB-Signature` against the raw request body before parsing its JSON.
+The signature is an HMAC-SHA256 digest prefixed with `v1=`:
 
 ```python
 import hmac
@@ -1658,7 +1708,7 @@ def verify_webhook(payload: bytes, signature: str, secret: str) -> bool:
         payload,
         hashlib.sha256
     ).hexdigest()
-    return hmac.compare_digest(f"sha256={expected}", signature)
+    return hmac.compare_digest(f"v1={expected}", signature)
 ```
 
 ---

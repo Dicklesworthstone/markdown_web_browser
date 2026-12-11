@@ -76,6 +76,7 @@ from app.store import (
     PREVIEW_TILE_BYTES, PREVIEW_TILE_LIMIT, CaptureAdmission, CaptureAdmissionGone,
     CaptureAdmissionReceipt, DispatchCapacityError, PreparedCaptureSourceAdmission, Store,
     WEBHOOK_DELIVERY_SLOTS, WEBHOOK_REGISTRATIONS_PER_JOB, WebhookDelivery, build_store,
+    WebhookRegistrationUnavailableError,
 )
 from app.queue import JobPriority, JobQueue
 from app.semantic_post import SemanticPostSettings, apply_semantic_post
@@ -3291,6 +3292,34 @@ class JobManager:
                 filtered.append(event.copy())
         return filtered
 
+    async def aregister_webhook(
+        self, job_id: str, *, url: str, events: list[str] | None = None
+    ) -> None:
+        """Commit a subscription and wake recovery before releasing its caller."""
+        if self._shutdown:
+            raise WebhookRegistrationUnavailableError("webhook-service-unavailable")
+
+        async def register() -> None:
+            await _await_thread_write(self.register_webhook, job_id=job_id, url=url, events=events)
+            if not self._shutdown:
+                # A cold API has no local snapshots, so it must recover the
+                # persisted outbox independently of local capture activity.
+                self.start_webhook_dispatcher()
+
+        task = asyncio.create_task(register())
+        self._admission_tasks.add(task)
+        try:
+            await _await_admitted_task(task)
+        except asyncio.CancelledError as exc:
+            caller = asyncio.current_task()
+            if self._shutdown and caller is not None and not caller.cancelling():
+                # Service shutdown cancelled the owned write, not the HTTP
+                # caller. Its transaction has drained; a retry is idempotent.
+                raise WebhookRegistrationUnavailableError("webhook-service-unavailable") from exc
+            raise
+        finally:
+            self._admission_tasks.discard(task)
+
     def register_webhook(self, job_id: str, *, url: str, events: list[str] | None = None) -> None:
         owner = current_owner()
         if owner is not None and not owns_resource(self.store, f"job:{job_id}", owner):
@@ -3305,20 +3334,33 @@ class JobManager:
                 msg = f"Unsupported job state '{entry}'"
                 raise ValueError(msg)
             normalized.append(entry)
+        normalized = sorted(set(normalized))
         entry = {"url": url, "events": normalized}
         try:
             record = self.store.register_webhook(job_id=job_id, url=url, events=normalized)
             entry["id"] = record.id
+        except PermissionError as exc:
+            # A revoked grant is not a locally admitted, unallocated capture.
+            raise KeyError(f"Job {job_id} not found") from exc
         except KeyError:
             # A cold API can register against a persisted run without loading
             # its snapshot. Only locally admitted, not-yet-allocated jobs need
             # pending registrations; a missing run must not become a phantom job.
-            if job_id not in self._snapshots:
+            admission = self.store.read_local_admission(job_id=job_id, owner=owner)
+            if (
+                job_id not in self._snapshots or admission is None
+                or admission.get("state") in {"DONE", "FAILED", "CANCELLED"}
+            ):
                 raise
-            if len(self._pending_webhooks.get(job_id, [])) >= WEBHOOK_REGISTRATIONS_PER_JOB:
+            pending = self._pending_webhooks.setdefault(job_id, [])
+            if entry in pending:
+                return
+            if len(pending) >= WEBHOOK_REGISTRATIONS_PER_JOB:
                 raise ValueError("This job has reached its webhook subscription limit")
-            self._pending_webhooks.setdefault(job_id, []).append(entry)
-        self._webhooks.setdefault(job_id, []).append(entry)
+            pending.append(entry)
+        cached = self._webhooks.setdefault(job_id, [])
+        if entry not in cached:
+            cached.append(entry)
 
     def delete_webhook(
         self, job_id: str, *, webhook_id: int | None = None, url: str | None = None
