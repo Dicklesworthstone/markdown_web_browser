@@ -25,6 +25,36 @@ def renderer_version() -> str:
     return version("pypdfium2")
 
 
+def _pdf_targets(links: list[tuple[int, str]], document_url: str) -> dict[str, list[int]]:
+    """Keep only navigable URI annotations, resolved against the final download."""
+    from app.dom_links import _http_source_url
+    from app.pdf_raster import MAX_PDF_LINK_BYTES, MAX_PDF_URI_BYTES
+
+    targets: dict[str, list[int]] = {}
+    remaining = MAX_PDF_LINK_BYTES
+    for page, raw in links:
+        if raw.startswith(("#", "///")) or raw.strip() != raw:
+            continue
+        href = _http_source_url(raw, document_url)
+        if not href or href.partition("#")[0] == document_url.partition("#")[0]:
+            continue
+        try:
+            validate_network_url(href)
+        except ValueError:
+            continue
+        if href not in targets:
+            # Relative references can share a long base absent from the input budget.
+            length = len(href.encode("utf-8"))
+            if length > min(remaining, MAX_PDF_URI_BYTES):
+                continue
+            remaining -= length
+            targets[href] = []
+        pages = targets[href]
+        if not pages or pages[-1] != page:
+            pages.append(page)
+    return targets
+
+
 def _target(url: str, base: httpx.URL | None = None) -> httpx.URL:
     if not url or "\\" in url or any(ord(c) <= 32 or ord(c) == 127 for c in url):
         raise EgressDenied("invalid-pdf-url")
@@ -60,7 +90,7 @@ async def fetch_pdf(url: str, policy: NetworkPolicy) -> tuple[bytes, str, dict[s
                     "Accept": "application/pdf",
                     "Accept-Encoding": "identity",
                 }
-                async with client.stream("GET", str(target), headers=headers) as response:
+                async with client.stream("GET", str(target), headers=list(headers.items())) as response:
                     fields = httpx.Headers(response.headers)
                     if response.status in (301, 302, 303, 307, 308):
                         locations = fields.get_list("location")
@@ -108,8 +138,9 @@ async def capture_pdf(config: CaptureConfig, settings: Settings) -> CaptureResul
     )
     config.report_stage("CAPTURING")
     long_side_px = config.long_side_px or settings.browser.long_side_px
+    links: list[tuple[int, str]] = []
     tiles = await render_pdf(
-        data, long_side_px=long_side_px,
+        data, long_side_px=long_side_px, links=links,
         progress=lambda done, total: config.report_stage("TILING", done, total),
     )
     model = config.ocr_model or settings.ocr.model
@@ -141,6 +172,9 @@ async def capture_pdf(config: CaptureConfig, settings: Settings) -> CaptureResul
             "document_url": document_url, "status": 200, "content_type": "application/pdf",
             "redirect_count": redirects, "pdf_sha256": hashlib.sha256(data).hexdigest(),
             "pdf_bytes": len(data), "pdf_pages": len(tiles),
+            # Checkpoint serialization sorts object keys. Preserve link ordinals
+            # in a sequence so frozen replay keeps the same page and target order.
+            "pdf_links": list(_pdf_targets(links, document_url).items()),
             "renderer": "pdfium", "pypdfium2_version": renderer_version(),
         },
     )

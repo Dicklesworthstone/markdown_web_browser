@@ -22,7 +22,7 @@ from uuid import UUID, uuid4, uuid5
 import tarfile
 import threading
 import time
-from typing import TYPE_CHECKING, Any, AsyncIterator, BinaryIO, Callable, Generator, Iterable, Mapping, Sequence, cast
+from typing import TYPE_CHECKING, Any, AsyncGenerator, BinaryIO, Callable, Generator, Iterable, Mapping, Sequence, cast
 
 import aiosqlite
 import sqlite_vec
@@ -780,7 +780,7 @@ class Store:
             yield session
 
     @asynccontextmanager
-    async def async_session(self) -> AsyncIterator[AsyncSession]:
+    async def async_session(self) -> AsyncGenerator[AsyncSession, None]:
         """Yield a task-owned AsyncSession that never shares state across coroutines."""
         current_task = asyncio.current_task()
         task_id = id(current_task) if current_task is not None else threading.get_ident()
@@ -4821,7 +4821,10 @@ class Store:
             dctx = zstd.ZstdDecompressor()
             with open(bundle_path, "rb") as fh:
                 with dctx.stream_reader(fh) as reader:
-                    with tarfile.open(mode="r|", fileobj=cast(BinaryIO, reader), stream=True) as tar:
+                    with tarfile.open(mode="r|", fileobj=cast(BinaryIO, reader)) as tar:
+                        # Paths above are sufficient for duplicate detection. Do
+                        # not retain TarInfo objects for every screenshot.
+                        tar.stream = True
                         mode = tar.pax_headers.get(BUNDLE_TILE_MODE_HEADER)
                         if mode not in {None, "full", "compact"}:
                             raise ValueError("Invalid bundle tile mode")
@@ -4855,7 +4858,10 @@ class Store:
                                 (pixels if keep_tile else documents)[rel] = data
                                 digest = hashlib.sha256(data).hexdigest()
                             else:
-                                digest = hashlib.file_digest(extracted, "sha256").hexdigest()
+                                file_hash = hashlib.sha256()
+                                while block := extracted.read(64 * 1024):
+                                    file_hash.update(block)
+                                digest = file_hash.hexdigest()
                             inventory[rel] = {"path": rel, "size": member.size, "sha256": digest}
                         # A second tar after the end marker can hide a conflicting
                         # manifest from consumers that stop at the first archive.

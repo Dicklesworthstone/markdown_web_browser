@@ -18,12 +18,18 @@ MAX_PDF_BYTES = 32 * 1024 * 1024
 MAX_PDF_PAGES = 100
 MAX_PDF_PNG_BYTES = 128 * 1024 * 1024
 MAX_PDF_LONG_SIDE = 4096
+MAX_PDF_URI_BYTES = 4096
+MAX_PDF_LINK_BYTES = 256 * 1024
+MAX_PDF_LINKS = 1024
+_MAX_ANNOTATIONS_PER_PAGE = 4096
 _TIMEOUT_SECONDS = 90
 
-# stdout is a page count followed by (width, height, byte length, sha256) + PNG.
+# stdout is a page count followed by (width, height, PNG length, sha256, link count),
+# the PNG itself, and that page's length-prefixed UTF-8 URI actions.
 # Errors use exit codes only. Never forward parser diagnostics or document bytes.
 _COUNT = struct.Struct("!I")
-_PAGE = struct.Struct("!III32s")
+_PAGE = struct.Struct("!III32sI")
+_URI_SIZE = struct.Struct("!H")
 _ERRORS = {
     2: "Invalid or damaged PDF",
     3: "Encrypted PDFs are unsupported",
@@ -52,8 +58,58 @@ def _limit_worker() -> None:
             resource.setrlimit(kind, (limit, limit))
 
 
-def _worker(long_side_px: int) -> int:
-    """Only the subprocess loads PDFium. No form environment, JS, actions or files."""
+def _page_links(document, page, count: int, budget: int) -> list[bytes]:
+    """Read visible Link annotations in document order. Never invoke an action."""
+    import ctypes
+
+    import pypdfium2.raw as raw
+
+    hidden = raw.FPDF_ANNOT_FLAG_HIDDEN | raw.FPDF_ANNOT_FLAG_INVISIBLE | raw.FPDF_ANNOT_FLAG_NOVIEW
+    left, bottom, right, top = page.get_bbox()
+    buf = ctypes.create_string_buffer(MAX_PDF_URI_BYTES + 1)
+    result = []
+    for index in range(min(raw.FPDFPage_GetAnnotCount(page), _MAX_ANNOTATIONS_PER_PAGE)):
+        if len(result) >= count or budget <= _URI_SIZE.size:
+            break
+        annot = raw.FPDFPage_GetAnnot(page, index)
+        if not annot:
+            continue
+        try:
+            if raw.FPDFAnnot_GetSubtype(annot) != raw.FPDF_ANNOT_LINK:
+                continue
+            # Optional-content visibility depends on layer state. Skip uncertain links.
+            if raw.FPDFAnnot_GetFlags(annot) & hidden or raw.FPDFAnnot_HasKey(annot, b"OC"):
+                continue
+            rect = raw.FS_RECTF()
+            if not raw.FPDFAnnot_GetRect(annot, rect) or not (
+                max(rect.left, left) < min(rect.right, right)
+                and max(rect.bottom, bottom) < min(rect.top, top)
+            ):
+                continue
+            link = raw.FPDFAnnot_GetLink(annot)
+            action = raw.FPDFLink_GetAction(link) if link else None
+            if not action or raw.FPDFAction_GetType(action) != raw.PDFACTION_URI:
+                continue
+            size = raw.FPDFAction_GetURIPath(document, action, buf, len(buf))
+            if not 1 < size <= len(buf) or size - 1 + _URI_SIZE.size > budget:
+                continue
+            href = buf.raw[: size - 1]  # The reported length includes a terminating NUL.
+            if any(byte < 32 or byte == 127 for byte in href):
+                continue
+            try:
+                href.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            frame = _URI_SIZE.pack(len(href)) + href
+            result.append(frame)
+            budget -= len(frame)
+        finally:
+            raw.FPDFPage_CloseAnnot(annot)
+    return result
+
+
+def _worker(long_side_px: int, include_links: bool) -> int:
+    """Only the subprocess loads PDFium. No forms, JS, action execution or files."""
     _limit_worker()
     try:
         import pypdfium2 as pdfium
@@ -68,6 +124,8 @@ def _worker(long_side_px: int) -> int:
         return 2
     output = sys.stdout.buffer
     remaining = MAX_PDF_PNG_BYTES
+    link_count = MAX_PDF_LINKS if include_links else 0
+    link_budget = MAX_PDF_LINK_BYTES
     try:
         with pdfium.PdfDocument(data) as document:
             if pdfium.raw.FPDF_GetSecurityHandlerRevision(document) != -1:
@@ -102,11 +160,18 @@ def _worker(long_side_px: int) -> int:
                             memoryview(bitmap.buffer), w, h, 3, "uchar"
                         )
                         png = image.pngsave_buffer(**_PNG_ENCODE_ARGS)
+                    links = (
+                        _page_links(document, page, link_count, link_budget) if link_count else []
+                    )
                 remaining -= len(png)
                 if remaining < 0:
                     return 6
-                output.write(_PAGE.pack(w, h, len(png), hashlib.sha256(png).digest()))
+                output.write(_PAGE.pack(w, h, len(png), hashlib.sha256(png).digest(), len(links)))
                 output.write(png)
+                for frame in links:
+                    output.write(frame)
+                    link_budget -= len(frame)
+                link_count -= len(links)
                 output.flush()
     except pdfium.PdfiumError as exc:
         return 3 if exc.err_code == pdfium.raw.FPDF_ERR_PASSWORD else 2
@@ -117,15 +182,17 @@ async def _receive(
     reader: asyncio.StreamReader,
     long_side_px: int,
     progress: Callable[[int, int], None] | None,
+    links: list[tuple[int, str]],
 ) -> list[TileSlice]:
     (count,) = _COUNT.unpack(await reader.readexactly(_COUNT.size))
     if not 1 <= count <= MAX_PDF_PAGES:
         raise PdfRasterError("Invalid PDF page count")
     remaining = MAX_PDF_PNG_BYTES
+    link_budget = MAX_PDF_LINK_BYTES
     offset = 0
     tiles = []
     for index in range(count):
-        width, height, size, digest = _PAGE.unpack(await reader.readexactly(_PAGE.size))
+        width, height, size, digest, link_count = _PAGE.unpack(await reader.readexactly(_PAGE.size))
         if min(width, height) < 1 or max(width, height) != long_side_px:
             raise PdfRasterError(_ERRORS[5])
         if not 0 < size <= min(remaining, width * height * 4 + 65536):
@@ -136,6 +203,18 @@ async def _receive(
             b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack("!II", width, height)
         ):
             raise PdfRasterError("Invalid PDF page image")
+        if len(links) + link_count > MAX_PDF_LINKS:
+            raise PdfRasterError("PDF link count exceeded")
+        for _ in range(link_count):
+            (length,) = _URI_SIZE.unpack(await reader.readexactly(_URI_SIZE.size))
+            link_budget -= length + _URI_SIZE.size
+            if not 0 < length <= MAX_PDF_URI_BYTES or link_budget < 0:
+                raise PdfRasterError("PDF link byte limit exceeded")
+            try:
+                href = (await reader.readexactly(length)).decode("utf-8")
+            except UnicodeDecodeError:
+                raise PdfRasterError("Invalid PDF link encoding") from None
+            links.append((index + 1, href))
         tiles.append(
             TileSlice(
                 index=index,
@@ -186,8 +265,9 @@ async def render_pdf(
     *,
     long_side_px: int,
     progress: Callable[[int, int], None] | None = None,
+    links: list[tuple[int, str]] | None = None,
 ) -> list[TileSlice]:
-    """Render every page or fail the entire capture. Progress is (completed, total)."""
+    """Render every page or fail. Append untrusted (one-based page, URI) pairs on success."""
     if len(data) > MAX_PDF_BYTES:
         raise PdfRasterError("PDF exceeds the input byte limit")
     if not data.startswith(b"%PDF-") or not data.rstrip().endswith(b"%%EOF"):
@@ -206,6 +286,7 @@ async def render_pdf(
             "-m",
             "app.pdf_raster",
             str(long_side_px),
+            *(["--links"] if links is not None else []),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
@@ -224,8 +305,9 @@ async def render_pdf(
                         await proc.stdin.drain()
             finally:
                 proc.stdin.close()
+            extracted: list[tuple[int, str]] = []
             try:
-                tiles = await _receive(proc.stdout, long_side_px, progress)
+                tiles = await _receive(proc.stdout, long_side_px, progress, extracted)
             except asyncio.IncompleteReadError:
                 status = await proc.wait()
                 raise PdfRasterError(_ERRORS.get(status, "PDF renderer failed")) from None
@@ -235,7 +317,6 @@ async def render_pdf(
                 await asyncio.to_thread(validate_tiles, tiles)
             except (RuntimeError, ValueError) as exc:
                 raise PdfRasterError("PDF tile validation failed") from exc
-            return tiles
     except TimeoutError as exc:
         raise PdfRasterError("PDF rendering timed out") from exc
     except OSError as exc:
@@ -251,7 +332,10 @@ async def render_pdf(
                     await asyncio.shield(cleanup)
             cleanup.result()
             raise
+    if links is not None:
+        links.extend(extracted)
+    return tiles
 
 
 if __name__ == "__main__":
-    raise SystemExit(_worker(int(sys.argv[1])))
+    raise SystemExit(_worker(int(sys.argv[1]), sys.argv[2:] == ["--links"]))

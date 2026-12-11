@@ -665,6 +665,7 @@ def _snapshot_to_response(snapshot: JobSnapshot) -> JobSnapshotResponse:
         profile_id=snapshot.get("profile_id"),
         tags=list(snapshot.get("tags") or []),
         cache_hit=snapshot.get("cache_hit"),
+        cache_source_job_id=snapshot.get("cache_source_job_id"),
     )
 
 
@@ -967,7 +968,7 @@ async def schema_discovery() -> dict[str, Any]:
             "mdwb jobs ocr-metrics <job_id>": "OCR batch telemetry.",
             "mdwb jobs embeddings search <job_id>": "sqlite-vec section search.",
             "mdwb agent find <job_id> <query>": "Read each visible literal occurrence with revision-pinned pagination and citation commands.",
-            "mdwb agent links <job_id> [--query TEXT] [--source dom|ocr|both|other]": "Page through stored links and obtain exact follow commands without navigating.",
+            "mdwb agent links <job_id> [--query TEXT] [--source dom|ocr|pdf|both|other]": "Page through stored links and obtain exact follow commands without navigating.",
             "mdwb agent follow <job_id> <index> --links-sha256 DIGEST": "Check the selected link against the saved snapshot before submitting a new capture.",
             "mdwb agent cite <job_id> <span>": "Resolve a Markdown quotation to its source tile.",
             "mdwb agent heading <job_id> <heading> [--occurrence N] [--markdown-sha256 DIGEST]": "Read one section, its outbound links and child headings, with revision-bound continuations.",
@@ -2755,6 +2756,8 @@ def _link_source(raw: object) -> LinkSource:
         return "dom"
     if value == "ocr":
         return "ocr"
+    if value in {"pdf", "pdf+ocr"}:
+        return "pdf"
     if value in {"both", "dom+ocr", "hybrid"}:
         return "both"
     return "other"
@@ -2825,6 +2828,7 @@ def _link_page(
             is_form = str(entry.get("kind") or "").strip().casefold() == "form"
             selected.append(NavigationLink(
                 index=index, href=href, text=text, source=origin,
+                pdf_pages=entry.get("pdf_pages", []) if origin == "pdf" else [],
                 target_url=None if is_form else _navigation_target(href, base),
             ))
         total += 1
@@ -3496,11 +3500,12 @@ async def job_links_structured(job_id: str) -> JobLinksResponse:
         if not isinstance(entry, dict):
             continue
         src = _link_source(entry.get("source"))
-        by_source[src].append(
+        by_source.setdefault(src, []).append(
             {
                 "href": entry.get("href") or "",
                 "text": entry.get("text"),
                 "delta": entry.get("delta"),
+                **({"pdf_pages": entry["pdf_pages"]} if src == "pdf" and entry.get("pdf_pages") else {}),
             }
         )
     return JobLinksResponse(

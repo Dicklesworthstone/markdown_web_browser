@@ -242,6 +242,10 @@ class JobSnapshotResponse(BaseModel):
     cache_hit: bool | None = Field(
         default=None, description="True when the job reused cached artifacts"
     )
+    cache_source_job_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description="Owned source job for a cache alias or a capture shared in flight",
+    )
     tags: list[str] = Field(default_factory=list, description="Job tags")
 
 
@@ -951,7 +955,8 @@ class StructuredLink(BaseModel):
     href: str
     text: str | None = None
     title: str | None = None
-    source: str = Field(description="dom | ocr | both")
+    source: str = Field(description="DOM, PDF, OCR, DOM+OCR or PDF+OCR")
+    pdf_pages: list[int] = Field(default_factory=list, exclude_if=lambda pages: not pages)
     delta: str | None = Field(default=None, description="match | mismatch | null")
 
 
@@ -1358,7 +1363,7 @@ class JobLinksResponse(BaseModel):
     anchors: list[dict] = Field(default_factory=list)
 
 
-LinkSource = Literal["dom", "ocr", "both", "other"]
+LinkSource = Literal["dom", "ocr", "pdf", "both", "other"]
 
 
 class NavigationLink(BaseModel):
@@ -1368,6 +1373,7 @@ class NavigationLink(BaseModel):
     href: str
     text: str | None = None
     source: LinkSource
+    pdf_pages: list[int] = Field(default_factory=list, exclude_if=lambda pages: not pages)
     target_url: str | None = None
 
 

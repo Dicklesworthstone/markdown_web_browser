@@ -46,7 +46,7 @@ from rich.table import Table
 import zstandard as zstd
 
 from scripts.run_server import app as server_cli
-from app.schemas import CaptureMode, CapturePriority
+from app.schemas import CaptureMode, CapturePriority, uses_pdf_capture
 
 class _DefaultTimeout:
     """Distinguish an omitted timeout from explicitly disabling timeouts."""
@@ -3045,7 +3045,7 @@ def _agent_link_page(
     if (
         not job_id.strip() or job_id in {".", ".."} or offset < 0 or not 1 <= limit <= 100
         or (query is not None and (not query.strip() or len(query) > 512))
-        or source not in {None, "dom", "ocr", "both", "other"}
+        or source not in {None, "dom", "ocr", "pdf", "both", "other"}
     ):
         raise _AgentFailure("invalid_request", "Invalid capture ID, link filter or page bounds.")
     if offset and digest is None:
@@ -3087,7 +3087,7 @@ def _agent_link_page(
 def agent_links(
     job_id: str = typer.Argument(..., help="Capture whose stored links to inspect"),
     query: Optional[str] = typer.Option(None, "--query", help="Substring in link text or href"),
-    source: Optional[str] = typer.Option(None, "--source", help="dom, ocr, both, or other"),
+    source: Optional[str] = typer.Option(None, "--source", help="dom, ocr, pdf, both, or other"),
     limit: int = typer.Option(25, "--limit", help="Page size from 1 to 100"),
     offset: int = typer.Option(0, "--offset", help="Offset within the filtered result"),
     links_sha256: Optional[str] = typer.Option(None, "--links-sha256", help="Required for continuing a page"),
@@ -3113,8 +3113,9 @@ def agent_links(
             ))
         navigable = [link for link in page["links"] if link["target_url"] is not None]
         for link in navigable[:5]:
+            options = ["--capture-mode", "auto"] if uses_pdf_capture(link["target_url"], "auto") else []
             outcome["next_actions"].append(_agent_command(
-                "follow", "--links-sha256", digest, "--", job_id, str(link["index"]),
+                "follow", "--links-sha256", digest, *options, "--", job_id, str(link["index"]),
             ))
     _run_agent("links", operation, json_output=json_output, api_base=api_base)
 
@@ -3834,7 +3835,7 @@ def links_cmd(
     source: Optional[str] = typer.Option(
         None,
         "--source",
-        help="Filter to a specific source: dom|ocr|both|other",
+        help="Filter to a specific source: dom|ocr|pdf|both|other",
     ),
     json_output: bool = typer.Option(False, "--json"),
     http2: bool = typer.Option(True, "--http2/--no-http2"),

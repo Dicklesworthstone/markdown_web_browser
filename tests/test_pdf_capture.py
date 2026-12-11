@@ -23,7 +23,11 @@ LOCAL = NetworkPolicy(("127.0.0.1/32",))
 
 @pytest.fixture
 async def origin():
-    pdf = _document()
+    pdf = _document(links=[
+        (1, "https://example.org/guide"), (1, "https://example.org/guide"),
+        (1, "javascript:alert(1)"), (1, "https://alice:secret@example.org/"),
+        (2, "https://example.org/guide"), (2, "more.pdf"), (2, "#page=1"),
+    ])
     requests = []
 
     async def handle(reader, writer):
@@ -127,7 +131,7 @@ async def test_capture_page_citation_and_reprocess_without_refetch(origin, tmp_p
         submissions.append([hashlib.sha256(r.tile_bytes).hexdigest() for r in requests])
         on_progress(2, 2)
         return SubmitTilesResult(
-            markdown_chunks=["# First\n\nFirst page text\n\nRepeated footer",
+            markdown_chunks=["# First\n\nFirst page text\n\n[Guide](https://example.org/guide)\n\nRepeated footer",
                              "Repeated footer\n\n# Second\n\nSecond page text"],
             batches=[], quota=OCRQuotaStatus(
                 limit=None, used=2, threshold_ratio=0.7, warning_triggered=False,
@@ -161,7 +165,16 @@ async def test_capture_page_citation_and_reprocess_without_refetch(origin, tmp_p
             assert source["pdf_pages"] == 2
             assert source["pdf_sha256"] == hashlib.sha256(pdf).hexdigest()
             assert source["document_url"] == url + "/download"
+            links = (await client.get(prefix + "/navigation?source=pdf")).json()
+            assert [(item["target_url"], item["pdf_pages"]) for item in links["links"]] == [
+                ("https://example.org/guide", [1, 2]), (url + "/more.pdf", [2]),
+            ]
+            assert [item["source"] for item in result["links"]] == ["PDF+OCR", "PDF"]
+            assert result["links"][0]["pdf_pages"] == [1, 2]
+            assert (await client.get(prefix + "/links")).json()["counts"]["pdf"] == 2
             md = (await client.get(prefix + "/result.md")).text
+            assert "javascript:" not in md and "secret" not in md
+            assert url + "/more.pdf" in md
             assert md.count("Repeated footer") == 2
             assert md.count("coordinates=pdf_raster") == 2
             assert "page_number=2" in md
@@ -175,6 +188,15 @@ async def test_capture_page_citation_and_reprocess_without_refetch(origin, tmp_p
             assert citation.json()["page_number"] == 2
             assert citation.json()["tile_index"] == 1
             assert citation.json()["tile_sha256"] == rows[1]["sha256"]
+            await manager.wait_for_job_cleanup(job_id)
+            cached = await client.post("/jobs", json=body)
+            assert cached.is_success, cached.text
+            alias = cached.json()["id"]
+            saved = await _done(client, alias)
+            assert saved["cache_hit"] and saved["cache_source_job_id"] == job_id
+            alias_cite = await client.post(f"/jobs/{alias}/cite", json={"span": "Second page text"})
+            assert alias_cite.json()["page_number"] == 2
+            assert len(requests) == 2 and len(submissions) == 1
             conflict = await client.post("/jobs", json={**body, "capture_mode": "screenshot"}, headers=headers)
             assert conflict.status_code == 409
             reprocess = await client.post(prefix + "/reprocess", json={})
@@ -184,6 +206,7 @@ async def test_capture_page_citation_and_reprocess_without_refetch(origin, tmp_p
             await _done(client, child)
             replay = (await client.get(f"/jobs/{child}/result.json")).json()
             assert replay["source_metadata"] == source
+            assert replay["links"] == result["links"]
             assert len(submissions) == 2 and submissions[0] == submissions[1]
             assert len(requests) == 2
     finally:

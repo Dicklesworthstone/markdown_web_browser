@@ -15,7 +15,26 @@ from app.pdf_raster import PdfRasterError, render_pdf
 from app.tiler import validate_tiles
 
 
-def _document(*, pages: int = 2, width: int = 120, height: int = 240) -> bytes:
+def _add_link(page, href: str, *, flags: int = 0, x: int = 5) -> None:
+    raw = pdfium.raw
+    annotation = raw.FPDFPage_CreateAnnot(page, raw.FPDF_ANNOT_LINK)
+    assert annotation
+    try:
+        rect = raw.FS_RECTF(left=x, top=20, right=x + 40, bottom=5)
+        assert raw.FPDFAnnot_SetRect(annotation, rect)
+        assert raw.FPDFAnnot_SetFlags(annotation, flags)
+        assert raw.FPDFAnnot_SetURI(annotation, href.encode("utf-8"))
+    finally:
+        raw.FPDFPage_CloseAnnot(annotation)
+
+
+def _document(
+    *,
+    pages: int = 2,
+    width: int = 120,
+    height: int = 240,
+    links: list[tuple[int, str]] | None = None,
+) -> bytes:
     """Red portrait followed by blue rotated landscape, then blank pages."""
     output = io.BytesIO()
     with pdfium.PdfDocument.new() as doc:
@@ -30,6 +49,9 @@ def _document(*, pages: int = 2, width: int = 120, height: int = 240) -> bytes:
                     if index == 1:
                         page.set_rotation(90)
                     page.gen_content()
+                for page_number, href in links or ():
+                    if page_number == index + 1:
+                        _add_link(page, href)
         doc.save(output)
     return output.getvalue()
 
@@ -55,6 +77,61 @@ async def test_real_pdf_pixels_rotation_offsets_and_progress():
         assert tile.top_overlap_sha256 is tile.bottom_overlap_sha256 is None
         assert f"PDF page {tile.index + 1} " in tile.coordinate_space
     assert await render_pdf(data, long_side_px=301) == tiles
+
+
+async def test_ordered_uri_actions_only_from_visible_page_links():
+    wanted = [
+        (1, "https://example.org/report?year=2026#results"),
+        (1, "appendix.pdf"),
+        (2, "https://example.org/further-reading"),
+    ]
+    raw = pdfium.raw
+    output = io.BytesIO()
+    with pdfium.PdfDocument(_document(links=wanted)) as doc:
+        with closing(doc[0]) as page:
+            for flag in [
+                raw.FPDF_ANNOT_FLAG_HIDDEN,
+                raw.FPDF_ANNOT_FLAG_INVISIBLE,
+                raw.FPDF_ANNOT_FLAG_NOVIEW,
+            ]:
+                _add_link(page, "https://example.org/hidden", flags=flag)
+            _add_link(page, "https://example.org/offpage", x=200)
+            _add_link(page, "https://example.org/" + "a" * pdf_raster.MAX_PDF_URI_BYTES)
+            _add_link(page, "https://example.org/not-a-link-action")
+            _add_link(page, "https://example.org/not-a-script-action")
+        doc.save(output)
+    data = output.getvalue()
+    # Replace just the action dictionaries, keeping all cross-reference offsets intact.
+    for suffix, action in [
+        (b"link", b"/S/Launch/F(example.txt)"),
+        (b"script", b"/S/JavaScript/JS(void 0)"),
+    ]:
+        original = b"/S/URI/Type/Action/URI(https://example.org/not-a-" + suffix + b"-action)"
+        assert original in data
+        data = data.replace(original, action.ljust(len(original)))
+    links = []
+    tiles = await render_pdf(data, long_side_px=64, links=links)
+    assert len(tiles) == 2
+    assert links == wanted
+
+
+async def test_link_budget_spans_all_pages_and_never_truncates_a_uri():
+    size = pdf_raster.MAX_PDF_URI_BYTES
+    url = "https://example.org/".ljust(size, "x")
+    data = _document(links=[(1, url)] * 40 + [(2, url)] * 40)
+    links = []
+    await render_pdf(data, long_side_px=64, links=links)
+    capacity = pdf_raster.MAX_PDF_LINK_BYTES // (size + pdf_raster._URI_SIZE.size)
+    assert links == [(1, url)] * 40 + [(2, url)] * (capacity - 40)
+
+
+async def test_no_partial_links_if_link_count_exceeds_receiver_limit(monkeypatch):
+    data = _document(links=[(1, "a.pdf"), (2, "b.pdf")])
+    monkeypatch.setattr(pdf_raster, "MAX_PDF_LINKS", 1)
+    links = []
+    with pytest.raises(PdfRasterError, match="link count"):
+        await render_pdf(data, long_side_px=64, links=links)
+    assert links == []
 
 
 @pytest.mark.parametrize(

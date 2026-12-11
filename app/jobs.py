@@ -44,6 +44,7 @@ from app.dom_links import (
     LinkRecord,
     append_links_appendix,
     blend_dom_with_ocr,
+    blend_pdf_with_ocr,
     extract_dom_text_overlays,
     extract_headings_from_html,
     extract_links_from_dom,
@@ -2645,6 +2646,7 @@ class JobManager:
                         "title": entry.get("title"),
                         "source": entry.get("source") or "dom",
                         "delta": entry.get("delta"),
+                        **({"pdf_pages": entry["pdf_pages"]} if entry.get("pdf_pages") else {}),
                     }
                 )
         if not links_raw:
@@ -4163,7 +4165,9 @@ def _persist_capture_artifacts(
         except Exception as exc:  # pragma: no cover - defensive logging
             LOGGER.warning("Failed to normalize markdown links for %s: %s", job_id, exc)
     blended_links: Sequence[LinkRecord] = []
-    if dom_links or ocr_links:
+    if navigation.get("renderer") == "pdfium" and navigation.get("pdf_links"):
+        blended_links = blend_pdf_with_ocr(dict(navigation["pdf_links"]), ocr_links)
+    elif dom_links or ocr_links:
         blended_links = list(blend_dom_with_ocr(dom_links=dom_links, ocr_links=ocr_links))
     if markdown and blended_links:
         markdown = append_links_appendix(markdown, blended_links)

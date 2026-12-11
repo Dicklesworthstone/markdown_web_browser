@@ -63,6 +63,33 @@ def test_completed_capture_offers_a_runnable_link_listing(monkeypatch, arguments
     assert shlex.split(action) == ["mdwb", "agent", "follow", "--links-sha256", DIGEST, "--", "source", "0"]
 
 
+def test_follow_pdf_annotation_with_page_evidence_and_revision(monkeypatch):
+    target = "https://example.org/report%2EPDF?download=1"
+    row = {**_link(7, target), "source": "pdf", "pdf_pages": [1, 3]}
+
+    def handler(request):
+        if request.method == "POST":
+            assert request.url.path == "/jobs"
+            assert json.loads(request.content)["capture_mode"] == "auto"
+            return httpx.Response(202, json={"id": "child", "url": target, "state": "DONE"})
+        if request.url.path == "/jobs/child/result.md":
+            return httpx.Response(200, text="Report")
+        assert request.url.path == "/jobs/source/navigation"
+        if request.url.params.get("source") == "pdf":
+            return httpx.Response(200, json=_page(offset=0, limit=25, total=1, links=[row]))
+        assert request.url.params["links_sha256"] == DIGEST
+        assert request.url.params["offset"] == "7"
+        return httpx.Response(200, json=_page(links=[row]))
+
+    result, page = _invoke(monkeypatch, handler, "links", "source", "--source", "pdf")
+    assert result.exit_code == 0
+    assert page.data["links"][0]["pdf_pages"] == [1, 3]
+    command, = page.next_actions
+    result, followed = _invoke(monkeypatch, handler, *shlex.split(command)[2:])
+    assert result.exit_code == 0, result.output
+    assert followed.data["markdown"] == "Report"
+
+
 def test_filtered_pages_keep_scope_and_absolute_follow_indices(monkeypatch):
     query = "'guide'; $(literal)"
     requests = []

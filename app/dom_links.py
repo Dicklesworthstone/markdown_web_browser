@@ -23,13 +23,14 @@ class LinkRecord:
 
     text: str
     href: str
-    source: str  # "DOM" | "OCR" | "DOM+OCR"
+    source: str  # "DOM" | "OCR" | "DOM+OCR" | "PDF" | "PDF+OCR"
     delta: str
     rel: tuple[str, ...] = ()
     target: str | None = None
     kind: str = "anchor"
     domain: str = ""
     original_href: str | None = None
+    pdf_pages: tuple[int, ...] = ()
 
 
 @dataclass(slots=True)
@@ -287,7 +288,7 @@ def retained_source_metadata(
     data = {**identity, "dom_artifact": "artifact/dom.html", "dom_sha256": hashlib.sha256(dom).hexdigest()}
     declarations: dict[str, str] = {}
     head = soup.head
-    base = data.get("document_url")
+    base = _http_source_url(data.get("document_url"))
     if head is not None:
         title = head.find("title")
         title_text = _source_title(title.get_text()) if title else None
@@ -641,12 +642,14 @@ def format_links_appendix(records: Sequence[LinkRecord]) -> str:
     )
     dom_only = sum(1 for r in records if r.source == "DOM")
     ocr_only = sum(1 for r in records if r.source == "OCR")
+    pdf_count = sum(1 for r in records if r.pdf_pages)
+    pdf_summary = f", pdf_annotations={pdf_count}" if pdf_count else ""
 
     lines = [
         "## Links Appendix",
         (
             f"<!-- links-appendix: total={len(records)}, matched={matched}, "
-            f"mismatched={mismatched}, dom_only={dom_only}, ocr_only={ocr_only} -->"
+            f"mismatched={mismatched}, dom_only={dom_only}, ocr_only={ocr_only}{pdf_summary} -->"
         ),
     ]
     for rec in records:
@@ -720,6 +723,24 @@ def blend_dom_with_ocr(
     return list(results.values())
 
 
+def blend_pdf_with_ocr(
+    targets: Mapping[str, list[int]], ocr_links: Sequence[LinkRecord],
+) -> list[LinkRecord]:
+    """Preserve annotation order and page evidence, even for repeated destinations."""
+    observed: dict[str, LinkRecord] = {}
+    for link in ocr_links:
+        observed.setdefault(link.href, link)
+    merged = []
+    for href, pages in targets.items():
+        ocr = observed.pop(href, None)
+        merged.append(LinkRecord(
+            href=href, text=ocr.text if ocr and ocr.text else f"PDF page {pages[0]}",
+            source="PDF+OCR" if ocr else "PDF", delta="URL match" if ocr else "PDF only",
+            kind="anchor", pdf_pages=tuple(pages),
+        ))
+    return [*merged, *observed.values()]
+
+
 def serialize_links(records: Iterable[LinkRecord]) -> list[dict[str, object]]:
     """Convert link records to JSON-serializable dictionaries."""
 
@@ -741,6 +762,7 @@ def serialize_links(records: Iterable[LinkRecord]) -> list[dict[str, object]]:
                 "kind": record.kind,
                 "domain": domain,
                 "markdown": _format_link(markdown_text, record.href),
+                **({"pdf_pages": list(record.pdf_pages)} if record.pdf_pages else {}),
             }
         )
     return payload

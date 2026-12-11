@@ -44,6 +44,19 @@ the one-based `page_number` alongside the zero-based `tile_index`.
 `POST /jobs/{id}/reprocess` runs OCR on the retained images without fetching
 the URL again.
 
+Visible HTTP(S) link annotations are available even if OCR misses their
+destinations. Use `GET /jobs/{id}/navigation?source=pdf` or
+`mdwb agent links JOB_ID --source pdf`. Each destination has a `pdf_pages`
+list of one-based page numbers. Repeated links keep their first position.
+An annotation also found in OCR is marked `PDF+OCR` in `links.json`.
+The generated follow commands verify the link revision and select auto mode
+for PDF paths. No link action runs during rendering.
+
+Link collection examines up to 4096 annotations per page. It retains at most
+1024 URI actions with a 4096-byte limit per URI and a 256 KiB total budget.
+Hidden annotations, optional layers, same-document references and destinations
+with embedded credentials are skipped.
+
 ## Downloading and verifying capture tiles
 
 Use `GET /jobs/{job_id}/artifact/tiles.manifest.jsonl` to stream the tile
