@@ -121,9 +121,8 @@ def test_fetch_with_webhook_urls(monkeypatch):
     )
 
     assert result.exit_code == 0
-    assert calls[0][0] == "/jobs"
-    assert calls[1][0] == "/jobs/job-123/webhooks"
-    assert calls[2][0] == "/jobs/job-123/webhooks"
+    assert len(calls) == 1 and calls[0][0] == "/jobs"
+    assert calls[0][1]["webhooks"] == [{"url": "https://foo/hook"}, {"url": "https://bar/hook"}]
 
 
 def test_fetch_handles_webhook_failure(monkeypatch):
@@ -133,9 +132,10 @@ def test_fetch_handles_webhook_failure(monkeypatch):
         def post(self, url: str, json=None, headers=None):  # noqa: ANN001
             payload = json or {}
             calls.append((url, payload))
-            if url == "/jobs":
-                return DummyResponse(200, {"id": "job-123"})
-            return DummyResponse(500, text="boom")
+            return httpx.Response(
+                400, json={"detail": "Rejected callback https://foo/hook?token=secret"},
+                request=httpx.Request("POST", "https://api.example/jobs"),
+            )
 
         def close(self) -> None:  # pragma: no cover - simple stub
             return None
@@ -149,7 +149,7 @@ def test_fetch_handles_webhook_failure(monkeypatch):
             "fetch",
             "https://example.com",
             "--webhook-url",
-            "https://foo/hook",
+            "https://foo/hook?token=secret",
             "--webhook-event",
             "DONE",
             "--webhook-event",
@@ -157,9 +157,12 @@ def test_fetch_handles_webhook_failure(monkeypatch):
         ],
     )
 
-    assert result.exit_code == 0
-    assert "Failed to register webhook" in result.output
-    assert calls[-1][1] == {"url": "https://foo/hook", "events": ["DONE", "FAILED"]}
+    assert result.exit_code == 1 and "Capture admission failed (HTTP 400)" in result.output
+    assert "secret" not in result.output and "Created job" not in result.output
+    assert len(calls) == 1 and calls[0][0] == "/jobs"
+    assert calls[0][1]["webhooks"] == [
+        {"url": "https://foo/hook?token=secret", "events": ["DONE", "FAILED"]},
+    ]
 
 
 def test_fetch_cache_flag(monkeypatch):
@@ -393,7 +396,6 @@ def test_fetch_watch_passes_event_hooks(monkeypatch):
 
     shared_client = FakeClient()
     monkeypatch.setattr(mdwb_cli, "_client", lambda *_, **__: shared_client)
-    monkeypatch.setattr(mdwb_cli, "_register_webhooks_for_job", lambda *_, **__: None)
 
     captured: dict[str, Any] = {}
 
@@ -456,7 +458,6 @@ def test_fetch_reuse_session_reuses_http_client(monkeypatch):
 
     shared_client = FakeClient()
     monkeypatch.setattr(mdwb_cli, "_client", lambda *_, **__: shared_client)
-    monkeypatch.setattr(mdwb_cli, "_register_webhooks_for_job", lambda *_, **__: None)
 
     watch_calls: dict[str, object] = {}
 
@@ -605,23 +606,25 @@ def test_idempotency_key_is_rejected_before_client_creation(admission_http, comm
     assert not clients and not sleeps
 
 
-def test_fetch_only_keyed_admissions_retry_not_webhook_mutations(admission_http):
+def test_fetch_retries_lost_combined_admission_with_one_key(admission_http):
     calls = []
 
     def serve(request):
         calls.append(request)
-        if request.url.path == "/jobs":
-            return httpx.Response(202, json={"id": "job", "state": "QUEUED"})
-        assert request.url.path == "/jobs/job/webhooks"
-        raise httpx.ReadError("Webhook acknowledgement lost", request=request)
+        assert request.url.path == "/jobs"
+        if len(calls) == 1:
+            raise httpx.ReadError("Combined admission acknowledgement lost", request=request)
+        return httpx.Response(202, json={"id": "job", "state": "QUEUED"})
 
     clients, sleeps = admission_http(serve)
     result = runner.invoke(mdwb_cli.cli, [
-        "fetch", "https://example.org", "--webhook-url", "https://hooks.example/notify",
+        "fetch", "https://example.org", "--webhook-url", "https://hooks.example/notify?token=secret",
     ])
-    assert result.exit_code == 1 and isinstance(result.exception, httpx.ReadError)
-    assert len(calls) == 2 and not sleeps
-    assert "Idempotency-Key" in calls[0].headers and "Idempotency-Key" not in calls[1].headers
+    assert result.exit_code == 0 and "secret" not in result.output
+    assert len(calls) == 2 and sleeps == [0.25]
+    assert calls[0].headers["Idempotency-Key"] == calls[1].headers["Idempotency-Key"]
+    assert calls[0].content == calls[1].content
+    assert json.loads(calls[0].content)["webhooks"] == [{"url": "https://hooks.example/notify?token=secret"}]
     assert calls[0].headers["Idempotency-Key"] in result.stdout
     assert all(client.is_closed for client in clients)
 
@@ -725,6 +728,30 @@ def test_fetch_resume_partitions_changed_effective_request_or_workspace(
         result = runner.invoke(mdwb_cli.cli, arguments)
         assert result.exit_code == 0, (result.output, result.exception)
     assert len(keys) == 2 and keys[0] != keys[1]
+
+
+def test_resume_binds_the_effective_subscription_set(admission_http, monkeypatch, tmp_path):
+    keys = []
+
+    def serve(request):
+        keys.append(request.headers["Idempotency-Key"])
+        return httpx.Response(202, json={"id": "job", "state": "QUEUED"})
+
+    admission_http(serve)
+    monkeypatch.setattr(mdwb_cli, "_watch_events_with_fallback", lambda *args, **kwargs: None)
+    base = ["fetch", "https://example.org", "--resume", "--resume-root", str(tmp_path)]
+    first = ["--webhook-url", "https://hooks.example/notify?token=private"]
+    second = ["--webhook-url", "https://hooks.example/notify2"]
+    for options in (
+        first + second,
+        second + first + first + ["--webhook-event", "FAILED", "--webhook-event", "DONE"],
+        first,
+        first + ["--webhook-event", "QUEUED"],
+        [],
+    ):
+        result = runner.invoke(mdwb_cli.cli, [*base, *options])
+        assert result.exit_code == 0 and "private" not in result.output
+    assert keys[0] == keys[1] and len(set(keys)) == 4
 
 
 def test_fetch_resume_normalizes_api_identity_without_credentials(admission_http, monkeypatch, tmp_path):

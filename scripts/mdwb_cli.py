@@ -1561,7 +1561,7 @@ def fetch(
     webhook_url: Optional[list[str]] = typer.Option(
         None,
         "--webhook-url",
-        help="Register this webhook URL immediately after job creation (repeat to add multiple).",
+        help="Register a callback with the capture, before its first event (repeat for multiple URLs).",
     ),
     webhook_event: Optional[list[str]] = typer.Option(
         None,
@@ -1623,7 +1623,7 @@ def fetch(
                 "[dim]Resume requires watching job completion; enabling --watch automatically.[/]"
             )
 
-    from app.schemas import JobCreateRequest
+    from app.schemas import JobSubmissionRequest
 
     payload: dict[str, Any] = {"url": url, "reuse_cache": cache}
     if priority != "normal":
@@ -1636,8 +1636,21 @@ def fetch(
         payload["semantic_post_max_chars"] = semantic_post_max_chars
     if ocr_policy:
         payload["ocr_policy"] = ocr_policy
+    if webhook_url:
+        payload["webhooks"] = [
+            {"url": target, **({"events": webhook_event} if webhook_event else {})}
+            for target in webhook_url
+        ]
     try:
-        validated = JobCreateRequest.model_validate(payload).model_dump(mode="json")
+        submission = JobSubmissionRequest.model_validate(payload)
+        # Preserve prior hook-free resume identities and bind callback sets
+        # independently of option order, matching the server's receipt.
+        validated = submission.model_dump(mode="json", exclude={"webhooks"})
+        if submission.webhooks:
+            validated["webhooks"] = sorted({
+                (hook.url, tuple(sorted(set(hook.events or ("DONE", "FAILED")))))
+                for hook in submission.webhooks
+            })
         admission_key = idempotency_key or (
             _resume_admission_key(resume_manager.root, settings.base_url, validated)
             if resume_manager is not None else _admission_key(None)
@@ -1670,13 +1683,8 @@ def fetch(
             _print_job(job)
 
             job_id = job.get("id")
-            if job_id and webhook_url:
-                _register_webhooks_for_job(
-                    client,
-                    job_id,
-                    urls=webhook_url,
-                    events=webhook_event,
-                )
+            if webhook_url:
+                typer.echo(f"Admission included {len(validated['webhooks'])} webhook(s).")
 
         resume_marked = False
 
@@ -4789,30 +4797,6 @@ def _download_bundle(job_id: str, api_base: Optional[str], out: Optional[str]) -
         typer.echo(f"Bundle download failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     console.print(f"[green]Saved bundle to {target}[/]")
-
-
-def _register_webhooks_for_job(
-    client: httpx.Client,
-    job_id: str,
-    *,
-    urls: list[str],
-    events: Optional[list[str]],
-) -> None:
-    if not urls:
-        return
-    successes = 0
-    for url in urls:
-        payload: dict[str, Any] = {"url": url}
-        if events:
-            payload["events"] = events
-        response = client.post(f"/jobs/{job_id}/webhooks", json=payload)
-        if response.status_code >= 400:
-            detail = _extract_detail(response) or response.text or "unknown error"
-            console.print(f"[red]Failed to register webhook {url}: {detail}[/]")
-            continue
-        successes += 1
-    if successes:
-        console.print(f"[green]Registered {successes} webhook(s) for {job_id}.[/]")
 
 
 def _cursor_from_line(line: str, fallback: str | None) -> str | None:

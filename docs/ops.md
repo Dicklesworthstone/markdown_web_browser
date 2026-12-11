@@ -291,10 +291,11 @@ warning spikes, job failures, or SSE stalls exceed their budgets.
   `/jobs/{id}/events` NDJSON feed for pipelines; combine with `--since` to resume
   from the last timestamp when running in cron or CI.
 - `uv run python scripts/mdwb_cli.py fetch <url> --webhook-url https://example.com/hook`
-  registers the webhook immediately after the job ID is created (repeat flag to add more);
-  add `--webhook-event <STATE>` to override the default DONE/FAILED trigger set. Failed registrations
-  are logged inline (CLI still returns zero so captures proceed), and you can re-run
-  `mdwb jobs webhooks add` later if a selector needs to be corrected.
+  submits the callbacks and capture together. Repeat the URL flag for more destinations.
+  Use `--webhook-event <STATE>` to override the default DONE/FAILED trigger set.
+  An invalid callback rejects the submission and the CLI exits with an error.
+  If the response is lost, retry the same options with the printed idempotency key.
+  Use `mdwb jobs webhooks add` to subscribe to a job that already exists.
 - `uv run python scripts/mdwb_cli.py jobs artifacts manifest <job-id> --out manifest.json`
   (or `markdown`, `links`) downloads the persisted files without curl; use `--pretty/--raw`
   to control JSON formatting when writing to disk.

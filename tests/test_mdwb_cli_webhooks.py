@@ -179,8 +179,6 @@ def test_jobs_webhooks_delete_reports_bad_request(monkeypatch):
 def test_fetch_registers_webhooks(monkeypatch):
     post_responses = [
         StubResponse(200, payload={"id": "job-77"}),
-        StubResponse(200, payload={"registered": True}),
-        StubResponse(200, payload={"registered": True}),
     ]
     client = _monkeypatch_client(monkeypatch, post=post_responses)
     monkeypatch.setattr(mdwb_cli, "_resolve_settings", lambda base: _fake_settings())
@@ -201,11 +199,13 @@ def test_fetch_registers_webhooks(monkeypatch):
     )
 
     assert result.exit_code == 0
-    webhook_calls = [call for call in client.calls if call[0].endswith("/webhooks")]
-    assert len(webhook_calls) == 2
+    assert len(client.calls) == 1 and client.calls[0][0] == "/jobs"
+    assert client.calls[0][1]["webhooks"] == [
+        {"url": "https://hook/a", "events": ["DONE"]},
+        {"url": "https://hook/b", "events": ["DONE"]},
+    ]
     assert client.post_headers[0]["Idempotency-Key"]
-    assert client.post_headers[1:] == [{}, {}]
-    assert "Registered 2 webhook(s)" in result.output
+    assert "Admission included 2 webhook(s)" in result.output
 
 
 def test_delete_helper_builds_payload_for_id():

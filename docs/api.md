@@ -1661,7 +1661,33 @@ async function captureUrl(url) {
 Register callbacks for job state changes, including captures that finish before
 the client has time to subscribe.
 
-### Register a callback
+### Subscribe from the first event
+
+Include `webhooks` in `POST /jobs` to register callbacks in the transaction
+that creates the job and records its first event. For example, the following
+request sends the first snapshot to one destination and completion to another.
+
+```json
+{
+  "url": "https://example.org/article",
+  "webhooks": [
+    {"url": "https://your-app.com/started", "events": ["QUEUED"]},
+    {"url": "https://your-app.com/finished"}
+  ]
+}
+```
+
+Supply up to 32 subscriptions. An invalid entry rejects the entire request.
+Identical URL and event sets count as one subscription. An immediate cache hit
+has its own callbacks. Reprocessing a job does not inherit its subscriptions.
+
+Send an `Idempotency-Key` header to recover the same job after a lost response.
+Reordering destinations or events is safe. Changing destinations or event sets
+with that key returns HTTP 409. Replaying the admission never recreates a
+subscription you have since removed. The CLI uses this request for
+`mdwb fetch --webhook-url` and retries transport failures with the same key.
+
+### Subscribe to an existing job
 
 Send `POST /jobs/{id}/webhooks` with the callback URL and desired job states:
 

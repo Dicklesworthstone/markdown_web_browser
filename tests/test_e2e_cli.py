@@ -102,8 +102,6 @@ def test_e2e_fetch_resume_with_webhooks_rich_logging(monkeypatch, tmp_path: Path
                 return DummyResponse(
                     200, {"id": "job-rich", "manifest_path": "/jobs/job-rich/manifest.json"}
                 )
-            if path == "/jobs/job-rich/webhooks":
-                return DummyResponse(200, {"status": "ok"})
             raise AssertionError(f"Unexpected path {path}")
 
         def close(self) -> None:  # pragma: no cover - simple stub
@@ -171,10 +169,10 @@ def test_e2e_fetch_resume_with_webhooks_rich_logging(monkeypatch, tmp_path: Path
     )
 
     assert result.exit_code == 0
-    webhook_calls = [entry for entry in call_log if entry["path"].endswith("/webhooks")]
-    assert len(webhook_calls) == 2
+    assert len(call_log) == 1 and call_log[0]["path"] == "/jobs"
+    webhooks = call_log[0]["payload"]["webhooks"]
+    assert webhooks == [{"url": "https://hooks/a"}, {"url": "https://hooks/b"}]
     assert call_log[0]["headers"]["Idempotency-Key"].startswith("mdwb-resume-v1-")
-    assert all("Idempotency-Key" not in entry["headers"] for entry in webhook_calls)
     assert watch_calls, "watch events should run when --watch is enabled"
 
     logger.step(
@@ -184,7 +182,7 @@ def test_e2e_fetch_resume_with_webhooks_rich_logging(monkeypatch, tmp_path: Path
         outputs={
             "job_id": ("job-rich", "FakeClient"),
             "manifest_path": ("/jobs/job-rich/manifest.json", "FakeClient"),
-            "webhook_calls": (len(webhook_calls), "FakeClient"),
+            "webhooks": (len(webhooks), "FakeClient"),
             "watch_calls": (len(watch_calls), "mdwb_cli"),
         },
         syntax_blocks=[("text", result.output)],
