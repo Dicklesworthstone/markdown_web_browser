@@ -2420,19 +2420,28 @@ class JobManager:
         return accepted
 
     async def wait_for_job_cleanup(self, job_id: str, *, timeout_s: float = 5.0) -> None:
-        """Drain this manager's child task after requesting cancellation.
+        """Drain this manager's capture and writer owners after cancellation.
 
         This does not wait for a separate worker process. Its cancellation is
         durable and can be followed through the persisted job event stream.
         """
-        task = self._tasks.get(job_id)
-        if task is None:
-            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, timeout_s)
 
         async def drain() -> None:
-            _, pending = await asyncio.wait([task], timeout=max(0.0, timeout_s))
-            if pending:
-                raise TimeoutError(f"Capture job {job_id} is still cleaning up")
+            while True:
+                # A durable owner exists before its inner capture and remains
+                # live until its finally releases the writer fence. Re-scan
+                # both registries across handoffs without extending the budget.
+                tasks = {
+                    task for task in (self._tasks.get(job_id), self._dispatch_tasks.get(job_id))
+                    if task is not None and not task.done()
+                }
+                if not tasks:
+                    return
+                _, pending = await asyncio.wait(tasks, timeout=max(0.0, deadline - loop.time()))
+                if pending:
+                    raise TimeoutError(f"Capture job {job_id} is still cleaning up")
 
         await _await_admitted_task(asyncio.create_task(drain()))
 

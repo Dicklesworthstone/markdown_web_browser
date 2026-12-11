@@ -1301,6 +1301,100 @@ async def test_cache_clones_retain_their_own_priority_after_restart(tmp_path, mo
         await store.aclose()
 
 
+@pytest.mark.parametrize("boundary", ["before-capture", "after-capture"])
+async def test_cleanup_waits_for_durable_owner_without_cancelling_it(tmp_path, monkeypatch, boundary):
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    captured = []
+
+    async def runner(**kwargs):
+        captured.append(kwargs["job_id"])
+        return await _fake_runner(**kwargs)
+
+    manager = JobManager(store=store, runner=runner)
+    job_id = "cleanup-owner"
+    execution_entered, allow_execution = asyncio.Event(), asyncio.Event()
+    release_entered, allow_release = Event(), Event()
+    acquire = jobs_module._try_capture_lease
+    execute = manager.run_queued_capture
+    waiter = None
+
+    class GatedWriter:
+        def __init__(self, writer):
+            self.writer = writer
+
+        def __exit__(self, *args):
+            release_entered.set()
+            try:
+                assert allow_release.wait(5), "test did not release the writer fence"
+            finally:
+                self.writer.__exit__(*args)
+
+    async def acquire_writer(path, key):
+        writer = await acquire(path, key)
+        return GatedWriter(writer) if key == job_id and writer is not None else writer
+
+    async def execute_capture(*args, **kwargs):
+        execution_entered.set()
+        await allow_execution.wait()
+        return await execute(*args, **kwargs)
+
+    monkeypatch.setattr(jobs_module, "_try_capture_lease", acquire_writer)
+    monkeypatch.setattr(manager, "run_queued_capture", execute_capture)
+    if boundary == "after-capture":
+        allow_execution.set()
+    try:
+        await manager.ensure_crawl_child(job_id, JobCreateRequest(
+            url="https://example.com/cleanup", reuse_cache=False, priority="high",
+        ))
+        await asyncio.wait_for(execution_entered.wait(), 5)
+        wrapper = manager._dispatch_tasks[job_id]
+        if boundary == "before-capture":
+            assert job_id not in manager._tasks
+            assert await manager.cancel_job(job_id, reason="stop before capture")
+            expected = "CANCELLED"
+        else:
+            assert await asyncio.to_thread(release_entered.wait, 5)
+            inner = manager._tasks.get(job_id)
+            assert inner is None or inner.done()
+            expected = "DONE"
+        with pytest.raises(TimeoutError, match="still cleaning up"):
+            await manager.wait_for_job_cleanup(job_id, timeout_s=0.01)
+        assert not wrapper.done(), "A cleanup timeout must not cancel the durable owner"
+
+        waiter = asyncio.create_task(manager.wait_for_job_cleanup(job_id))
+        await asyncio.sleep(0)
+        waiter.cancel()
+        await asyncio.sleep(0)
+        waiter.cancel()
+        await asyncio.sleep(0)
+        assert not waiter.done() and not wrapper.done()
+        allow_execution.set()
+        assert await asyncio.to_thread(release_entered.wait, 5)
+        assert not waiter.done(), "Waiter cancellation must drain the outer writer release"
+        still_held = await acquire(store.db_path, job_id)
+        if still_held is not None:
+            still_held.__exit__(None, None, None)
+        assert still_held is None
+        allow_release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(waiter, 5)
+        await manager.wait_for_job_cleanup(job_id, timeout_s=0.01)
+        assert wrapper.done()
+        available = await acquire(store.db_path, job_id)
+        assert available is not None
+        available.__exit__(None, None, None)
+        record = store.fetch_run(job_id)
+        assert record is not None and record.status == expected
+        assert captured == ([] if boundary == "before-capture" else [job_id])
+    finally:
+        allow_execution.set()
+        allow_release.set()
+        if waiter is not None:
+            await asyncio.gather(waiter, return_exceptions=True)
+        await manager.shutdown()
+        await store.aclose()
+
+
 @pytest.mark.parametrize("artifact", ["out.md", "links.json", "artifact/artifacts.json", "artifact/tiles/tile_0000.png"])
 @pytest.mark.parametrize("missing", [False, True])
 async def test_damaged_evidence_falls_back_to_intact_capture_then_recaptures(tmp_path, monkeypatch, artifact, missing):

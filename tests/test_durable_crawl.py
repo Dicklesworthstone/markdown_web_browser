@@ -1881,10 +1881,20 @@ async def test_crawl_reuses_cached_capture_with_equivalent_url_identity(tmp_path
         page = result["results"][0]
         assert page["url"] == "https://example.com" and page["job_id"] != source["id"]
         record = store.fetch_run(page["job_id"])
-        assert record is not None and record.url == "https://example.com/"
+        # A durable clone keeps the accepted URL spelling while its immutable
+        # artifacts retain the equivalent source URL.
+        assert record is not None and record.url == config.seed_url
+        saved = store.fetch_dispatch(page["job_id"], owner=None)
+        assert saved is not None and saved[0]["url"] == config.seed_url
+        assert store.read_manifest(page["job_id"])["url"] == source["url"]
+        assert store.read_markdown(page["job_id"]) == "# Reusable captured page\n"
         snapshot = manager.get_snapshot(page["job_id"])
-        assert snapshot is not None and snapshot["cache_hit"]
+        assert snapshot is not None and snapshot["cache_hit"] and snapshot["url"] == config.seed_url
         assert snapshot["cache_source_job_id"] == source["id"]
+        repeated = await manager.ensure_crawl_child(
+            page["job_id"], JobCreateRequest.model_validate(saved[0]), owner=None,
+        )
+        assert repeated["id"] == page["job_id"] and repeated["state"] == "DONE"
         assert calls == [source["id"]]
     finally:
         await crawler.shutdown()
