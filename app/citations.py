@@ -201,6 +201,14 @@ class _EvidenceBlockParser(BlockParser):
         if state.env["collect_links"] and token is not None:
             offset = state.src.index(token["text"], m.start("atx_2"), end)
             token["_source_block"] = state, offset
+            token["_heading_end"] = end
+        return end
+
+    def parse_setex_heading(self, m: re.Match[str], state: BlockState) -> int | None:
+        end = super().parse_setex_heading(m, state)
+        token = state.last_token()
+        if end is not None and token is not None and token["type"] == "heading":
+            token["_heading_end"] = end
         return end
 
     def _parse_indent_code_fast(self, state: BlockState) -> int | None:
@@ -240,6 +248,15 @@ class _EvidenceBlockParser(BlockParser):
 
 
 @dataclass(frozen=True)
+class MarkdownHeading:
+    """A document-level heading, with the source position after its final line."""
+
+    level: int
+    text: str
+    body_start: int
+
+
+@dataclass(frozen=True)
 class MarkdownLinkTarget:
     """A recognized inline anchor and the exact editable destination in its source."""
 
@@ -249,6 +266,14 @@ class MarkdownLinkTarget:
     end: int
     angled: bool
     reference_use: int | None = None
+    inline_use: int | None = None
+
+    @property
+    def use_offset(self) -> int:
+        """Point at the closing label bracket (or the visible URL of an autolink)."""
+        if self.reference_use is not None:
+            return self.reference_use
+        return self.inline_use if self.inline_use is not None else self.start
 
 
 def _destination_span(source: str, start: int, *, block: bool = False) -> tuple[int, int, bool] | None:
@@ -316,13 +341,18 @@ class _EvidenceInlineParser(InlineParser):
                     if dest := _destination_span(state.src, m.end() + 1):
                         left, right, angled = dest
                         if span := self._source_span(state, left, right):
+                            use = self._source_span(state, m.start(), m.end())
                             token["_mdwb_target"] = MarkdownLinkTarget(
                                 _link_label(token["children"]), token["attrs"]["url"], *span, angled,
+                                inline_use=use[0] if use else None,
                             )
         return end
 
 
-def _collect_rendered_links(state: _EvidenceBlockState, inline_links: list[MarkdownLinkTarget]) -> None:
+def _collect_rendered_links(
+    state: _EvidenceBlockState, inline_links: list[MarkdownLinkTarget],
+    headings: dict[int, MarkdownHeading] | None,
+) -> None:
     # Match the renderer: parse each paragraph, list item or heading separately
     # after all reference definitions are known. Keep container prefixes in
     # the original source while parsing the text that the renderer displays.
@@ -337,6 +367,14 @@ def _collect_rendered_links(state: _EvidenceBlockState, inline_links: list[Markd
             if content:
                 state.env["inline_source"] = block, offset + (len(raw) - len(raw.lstrip(" \r\n\t\f")))
                 children = parser(content, state.env)
+                if headings is not None and block is state and token["type"] == "heading":
+                    # Quoted/list examples cannot split the surrounding article.
+                    start = state.src.rfind("\n", 0, offset) + 1
+                    if title := _link_label(children).strip():
+                        headings[start] = MarkdownHeading(
+                            token["attrs"]["level"], title,
+                            min(token["_heading_end"], state.env["source_length"]),
+                        )
                 pending.extend(reversed(children))
         elif token["type"] != "image":
             if target := token.get("_mdwb_target"):
@@ -349,6 +387,7 @@ def _collect_rendered_links(state: _EvidenceBlockState, inline_links: list[Markd
 def _parse_link_evidence(
     markdown: str, *, block_code: list[tuple[int, int]] | None = None,
     inline_links: list[MarkdownLinkTarget] | None = None,
+    headings: dict[int, MarkdownHeading] | None = None,
 ) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
     """Locate nonvisual link syntax with the Markdown parser, preserving offsets.
 
@@ -376,7 +415,7 @@ def _parse_link_evidence(
         block_code.extend(code)
 
     if inline_links is not None:
-        _collect_rendered_links(state, inline_links)
+        _collect_rendered_links(state, inline_links, headings)
     else:
         # Citation provenance must detect when stitching inserts a tile marker
         # between an OCR chunk's opening and closing code delimiters.
@@ -447,10 +486,12 @@ def strip_markdown_comments(markdown: str) -> str:
     return "".join(pieces)
 
 
-def inline_markdown_links(markdown: str) -> list[MarkdownLinkTarget]:
-    """Read article links with the same code and appendix boundaries as citations."""
+def inline_markdown_links(
+    markdown: str, *, headings: dict[int, MarkdownHeading] | None = None,
+) -> list[MarkdownLinkTarget]:
+    """Read article links and optionally index their enclosing Markdown headings."""
     links: list[MarkdownLinkTarget] = []
-    hidden, code = _parse_link_evidence(markdown, inline_links=links)
+    hidden, code = _parse_link_evidence(markdown, inline_links=links, headings=headings)
     regions = _citation_regions(markdown, code_ranges=code, hidden_ranges=hidden)
     end = regions[-1][1]
     return [link for link in links if link.end <= end and (link.reference_use is None or link.reference_use < end)]

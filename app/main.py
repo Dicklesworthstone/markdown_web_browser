@@ -912,6 +912,9 @@ async def schema_discovery() -> dict[str, Any]:
                 "GET /jobs/{id}/navigation": "Inspect a completed capture's links with q and source filters. Keep links_sha256 for paging and absolute indices for following.",
                 "GET /jobs/{id}/manifest.json": "Full CfT + timings + OCR telemetry + autotune + warnings.",
                 "GET /jobs/{id}/result.md": "Final Markdown output (raw text/markdown).",
+                "GET /jobs/{id}/sections": "List article headings with zero-based occurrences, source ranges and markdown_sha256.",
+                "GET /jobs/{id}/toc": "List article headings plus page-wide outbound links.",
+                "GET /jobs/{id}/headings/{heading}": "Read a heading's body, direct links and child headings. Pass occurrence and markdown_sha256 from /sections.",
                 "GET /jobs/{id}/summary": "Extract first article sentences with Markdown revision and exact source spans; accepts sentences=1..12.",
                 "GET /jobs/{id}/tables/{table_index}": "Page through table cells with revision-bound quotes. Accepts offset, limit, and markdown_sha256.",
                 "GET /jobs/{id}/values": "Page through visible numbers and dates with exact source offsets. Accepts kind, offset, limit, and markdown_sha256.",
@@ -2316,63 +2319,48 @@ async def job_raw_events(job_id: str, min_sequence: int | None = None) -> dict:
     return {"job_id": job_id, "count": len(events), "events": events}
 
 
-@app.get("/jobs/{job_id}/headings/{heading:path}", response_model=HeadingBodyResponse)
-async def job_heading(job_id: str, heading: str) -> HeadingBodyResponse:
-    """Get the body + sub-sections for a specific heading.
+def _toc_entry(section: dict[str, Any]) -> TocEntry:
+    return TocEntry.model_validate({**section, "body_chars": len(section.get("body") or "")})
 
-    Resolves the heading by exact text match (case-insensitive); 404 if not found.
-    Agents use this to drill into "give me the body of the Pricing section".
-    """
-    structured: dict[str, Any]
+
+@app.get("/jobs/{job_id}/headings/{heading:path}", response_model=HeadingBodyResponse)
+async def job_heading(
+    job_id: str, heading: str,
+    occurrence: Annotated[int, Query(ge=0)] = 0,
+    markdown_sha256: Annotated[str | None, Query(pattern=r"^[a-fA-F0-9]{64}$")] = None,
+) -> HeadingBodyResponse:
+    """Read one case-insensitive heading match, its own body and links, and descendant headings."""
     try:
         structured = await _async_get_structured(job_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Job not found") from exc
-    except Exception:
-        structured = {"sections": [], "url": ""}
+    digest = structured.get("markdown_sha256")
+    if markdown_sha256 is not None and markdown_sha256.lower() != digest:
+        raise HTTPException(status_code=409, detail={
+            "code": "stale_capture", "message": "Captured Markdown changed. Read the new revision first.",
+        })
     sections = structured.get("sections", []) or []
-    target_lower = heading.lower()
-    match_idx = None
-    for i, s in enumerate(sections):
-        if str(s.get("heading", "")).lower() == target_lower:
-            match_idx = i
-            break
-    if match_idx is None:
-        raise HTTPException(status_code=404, detail=f"Heading {heading!r} not found")
+    target = heading.casefold()
+    matches = [i for i, s in enumerate(sections) if s["heading"].casefold() == target]
+    if occurrence >= len(matches):
+        raise HTTPException(status_code=404, detail=f"Heading {heading!r} occurrence {occurrence} not found")
+    match_idx = matches[occurrence]
     matched = sections[match_idx]
-    body = matched.get("body", "") or ""
-    matched_level = matched.get("level", 1)
-    subsections: list = []
+    entry = _toc_entry(matched)
+    subsections: list[TocEntry] = []
     for s in sections[match_idx + 1 :]:
-        if s.get("level", 1) <= matched_level:
+        if s["level"] <= entry.level:
             break
-        subsections.append(
-            TocEntry(
-                level=s.get("level", 1),
-                heading=s.get("heading", ""),
-                anchor=s.get("anchor"),
-                body_chars=len(s.get("body") or ""),
-            )
-        )
-    # Gather links under the matched heading
-    outbound: list = []
-    active_store = _active_store()
-    try:
-        links_payload = await _async_read_links(active_store, job_id)
-    except Exception:
-        links_payload = None
-    for a in _normalize_links_anchors(links_payload):
-        if a.get("href"):
-            outbound.append(a["href"])
+        subsections.append(_toc_entry(s))
     return HeadingBodyResponse(
+        **entry.model_dump(),
         job_id=job_id,
         url=structured.get("url", ""),
-        heading=matched.get("heading", ""),
-        anchor=matched.get("anchor"),
-        body=body,
-        body_chars=len(body),
+        markdown_sha256=digest,
+        match_count=len(matches),
+        body=matched.get("body") or "",
         subsections=subsections,
-        outbound_links=outbound[:200],
+        outbound_links=matched.get("outbound_links") or [],
     )
 
 
@@ -2479,17 +2467,10 @@ async def batch_queries(job_id: str, request: BatchQueryRequest) -> BatchQueryRe
             raise HTTPException(status_code=404, detail="Job not found") from exc
         except Exception:
             structured = {"sections": [], "url": ""}
-        secs = structured.get("sections", []) or []
+        entries = [_toc_entry(s).model_dump() for s in structured.get("sections") or []]
+        results["markdown_sha256"] = structured.get("markdown_sha256")
         if "sections" in qset or "headings" in qset:
-            results["sections"] = [
-                {
-                    "level": s.get("level", 1),
-                    "heading": s.get("heading"),
-                    "anchor": s.get("anchor"),
-                    "body_chars": len(s.get("body") or ""),
-                }
-                for s in secs
-            ]
+            results["sections"] = entries
         if "toc" in qset:
             try:
                 links_payload = await _async_read_links(active_store, job_id)
@@ -2498,18 +2479,8 @@ async def batch_queries(job_id: str, request: BatchQueryRequest) -> BatchQueryRe
             anchors = _normalize_links_anchors(links_payload)
             outbound = sorted({str(a.get("href")) for a in anchors if a.get("href")})
             results["toc"] = {
-                "sections": results.get(
-                    "sections",
-                    [
-                        {
-                            "level": s.get("level", 1),
-                            "heading": s.get("heading"),
-                            "anchor": s.get("anchor"),
-                            "body_chars": len(s.get("body") or ""),
-                        }
-                        for s in secs
-                    ],
-                ),
+                "sections": entries,
+                "markdown_sha256": structured.get("markdown_sha256"),
                 "outbound_links": outbound[:200],
             }
     if "links" in qset:
@@ -2692,15 +2663,8 @@ async def job_sections(job_id: str) -> JobSectionsResponse:
     return JobSectionsResponse(
         job_id=job_id,
         url=structured.get("url", ""),
-        sections=[
-            TocEntry(
-                level=s.get("level", 1),
-                heading=s.get("heading", ""),
-                anchor=s.get("anchor"),
-                body_chars=len(s.get("body") or ""),
-            )
-            for s in sections
-        ],
+        markdown_sha256=structured.get("markdown_sha256"),
+        sections=[_toc_entry(s) for s in sections],
         total_chars=sum(len(s.get("body") or "") for s in sections),
     )
 
@@ -3110,15 +3074,8 @@ async def job_toc(job_id: str, max_links: int = 50) -> JobTocResponse:
     return JobTocResponse(
         job_id=job_id,
         url=structured.get("url", ""),
-        sections=[
-            TocEntry(
-                level=s.get("level", 1),
-                heading=s.get("heading", ""),
-                anchor=s.get("anchor"),
-                body_chars=len(s.get("body") or ""),
-            )
-            for s in structured.get("sections", [])
-        ],
+        markdown_sha256=structured.get("markdown_sha256"),
+        sections=[_toc_entry(s) for s in structured.get("sections", [])],
         outbound_links=outbound[:max_links],
     )
 

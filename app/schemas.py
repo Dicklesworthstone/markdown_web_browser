@@ -897,14 +897,24 @@ class JobListResponse(BaseModel):
     filters: dict[str, str]
 
 
-class StructuredSection(BaseModel):
-    """A heading + its associated body, parsed from the stitched Markdown."""
+class SectionLocation(BaseModel):
+    """Location in the returned Markdown revision, excluding child sections."""
 
     level: int = Field(ge=1, le=6, description="Heading level 1-6")
     heading: str
-    body: str
-    anchor: str | None = Field(default=None, description="GitHub-style slug for cross-referencing")
+    anchor: str | None = Field(default=None, description="Unique section slug within this revision")
     tile_indices: list[int] = Field(default_factory=list)
+    occurrence: int = Field(default=0, ge=0, description="Zero-based match for this case-folded heading")
+    start_char: int | None = Field(default=None, ge=0, description="Heading start in result.md, in Unicode characters")
+    body_start_char: int | None = Field(default=None, ge=0, description="First position after the heading lines")
+    end_char: int | None = Field(default=None, ge=0, description="Exclusive section end in result.md")
+
+
+class StructuredSection(SectionLocation):
+    """A heading and its normalized body, parsed from the stitched Markdown."""
+
+    body: str
+    outbound_links: list[str] = Field(default_factory=list, max_length=200)
 
 
 class StructuredLink(BaseModel):
@@ -930,6 +940,7 @@ class StructuredResult(BaseModel):
     state: str
     word_count: int
     char_count: int
+    markdown_sha256: str | None = None
     source_metadata: PageSourceMetadata = Field(default_factory=dict)
     sections: list[StructuredSection]
     links: list[StructuredLink]
@@ -1485,16 +1496,14 @@ class JobTocResponse(BaseModel):
 
     job_id: str
     url: str
+    markdown_sha256: str | None = None
     sections: list["TocEntry"] = Field(default_factory=list)
     outbound_links: list[str] = Field(default_factory=list, max_length=200)
 
 
-class TocEntry(BaseModel):
+class TocEntry(SectionLocation):
     """Single heading in a TOC."""
 
-    level: int = Field(ge=1, le=6)
-    heading: str
-    anchor: str | None = None
     body_chars: int = 0
 
 
@@ -1790,6 +1799,7 @@ class JobSectionsResponse(BaseModel):
 
     job_id: str
     url: str
+    markdown_sha256: str | None = None
     sections: list["TocEntry"] = Field(default_factory=list)
     total_chars: int
 
@@ -1968,15 +1978,14 @@ class AdminCacheClearResponse(BaseModel):
     cleared_at: str
 
 
-class HeadingBodyResponse(BaseModel):
+class HeadingBodyResponse(TocEntry):
     """Response for GET /jobs/{id}/headings/{heading} — full body + sub-sections for a heading."""
 
     job_id: str
     url: str
-    heading: str
-    anchor: str | None = None
+    markdown_sha256: str | None = None
+    match_count: int = Field(default=1, ge=1)
     body: str
-    body_chars: int
     subsections: list["TocEntry"] = Field(default_factory=list)
     outbound_links: list[str] = Field(default_factory=list, max_length=200)
 

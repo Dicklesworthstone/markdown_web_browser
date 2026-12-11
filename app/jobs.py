@@ -2601,12 +2601,12 @@ class JobManager:
         if snap is None:
             raise KeyError(f"Job {job_id} not found")
         manifest = snap.get("manifest") or {}
-        markdown = ""
+        markdown_sha256 = None
         try:
             markdown = self.store.read_markdown(job_id)
+            markdown_sha256 = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
         except Exception:
             markdown = ""
-        sections = _parse_markdown_sections(markdown)
         source = source_identity(snap.get("url") or "", manifest)
         if not manifest.get("source_metadata") and hasattr(self.store, "resolve_artifact"):
             # Historical captures can still supply their original DOM. Do not mutate their manifest.
@@ -2615,6 +2615,9 @@ class JobManager:
                 source = retained_source_metadata(parse_dom_snapshot(dom), dom, source)
             except (FileNotFoundError, KeyError, OSError):
                 pass
+        sections = _parse_markdown_sections(
+            markdown, navigation_base=source.get("document_url") or source.get("requested_url") or "",
+        )
         links_raw: list[dict[str, Any]] = []
         try:
             links_payload = self.store.read_links(job_id)
@@ -2653,6 +2656,7 @@ class JobManager:
             "state": str(state),
             "word_count": len(markdown.split()) if markdown else 0,
             "char_count": len(markdown) if markdown else 0,
+            "markdown_sha256": markdown_sha256,
             "source_metadata": source,
             "sections": sections,
             "links": links_raw[:200],  # cap so agent calls stay cheap
@@ -5108,9 +5112,8 @@ def _webhook_matches(entry: dict[str, Any], webhook_id: int | None, url: str | N
 # Structured-result helpers (for /jobs/{id}/result.json)
 # ---------------------------------------------------------------------------
 
-_HEADING_LINE_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _PROVENANCE_COMMENT_RE = re.compile(r"<!--\s*source:\s*tile_(\d+)[^>]*-->", re.IGNORECASE)
-_SLUG_RE = re.compile(r"[^a-z0-9]+")
+_SLUG_RE = re.compile(r"[\W_]+")
 
 
 def _slugify(text: str) -> str:
@@ -5120,6 +5123,7 @@ def _slugify(text: str) -> str:
 
 def _parse_markdown_sections(
     markdown: str, *, include_preamble: bool = False,
+    navigation_base: str | None = None,
 ) -> list[dict[str, Any]]:
     """Split a stitched Markdown into heading + body sections.
 
@@ -5131,14 +5135,23 @@ def _parse_markdown_sections(
         return []
     import bisect
 
-    from app.citations import _source_evidence
+    from app.citations import MarkdownHeading, _source_evidence, inline_markdown_links
+    from app.dom_links import _http_source_url, is_hash_route
 
     evidence = _source_evidence(markdown)
+    headings: dict[int, MarkdownHeading] = {}
+    links = inline_markdown_links(markdown, headings=headings)
+    document_end = evidence.regions[-1][1]
+    occurrences: dict[str, int] = {}
+    anchors: set[str] = set()
+    suffixes: dict[str, int] = {}
     sections: list[dict[str, Any]] = []
     current: dict[str, Any] | None = None
-    offset = region_index = visible_index = 0
+    offset = region_index = visible_index = body_start = 0
     for raw_line in markdown.splitlines(keepends=True):
         line_start = offset
+        if line_start >= document_end:
+            break
         offset += len(raw_line)
         while region_index < len(evidence.regions) and evidence.regions[region_index][1] <= line_start:
             region_index += 1
@@ -5174,34 +5187,72 @@ def _parse_markdown_sections(
             and evidence.visible[visible_index][0] <= line_start
         )
         code_index = bisect.bisect_right(evidence.code, line_start, key=lambda span: span[0])
-        in_code = code_index > 0 and line_start < evidence.code[code_index - 1][1]
-        match = (
-            _HEADING_LINE_RE.match(line)
-            if raw_line.startswith("#") and heading_visible and not in_code else None
+        in_code = (
+            code_index > 0
+            and evidence.code[code_index - 1][0] < line_start < evidence.code[code_index - 1][1]
         )
-        if match:
+        heading = headings.get(line_start)
+        if heading and heading_visible and not in_code:
             if current is not None:
+                if "end_char" in current:
+                    current["end_char"] = line_start
                 sections.append(current)
-            heading_text = match.group(2).strip()
+            body_start = heading.body_start
+            slug = anchor = _slugify(heading.text)
+            while anchor in anchors:
+                suffixes[slug] = suffixes.get(slug, 1) + 1
+                anchor = f"{slug}-{suffixes[slug]}"
+            anchors.add(anchor)
             current = {
-                "level": len(match.group(1)),
-                "heading": heading_text,
+                "level": heading.level,
+                "heading": heading.text,
                 "body": "",
-                "anchor": _slugify(heading_text),
+                "anchor": anchor,
                 "tile_indices": tiles,
             }
+            if navigation_base is not None:
+                key = heading.text.casefold()
+                occurrence = occurrences.get(key, 0)
+                occurrences[key] = occurrence + 1
+                current.update(
+                    occurrence=occurrence, start_char=line_start, body_start_char=body_start,
+                    end_char=document_end, outbound_links=[],
+                )
         else:
             if current is None:
                 if not include_preamble or not line.strip():
                     continue
                 current = {"level": 0, "heading": "", "anchor": None, "body": "", "tile_indices": []}
             current["tile_indices"].extend(tile for tile in tiles if tile not in current["tile_indices"])
+            if line_start < body_start:  # Setext continuation or underline
+                continue
             if current["body"]:
                 current["body"] += "\n" + line
             else:
                 current["body"] = line
     if current is not None:
         sections.append(current)
+    if navigation_base is not None and sections:
+        starts = [s.get("start_char", -1) for s in sections]
+        for link in links:
+            # Use the label in this article, never a remote reference definition.
+            # Stitched multiline examples can span multiple Markdown blocks.
+            position = link.use_offset
+            visible = bisect.bisect_right(evidence.visible, position, key=lambda span: span[0]) - 1
+            code = bisect.bisect_right(evidence.code, position, key=lambda span: span[0]) - 1
+            if visible < 0 or position >= evidence.visible[visible][1]:
+                continue
+            if code >= 0 and position < evidence.code[code][1]:
+                continue
+            section_index = bisect.bisect_right(starts, position) - 1
+            if section_index < 0 or starts[section_index] < 0:
+                continue
+            if link.href.startswith("#") and not is_hash_route(link.href):
+                continue
+            targets = sections[section_index]["outbound_links"]
+            if len(targets) < 200 and (href := _http_source_url(link.href, navigation_base)):
+                if href not in targets:
+                    targets.append(href)
     return sections
 
 

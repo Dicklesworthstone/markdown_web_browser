@@ -22,6 +22,22 @@ array to the hashes in `manifest.json`. Cache reuse, artifact inspection and
 offline bundle verification check that both inventories agree. Older bundles
 remain readable without the JSONL file.
 
+## Reading by heading
+
+Use `GET /jobs/{job_id}/toc` to discover section names, unique anchors and
+the saved `markdown_sha256`. Read a matching section with
+`GET /jobs/{job_id}/headings/{heading}?occurrence=0&markdown_sha256={digest}`.
+URL-encode the rendered heading text. Matching ignores case and starts at
+occurrence zero. The response includes `match_count`, the section's own body,
+up to 200 distinct outbound links, and a separate list of descendant headings.
+The endpoint returns 404 for a missing occurrence and 409 with `stale_capture`
+when the supplied revision has changed.
+
+The heading, TOC, `/sections` and `/result.json` views share character offsets
+in the saved Markdown. Slice from `start_char` or `body_start_char` up to,
+but excluding, `end_char` to recover the original section with or without
+its heading. The normalized body may omit whitespace and source annotations.
+
 ## Authentication
 
 All requests require an API key (except health check endpoints).
