@@ -432,6 +432,71 @@ class RecordingQueue:
         pass
 
 
+async def test_mixed_pdf_crawl_survives_restart_and_dispatches_the_saved_mode(tmp_path):
+    from app.schemas import CrawlRequest, uses_pdf_capture
+    from app.store import CaptureAdmissionConflict
+
+    seed = "https://example.com/index"
+    paper = "https://example.com/report%2EPdF?edition=2"
+    article = "https://example.com/story?q=paper.pdf"
+    storage = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store, worker_store = Store(storage), Store(storage)
+    queue = RecordingQueue()
+    manager = JobManager(store=store, dispatch_queue=cast(JobQueue, queue))
+    modes = {}
+
+    async def runner(**kwargs):
+        config = kwargs["config"]
+        modes[config.url] = uses_pdf_capture(config.url, config.capture_mode)
+        result = await _fake_runner(**kwargs)
+        if config.url == seed:
+            worker_store.write_links(job_id=kwargs["job_id"], links=[
+                {"href": "/report%2EPdF?edition=2#page=2"},
+                {"href": paper}, {"href": article}, {"href": "https://outside.test/report.pdf"},
+            ])
+        return result
+
+    worker = JobManager(store=worker_store, runner=runner)
+    crawler, recovered = CrawlOrchestrator(job_manager=manager), CrawlOrchestrator(job_manager=manager)
+    body = {
+        "url": seed, "max_pages": 4, "domain_allowlist": ["example.com"],
+        "respect_robots_txt": False, "crawl_delay_ms": 0, "reuse_cache": False,
+    }
+    original = CrawlRequest.model_validate(body)
+    assert "capture_mode" not in original.model_dump(mode="json")
+    request = CrawlRequest.model_validate({**body, "capture_mode": "auto"})
+    try:
+        crawl_id = await crawler.start_crawl_request(request, idempotency_key="mixed-crawl")
+        await asyncio.wait_for(queue.enqueued.wait(), 5)
+        await crawler.shutdown()
+        assert await recovered.start_crawl_request(request, idempotency_key="mixed-crawl") == crawl_id
+        with pytest.raises(CaptureAdmissionConflict):
+            await recovered.start_crawl_request(original, idempotency_key="mixed-crawl")
+        with pytest.raises(ValueError, match="capture mode conflicts"):
+            await manager.ensure_crawl_child(
+                queue.deliveries[0]["job_id"], JobCreateRequest(url=seed, reuse_cache=False),
+            )
+        for index in range(3):
+            await asyncio.wait_for(queue.enqueued.wait(), 6)
+            queue.enqueued.clear()
+            delivery = queue.deliveries[index]
+            assert delivery["request_options"]["capture_mode"] == "auto"
+            await worker.run_queued_capture(
+                delivery["job_id"], JobCreateRequest.model_validate(delivery["request_options"]),
+                retry=False, cache_key=delivery["cache_key"],
+            )
+        result = await wait_status(recovered, crawl_id)
+        assert result["completed"] == len(queue.deliveries) == 3
+        assert modes == {seed: False, paper: True, article: False}
+    finally:
+        await crawler.shutdown()
+        await recovered.shutdown()
+        await manager.shutdown()
+        await worker.shutdown()
+        await store.aclose()
+        await worker_store.aclose()
+
+
 async def test_remote_crawl_restart_keeps_dispatch_and_reuses_worker_result(tmp_path):
     storage = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
     store, peer_store, worker_store = Store(storage), Store(storage), Store(storage)

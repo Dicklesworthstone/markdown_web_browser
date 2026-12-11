@@ -36,7 +36,7 @@ from app.settings import get_settings
 
 if TYPE_CHECKING:
     from app.jobs import JobManager
-    from app.schemas import CapturePriority, CrawlRequest
+    from app.schemas import CaptureMode, CapturePriority, CrawlRequest
     from app.store import CaptureAdmission, RunRecord
 
 LOGGER = logging.getLogger(__name__)
@@ -453,7 +453,7 @@ class CrawlOrchestrator:
             JobCapacityError, _await_admitted_task, _await_thread_write, _try_capture_lease,
         )
         from app.profiles import ProfileError
-        from app.schemas import JobCreateRequest
+        from app.schemas import JobCreateRequest, uses_pdf_capture
 
         assert self._durable is not None and self._job_manager is not None and page.job_id
         manager = self._job_manager
@@ -540,6 +540,14 @@ class CrawlOrchestrator:
                             and all(error["loc"] == ("url",) for error in exc.errors())
                         ):
                             return {"state": "FAILED", "error": "Invalid crawl target URL"}
+                        if (
+                            child is None and record.options.get("profile_id")
+                            and record.options.get("capture_mode") == "auto"
+                            and uses_pdf_capture(page.url, "auto")
+                        ):
+                            # Never retry an authenticated link without its profile.
+                            # Other HTML siblings remain eligible for capture.
+                            return {"state": "FAILED", "error": "PDF capture does not accept browser profiles"}
                         raise _CrawlAdmissionError(
                             "Saved crawl request is no longer valid; review its URL, profile and OCR policy"
                         ) from exc
@@ -903,6 +911,7 @@ class CrawlOrchestrator:
         )
         return await self.start_crawl(
             config, profile_id=request.profile_id, ocr_policy=request.ocr_policy,
+            capture_mode=request.capture_mode,
             reuse_cache=request.reuse_cache, priority=request.priority, admission=identity,
             admission_request=request.model_dump(mode="json") if identity is not None else None,
         )
@@ -914,6 +923,7 @@ class CrawlOrchestrator:
         *,
         profile_id: str | None = None,
         ocr_policy: str | None = None,
+        capture_mode: CaptureMode = "screenshot",
         reuse_cache: bool = True,
         priority: CapturePriority = "normal",
         admission: CaptureAdmission | None = None,
@@ -936,14 +946,14 @@ class CrawlOrchestrator:
             # Validate replayable child options before committing the parent.
             child = JobCreateRequest(
                 url=config.seed_url, profile_id=profile_id, ocr_policy=ocr_policy,
-                reuse_cache=reuse_cache, priority=priority,
+                capture_mode=capture_mode, reuse_cache=reuse_cache, priority=priority,
             )
             crawl_id = f"crawl_{uuid.uuid4().hex}"
             self._start_recovery()
             creation = asyncio.create_task(asyncio.to_thread(
                 self._durable.create, crawl_id=crawl_id, owner=current_owner(),
                 config=asdict(config), options=child.model_dump(
-                    mode="json", include={"profile_id", "ocr_policy", "reuse_cache", "priority"},
+                    mode="json", include={"profile_id", "ocr_policy", "capture_mode", "reuse_cache", "priority"},
                 ), limit=self._max_active_crawls,
                 admission=admission, admission_request=admission_request,
             ))
@@ -1378,6 +1388,7 @@ async def submit_and_wait_for_job(
     url: str,
     profile_id: str | None = None,
     ocr_policy: str | None = None,
+    capture_mode: CaptureMode = "screenshot",
     reuse_cache: bool = True,
     priority: CapturePriority = "normal",
     owner: str | None = None,
@@ -1392,6 +1403,7 @@ async def submit_and_wait_for_job(
         url=url,
         profile_id=profile_id,
         ocr_policy=ocr_policy,
+        capture_mode=capture_mode,
         reuse_cache=reuse_cache,
         priority=priority,
     )
@@ -1509,6 +1521,7 @@ async def run_crawl(
     *,
     job_manager: JobManager | None = None,
     max_concurrency: int = 1,
+    capture_mode: CaptureMode = "screenshot",
     priority: CapturePriority = "normal",
 ) -> Dict:
     """Run a simple crawl and wait for completion.
@@ -1546,7 +1559,7 @@ async def run_crawl(
     crawler = CrawlOrchestrator(job_manager=manager)
 
     try:
-        crawl_id = await crawler.start_crawl(config, priority=priority)
+        crawl_id = await crawler.start_crawl(config, priority=priority, capture_mode=capture_mode)
         return await crawler.wait_for_crawl(crawl_id)
     finally:
         try:

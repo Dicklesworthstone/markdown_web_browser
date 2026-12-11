@@ -1034,6 +1034,33 @@ def _assert_batch_children_once(store, identities, *, owner=None):
         assert sum(event.get("snapshot", {}).get("state") == "QUEUED" for event in events) == 1
 
 
+@pytest.mark.parametrize("keyed", [True, False])
+async def test_batch_preserves_auto_capture_mode_for_each_child(capture_api, monkeypatch, keyed):
+    api = capture_api
+    urls = ["https://example.com/document.PDF", "https://example.com/?format=.pdf"]
+    headers = {"Idempotency-Key": "mixed-document-batch"} if keyed else {}
+    observed = {}
+    original = jobs._build_capture_config
+
+    def capture_options(request, settings):
+        config = original(request, settings)
+        observed[request.url] = config.capture_mode
+        return config
+
+    monkeypatch.setattr(jobs, "_build_capture_config", capture_options)
+    api.release.set()
+    body = {**_BATCH_BODY, "urls": urls, "capture_mode": "auto"}
+    response = await api.client.post("/jobs/batch", headers=headers, json=body)
+    assert response.is_success, response.text
+    if keyed:
+        await _batch_state(api.client, response.json()["batch_id"], "completed")
+        changed = await api.client.post(
+            "/jobs/batch", headers=headers, json={**body, "capture_mode": "pdf"},
+        )
+        assert changed.status_code == 409
+    assert observed == dict.fromkeys(urls, "auto")
+
+
 async def test_keyed_batch_drains_beyond_capture_capacity_and_preserves_duplicate_slots(
     capture_api, monkeypatch,
 ):

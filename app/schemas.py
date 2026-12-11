@@ -985,6 +985,10 @@ class CrawlRequest(_PriorityRequest):
 
     model_config = ConfigDict(extra="forbid")
     url: HttpUrl = Field(..., description="Seed URL to crawl (becomes depth 0)")
+    capture_mode: CaptureMode = Field(
+        default="screenshot", exclude_if=lambda value: value == "screenshot",
+        description="Mode for each URL. Auto renders .pdf paths directly and browses other pages.",
+    )
     max_pages: int = Field(default=10, ge=1, le=200, description="Hard cap on captured pages")
     max_depth: int = Field(
         default=1, ge=0, le=2, description="0=seed only, 1=seed+discovered, 2=two hops"

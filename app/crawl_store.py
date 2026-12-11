@@ -79,6 +79,9 @@ def matches_crawl_child(
     expected_url = normalize_capture_url(page.url)
     if (normalize_capture_url(url), profile_id) != (expected_url, crawl.options.get("profile_id")):
         return False
+    # Legacy child jobs without a dispatch used browser capture exclusively.
+    if (request or {}).get("capture_mode", "screenshot") != crawl.options.get("capture_mode", "screenshot"):
+        return False
     if request is None:
         return crawl.options.get("priority", "normal") == "normal"
     if not isinstance(request.get("url"), str) or normalize_capture_url(request["url"]) != expected_url:
@@ -88,7 +91,7 @@ def matches_crawl_child(
     return all(
         request.get(key) == value
         for key, value in crawl.options.items()
-        if value is not None and key not in {"url", "reuse_cache", "tags", "priority"}
+        if value is not None and key not in {"url", "reuse_cache", "tags", "priority", "capture_mode"}
     )
 
 
@@ -340,6 +343,10 @@ class CrawlStore:
                 }
                 priority = options.get("priority", "normal")
                 expected_options = {"profile_id", "ocr_policy", "reuse_cache"}
+                capture_mode = options.get("capture_mode", "screenshot")
+                if capture_mode != "screenshot":
+                    expected_options.add("capture_mode")
+                    expected_request["capture_mode"] = capture_mode
                 if "priority" in options:
                     expected_options.add("priority")
                 if priority != "normal":
@@ -351,6 +358,7 @@ class CrawlStore:
                     admission_request != expected_request
                     or hashlib.sha256(request_payload).hexdigest() != admission.request_sha256
                     or set(options) != expected_options
+                    or capture_mode not in ("auto", "pdf", "screenshot")
                     or priority not in {"critical", "high", "normal", "low"}
                 ):
                     raise ValueError("Crawl configuration conflicts with its admission request")

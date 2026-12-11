@@ -25,8 +25,10 @@ do not affect detection. Other paths go straight to Chromium.
 }
 ```
 
-The same field on `POST /jobs/batch` applies to each child. PDF input uses
-an HTTP(S) GET with the owner's network restrictions and up to five redirects.
+The same field on `POST /jobs/batch` and `POST /jobs/crawl` applies to each child.
+Use `auto` for a crawl that follows links from HTML pages to PDF documents.
+PDF input uses an HTTP(S) GET with the owner's network restrictions and up to
+five redirects.
 It accepts no browser profile or cookies. Browser viewport and color settings
 have no effect. Input must be an unencrypted PDF served without HTTP content
 compression. The service limits input to 32 MiB, 100 pages, a 4096-pixel

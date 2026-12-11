@@ -46,13 +46,17 @@ from rich.table import Table
 import zstandard as zstd
 
 from scripts.run_server import app as server_cli
-from app.schemas import CapturePriority
+from app.schemas import CaptureMode, CapturePriority
 
 class _DefaultTimeout:
     """Distinguish an omitted timeout from explicitly disabling timeouts."""
 
 
 _DEFAULT_TIMEOUT = _DefaultTimeout()
+_CAPTURE_MODE_HELP = (
+    "Use browser screenshots, render PDF pages directly, or use auto for .pdf URL paths. "
+    "PDF capture does not use browser profiles."
+)
 
 _TyperOptionInfo: Any | None
 _TyperOptionInfo: Any = None
@@ -1498,6 +1502,7 @@ def _render_snapshot(snapshot: dict[str, Any], *, meter: _ProgressMeter | None =
 def fetch(
     url: str = typer.Argument(..., help="URL to capture"),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
+    capture_mode: CaptureMode = typer.Option("screenshot", "--capture-mode", help=_CAPTURE_MODE_HELP),
     profile: Optional[str] = typer.Option(None, "--profile", help="Browser profile identifier"),
     ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy", help="OCR policy/model id"),
     priority: CapturePriority = typer.Option("normal", "--priority", help="Redis queue for this capture."),
@@ -1626,6 +1631,8 @@ def fetch(
     from app.schemas import JobSubmissionRequest
 
     payload: dict[str, Any] = {"url": url, "reuse_cache": cache}
+    if capture_mode != "screenshot":
+        payload["capture_mode"] = capture_mode
     if priority != "normal":
         payload["priority"] = priority
     if profile:
@@ -1936,6 +1943,7 @@ def _crawl_receipt(
 def crawl(
     url: str = typer.Argument(..., help="Seed URL to crawl"),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
+    capture_mode: CaptureMode = typer.Option("screenshot", "--capture-mode", help=_CAPTURE_MODE_HELP),
     max_pages: int = typer.Option(10, "--max-pages", min=1, max=200, help="Hard cap on captured pages"),
     max_depth: int = typer.Option(1, "--max-depth", min=0, max=2, help="Maximum link depth (0-2)"),
     max_concurrency: int = typer.Option(
@@ -1993,6 +2001,8 @@ def crawl(
         "crawl_delay_ms": crawl_delay_ms,
         "reuse_cache": reuse_cache,
     }
+    if capture_mode != "screenshot":
+        payload["capture_mode"] = capture_mode
     if profile:
         payload["profile_id"] = profile
     if ocr_policy:
@@ -2010,7 +2020,10 @@ def crawl(
         arguments.append("--domain-allowlist=" + ",".join(payload["domain_allowlist"]))
     arguments.append("--respect-robots" if payload["respect_robots_txt"] else "--no-respect-robots")
     arguments.append("--reuse-cache" if payload["reuse_cache"] else "--no-cache")
-    for option, field in (("--profile", "profile_id"), ("--ocr-policy", "ocr_policy"), ("--priority", "priority")):
+    for option, field in (
+        ("--capture-mode", "capture_mode"), ("--profile", "profile_id"),
+        ("--ocr-policy", "ocr_policy"), ("--priority", "priority"),
+    ):
         if payload.get(field) is not None:
             arguments.append(f"{option}={payload[field]}")
     arguments.extend(["--watch" if watch else "--no-watch", "--poll-interval", str(poll_interval), payload["url"]])
@@ -2922,6 +2935,7 @@ def _agent_submit_capture(
 def agent_capture(
     url: str = typer.Argument(..., help="URL to capture"),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
+    capture_mode: CaptureMode = typer.Option("screenshot", "--capture-mode", help=_CAPTURE_MODE_HELP),
     profile: Optional[str] = typer.Option(None, "--profile"),
     ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy"),
     priority: CapturePriority = typer.Option("normal", "--priority", help="Redis queue for this capture."),
@@ -2945,7 +2959,7 @@ def agent_capture(
         try:
             request = JobCreateRequest(
                 url=url, profile_id=profile, ocr_policy=ocr_policy, reuse_cache=reuse_cache,
-                priority=priority,
+                priority=priority, capture_mode=capture_mode,
             )
             admission_key = _admission_key(idempotency_key)
         except ValueError as exc:
@@ -2955,6 +2969,8 @@ def agent_capture(
             "--cache" if reuse_cache else "--no-cache", "--wait" if follow else "--no-wait",
             "--timeout", str(timeout), "--poll-interval", str(poll_interval),
         ]
+        if capture_mode != "screenshot":
+            arguments.extend(["--capture-mode", capture_mode])
         if profile is not None:
             arguments.extend(["--profile", profile])
         if ocr_policy is not None:
@@ -3108,6 +3124,7 @@ def agent_follow(
     job_id: str = typer.Argument(..., help="Source capture from agent links"),
     index: int = typer.Argument(..., help="Absolute zero-based index from agent links"),
     links_sha256: str = typer.Option(..., "--links-sha256", help="Link snapshot digest from agent links"),
+    capture_mode: CaptureMode = typer.Option("screenshot", "--capture-mode", help=_CAPTURE_MODE_HELP),
     idempotency_key: Optional[str] = typer.Option(
         None, "--idempotency-key", help="Recover a prior admission; generated when omitted.",
     ),
@@ -3120,7 +3137,7 @@ def agent_follow(
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
-    """Capture a verified link from a stored snapshot using a fresh browser context."""
+    """Capture a verified link without inheriting the source's browser profile."""
     def operation(outcome: dict[str, Any]) -> None:
         from app.schemas import JobCreateRequest
 
@@ -3142,7 +3159,7 @@ def agent_follow(
             selected = page["links"][0]
             digest = page["links_sha256"]
             # Never copy the source capture's profile, cookies, tags or policy.
-            request = JobCreateRequest(url=selected["target_url"])
+            request = JobCreateRequest(url=selected["target_url"], capture_mode=capture_mode)
             outcome["data"].update(source_job_id=job_id, links_sha256=digest, selected_link=selected)
             outcome["warnings"].extend(page["warnings"])
             arguments = [
@@ -3150,6 +3167,8 @@ def agent_follow(
                 "--wait" if follow else "--no-wait", "--timeout", str(timeout),
                 "--poll-interval", str(poll_interval),
             ]
+            if capture_mode != "screenshot":
+                arguments.extend(["--capture-mode", capture_mode])
             if read_chars is not None:
                 arguments.extend(["--read-chars", str(read_chars)])
             _agent_submit_capture(
@@ -4452,6 +4471,7 @@ def batch(
         None, "--url", help="Inline URL(s) to capture (repeatable)."
     ),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
+    capture_mode: CaptureMode = typer.Option("screenshot", "--capture-mode", help=_CAPTURE_MODE_HELP),
     profile: Optional[str] = typer.Option(None, "--profile"),
     ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy"),
     priority: CapturePriority = typer.Option("normal", "--priority", help="Redis queue for every batch item."),
@@ -4500,6 +4520,8 @@ def batch(
         "urls": payload_urls,
         "reuse_cache": reuse_cache,
     }
+    if capture_mode != "screenshot":
+        body["capture_mode"] = capture_mode
     if profile:
         body["profile_id"] = profile
     if ocr_policy:
@@ -4515,7 +4537,10 @@ def batch(
     recovery_args = ["mdwb", "batch", f"--idempotency-key={admission_key}"]
     recovery_args.extend(f"--url={url}" for url in body["urls"])
     recovery_args.append("--reuse-cache" if reuse_cache else "--no-cache")
-    for option, field in (("--profile", "profile_id"), ("--ocr-policy", "ocr_policy"), ("--priority", "priority")):
+    for option, field in (
+        ("--capture-mode", "capture_mode"), ("--profile", "profile_id"),
+        ("--ocr-policy", "ocr_policy"), ("--priority", "priority"),
+    ):
         if body.get(field) is not None:
             recovery_args.append(f"{option}={body[field]}")
     for label in body.get("tags", []):

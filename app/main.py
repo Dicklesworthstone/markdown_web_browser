@@ -948,6 +948,7 @@ async def schema_discovery() -> dict[str, Any]:
         },
         "cli": {
             "mdwb fetch <url> [--watch] [--reuse-cache] [--semantic-post]": "Submit + optionally stream a capture.",
+            "mdwb fetch <url> --capture-mode screenshot|auto|pdf": "Capture a web page or render each PDF page for OCR. Auto selects PDF for .pdf URL paths. Also available on batch, crawl, agent capture and agent follow.",
             "mdwb crawl <seed_url> [--watch] [--max-pages] [--max-concurrency] [--domain-allowlist]": "Durable bounded parallel crawl.",
             "mdwb crawls list [--status] [--limit] [--offset] [--json]": "Find owned crawls across service restarts without remembering their IDs.",
             "mdwb crawls show <crawl_id> [--json]": "Inspect persisted traversal progress and every page outcome.",
