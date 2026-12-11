@@ -306,7 +306,7 @@ async def test_interrupted_capture_resumes_saved_pixels_in_a_fresh_attempt(tmp_p
             await resumed_store.aclose()
 
 
-@pytest.mark.parametrize("changed", ["source", "request", "settings"])
+@pytest.mark.parametrize("changed", ["source", "request", "settings", "ocr-endpoint", "unbound-ocr"])
 async def test_capture_source_corruption_and_identity_changes_never_recapture(tmp_path, monkeypatch, changed):
     from app.store import CaptureSourceCheckpoint
     from sqlmodel import Session
@@ -327,7 +327,14 @@ async def test_capture_source_corruption_and_identity_changes_never_recapture(tm
     monkeypatch.setattr(jobs_module, "capture_tiles", capture)
     monkeypatch.setattr(jobs_module, "_run_ocr_pipeline", ocr)
     try:
-        with pytest.raises(RuntimeError, match="controlled provider refusal"):
+        with monkeypatch.context() as previous, pytest.raises(RuntimeError, match="controlled provider refusal"):
+            if changed == "unbound-ocr":
+                from functools import partial
+
+                previous.setattr(
+                    jobs_module, "_build_cache_seed",
+                    partial(jobs_module._build_cache_seed, legacy_unbound_ocr=True),
+                )
             await jobs_module.execute_capture_job(
                 job_id="refused", url=url, store=storage, config=config, request=request,
             )
@@ -341,7 +348,12 @@ async def test_capture_source_corruption_and_identity_changes_never_recapture(tm
         elif changed == "request":
             request = request.model_copy(update={"semantic_post_enabled": True})
             config = jobs_module._build_capture_config(request, jobs_module.global_settings)
-        else:
+        elif changed == "ocr-endpoint":
+            settings = jobs_module.global_settings
+            monkeypatch.setattr(jobs_module, "global_settings", replace(
+                settings, ocr=replace(settings.ocr, server_url="https://new-deployment.example/v1"),
+            ))
+        elif changed == "settings":
             monkeypatch.setattr(jobs_module, "global_settings", replace(
                 jobs_module.global_settings,
                 browser=replace(jobs_module.global_settings.browser, tile_overlap_px=121),
@@ -2330,6 +2342,85 @@ async def test_cache_key_changes_when_ocr_model_differs(
         await manager._tasks[second["id"]]
     finally:
         monkeypatch.setattr(jobs_module, "global_settings", base_settings)
+
+
+@pytest.mark.parametrize(
+    "server,local,change",
+    [
+        ("https://old.example/v1", None, {"server_url": "https://new.example/v1"}),
+        ("https://old.example/layout_parsing", None, {"server_url": "https://new.example/layout_parsing"}),
+        ("https://fallback.example/v1", "http://localhost:8100/v1", {"local_url": "http://localhost:8200/v1"}),
+        ("https://old.example/v1", "http://localhost:8100/v1", {"server_url": "https://new.example/v1"}),
+    ],
+)
+async def test_cache_hits_require_the_same_compatible_ocr_routes(
+    tmp_path, monkeypatch, server, local, change,
+):
+    """Same model and browser, different provider deployment or failover route."""
+    settings = jobs_module.global_settings
+    settings = replace(settings, ocr=replace(
+        settings.ocr, backend="auto", remote_provider=None, model="glm-ocr",
+        server_url=server, local_url=local, api_key="fixture-initial-secret",
+    ))
+    monkeypatch.setattr(jobs_module, "global_settings", settings)
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    calls = []
+
+    async def runner(**kwargs):
+        calls.append(kwargs["job_id"])
+        result, artifacts = await _fake_runner(**kwargs)
+        backend = jobs_module.resolve_ocr_backend(jobs_module.global_settings)
+        result.manifest.backend_id = backend.backend_id
+        result.manifest.backend_mode = backend.backend_mode
+        result.manifest.hardware_path = backend.hardware_path
+        result.manifest.fallback_chain = list(backend.fallback_chain)
+        store.write_manifest(job_id=kwargs["job_id"], manifest=result.manifest)
+        return result, artifacts
+
+    manager = JobManager(store=store, runner=runner)
+    request = JobCreateRequest(url="https://example.com/deployment-cache")
+    try:
+        first = await manager.create_job(request)
+        await manager._tasks[first["id"]]
+        rotated = replace(settings, ocr=replace(
+            settings.ocr, api_key="fixture-rotated-secret", server_url=server + "/",
+        ))
+        monkeypatch.setattr(jobs_module, "global_settings", rotated)
+        assert (await manager.create_job(request))["cache_hit"] is True
+        assert calls == [first["id"]]
+        changed = replace(settings, ocr=replace(settings.ocr, **change))
+        monkeypatch.setattr(jobs_module, "global_settings", changed)
+        second = await manager.create_job(request)
+        assert not second["cache_hit"]
+        await manager._tasks[second["id"]]
+        assert calls == [first["id"], second["id"]]
+        assert (await manager.create_job(request))["cache_hit"] is True
+        first_record = store.fetch_run(first["id"])
+        second_record = store.fetch_run(second["id"])
+        assert first_record is not None and second_record is not None
+        assert first_record.cache_key != second_record.cache_key
+    finally:
+        await manager.shutdown()
+        await store.aclose()
+
+
+def test_compatible_cache_identity_uses_actual_payload_and_normalized_endpoint(monkeypatch):
+    from app import ocr_client
+
+    base = jobs_module.global_settings
+    settings = replace(base, ocr=replace(
+        base.ocr, backend="auto", remote_provider=None, local_url=None,
+        model="olmOCR-2-7B-1025-FP8", server_url="https://provider.example/v1",
+    ))
+    request = JobCreateRequest(url="https://example.com/wire-cache", ocr_policy=settings.ocr.model)
+    config = jobs_module._build_capture_config(request, settings)
+    original = jobs_module._build_cache_seed(config=config, settings=settings)
+    explicit = replace(settings, ocr=replace(
+        settings.ocr, server_url="https://provider.example/v1/chat/completions",
+    ))
+    assert jobs_module._build_cache_seed(config=config, settings=explicit) == original
+    monkeypatch.setattr(ocr_client, "OLMOCR_V4_YAML_PROMPT", "Read the image in a different language.")
+    assert jobs_module._build_cache_seed(config=config, settings=settings) != original
 
 
 @pytest.fixture

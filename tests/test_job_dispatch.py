@@ -125,6 +125,7 @@ async def test_redis_worker_rechecks_cache_after_queue_wait(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("case", ["capture", "current-hit", "settings-drift"])
 @pytest.mark.parametrize("previous_version,legacy_url_identity", [
+    ("inner-scroll-capture-v14", False),
     ("observed-viewport-geometry-v7", False),
     ("table-aware-stitch-v8", False),
     ("visible-image-readiness-v9", False),
@@ -177,7 +178,11 @@ async def test_claimed_reservation_executes_with_current_identity(
             current_seed = jobs._build_cache_seed
 
             def original_identity(**kwargs):
-                return current_seed(**{**kwargs, "legacy_url_identity": legacy_url_identity})
+                return current_seed(**{
+                    **kwargs, "legacy_url_identity": legacy_url_identity,
+                    # Historical reservations did not include the OCR endpoint.
+                    "legacy_unbound_ocr": previous_version == "inner-scroll-capture-v14",
+                })
 
             previous.setattr(jobs, "_build_cache_seed", original_identity)
             old_id = (await api.create_job(force))["id"]

@@ -66,7 +66,7 @@ from app.egress import (
 )
 from app.ocr_client import (
     OCRCheckpointError, OCRCheckpointStore, OCRRequest, SubmitTilesResult,
-    resolve_ocr_backend, submit_tiles,
+    compatible_ocr_cache_fingerprints, resolve_ocr_backend, submit_tiles,
 )
 from app.ocr_policy import resolve_model_policy, settings_for_policy
 from app.profiles import ProfileError, read_profile
@@ -1294,8 +1294,15 @@ class JobManager:
                 # it can alias different browser routes and query strings.
                 if not preallocated:
                     raise ValueError("Capture cache key disagrees with the request configuration")
+                # Before compatible endpoints were fingerprinted, a queued
+                # reservation could not attest to its original route. Only a
+                # job with no frozen source can start under the new identity.
+                allow_unbound_ocr = (
+                    saved_identity is None and active_settings.ocr.backend != "focr"
+                    and not active_settings.ocr.remote_provider
+                )
                 previous_identities = (
-                    (previous, legacy)
+                    (previous, legacy, unbound_ocr)
                     for previous in dict.fromkeys((
                         CAPTURE_PIPELINE_VERSION, "committed-document-v13", "rendered-autolinks-v12",
                         "viewport-data-readiness-v11", "source-aware-links-v10",
@@ -1303,11 +1310,13 @@ class JobManager:
                         "observed-viewport-geometry-v7",
                     ))
                     for legacy in (False, True)
+                    for unbound_ocr in ((False, True) if allow_unbound_ocr else (False,))
                 )
-                for previous, legacy in previous_identities:
+                for previous, legacy, unbound_ocr in previous_identities:
                     old_seed = _build_cache_seed(
                         config=capture_config, settings=active_settings,
                         pipeline_version=previous, legacy_url_identity=legacy,
+                        legacy_unbound_ocr=unbound_ocr,
                         captured_profile=captured_profile,
                         reprocess_source_sha256=(
                             saved_identity.get("reprocess_source_sha256") if saved_identity is not None else None
@@ -4756,7 +4765,7 @@ _OCR_PROMPT_VERSION = "v8_plain_text_accepted"
 
 def _build_cache_seed(
     *, config: CaptureConfig, settings: Settings, pipeline_version: str | None = None,
-    legacy_url_identity: bool = False,
+    legacy_url_identity: bool = False, legacy_unbound_ocr: bool = False,
     captured_profile: tuple[str, str | None] | None = None,
     reprocess_source_sha256: str | None = None,
 ) -> str:
@@ -4821,6 +4830,8 @@ def _build_cache_seed(
     if settings.ocr.backend == "focr":
         payload["focr_executable"] = settings.ocr.focr_executable
         payload["focr_model"] = settings.ocr.focr_model
+    elif not settings.ocr.remote_provider and not legacy_unbound_ocr:
+        payload["compatible_ocr_routes"] = compatible_ocr_cache_fingerprints(settings)
     if settings.ocr.remote_provider:
         from app.remote_ocr import OCR_PROMPT, remote_endpoint
         from app.settings import resolve_ocr_backend_defaults

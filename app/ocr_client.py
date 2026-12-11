@@ -1609,6 +1609,27 @@ class _CheckpointIdentity:
     native_remote: bool
 
 
+def compatible_ocr_cache_fingerprints(settings: Settings) -> tuple[str, ...]:
+    """Bind a capture to every eligible HTTP route before its pixels exist.
+
+    Use one fixed input with the same wire fingerprint as a real tile. This
+    includes endpoint normalization, model aliases, rewrites and prompt text,
+    without copying endpoint URLs or credentials into any public receipt.
+    """
+    capabilities = get_host_capabilities()
+    selected = resolve_ocr_backend(settings, capabilities=capabilities)
+    request = OCRRequest(tile_id="cache-identity", tile_bytes=b"")
+    return tuple(
+        _checkpoint_identity(
+            0, request, settings=settings,
+            backend=_runtime_for_backend_candidate(
+                selected=selected, candidate_id=candidate_id, capabilities=capabilities,
+            ),
+        ).request_fingerprint
+        for candidate_id in selected.fallback_chain or (selected.backend_id,)
+    )
+
+
 def _checkpoint_identity(
     index: int, request: OCRRequest, *, settings: Settings, backend: OCRBackendRuntime,
 ) -> _CheckpointIdentity:
