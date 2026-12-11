@@ -275,8 +275,14 @@ operation, and the pending key is not retained across a browser page reload.
 `POST /jobs/{id}/reprocess` creates a new job that runs OCR and subsequent processing
 on the original captured PNG tiles, DOM, and geometry. It makes no browser request.
 The source job must belong to the caller, have stopped, and retain a complete,
-verified source checkpoint. This also lets a capture whose OCR failed be processed
-again after fixing its provider configuration. The original job remains unchanged.
+verified source checkpoint, either directly or through its recorded cache source.
+Cache hits can be reprocessed even after a service restart: the server verifies
+the complete cache-source chain and copies the original PNG tiles and DOM into
+the new job before admission. The selected cache-hit job supplies its accepted
+request options and current tags; the original capture supplies its frozen login
+revision and evidence. Reprocessing does not reopen a browser or current login
+credentials. This also lets a capture whose OCR failed be processed again after
+fixing its provider configuration. The original jobs remain unchanged.
 
 Send `{}` to inherit the source request, or provide these optional overrides:
 
@@ -307,8 +313,11 @@ The HTTP 202 receipt identifies the new job and the exact frozen source:
 ```
 
 Poll or watch `new_job_id` for completion. Missing and foreign jobs return 404.
-An active source, absent or corrupt checkpoint, or incompatible processing
-configuration returns 409. Invalid or unsupported request fields return 422;
+An active source, absent or corrupt checkpoint, invalid cache-source chain, or
+incompatible processing configuration returns 409. A legacy cache hit that lacks
+its own retained accepted request also returns 409; its original capture can be
+reprocessed directly if that job still has a valid checkpoint. Invalid or
+unsupported request fields return 422;
 unavailable admission capacity returns 503. Without an `Idempotency-Key`, each
 successful POST admits a distinct new job. Its checkpoint copy remains independent of the original job's lifetime,
 and its cache identity includes the frozen source revision.

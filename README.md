@@ -393,6 +393,7 @@ than switching the accepted request to different credentials.
 - `POST /jobs` now deduplicates captures using a content-address (`url + CfT + viewport + DSF + OCR model + profile`). By default the CLI enables this, so identical requests return immediately with `cache_hit=true` and reuse existing artifacts.
 - Disable reuse with `mdwb fetch --no-cache` (or `reuse_cache=false` in the API payload) when you need a fresh capture even if nothing changed.
 - Manifests, `/jobs/{id}` snapshots, SSE logs, and `mdwb diag` all expose `cache_hit` so downstream tooling can tell whether a job ran or reused cached output.
+- `mdwb jobs reprocess <job-id>` also accepts cache-hit jobs. It verifies their saved source chain and copies the original captured pixels and DOM into an independent OCR job, preserving the selected job's accepted options and current tags. No browser or current login credentials are required; see [reprocessing saved capture evidence](docs/api.md#reprocess-saved-capture-evidence).
 
 ## CLI cheatsheet (`scripts/mdwb_cli.py`)
 - `fetch <url> [--watch]` — enqueue + optionally stream Markdown as tiles finish (percent/ETA shown unless `--no-progress`; add `--reuse-session` to keep one HTTP/2 client alive across submit + stream).

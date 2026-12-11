@@ -1,15 +1,20 @@
 """Public OCR-only reprocessing options, ownership, and admission failures."""
 
+import asyncio
 from dataclasses import replace
+from pathlib import Path
 
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 import pytest
 
 from app import main
 from app.auth import claim_resource, create_api_key, current_owner, queued_owner
+import app.jobs as jobs
 from app.jobs import EventPersistenceError, JobCapacityError
 from app.schemas import JobReprocessRequest
 from app.store import StorageConfig, Store
+from tests.test_job_reprocess import _forbid_browser_and_credentials, _saved_source
 
 
 _RECEIPT = {
@@ -160,3 +165,104 @@ def test_reprocess_is_discoverable_with_strict_override_schema(reprocess_api):
     assert endpoint["responses"]["202"]["content"]["application/json"]["schema"] == {
         "$ref": "#/components/schemas/JobReprocessResponse",
     }
+
+
+async def test_authenticated_cache_hit_reprocesses_through_public_api_and_replays_receipt(
+    tmp_path, monkeypatch,
+):
+    storage = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = jobs.JobManager(store=storage)
+    settings = replace(
+        jobs.global_settings, REQUIRE_API_KEY=True, API_KEY_HEADER="X-Reprocess-Key",
+        browser=replace(jobs.global_settings.browser, cft_version="chrome-130", browser_transport="cdp"),
+        ocr=replace(jobs.global_settings.ocr, local_url=""),
+    )
+    monkeypatch.setattr(jobs, "global_settings", settings)
+    monkeypatch.setattr(main, "settings", settings)
+    monkeypatch.setattr(main, "store", storage)
+    monkeypatch.setattr(main, "JOB_MANAGER", manager)
+    with storage.session() as session:
+        alice, _ = create_api_key(session, "Alice", owner="alice", rate_limit=1000)
+        bob, _ = create_api_key(session, "Bob", owner="bob", rate_limit=1000)
+    entered, release = asyncio.Event(), asyncio.Event()
+    ocr_calls = 0
+    try:
+        with queued_owner("owner:alice"):
+            request, source, _, digest = await _saved_source(
+                tmp_path, monkeypatch, storage, priority="high",
+            )
+            claim_resource(storage, "job:source")
+        async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as client:
+            headers = {settings.API_KEY_HEADER: alice}
+            accepted = request.model_copy(update={
+                "url": "https://EXAMPLE.com/frozen-invoice", "reuse_cache": True,
+                "priority": "low", "tags": ["cache:accepted"],
+            })
+            response = await client.post("/jobs", json=accepted.model_dump(), headers=headers)
+            assert response.status_code == 202
+            alias = response.json()
+            assert alias["state"] == "DONE" and alias["cache_hit"] is True
+            alias_id = alias["id"]
+            tagged = await client.post(
+                f"/jobs/{alias_id}/tags", json={"tags": ["cache:latest"]}, headers=headers,
+            )
+            assert tagged.status_code == 200
+            _forbid_browser_and_credentials(monkeypatch, manager)
+
+            async def reprocess_ocr(**kwargs):
+                nonlocal ocr_calls
+                ocr_calls += 1
+                assert kwargs["capture_result"].tiles[0].png_bytes == source.tiles[0].png_bytes
+                assert kwargs["capture_result"].dom_snapshot == source.dom_snapshot
+                assert kwargs["request"].url == accepted.url
+                assert kwargs["request"].priority == "low"
+                assert kwargs["request"].tags == ["cache:accepted", "cache:latest"]
+                assert kwargs["request"].semantic_post_enabled is False
+                entered.set()
+                await release.wait()
+                return "# Reprocessed invoice\nVerified saved capture.", 1, 1, []
+
+            monkeypatch.setattr(jobs, "_run_ocr_pipeline", reprocess_ocr)
+            endpoint = f"/jobs/{alias_id}/reprocess"
+            body = {"semantic_post_enabled": False}
+            foreign = await client.post(endpoint, json=body, headers={settings.API_KEY_HEADER: bob})
+            assert foreign.status_code == 404 and foreign.json() == {"detail": "Resource not found"}
+            keyed_headers = {**headers, "Idempotency-Key": "cached-invoice-ocr-1"}
+            admitted = await client.post(endpoint, json=body, headers=keyed_headers)
+            assert admitted.status_code == 202
+            receipt = admitted.json()
+            target = receipt["new_job_id"]
+            assert receipt["original_job_id"] == alias_id
+            assert receipt["url"] == accepted.url and receipt["source_checkpoint_sha256"] == digest
+            await asyncio.wait_for(entered.wait(), 5)
+            release.set()
+            await manager.wait_for_job_cleanup(target)
+            final = await client.get(f"/jobs/{target}", headers=headers)
+            assert final.status_code == 200 and final.json()["state"] == "DONE"
+            manifest_response = await client.get(f"/jobs/{target}/manifest.json", headers=headers)
+            assert manifest_response.status_code == 200
+            manifest = manifest_response.json()
+            assert manifest["source_capture_job_id"] == "source"
+            assert manifest["source_checkpoint_sha256"] == digest
+            assert manifest["request_options"]["priority"] == "low"
+            assert manifest["request_options"]["tags"] == ["cache:accepted", "cache:latest"]
+
+            # A completed admission is recoverable without reopening the shared
+            # original directory, and the new result owns independent evidence.
+            with queued_owner("owner:alice"):
+                original = storage.fetch_run("source")
+                assert original is not None
+                original_root = Path(original.cache_path)
+            original_root.rename(original_root.with_name(original_root.name + "-retained"))
+            replayed = await client.post(endpoint, json=body, headers=keyed_headers)
+            assert replayed.status_code == 202
+            assert replayed.json() == {**receipt, "state": "DONE"}
+            markdown = await client.get(f"/jobs/{target}/result.md", headers=headers)
+            assert markdown.status_code == 200 and "Verified saved capture." in markdown.text
+            foreign_target = await client.get(f"/jobs/{target}", headers={settings.API_KEY_HEADER: bob})
+            assert foreign_target.status_code == 404
+            assert ocr_calls == 1
+    finally:
+        release.set()
+        await manager.shutdown()
+        await storage.aclose()

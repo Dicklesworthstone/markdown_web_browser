@@ -1156,18 +1156,12 @@ class JobManager:
                 self.store, f"job:{source_job_id}", owner,
             ):
                 raise KeyError(f"Run {source_job_id} not found")
-            saved_identity = self.store.capture_source_identity(job_id=source_job_id, owner=owner)
-            source = self.store.fetch_run(source_job_id)
-            if source is None or source.owner_key != owner:
-                raise KeyError(f"Run {source_job_id} not found")
-            if source.status not in {"DONE", "FAILED", "CANCELLED"}:
-                raise ValueError("Only a finished capture can be reprocessed")
-            if saved_identity is None:
-                raise ValueError("Reprocessing requires a retained capture source checkpoint")
-            source_digest = self.store.capture_source_digest(job_id=source_job_id, owner=owner)
-            if source_digest is None:
-                raise ValueError("Saved capture source lost its durable checkpoint")
-            options = dict(saved_identity["request"])
+            resolved = self.store.resolve_capture_source(job_id=source_job_id, owner=owner)
+            source = resolved.run
+            checkpoint_job_id = resolved.checkpoint.job_id
+            saved_identity = resolved.checkpoint.request_identity
+            source_digest = resolved.checkpoint.descriptor_sha256
+            options = dict(resolved.request)
             options.update(overrides.model_dump(exclude_none=True))
             options["reuse_cache"] = False
             options["tags"] = list(source.tags or [])
@@ -1182,7 +1176,7 @@ class JobManager:
             config.cache_seed = identity["capture_cache_seed"]
             config.cache_key = identity["capture_cache_key"]
             capture = self.store.read_capture_source(
-                job_id=source_job_id, owner=owner, request_identity=saved_identity,
+                job_id=checkpoint_job_id, owner=owner, request_identity=saved_identity,
             )
             if capture is None:
                 raise ValueError("Saved capture source lost its durable checkpoint")
@@ -1190,6 +1184,7 @@ class JobManager:
             prepared = self.store.prepare_capture_source_admission(
                 job_id=job_id, source_job_id=source_job_id, owner=owner, request_identity=identity,
                 limit=self._admission_limit,
+                expected_source_reference_sha256=resolved.reference_sha256,
             )
             return request, settings, config, prepared
 

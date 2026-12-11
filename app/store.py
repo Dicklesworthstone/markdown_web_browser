@@ -214,6 +214,16 @@ class OCRTileCheckpoint(SQLModel, table=True):
 
 
 @dataclass(frozen=True)
+class ResolvedCaptureSource:
+    """A terminal job's accepted request and verified capture provenance."""
+
+    run: RunRecord
+    checkpoint: CaptureSourceCheckpoint
+    request: dict[str, Any]
+    reference_sha256: str
+
+
+@dataclass(frozen=True)
 class PreparedCaptureSourceAdmission:
     """Complete private source files awaiting atomic job admission."""
 
@@ -222,6 +232,7 @@ class PreparedCaptureSourceAdmission:
     source_job_id: str
     source_descriptor_sha256: str
     source_request_sha256: str
+    source_reference_sha256: str
 
 
 class LinkRecord(SQLModel, table=True):
@@ -1146,6 +1157,107 @@ class Store:
             raise ValueError("Capture source request receipt conflicts with its admitted run")
         return identity
 
+    def resolve_capture_source(self, *, job_id: str, owner: str | None) -> ResolvedCaptureSource:
+        """Resolve retained evidence for reprocessing without changing cache recovery."""
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN")
+            return self._resolve_capture_source_in_session(session, job_id=job_id, owner=owner)
+
+    def _resolve_capture_source_in_session(
+        self, session: Session, *, job_id: str, owner: str | None,
+    ) -> ResolvedCaptureSource:
+        from app.schemas import JobCreateRequest
+
+        requested: RunRecord | None = None
+        accepted_request: dict[str, Any] | None = None
+        previous: RunRecord | None = None
+        references: list[dict[str, Any]] = []
+        visited: set[str] = set()
+        current_id = job_id
+        while True:
+            if current_id in visited:
+                raise ValueError("Capture cache source provenance contains a cycle")
+            visited.add(current_id)
+            checkpoint = self._capture_source_checkpoint_in_session(
+                session, job_id=current_id, owner=owner,
+            )
+            run = session.get(RunRecord, current_id)
+            assert run is not None  # The scoped checkpoint lookup verified its run.
+            grant = session.get(ResourceOwner, f"job:{current_id}")
+            if previous is not None and (
+                (owner is not None and grant is None)
+                or (grant is not None and grant.owner_key != owner)
+            ):
+                raise KeyError(f"Run {current_id} not found")
+            if run.status not in {"DONE", "FAILED", "CANCELLED"}:
+                raise ValueError("Reprocessing requires a finished, terminal source job")
+            if requested is None:
+                requested = run
+            if previous is not None and (
+                run.status != "DONE"
+                or normalize_capture_url(previous.url) != normalize_capture_url(run.url)
+                or previous.profile_id != run.profile_id
+                or previous.cache_path != run.cache_path
+                or previous.manifest_path != run.manifest_path
+                or not previous.cache_key or previous.cache_key != run.cache_key
+            ):
+                raise ValueError("Capture cache source provenance conflicts with its retained artifacts")
+            dispatch = session.get(CaptureDispatch, current_id)
+            references.append({
+                name: getattr(run, name) for name in (
+                    "id", "owner_key", "url", "profile_id", "status", "cache_path", "manifest_path",
+                    "cache_key", "cache_hit", "cache_source_job_id",
+                )
+            } | {
+                "dispatch_request": dispatch.request if dispatch is not None else None,
+                "dispatch_cache_key": dispatch.cache_key if dispatch is not None else None,
+                "dispatch_source_sha256": dispatch.reprocess_source_sha256 if dispatch is not None else None,
+                "grant_present": grant is not None,
+                "grant_owner": grant.owner_key if grant is not None else None,
+            })
+            if checkpoint is not None:
+                identity = self._capture_source_identity_from_checkpoint(checkpoint)
+                receipt = {
+                    "runs": references,
+                    "checkpoint": {
+                        name: getattr(checkpoint, name) for name in (
+                            "job_id", "owner_key", "url", "profile_id", "request_sha256",
+                            "artifact_root", "descriptor_sha256", "descriptor_size",
+                        )
+                    },
+                }
+                return ResolvedCaptureSource(
+                    run=requested, checkpoint=checkpoint,
+                    request=json.loads(self._capture_source_json(
+                        accepted_request if accepted_request is not None else identity["request"],
+                    )),
+                    reference_sha256=hashlib.sha256(self._capture_source_json(receipt)).hexdigest(),
+                )
+            if (
+                not run.cache_hit or not isinstance(run.cache_source_job_id, str)
+                or not run.cache_source_job_id
+            ):
+                raise ValueError("Reprocessing requires a published capture source checkpoint")
+            if dispatch is None:
+                raise ValueError("Reprocessing a cache hit requires its retained accepted request")
+            options = dispatch.request
+            if not isinstance(options, dict) or set(options) - set(JobCreateRequest.model_fields):
+                raise ValueError("Capture cache source has an invalid accepted request")
+            try:
+                request = JobCreateRequest.model_validate(options, strict=True)
+            except ValueError:
+                raise ValueError("Capture cache source has an invalid accepted request") from None
+            if (
+                request.url != run.url or request.profile_id != run.profile_id
+                or not request.reuse_cache or dispatch.cache_key != run.cache_key
+                or dispatch.reprocess_source_sha256 is not None
+            ):
+                raise ValueError("Capture cache source conflicts with its accepted request")
+            if accepted_request is None:
+                accepted_request = options
+            previous = run
+            current_id = run.cache_source_job_id
+
     def _persist_capture_source_files(
         self, *, run: RunRecord, descriptor: bytes, artifacts: Mapping[str, bytes],
     ) -> str:
@@ -1324,16 +1436,16 @@ class Store:
     def prepare_capture_source_admission(
         self, *, job_id: str, source_job_id: str, owner: str | None,
         request_identity: Mapping[str, Any], limit: int | None = None,
+        expected_source_reference_sha256: str | None = None,
     ) -> PreparedCaptureSourceAdmission:
         """Copy a terminal job's verified source without admitting runnable work yet."""
-        checkpoint = self._capture_source_checkpoint(job_id=source_job_id, owner=owner)
-        source = self.fetch_run(source_job_id)
-        if source is None or source.owner_key != owner:
-            raise KeyError(f"Run {source_job_id} not found")
-        if source.status not in {"DONE", "FAILED", "CANCELLED"}:
-            raise ValueError("Reprocessing requires a terminal source job")
-        if checkpoint is None:
-            raise ValueError("Reprocessing requires a published capture source checkpoint")
+        resolved = self.resolve_capture_source(job_id=source_job_id, owner=owner)
+        checkpoint = resolved.checkpoint
+        if (
+            expected_source_reference_sha256 is not None
+            and resolved.reference_sha256 != expected_source_reference_sha256
+        ):
+            raise ValueError("Reprocessing source provenance changed before preparation")
         if job_id == source_job_id:
             raise ValueError("Reprocessing requires a new job ID")
         source_identity = self._capture_source_identity_from_checkpoint(checkpoint)
@@ -1380,6 +1492,7 @@ class Store:
             source_job_id=source_job_id,
             source_descriptor_sha256=checkpoint.descriptor_sha256,
             source_request_sha256=checkpoint.request_sha256,
+            source_reference_sha256=resolved.reference_sha256,
         )
 
     @staticmethod
@@ -2073,13 +2186,15 @@ class Store:
                     source_grant = session.get(ResourceOwner, f"job:{prepared_source.source_job_id}")
                     if source_grant is None or source_grant.owner_key != owner:
                         raise KeyError("Reprocessing source is unavailable")
-                source = session.get(RunRecord, prepared_source.source_job_id)
-                checkpoint = session.get(CaptureSourceCheckpoint, prepared_source.source_job_id)
+                try:
+                    resolved = self._resolve_capture_source_in_session(
+                        session, job_id=prepared_source.source_job_id, owner=owner,
+                    )
+                except KeyError:
+                    raise ValueError("Reprocessing admission lost its terminal source job") from None
+                source, checkpoint = resolved.run, resolved.checkpoint
                 if (
-                    source is None or checkpoint is None or source.owner_key != owner
-                    or source.status not in {"DONE", "FAILED", "CANCELLED"}
-                    or checkpoint.owner_key != owner or checkpoint.url != source.url
-                    or checkpoint.profile_id != source.profile_id
+                    resolved.reference_sha256 != prepared_source.source_reference_sha256
                     or checkpoint.descriptor_sha256 != reprocess_digest
                     or checkpoint.request_sha256 != prepared_source.source_request_sha256
                     or checkpoint.artifact_root == prepared_source.checkpoint.artifact_root
@@ -2093,12 +2208,6 @@ class Store:
                     or request.get("profile_id") != source.profile_id
                 ):
                     raise ValueError("Reprocessing request conflicts with its frozen source")
-                source_dispatch = session.get(CaptureDispatch, prepared_source.source_job_id)
-                source_marker = (
-                    source_dispatch.reprocess_source_sha256 if source_dispatch is not None else None
-                )
-                if source_marker != source_identity.get("reprocess_source_sha256"):
-                    raise ValueError("Reprocessing source admission changed")
                 # Keep the caller's prepared models detached and usable after commit.
                 record = RunRecord(**prepared_source.run.model_dump())
                 paths = self._paths_for_record(record)
