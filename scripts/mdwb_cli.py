@@ -2812,7 +2812,7 @@ def _agent_read_page(
         raise _AgentFailure("invalid_request", "Invalid article offset, page size, or Markdown revision.") from exc
     data = _agent_json(client.post(
         f"/jobs/{quote(job_id, safe='')}/read", json=request.model_dump(exclude_none=True),
-        **({"timeout": timeout} if timeout is not None else {}),
+        timeout=timeout if timeout is not None else httpx.USE_CLIENT_DEFAULT,
     ), ArticleReadPage)
     if (data["job_id"] != job_id or data["start_char"] != start_char or data["max_chars"] != max_chars
             or (markdown_sha256 and data["markdown_sha256"] != markdown_sha256.lower())):
@@ -2833,7 +2833,7 @@ def _agent_capture_result(
     _agent_validate_wait_options(timeout, poll_interval)
     job_id = snapshot["id"]
     path = f"/jobs/{quote(job_id, safe='')}"
-    outcome["data"] = {"job_id": job_id, "snapshot": snapshot}
+    outcome["data"].update(job_id=job_id, snapshot=snapshot)
     outcome["next_actions"] = [_agent_command("watch", *(["--read-chars", str(read_chars)] if read_chars else []), job_id)]
     deadline = time.monotonic() + timeout
     while snapshot["state"] not in {"DONE", "FAILED", "CANCELLED"}:
@@ -2888,9 +2888,34 @@ def _agent_capture_result(
         _agent_command("summarize", job_id),
         _agent_command("todos", job_id),
         *read_actions,
+        _agent_command("links", "--", job_id),
     ]
     _agent_capture_warnings(outcome, snapshot)
     outcome["warnings"] = list(dict.fromkeys(outcome["warnings"]))
+
+
+def _agent_submit_capture(
+    client: httpx.Client, outcome: dict[str, Any], payload: Mapping[str, Any], *,
+    admission_key: str, retry: str, follow: bool, timeout: float, poll_interval: float,
+    read_chars: int | None,
+) -> None:
+    """Retain the exact keyed operation until the API acknowledges a capture."""
+    outcome["data"]["idempotency_key"] = admission_key
+    outcome["next_actions"] = [retry]
+    try:
+        snapshot = _agent_snapshot(_post_job_admission(
+            client, "/jobs", payload=payload, idempotency_key=admission_key,
+        ))
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code < 500 and exc.response.status_code not in {408, 429}:
+            outcome["next_actions"] = []
+        raise
+    except (httpx.RequestError, ValueError, TypeError, KeyError, KeyboardInterrupt) as exc:
+        raise _AgentFailure("admission_uncertain", _uncertain_admission_message(admission_key)) from exc
+    _agent_capture_result(
+        client, outcome, snapshot, follow=follow, timeout=timeout,
+        poll_interval=poll_interval, read_chars=read_chars,
+    )
 
 
 @agent_cli.command("capture")
@@ -2939,26 +2964,12 @@ def agent_capture(
         if read_chars is not None:
             arguments.extend(["--read-chars", str(read_chars)])
         arguments.extend(["--", url])
-        outcome["data"]["idempotency_key"] = admission_key
-        outcome["next_actions"] = [_agent_command(*arguments)]
         with _client_ctx(_resolve_settings(api_base), timeout=timeout) as client:
-            try:
-                snapshot = _agent_snapshot(_post_job_admission(
-                    client, "/jobs", payload=request.model_dump(mode="json"), idempotency_key=admission_key,
-                ))
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code < 500 and exc.response.status_code not in {408, 429}:
-                    outcome["next_actions"] = []
-                raise
-            except (httpx.RequestError, ValueError, TypeError, KeyError, KeyboardInterrupt) as exc:
-                raise _AgentFailure("admission_uncertain", _uncertain_admission_message(admission_key)) from exc
-            try:
-                _agent_capture_result(
-                    client, outcome, snapshot, follow=follow, timeout=timeout,
-                    poll_interval=poll_interval, read_chars=read_chars,
-                )
-            finally:
-                outcome["data"]["idempotency_key"] = admission_key
+            _agent_submit_capture(
+                client, outcome, request.model_dump(mode="json"), admission_key=admission_key,
+                retry=_agent_command(*arguments), follow=follow, timeout=timeout,
+                poll_interval=poll_interval, read_chars=read_chars,
+            )
     _run_agent("capture", operation, json_output=json_output, api_base=api_base)
 
 
@@ -2986,6 +2997,167 @@ def agent_watch(
                 poll_interval=poll_interval, read_chars=read_chars,
             )
     _run_agent("watch", operation, json_output=json_output, api_base=api_base)
+
+
+def _agent_links_command(
+    job_id: str, *, query: str | None = None, source: str | None = None,
+    offset: int = 0, limit: int = 25, digest: str | None = None,
+) -> str:
+    arguments = ["links"]
+    if query is not None:
+        arguments.extend(["--query", query])
+    if source is not None:
+        arguments.extend(["--source", source])
+    if limit != 25:
+        arguments.extend(["--limit", str(limit)])
+    if offset:
+        arguments.extend(["--offset", str(offset)])
+    if digest is not None:
+        arguments.extend(["--links-sha256", digest])
+    return _agent_command(*arguments, "--", job_id)
+
+
+def _agent_link_page(
+    client: httpx.Client, outcome: dict[str, Any], job_id: str, *,
+    offset: int, limit: int, digest: str | None, relist: str,
+    query: str | None = None, source: str | None = None,
+) -> dict[str, Any]:
+    from app.dom_links import _http_source_url
+    from app.egress import validate_network_url
+    from app.schemas import LinkPage
+
+    if (
+        not job_id.strip() or job_id in {".", ".."} or offset < 0 or not 1 <= limit <= 100
+        or (query is not None and (not query.strip() or len(query) > 512))
+        or source not in {None, "dom", "ocr", "both", "other"}
+    ):
+        raise _AgentFailure("invalid_request", "Invalid capture ID, link filter or page bounds.")
+    if offset and digest is None:
+        raise _AgentFailure("invalid_request", "Use --links-sha256 from the first page to resume listing links.")
+    if digest is not None:
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+            raise _AgentFailure("invalid_request", "Expected a 64-digit hexadecimal link snapshot digest.")
+        digest = digest.lower()
+    params: dict[str, str | int] = {"offset": offset, "limit": limit}
+    if query is not None:
+        params["q"] = query
+    if source is not None:
+        params["source"] = source
+    if digest is not None:
+        params["links_sha256"] = digest
+    response = client.get(f"/jobs/{quote(job_id, safe='')}/navigation", params=params)
+    if response.is_error and _agent_http_error(response)["code"] == "stale_links":
+        outcome["next_actions"] = [relist]
+    response.raise_for_status()
+    page = LinkPage.model_validate_json(response.content, strict=True)
+    if (
+        page.job_id != job_id or page.offset != offset or page.limit != limit
+        or (digest is not None and page.links_sha256 != digest)
+    ):
+        raise ValueError("Link page identity changed")
+    for position, link in enumerate(page.links, start=offset):
+        if query is None and source is None and link.index != position:
+            raise ValueError("Unfiltered link ordinal changed")
+        if source is not None and link.source != source:
+            raise ValueError("Link source changed")
+        if link.target_url is not None:
+            if _http_source_url(link.target_url) != link.target_url:
+                raise ValueError("Invalid navigation target")
+            validate_network_url(link.target_url)
+    return page.model_dump(mode="json")
+
+
+@agent_cli.command("links")
+def agent_links(
+    job_id: str = typer.Argument(..., help="Capture whose stored links to inspect"),
+    query: Optional[str] = typer.Option(None, "--query", help="Substring in link text or href"),
+    source: Optional[str] = typer.Option(None, "--source", help="dom, ocr, both, or other"),
+    limit: int = typer.Option(25, "--limit", help="Page size from 1 to 100"),
+    offset: int = typer.Option(0, "--offset", help="Offset within the filtered result"),
+    links_sha256: Optional[str] = typer.Option(None, "--links-sha256", help="Required for continuing a page"),
+    api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
+    json_output: bool = typer.Option(True, "--json/--text"),
+) -> None:
+    """List links with their absolute indices and ready-to-run navigation commands."""
+    def operation(outcome: dict[str, Any]) -> None:
+        with _client_ctx(_resolve_settings(api_base)) as client:
+            page = _agent_link_page(
+                client, outcome, job_id, query=query, source=source, offset=offset,
+                limit=limit, digest=links_sha256,
+                relist=_agent_links_command(job_id, query=query, source=source, limit=limit),
+            )
+        outcome["data"] = page
+        outcome["warnings"].extend(page["warnings"])
+        if page["partial"]:
+            outcome["status"] = "partial"
+        digest = page["links_sha256"]
+        if page["next_offset"] is not None:
+            outcome["next_actions"].append(_agent_links_command(
+                job_id, query=query, source=source, offset=page["next_offset"], limit=limit, digest=digest,
+            ))
+        navigable = [link for link in page["links"] if link["target_url"] is not None]
+        for link in navigable[:5]:
+            outcome["next_actions"].append(_agent_command(
+                "follow", "--links-sha256", digest, "--", job_id, str(link["index"]),
+            ))
+    _run_agent("links", operation, json_output=json_output, api_base=api_base)
+
+
+@agent_cli.command("follow")
+def agent_follow(
+    job_id: str = typer.Argument(..., help="Source capture from agent links"),
+    index: int = typer.Argument(..., help="Absolute zero-based index from agent links"),
+    links_sha256: str = typer.Option(..., "--links-sha256", help="Link snapshot digest from agent links"),
+    idempotency_key: Optional[str] = typer.Option(
+        None, "--idempotency-key", help="Recover a prior admission; generated when omitted.",
+    ),
+    follow: bool = typer.Option(True, "--wait/--no-wait"),
+    timeout: float = typer.Option(300.0, min=0.01, help="Seconds to wait for the capture result."),
+    poll_interval: float = typer.Option(1.0, "--poll-interval", min=0.01),
+    read_chars: Optional[int] = typer.Option(
+        None, "--read-chars", min=1, max=8192, help="Return a bounded first reading page.",
+    ),
+    api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
+    json_output: bool = typer.Option(True, "--json/--text"),
+) -> None:
+    """Capture a verified link from a stored snapshot using a fresh browser context."""
+    def operation(outcome: dict[str, Any]) -> None:
+        from app.schemas import JobCreateRequest
+
+        _agent_validate_wait_options(timeout, poll_interval)
+        try:
+            key = _admission_key(idempotency_key)
+        except ValueError as exc:
+            raise _AgentFailure("invalid_request", "Invalid idempotency key.") from exc
+        with _client_ctx(_resolve_settings(api_base), timeout=timeout) as client:
+            page = _agent_link_page(
+                client, outcome, job_id, offset=index, limit=1, digest=links_sha256,
+                relist=_agent_links_command(job_id),
+            )
+            if not page["links"] or page["links"][0]["target_url"] is None:
+                outcome["next_actions"] = [_agent_links_command(job_id)]
+                if not page["links"]:
+                    raise _AgentFailure("link_not_found", "The link index is outside this capture.")
+                raise _AgentFailure("link_not_navigable", "This link has no navigable HTTP or HTTPS target.")
+            selected = page["links"][0]
+            digest = page["links_sha256"]
+            # Never copy the source capture's profile, cookies, tags or policy.
+            request = JobCreateRequest(url=selected["target_url"])
+            outcome["data"].update(source_job_id=job_id, links_sha256=digest, selected_link=selected)
+            outcome["warnings"].extend(page["warnings"])
+            arguments = [
+                "follow", "--links-sha256", digest, "--idempotency-key", key,
+                "--wait" if follow else "--no-wait", "--timeout", str(timeout),
+                "--poll-interval", str(poll_interval),
+            ]
+            if read_chars is not None:
+                arguments.extend(["--read-chars", str(read_chars)])
+            _agent_submit_capture(
+                client, outcome, request.model_dump(mode="json"), admission_key=key,
+                retry=_agent_command(*arguments, "--", job_id, str(index)),
+                follow=follow, timeout=timeout, poll_interval=poll_interval, read_chars=read_chars,
+            )
+    _run_agent("follow", operation, json_output=json_output, api_base=api_base)
 
 
 @agent_cli.command("search")

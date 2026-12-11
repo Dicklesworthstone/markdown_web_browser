@@ -572,6 +572,7 @@ def test_cite_repeated_occurrences_are_revision_bound(
     from typer.testing import CliRunner
 
     from app.auth import create_api_key
+    from app.citations import _source_evidence
     from app.stitch import stitch_markdown
     from app.tiler import TileSlice
     from scripts import mdwb_cli
@@ -673,15 +674,58 @@ def test_cite_repeated_occurrences_are_revision_bound(
         assert response.status_code == 200
         assert response.json()["tile_index"] == index
 
-    # Stitching inserts real provenance even when an OCR chunk leaves code
-    # open. The next tile's marker is then lexically inside code; refusing is
-    # safer than falsely assigning that tile's quotation to its predecessor.
-    for opening, closing in (("```html", "```"), ("`", "`")):
-        crossed = stitch_markdown([
+    def code_chunks(opening: str, closing: str) -> list[str]:
+        return [
             f"# First tile\n\n{opening}\nAn unfinished code example.",
             f"Captured on second tile.\n{closing}\n\nAfter the example.\n"
             "<!-- ordinary annotation -->\nAfter another comment.",
-        ], tiles, job_id=job_id).markdown
+        ]
+
+    # Current stitching closes and reopens the fence around the second
+    # marker. Its code and the prose following it belong to the second PNG.
+    stitched = stitch_markdown(code_chunks("```html", "```"), tiles, job_id=job_id).markdown
+    stitched_digest = hashlib.sha256(stitched.encode()).hexdigest()
+    isolated_store.write_markdown(job_id=job_id, content=stitched)
+    for span, index in (
+        ("An unfinished code example.", 0), ("Captured on second tile.", 1),
+        ("After the example.", 1), ("After another comment.", 1),
+    ):
+        response = client.post(endpoint, json={
+            "span": span, "start_char": stitched.index(span), "markdown_sha256": stitched_digest,
+        })
+        assert response.status_code == 200, response.text
+        citation = response.json()
+        assert citation["tile_index"] == index and citation["tile_sha256"] == tiles[index].sha256
+        assert citation["start_char"] == stitched.index(span)
+        assert citation["markdown_sha256"] == stitched_digest
+        found = runner.invoke(mdwb_cli.cli, ["agent", "find", job_id, span])
+        assert found.exit_code == 0, found.output
+        result = json.loads(found.stdout)
+        match, = result["data"]["matches"]
+        assert match["tile_index"] == index and match["start_char"] == stitched.index(span)
+        assert tiles[index].sha256 not in match["context"]
+        cite, = (args for args in map(shlex.split, result["next_actions"]) if args[2] == "cite")
+        selected = runner.invoke(mdwb_cli.cli, cite[1:])
+        # These lines have a verified PNG but no corresponding DOM element.
+        assert selected.exit_code == 2, selected.output
+        outcome = json.loads(selected.stdout)
+        assert outcome["ok"] and outcome["status"] == "partial"
+        assert outcome["data"] == citation and citation["support"] == "tile"
+
+    # Legacy captures can have a real marker inside an open fence. Inline
+    # code still crosses tiles this way. Retain the original, ambiguous bytes
+    # so this test also exercises old captures after the stitcher changes.
+    first_marker, second_marker = (line for line in markdown.splitlines() if line.startswith("<!-- source:"))
+    for opening, closing in (("```html", "```"), ("`", "`")):
+        chunks = code_chunks(opening, closing)
+        crossed = "\n\n".join((first_marker, chunks[0], second_marker, chunks[1]))
+        if opening == "`":
+            assert stitch_markdown(chunks, tiles, job_id=job_id).markdown == crossed
+        boundary = crossed.index(second_marker)
+        assert any(
+            left <= boundary and boundary + len(second_marker) <= right
+            for left, right in _source_evidence(crossed).code
+        )
         isolated_store.write_markdown(job_id=job_id, content=crossed)
         for span in ("Captured on second tile.", "After the example.", "After another comment."):
             refused = client.post(endpoint, json={

@@ -239,6 +239,79 @@ async def test_invalid_callback_set_rejects_the_entire_submission(capture_api):
     assert api.calls == []
 
 
+async def test_agent_navigation_pins_the_selected_link_and_recovers_a_lost_child_receipt(
+    capture_api, monkeypatch,
+):
+    import shlex
+
+    from typer.testing import CliRunner
+
+    from app.schemas import AgentEnvelope
+    from scripts import mdwb_cli
+
+    api = capture_api
+    api.release.set()
+    source = (await api.client.post("/jobs", json=_BODY)).json()["id"]
+    await _state(api.manager, source, "DONE")
+    await api.manager.wait_for_job_cleanup(source)
+    links = [
+        {"href": "/privacy", "text": "Privacy", "source": "DOM"},
+        {"href": "/fees", "text": "Annual fees", "source": "DOM"},
+        {"href": "/wrong", "text": "Fee example", "source": "OCR"},
+        {"href": "/costs?a=b&y=2", "text": "Fee schedule", "source": "DOM"},
+    ]
+    api.store.write_links(job_id=source, links=links)
+    loop = asyncio.get_running_loop()
+    admissions = []
+
+    # Keep the actual API and its background workers on their owning loop.
+    # Only the response after the first successful child admission is lost.
+    def exchange(request: httpx.Request) -> httpx.Response:
+        response = asyncio.run_coroutine_threadsafe(
+            api.client.request(
+                request.method, str(request.url), headers=request.headers, content=request.content,
+            ), loop,
+        ).result(timeout=10)
+        if request.method == "POST" and request.url.path == "/jobs":
+            admissions.append((request.headers["Idempotency-Key"], response.json()["id"]))
+            if len(admissions) == 1:
+                raise httpx.ReadError("Receipt lost after commit", request=request)
+        return httpx.Response(response.status_code, content=response.content)
+
+    monkeypatch.setattr(mdwb_cli, "_resolve_settings", lambda base: SimpleNamespace(base_url="http://test"))
+    monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *a, **kw: httpx.Client(
+        base_url="http://test", transport=httpx.MockTransport(exchange),
+    ))
+    runner = CliRunner()
+
+    async def invoke(command: str, expected: int = 0) -> AgentEnvelope:
+        result = await asyncio.to_thread(runner.invoke, mdwb_cli.cli, shlex.split(command)[1:])
+        assert result.exit_code == expected, (result.output, result.exception)
+        return AgentEnvelope.model_validate_json(result.stdout)
+
+    first = await invoke(f"mdwb agent links {source} --query fee --source dom --limit 1")
+    assert first.data["total"] == 2 and first.data["links"][0]["index"] == 1
+    second = await invoke(next(cmd for cmd in first.next_actions if shlex.split(cmd)[2] == "links"))
+    assert second.data["links"][0]["index"] == 3 and second.data["next_offset"] is None
+    follow = next(cmd for cmd in second.next_actions if shlex.split(cmd)[2] == "follow")
+    assert "/costs" not in follow and second.data["links_sha256"] in follow
+    captured = await invoke(follow)
+    child = captured.data["job_id"]
+    assert captured.data["source_job_id"] == source
+    assert captured.data["selected_link"]["index"] == 3
+    assert captured.data["snapshot"]["url"] == "https://example.com/costs?a=b&y=2"
+    assert captured.data["markdown"] == "Fixture article"
+    assert admissions == [(captured.data["idempotency_key"], child)] * 2
+    assert api.calls == [source, child]
+    _assert_one_admission(api.store, child)
+
+    # A mutation outside the filter also invalidates a saved follow action.
+    api.store.write_links(job_id=source, links=[{**links[0], "href": "/unrelated"}, *links[1:]])
+    refused = await invoke(follow, expected=1)
+    assert refused.diagnostics.error and refused.diagnostics.error.code == "stale_links"
+    assert len(admissions) == 2 and api.calls == [source, child]
+
+
 async def test_independent_managers_share_one_owner_scoped_admission(capture_api):
     api = capture_api
     peer = api.reopen()

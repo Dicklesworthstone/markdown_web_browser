@@ -594,6 +594,26 @@ For a fragment lookup in the article itself, use
 Markdown destination and accepts `markdown_sha256` to pin the article revision.
 It skips examples, images and the generated links appendix.
 
+### Follow a selected link from the CLI
+
+```bash
+mdwb agent links "$job_id" --query fee --source dom --limit 10
+mdwb agent follow "$job_id" "$index" --links-sha256 "$links_sha256" --read-chars 2000
+```
+
+The first command offers a continuation for the next page and up to five
+`follow` commands. Review the returned labels and targets before selecting one.
+Use the link's `index` and the page's `links_sha256` even if filtering leaves
+just one result. The follow command verifies the selection, then submits a
+capture through `POST /jobs`. It does not copy the source profile or cookies.
+The result includes `source_job_id`, `links_sha256`, `selected_link` and the
+new job receipt. Use `--no-wait` to receive the job ID and a watch command.
+
+If the admission response is lost, the CLI retries with the same idempotency
+key. When the outcome remains uncertain, use the returned retry command.
+A stale link list stops the command before a new submission. Inspect the
+updated list and choose the link again.
+
 ### Find every occurrence in one capture
 
 `POST /jobs/{id}/find` searches the visible Markdown of a completed capture in document order.
