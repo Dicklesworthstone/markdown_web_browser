@@ -1,0 +1,147 @@
+"""Fetch HTTP PDFs through the same destination policy as browser captures."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import time
+from importlib.metadata import version
+from typing import TYPE_CHECKING
+
+import httpcore
+import httpx
+
+from app.egress import EgressDenied, NetworkPolicy, PinnedNetworkBackend, network_policy, validate_network_url
+
+if TYPE_CHECKING:
+    from app.capture import CaptureConfig, CaptureResult
+    from app.settings import Settings
+
+USER_AGENT = "markdown_web_browser (+https://github.com/Dicklesworthstone/markdown_web_browser)"
+MAX_REDIRECTS = 5
+
+
+def renderer_version() -> str:
+    return version("pypdfium2")
+
+
+def _target(url: str, base: httpx.URL | None = None) -> httpx.URL:
+    if not url or "\\" in url or any(ord(c) <= 32 or ord(c) == 127 for c in url):
+        raise EgressDenied("invalid-pdf-url")
+    try:
+        target = base.join(url) if base else httpx.URL(url)
+        if target.scheme not in {"http", "https"}:
+            raise EgressDenied("invalid-pdf-scheme")
+        validate_network_url(str(target))
+    except (ValueError, httpx.InvalidURL) as exc:
+        raise EgressDenied("invalid-pdf-url") from exc
+    if base and base.scheme == "https" and target.scheme != "https":
+        raise EgressDenied("insecure-pdf-redirect")
+    return target.copy_with(fragment=None)
+
+
+async def fetch_pdf(url: str, policy: NetworkPolicy) -> tuple[bytes, str, dict[str, object], int]:
+    """Stream one bounded PDF. Resolve and pin connections even after redirects."""
+    from app.pdf_raster import MAX_PDF_BYTES
+
+    target = _target(url)
+    pinned = PinnedNetworkBackend(policy)
+    backend = httpcore.AsyncConnectionPool(network_backend=pinned, http2=True)
+    visited: set[str] = set()
+    try:
+        async with asyncio.timeout(30), backend as client:
+            for redirects in range(MAX_REDIRECTS + 1):
+                if str(target) in visited:
+                    raise ValueError("PDF redirect loop")
+                visited.add(str(target))
+                headers = {
+                    "Host": target.netloc.decode("ascii"),
+                    "User-Agent": USER_AGENT,
+                    "Accept": "application/pdf",
+                    "Accept-Encoding": "identity",
+                }
+                async with client.stream("GET", str(target), headers=headers) as response:
+                    fields = httpx.Headers(response.headers)
+                    if response.status in (301, 302, 303, 307, 308):
+                        locations = fields.get_list("location")
+                        if len(locations) != 1:
+                            raise ValueError("Expected a single PDF redirect location")
+                        target = _target(locations[0], target)
+                        continue
+                    if response.status != 200:
+                        raise ValueError(f"PDF request returned HTTP {response.status}")
+                    if fields.get("content-encoding", "identity").lower() != "identity":
+                        raise ValueError("Unsupported PDF content encoding")
+                    size = fields.get("content-length")
+                    if size and (not size.isdecimal() or int(size) > MAX_PDF_BYTES):
+                        raise ValueError("Invalid or excessive PDF content length")
+                    data = bytearray()
+                    async for chunk in response.aiter_stream():
+                        if len(data) + len(chunk) > MAX_PDF_BYTES:
+                            raise ValueError("PDF exceeds the download limit")
+                        data.extend(chunk)
+                        if len(data) >= 5 and not data.startswith(b"%PDF-"):
+                            raise ValueError("Response is not a PDF document")
+                    if not data.startswith(b"%PDF-"):
+                        raise ValueError("Response is not a PDF document")
+                    return bytes(data), str(target), pinned.summary(), redirects
+    except TimeoutError as exc:
+        raise ValueError("PDF download timed out") from exc
+    except (httpcore.NetworkError, httpcore.ProtocolError, httpcore.TimeoutException, OSError) as exc:
+        raise ValueError("PDF download failed") from exc
+    raise ValueError("Too many PDF redirects")
+
+
+async def capture_pdf(config: CaptureConfig, settings: Settings) -> CaptureResult:
+    """Render one independent source tile per page without starting Chromium."""
+    from app.auth import current_owner
+    from app.capture import CaptureManifest, CaptureResult, ScrollPolicy, SweepStats
+    from app.pdf_raster import render_pdf
+
+    if config.profile_id or config.profile_snapshot:
+        raise ValueError("PDF capture does not accept browser profiles")
+    start = time.perf_counter()
+    config.report_stage("NAVIGATING")
+    owner = config.owner if config.owner is not None else current_owner()
+    data, document_url, policy, redirects = await fetch_pdf(
+        config.url, network_policy(settings, owner=owner),
+    )
+    config.report_stage("CAPTURING")
+    long_side_px = config.long_side_px or settings.browser.long_side_px
+    tiles = await render_pdf(
+        data, long_side_px=long_side_px,
+        progress=lambda done, total: config.report_stage("TILING", done, total),
+    )
+    model = config.ocr_model or settings.ocr.model
+    manifest = CaptureManifest(
+        url=config.url,
+        cft_label="not-applicable", cft_version="not-applicable",
+        playwright_channel="none", playwright_version="not-applicable",
+        browser_transport="pdfium", screenshot_style_hash="not-applicable",
+        viewport_width=max(tile.width for tile in tiles),
+        viewport_height=max(tile.height for tile in tiles),
+        device_scale_factor=1, long_side_px=long_side_px,
+        capture_ms=int((time.perf_counter() - start) * 1000), tiles_total=len(tiles),
+        scroll_policy=ScrollPolicy(
+            settle_ms=0, max_steps=len(tiles), viewport_overlap_px=0, viewport_step_px=0,
+        ),
+        sweep_stats=SweepStats(
+            sweep_count=0, total_scroll_height=sum(tile.height for tile in tiles),
+            shrink_events=0, retry_attempts=0, overlap_pairs=0, overlap_match_ratio=0.0,
+        ),
+        user_agent=USER_AGENT, shrink_retry_limit=0, blocklist_version="not-applicable",
+        blocklist_hits={}, warnings=[], overlap_match_ratio=None, validation_failures=[],
+        profile_id=None, cache_seed=config.cache_seed, cache_key=config.cache_key,
+        requested_ocr_policy=config.ocr_policy, selected_ocr_policy=config.ocr_policy or model,
+        ocr_model=model,
+        ocr_use_fp8=config.ocr_use_fp8 if config.ocr_use_fp8 is not None else settings.ocr.use_fp8,
+        ocr_max_tiles_in_flight=config.ocr_max_tiles_in_flight,
+        network_policy=policy,
+        navigation={
+            "document_url": document_url, "status": 200, "content_type": "application/pdf",
+            "redirect_count": redirects, "pdf_sha256": hashlib.sha256(data).hexdigest(),
+            "pdf_bytes": len(data), "pdf_pages": len(tiles),
+            "renderer": "pdfium", "pypdfium2_version": renderer_version(),
+        },
+    )
+    return CaptureResult(tiles=tiles, manifest=manifest, document_url=document_url)

@@ -15,7 +15,7 @@ from mistune import BlockParser, BlockState, InlineParser, InlineState
 from mistune.helpers import parse_link_href
 from mistune.util import unikey
 from PIL import Image
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 if TYPE_CHECKING:
     from app.store import Store
@@ -29,6 +29,7 @@ class SpanCitation(BaseModel):
     start_char: int
     end_char: int
     tile_index: int
+    page_number: int | None = Field(default=None, ge=1, exclude_if=lambda value: value is None)
     tile_sha256: str
     source_y_offset: float | None
     path: str
@@ -788,6 +789,7 @@ def cite_span(
         start_char=position,
         end_char=position + len(span),
         tile_index=index,
+        page_number=index + 1 if manifest.get("browser_transport") == "pdfium" else None,
         tile_sha256=digest,
         source_y_offset=source_y if math.isfinite(source_y) else None,
         path=path,

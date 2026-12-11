@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from typing import Annotated, Any, Literal, TypedDict
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse, urlsplit
 
 from pydantic import (
     AfterValidator,
@@ -96,6 +96,15 @@ class _PriorityRequest(BaseModel):
         return result
 
 
+CaptureMode = Literal["screenshot", "auto", "pdf"]
+
+
+def uses_pdf_capture(url: str, mode: str) -> bool:
+    return mode == "pdf" or (
+        mode == "auto" and unquote(urlsplit(url).path).casefold().endswith(".pdf")
+    )
+
+
 class JobCreateRequest(_PriorityRequest):
     """Payload clients submit to kick off a capture job."""
 
@@ -108,6 +117,17 @@ class JobCreateRequest(_PriorityRequest):
     )
 
     url: str = Field(description="Target URL to capture")
+    # Omit the original default to preserve durable request and retry identities.
+    capture_mode: CaptureMode = Field(
+        default="screenshot", exclude_if=lambda value: value == "screenshot",
+        description="Use Chromium, render a PDF directly, or choose PDF for .pdf URL paths in auto mode",
+    )
+
+    @model_validator(mode="after")
+    def _validate_capture_mode(self) -> JobCreateRequest:
+        if self.profile_id and uses_pdf_capture(self.url, self.capture_mode):
+            raise ValueError("PDF capture does not accept browser profiles")
+        return self
 
     @field_validator("url")
     @classmethod
@@ -407,6 +427,11 @@ class PageSourceMetadata(TypedDict, total=False):
     published_at: str
     dom_artifact: str
     dom_sha256: str
+    pdf_sha256: str
+    pdf_pages: int
+    pdf_bytes: int
+    renderer: str
+    pypdfium2_version: str
     declarations: dict[str, str]
 
 
@@ -805,6 +830,9 @@ class BatchJobRequest(_PriorityRequest):
     model_config = ConfigDict(extra="forbid")
     urls: list[str] = Field(
         ..., min_length=1, max_length=200, description="URLs to capture in parallel"
+    )
+    capture_mode: CaptureMode = Field(
+        default="screenshot", exclude_if=lambda value: value == "screenshot",
     )
     profile_id: ProfileId | None = Field(default=None)
     reuse_cache: bool = True

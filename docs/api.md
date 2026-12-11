@@ -9,6 +9,39 @@ Production: https://mdwb.example.com
 Development: http://localhost:8000
 ```
 
+## Capturing PDF documents
+
+`POST /jobs` accepts `capture_mode`. The default `screenshot` keeps Chromium
+capture unchanged. Use `pdf` for a direct PDF download, including an opaque
+URL such as `/download?id=7`. With `auto`, a decoded URL path ending in
+`.pdf` (case insensitive) selects PDF input. Query strings and fragments
+do not affect detection. Other paths go straight to Chromium.
+
+```json
+{
+  "url": "https://example.org/report.pdf",
+  "capture_mode": "auto",
+  "long_side_px": 1200
+}
+```
+
+The same field on `POST /jobs/batch` applies to each child. PDF input uses
+an HTTP(S) GET with the owner's network restrictions and up to five redirects.
+It accepts no browser profile or cookies. Browser viewport and color settings
+have no effect. Input must be an unencrypted PDF served without HTTP content
+compression. The service limits input to 32 MiB, 100 pages, a 4096-pixel
+long side (or the lower OCR policy limit) and 128 MiB of rendered PNG data.
+Failed or incomplete renders fail the job.
+
+Each PDF page becomes one PNG, in order, with no overlap. OCR reads those
+pixels. The service retains the page images and the original document hash.
+The original PDF bytes are discarded. `/result.json` includes the final URL,
+`pdf_sha256`, `pdf_bytes`, `pdf_pages` and renderer information under
+`source_metadata`. A successful `POST /jobs/{id}/cite` for a PDF includes
+the one-based `page_number` alongside the zero-based `tile_index`.
+`POST /jobs/{id}/reprocess` runs OCR on the retained images without fetching
+the URL again.
+
 ## Downloading and verifying capture tiles
 
 Use `GET /jobs/{job_id}/artifact/tiles.manifest.jsonl` to stream the tile

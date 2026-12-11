@@ -739,21 +739,23 @@ def _format_seam_marker(prev_tile: TileSlice, tile: TileSlice) -> str:
 
 def _format_provenance(tile: TileSlice, *, job_id: str | None = None) -> str:
     path = f"artifact/tiles/tile_{tile.index:04d}.png"
+    pdf = tile.coordinate_space.startswith("PDF page ")
     parts = [
         f"tile_{tile.index:04d}",
         f"y={tile.source_y_offset}",
         f"height={tile.height}",
         "height_coordinate_space=tile_pixels",
+        f"page_number={tile.index + 1}" if pdf else
         f"height_css={tile.height / ((tile.scale_y or tile.scale) * tile.device_scale_factor):.8g}",
         f"sha256={tile.sha256}",
         f"scale={tile.scale:.2f}",
         f"scale_x={tile.scale_x or tile.scale:.8g}",
         f"scale_y={tile.scale_y or tile.scale:.8g}",
         f"dpr={tile.device_scale_factor}",
-        "coordinates=css_document",
+        "coordinates=pdf_raster" if pdf else "coordinates=css_document",
         f"source_rect={tile.source_rect}",
         f"viewport_y={tile.viewport_y_offset}",
-        f"css_y={tile.css_y_offset}",
+        "page_y=0" if pdf else f"css_y={tile.css_y_offset}",
         f"dpr={tile.device_scale_factor:g}",
         f"crop={tile.source_crop_x},{tile.source_crop_y},{tile.source_crop_width},{tile.source_crop_height}",
         f"overlap_px={tile.overlap_px}",

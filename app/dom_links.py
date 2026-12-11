@@ -273,6 +273,10 @@ def source_identity(requested_url: str, manifest: Mapping[str, Any]) -> dict[str
     navigation = manifest.get("navigation")
     if isinstance(navigation, dict) and (document_url := _http_source_url(navigation.get("document_url"))):
         identity.setdefault("document_url", document_url)
+    if isinstance(navigation, dict) and navigation.get("renderer") == "pdfium":
+        for name in ("pdf_sha256", "pdf_pages", "pdf_bytes", "renderer", "pypdfium2_version"):
+            if name in navigation:
+                identity[name] = navigation[name]
     return identity
 
 

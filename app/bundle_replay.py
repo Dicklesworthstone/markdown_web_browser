@@ -79,7 +79,10 @@ def replay_bundle(bundle: Path, out: Path, model: str | None = None) -> dict:
     ]
     requests = [OCRRequest(tile_id=f"tile_{tile.index:04d}", tile_bytes=tile.png_bytes) for tile in tiles]
     result = asyncio.run(submit_tiles(requests=requests, settings=local))
-    content = stitch_markdown(result.markdown_chunks, tiles).markdown.encode("utf-8")
+    pdf = capture["manifest"].get("browser_transport") == "pdfium"
+    content = stitch_markdown(
+        result.markdown_chunks, tiles, deduplicate_overlaps=False if pdf else None,
+    ).markdown.encode("utf-8")
     with tempfile.TemporaryDirectory(dir=out.parent) as directory:
         staged = Path(directory) / "out.md"
         staged.write_bytes(content)

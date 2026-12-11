@@ -1172,6 +1172,7 @@ async def batch_create_jobs(request: BatchJobRequest, http_request: Request) -> 
         try:
             job_request = JobCreateRequest(
                 url=url,
+                capture_mode=request.capture_mode,
                 profile_id=request.profile_id,
                 reuse_cache=request.reuse_cache,
                 ocr_policy=request.ocr_policy,

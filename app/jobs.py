@@ -72,7 +72,7 @@ from app.ocr_policy import resolve_model_policy, settings_for_policy
 from app.profiles import ProfileError, read_profile
 from app.schemas import (
     BatchJobRequest, CrawlRequest, JobCreateRequest, JobReprocessRequest,
-    JobSubmissionRequest, ManifestMetadata,
+    JobSubmissionRequest, ManifestMetadata, uses_pdf_capture,
 )
 from app.settings import Settings, load_config, resolve_semantic_post_settings, settings as global_settings
 from app.store import (
@@ -410,6 +410,8 @@ def request_from_manifest(manifest: Mapping[str, Any]) -> JobCreateRequest:
     if options.get("url", manifest.get("url")) != manifest.get("url"):
         raise ValueError("Manifest URL disagrees with request_options")
     options["url"] = manifest.get("url")
+    if manifest.get("browser_transport") == "pdfium":
+        options.setdefault("capture_mode", "pdf")
     for name in (
         "profile_id",
         "viewport_width",
@@ -880,6 +882,7 @@ class JobManager:
                         try:
                             child = JobCreateRequest(
                                 url=url, profile_id=request.profile_id,
+                                capture_mode=request.capture_mode,
                                 reuse_cache=request.reuse_cache, ocr_policy=request.ocr_policy,
                                 tags=request.tags, priority=request.priority,
                             )
@@ -1796,6 +1799,9 @@ class JobManager:
                 saved_priority = saved[0].get("priority", "normal") if saved is not None else "normal"
                 if saved_priority != request.priority:
                     raise ValueError("Crawl child priority conflicts with the existing run")
+                saved_mode = saved[0].get("capture_mode", "screenshot") if saved is not None else "screenshot"
+                if saved_mode != request.capture_mode:
+                    raise ValueError("Crawl child capture mode conflicts with the existing run")
                 if saved is not None:
                     requested = request.model_dump(mode="json", exclude={"reuse_cache", "tags", "priority"})
                     if any(
@@ -3909,7 +3915,8 @@ async def execute_capture_job(
 
     storage = store or build_store()
     capture_config = replace(
-        config or CaptureConfig(url=url), capacity_db_path=storage.db_path
+        config or CaptureConfig(url=url, capture_mode=request.capture_mode if request else "screenshot"),
+        capacity_db_path=storage.db_path,
     )
     try:
         capture_settings = settings_for_policy(
@@ -4033,7 +4040,7 @@ def _capture_source_identity(
         request = JobCreateRequest(**{
             name: getattr(config, name) for name in (
                 "url", "profile_id", "viewport_width", "viewport_height", "device_scale_factor",
-                "color_scheme", "long_side_px", "ocr_policy", "semantic_post_enabled",
+                "capture_mode", "color_scheme", "long_side_px", "ocr_policy", "semantic_post_enabled",
                 "semantic_post_max_chars",
             )
         })
@@ -4337,6 +4344,7 @@ def _stitch_capture_markdown(
     return stitch_markdown(
         chunks,
         capture_result.tiles,
+        deduplicate_overlaps=False if capture_result.manifest.browser_transport == "pdfium" else None,
         dom_headings=dom_headings,
         dom_overlays=dom_overlays,
         job_id=job_id,
@@ -4699,7 +4707,11 @@ def _effective_settings_for_config(
 
 
 def _build_capture_config(request: JobCreateRequest, settings: Settings) -> CaptureConfig:
-    resolve_browser_transport(settings.browser.browser_transport)
+    pdf = uses_pdf_capture(request.url, request.capture_mode)
+    if pdf and request.profile_id:
+        raise ValueError("PDF capture does not accept browser profiles")
+    if not pdf:
+        resolve_browser_transport(settings.browser.browser_transport)
     if settings.ocr.remote_provider:
         from app.remote_ocr import remote_endpoint, remote_headers
         from app.settings import resolve_ocr_backend_defaults
@@ -4719,13 +4731,19 @@ def _build_capture_config(request: JobCreateRequest, settings: Settings) -> Capt
     policy = resolve_model_policy(policy_name) if policy_name else None
     limit = policy.long_side_px if policy else settings.browser.long_side_px
     default_size = min(settings.browser.long_side_px, limit) if policy_name == "focr" else limit
+    if pdf:
+        from app.pdf_raster import MAX_PDF_LONG_SIDE
+
+        limit = min(limit, MAX_PDF_LONG_SIDE)
+        default_size = min(default_size, limit)
     long_side_px = request.long_side_px or default_size
     if long_side_px > limit:
         raise ValueError(f"long_side_px exceeds selected model policy limit {limit}")
-    if long_side_px <= settings.browser.tile_overlap_px:
+    if not pdf and long_side_px <= settings.browser.tile_overlap_px:
         raise ValueError("long_side_px must exceed the configured tile overlap")
     return CaptureConfig(
         url=request.url,
+        capture_mode=request.capture_mode,
         viewport_width=viewport_width,
         viewport_height=viewport_height,
         device_scale_factor=device_scale_factor,
@@ -4758,6 +4776,7 @@ def _build_reprocess_config(request: JobCreateRequest, settings: Settings) -> Ca
     limit = policy.long_side_px if policy else settings.browser.long_side_px
     return CaptureConfig(
         url=request.url,
+        capture_mode=request.capture_mode,
         viewport_width=request.viewport_width or settings.browser.viewport_width,
         viewport_height=request.viewport_height or settings.browser.viewport_height,
         device_scale_factor=request.device_scale_factor or settings.browser.device_scale_factor,
@@ -4791,29 +4810,11 @@ def _build_cache_seed(
     )
     owner = config.owner if config.owner is not None else current_owner()
     pipeline_version = pipeline_version or CAPTURE_PIPELINE_VERSION
+    pdf = uses_pdf_capture(config.url, config.capture_mode)
     payload: dict[str, Any] = {
         "url": normalized_url,
         "capture_pipeline_version": pipeline_version,
-        "cft_version": settings.browser.cft_version,
-        "browser_transport": resolve_browser_transport(settings.browser.browser_transport),
-        "browser_channel_preferences": settings.browser.playwright_channel,
-        "cft_executable": str(settings.browser.cft_executable)
-        if settings.browser.cft_executable
-        else None,
-        "viewport": {
-            "width": config.viewport_width,
-            "height": config.viewport_height,
-            "device_scale_factor": config.device_scale_factor,
-            "color_scheme": config.color_scheme,
-        },
-        "viewport_overlap_px": settings.browser.viewport_overlap_px,
-        "tile_overlap_px": settings.browser.tile_overlap_px,
-        "scroll_settle_ms": getattr(settings.browser, "scroll_settle_ms", 350),
         "long_side_px": config.long_side_px or settings.browser.long_side_px,
-        "screenshot_style_hash": effective_screenshot_hash(
-            config, settings.browser, pipeline_version=pipeline_version
-        ),
-        "mask_selectors": list(settings.browser.screenshot_mask_selectors),
         "ocr_model": settings.ocr.model,
         "ocr_use_fp8": settings.ocr.use_fp8,
         "ocr_prompt_version": _OCR_PROMPT_VERSION,  # Bump when OCR prompt/model changes
@@ -4827,6 +4828,31 @@ def _build_cache_seed(
         "owner_key": owner,
         "network_policy": network_policy(settings, owner=owner).summary(),
     }
+    if config.capture_mode != "screenshot":
+        payload["capture_mode"] = config.capture_mode
+    if pdf:
+        from app.pdf_capture import renderer_version
+
+        payload.update(browser_transport="pdfium", pypdfium2_version=renderer_version())
+    else:
+        payload.update({
+            "cft_version": settings.browser.cft_version,
+            "browser_transport": resolve_browser_transport(settings.browser.browser_transport),
+            "browser_channel_preferences": settings.browser.playwright_channel,
+            "cft_executable": str(settings.browser.cft_executable)
+            if settings.browser.cft_executable else None,
+            "viewport": {
+                "width": config.viewport_width, "height": config.viewport_height,
+                "device_scale_factor": config.device_scale_factor, "color_scheme": config.color_scheme,
+            },
+            "viewport_overlap_px": settings.browser.viewport_overlap_px,
+            "tile_overlap_px": settings.browser.tile_overlap_px,
+            "scroll_settle_ms": getattr(settings.browser, "scroll_settle_ms", 350),
+            "screenshot_style_hash": effective_screenshot_hash(
+                config, settings.browser, pipeline_version=pipeline_version
+            ),
+            "mask_selectors": list(settings.browser.screenshot_mask_selectors),
+        })
     if not legacy_url_identity:
         payload["url_identity_version"] = CAPTURE_URL_IDENTITY_VERSION
     if reprocess_source_sha256 is not None:
@@ -4865,7 +4891,7 @@ def _build_cache_seed(
         from app.blocklist import cached_blocklist
 
         bl_path = getattr(settings.browser, "blocklist_path", None)
-        if bl_path:
+        if bl_path and not pdf:
             blocklist = cached_blocklist(str(bl_path))
             payload["blocklist_version"] = str(blocklist.version or "")
             payload["blocklist_selectors"] = list(blocklist.selectors_for_url(config.url))

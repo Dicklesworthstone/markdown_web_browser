@@ -31,6 +31,7 @@ from app.capture_warnings import (
     collect_capture_warnings,
 )
 from app.egress import EgressDenied, EgressProxy, network_policy, validate_network_url
+from app.schemas import CaptureMode, uses_pdf_capture
 from app.profiles import (
     ProfileError,
     ProfileSnapshot,
@@ -103,6 +104,7 @@ class CaptureConfig:
     profile_snapshot: ProfileSnapshot | None = field(default=None, repr=False, compare=False)
     stage_callback: Callable[[str, int | None, int | None], None] | None = None
     preview_callback: Callable[[str, dict[str, Any]], None] | None = None
+    capture_mode: CaptureMode = "screenshot"
 
     def report_stage(self, stage: str, done: int | None = None, total: int | None = None) -> None:
         if self.stage_callback:
@@ -613,6 +615,10 @@ async def capture_tiles(config: CaptureConfig) -> CaptureResult:
 
 async def _capture_tiles(config: CaptureConfig, settings: Settings) -> CaptureResult:
     """Own the admitted browser and its resources through their final cleanup."""
+    if uses_pdf_capture(config.url, config.capture_mode):
+        from app.pdf_capture import capture_pdf
+
+        return await capture_pdf(config, settings)
     start = time.perf_counter()
 
     blocklist_cfg = cached_blocklist(str(settings.browser.blocklist_path))
