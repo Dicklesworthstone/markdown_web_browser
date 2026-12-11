@@ -84,6 +84,7 @@ WEBHOOK_REGISTRATIONS_PER_JOB = 32
 WEBHOOK_MAX_ATTEMPTS = 5
 WEBHOOK_DELIVERY_SLOTS = 4
 BUNDLE_SOURCE_FINGERPRINT_HEADER = "mdwb.source-fingerprint.v1"
+TILE_MANIFEST = "tiles.manifest.jsonl"
 
 _TIMESTAMP_FORMAT = "%Y-%m-%d_%H%M%S"
 _SLUG_PATTERN = re.compile(r"[^a-z0-9]+")
@@ -478,6 +479,42 @@ class StorageConfig:
         return cls(cache_root=cache_root, db_path=db_path)
 
 
+def _tile_manifest_lines(artifacts: Sequence[Mapping[str, Any]]) -> Iterable[bytes]:
+    """One canonical UTF-8 line per retained tile, in published capture order."""
+    for row in artifacts:
+        yield (json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
+
+
+def _tile_manifest_digest(artifacts: Sequence[Mapping[str, Any]]) -> str:
+    digest = hashlib.sha256()
+    for line in _tile_manifest_lines(artifacts):
+        digest.update(line)
+    return digest.hexdigest()
+
+
+def _verify_tile_manifest(artifacts: object, digest: str) -> None:
+    # Check every field and row boundary without loading a second inventory.
+    if not isinstance(artifacts, list) or _tile_manifest_digest(artifacts) != digest:
+        raise ValueError(f"{TILE_MANIFEST} disagrees with artifact/artifacts.json")
+
+
+def _verify_capture_hashes(manifest: Mapping[str, Any], hashes: Mapping[str, str]) -> None:
+    bindings = manifest.get("artifact_sha256", {})
+    if not isinstance(bindings, dict):
+        raise ValueError("Invalid capture file hashes in manifest")
+    if not bindings:
+        return  # Legacy or source-only capture.
+    evidence_paths = {
+        "out.md", "links.json", "artifact/artifacts.json", TILE_MANIFEST,
+        "artifact/dom.html", "artifact/dom_overlay.json",
+    }
+    if "out.md" not in bindings or (evidence_paths & hashes.keys()) - bindings.keys():
+        raise ValueError("Incomplete capture file hashes in manifest")
+    for path, expected in bindings.items():
+        if path not in hashes or hashes[path] != expected:
+            raise ValueError(f"Capture file missing or SHA256 mismatch: {path}")
+
+
 @dataclass(frozen=True)
 class RunPaths:
     """Filesystem locations for a specific capture run."""
@@ -536,6 +573,10 @@ class RunPaths:
 
     def bundle_path(self) -> Path:
         return self.root / "bundle.tar.zst"
+
+    @property
+    def tile_manifest_path(self) -> Path:
+        return self.root / TILE_MANIFEST
 
     @property
     def dom_overlay_path(self) -> Path:
@@ -2929,7 +2970,10 @@ class Store:
     def _capture_file_hashes(paths: RunPaths) -> dict[str, str]:
         """Bind the article and its lookup evidence to a completed capture."""
         files = [paths.markdown_path]
-        for path in (paths.artifacts_manifest_path, paths.links_path, paths.dom_snapshot_path, paths.dom_overlay_path):
+        for path in (
+            paths.artifacts_manifest_path, paths.tile_manifest_path, paths.links_path,
+            paths.dom_snapshot_path, paths.dom_overlay_path,
+        ):
             if path.is_file():
                 files.append(path)
         hashes = {}
@@ -2951,13 +2995,16 @@ class Store:
             return False
         if not paths.markdown_path.is_file():
             return False
-        if manifest.get("artifact_sha256") and self._capture_file_hashes(paths) != manifest["artifact_sha256"]:
+        hashes = self._capture_file_hashes(paths) if manifest.get("artifact_sha256") or paths.tile_manifest_path.exists() else {}
+        if manifest.get("artifact_sha256") and hashes != manifest["artifact_sha256"]:
             return False
         expected = manifest.get("tiles_total", record.tiles_total)
         if not paths.artifacts_manifest_path.is_file():
-            return expected in (0, None)
+            return expected in (0, None) and TILE_MANIFEST not in hashes
         tiles = json.loads(paths.artifacts_manifest_path.read_text(encoding="utf-8"))
         if not isinstance(tiles, list) or (expected is not None and len(tiles) != expected):
+            return False
+        if TILE_MANIFEST in hashes and _tile_manifest_digest(tiles) != hashes[TILE_MANIFEST]:
             return False
         root = paths.root.resolve()
         for index, item in enumerate(tiles):
@@ -3713,7 +3760,7 @@ class Store:
         record = self.fetch_run(job_id)
         if not record:
             raise KeyError(f"Run {job_id} not found")
-        paths = RunPaths.from_record(record)
+        paths = self._paths_for_record(record)
         paths.ensure_directories()
         if abandoned_tiles:
             abandoned_dir = paths.artifacts_dir / "abandoned"
@@ -3730,7 +3777,7 @@ class Store:
             artifacts.append(
                 {
                     "index": tile.index,
-                    "path": str(tile_path.relative_to(paths.root)),
+                    "path": tile_path.relative_to(paths.root).as_posix(),
                     "sha256": tile.sha256,
                     "width": tile.width,
                     "height": tile.height,
@@ -3752,6 +3799,8 @@ class Store:
                     "bottom_overlap_px": tile.bottom_overlap_px,
                     "top_overlap_sha256": tile.top_overlap_sha256,
                     "bottom_overlap_sha256": tile.bottom_overlap_sha256,
+                    "seam_top_hash": tile.seam_top_hash,
+                    "seam_bottom_hash": tile.seam_bottom_hash,
                 }
             )
 
@@ -3763,7 +3812,15 @@ class Store:
     ) -> None:
         payload = [dict(item) for item in artifacts]
         paths.artifacts_manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        paths.artifacts_manifest_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        # Stage outside the run so downloads and bundles never see partial lines.
+        with tempfile.TemporaryDirectory(dir=paths.root.parent) as staging:
+            legacy = Path(staging) / "artifacts.json"
+            stream = Path(staging) / TILE_MANIFEST
+            legacy.write_text(json.dumps(payload, indent=2, allow_nan=False), encoding="utf-8")
+            with stream.open("wb") as output:
+                output.writelines(_tile_manifest_lines(payload))
+            legacy.replace(paths.artifacts_manifest_path)
+            stream.replace(paths.tile_manifest_path)
 
     def write_links(
         self,
@@ -4155,6 +4212,7 @@ class Store:
             raise ValueError(f"Corrupt manifest payload for {job_id}: expected JSON object")
 
         expected_tile_shas: dict[str, str] = {}
+        raw_artifacts = None
         if paths.artifacts_manifest_path.exists():
             try:
                 raw_artifacts = json.loads(paths.artifacts_manifest_path.read_text(encoding="utf-8"))
@@ -4207,6 +4265,8 @@ class Store:
                 kind = "tile"
             elif rel_path == "manifest.json":
                 kind = "manifest"
+            elif rel_path == TILE_MANIFEST:
+                kind = "tile_manifest"
             elif rel_path == "out.md":
                 kind = "markdown"
             elif rel_path == "links.json":
@@ -4234,6 +4294,11 @@ class Store:
                     "kind": kind,
                 }
             )
+
+        hashes = {row["path"]: row["sha256"] for row in files}
+        _verify_capture_hashes(manifest_data, hashes)
+        if TILE_MANIFEST in hashes:
+            _verify_tile_manifest(raw_artifacts, hashes[TILE_MANIFEST])
 
         purge_at_raw = getattr(record, "purge_at", None)
         if isinstance(purge_at_raw, datetime):
@@ -4625,6 +4690,7 @@ class Store:
             paths.dom_snapshot_path,
             paths.dom_overlay_path,
             paths.artifacts_manifest_path,
+            paths.tile_manifest_path,
             paths.tiles_dir,
         ):
             if not path.resolve().is_relative_to(root):
@@ -4763,19 +4829,7 @@ class Store:
         # Compare the bytes actually streamed from the archive with the
         # publisher's capture manifest, including files we never deserialize.
         # Older captures predate these hashes and still verify tile-by-tile.
-        bindings = manifest.get("artifact_sha256", {})
-        if not isinstance(bindings, dict):
-            raise ValueError("Invalid capture file hashes in bundle manifest")
-        if bindings:
-            evidence_paths = {
-                "out.md", "links.json", "artifact/artifacts.json",
-                "artifact/dom.html", "artifact/dom_overlay.json",
-            }
-            if "out.md" not in bindings or (evidence_paths & inventory.keys()) - bindings.keys():
-                raise ValueError("Incomplete capture file hashes in bundle manifest")
-            for path, expected in bindings.items():
-                if path not in inventory or inventory[path]["sha256"] != expected:
-                    raise ValueError(f"Bundle capture file missing or SHA256 mismatch: {path}")
+        _verify_capture_hashes(manifest, {path: row["sha256"] for path, row in inventory.items()})
 
         declared: set[str] = set()
         artifacts_list = []
@@ -4808,6 +4862,11 @@ class Store:
                 if expected_sha:
                     tiles_verified += 1
 
+        if TILE_MANIFEST in inventory:
+            _verify_tile_manifest(
+                artifacts_list if "artifact/artifacts.json" in documents else None,
+                inventory[TILE_MANIFEST]["sha256"],
+            )
         if require_tiles and "tiles_total" in manifest and manifest["tiles_total"] != len(declared):
             raise ValueError("Bundle tile count does not match manifest.tiles_total")
 

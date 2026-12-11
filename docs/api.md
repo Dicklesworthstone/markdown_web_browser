@@ -9,6 +9,19 @@ Production: https://mdwb.example.com
 Development: http://localhost:8000
 ```
 
+## Downloading and verifying capture tiles
+
+Use `GET /jobs/{job_id}/artifact/tiles.manifest.jsonl` to stream the tile
+inventory in capture order. Each line contains one JSON object with the
+zero-based index, relative PNG path, SHA-256 digest, dimensions, source
+coordinates, crop and overlap data. Fetch the pixels with
+`GET /jobs/{job_id}/artifact/{path}` using that object's path verbatim.
+
+New captures bind the JSONL file and the existing `artifact/artifacts.json`
+array to the hashes in `manifest.json`. Cache reuse, artifact inspection and
+offline bundle verification check that both inventories agree. Older bundles
+remain readable without the JSONL file.
+
 ## Authentication
 
 All requests require an API key (except health check endpoints).

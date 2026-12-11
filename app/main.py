@@ -3772,6 +3772,7 @@ async def job_artifact(job_id: str, artifact_path: str) -> FileResponse:
         raise HTTPException(status_code=404, detail="Artifact not found") from exc
     return FileResponse(
         target,
+        media_type="application/x-ndjson" if target.name == "tiles.manifest.jsonl" else None,
         headers={
             "Content-Security-Policy": "sandbox; default-src 'none'",
             "X-Content-Type-Options": "nosniff",

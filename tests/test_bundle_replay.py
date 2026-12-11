@@ -27,6 +27,8 @@ def retained_capture(tmp_path):
             index=i, png_bytes=data, sha256=hashlib.sha256(data).hexdigest(),
             width=80, height=50, scale=1, source_y_offset=i * 50, viewport_y_offset=i * 50,
             overlap_px=0, top_overlap_sha256=None, bottom_overlap_sha256=None,
+            source_width=120, source_height=200, source_crop_x=10, source_crop_y=i * 50,
+            seam_top_hash=f"seam-{i}", coordinate_space="Screenshot pixels",
         ))
     store.write_tiles(job_id=job, tiles=tiles)
     store.write_markdown(job_id=job, content="# Original output", index_sections=False)
@@ -41,7 +43,53 @@ def retained_capture(tmp_path):
         store.engine.dispose()
 
 
-@pytest.mark.parametrize("damaged", [None, "out.md", "links.json", "artifact/artifacts.json", "artifact/dom.html", "artifact/dom_overlay.json"])
+def test_streamed_tile_provenance_is_downloadable_and_replayable(retained_capture):
+    from app.bundle_replay import _ArchivedTile
+
+    store, job, _ = retained_capture
+    digest = store.read_manifest(job)["artifact_sha256"]["tiles.manifest.jsonl"]
+    entry = next(item for item in store.inventory_artifacts(job)["files"] if item["kind"] == "tile_manifest")
+    assert entry["url"] == f"/jobs/{job}/artifact/tiles.manifest.jsonl"
+    data = store.resolve_artifact(job, entry["path"]).read_bytes()
+    assert hashlib.sha256(data).hexdigest() == digest == entry["sha256"]
+    rows = [json.loads(line) for line in data.splitlines()]
+    assert data.endswith(b"\n") and rows == store.read_artifacts(job)
+    assert [row["source_crop_box"] for row in rows] == [[10, 0, 80, 50], [10, 50, 80, 50]]
+
+    compact = store.load_bundle(store.build_bundle(job_id=job, include_tiles=False))
+    assert compact["tiles_verified"] == 0
+    assert any(row["path"] == entry["path"] and row["sha256"] == digest for row in compact["files"])
+    capture = store.load_bundle(store.build_bundle(job_id=job), replay_pixels=True)
+    tile = _ArchivedTile.model_validate(capture["tiles"][1]).restore(1, capture["pixels"])
+    assert (tile.source_width, tile.source_height, tile.source_crop_box) == (120, 200, (10, 50, 80, 50))
+    assert tile.seam_top_hash == "seam-1" and tile.coordinate_space == "Screenshot pixels"
+
+
+@pytest.mark.parametrize("case", ["missing", "reordered"])
+def test_tile_stream_must_match_published_order_and_hashes(retained_capture, case):
+    store, job, paths = retained_capture
+    record = store.fetch_run(job)
+    assert store._cache_artifacts_intact(record)
+    if case == "missing":
+        paths.tile_manifest_path.rename(paths.root / "unpublished")
+    else:
+        lines = paths.tile_manifest_path.read_bytes().splitlines(keepends=True)
+        paths.tile_manifest_path.write_bytes(b"".join(reversed(lines)))
+        # Even two individually valid hashes cannot describe different orders.
+        manifest = store.read_manifest(job)
+        manifest["artifact_sha256"] = store.capture_file_hashes(job)
+        store.write_manifest(job_id=job, manifest=manifest)
+    assert not store._cache_artifacts_intact(record)
+    with pytest.raises(ValueError, match="tiles.manifest.jsonl"):
+        store.inventory_artifacts(job)
+    with pytest.raises(ValueError, match="tiles.manifest.jsonl"):
+        store.load_bundle(store.build_bundle(job_id=job, include_tiles=False))
+
+
+@pytest.mark.parametrize("damaged", [
+    None, "out.md", "links.json", "artifact/artifacts.json", "artifact/dom.html", "artifact/dom_overlay.json",
+    "tiles.manifest.jsonl",
+])
 def test_verify_downloaded_evidence(retained_capture, damaged):
     store, job, paths = retained_capture
     if damaged:
@@ -116,6 +164,7 @@ print(json.dumps({"schema_version": 1, "command": "ocr-batch", "count": len(name
     receipt = json.loads(result.output)
     assert receipt["backend"] == "focr" and receipt["model"] == "installed-model"
     assert receipt["tile_sha256"] == hashes
+    assert receipt["tile_manifest_sha256"] == hashlib.sha256(paths.tile_manifest_path.read_bytes()).hexdigest()
     text = out.read_text()
     assert text.index("Pixel " + hashes[0]) < text.index("Pixel " + hashes[1])
     assert "tile_0000" in text and "tile_0001" in text and "Original output" not in text

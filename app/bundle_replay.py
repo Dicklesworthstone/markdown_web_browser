@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveFloat
 from app.ocr_client import OCRRequest, submit_tiles
 from app.settings import get_settings
 from app.stitch import stitch_markdown
-from app.store import Store
+from app.store import TILE_MANIFEST, Store
 from app.tiler import TileSlice
 
 
@@ -37,8 +37,13 @@ class _ArchivedTile(BaseModel):
     bottom_overlap_px: NonNegativeInt = 0
     top_overlap_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
     bottom_overlap_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
+    seam_top_hash: str | None = None
+    seam_bottom_hash: str | None = None
     source_rect: tuple[float, float, float, float] | None = None
     source_crop_box: tuple[NonNegativeInt, NonNegativeInt, NonNegativeInt, NonNegativeInt] = (0, 0, 0, 0)
+    source_width: NonNegativeInt = 0
+    source_height: NonNegativeInt = 0
+    coordinate_space: str = "CSS document offsets; screenshot physical-pixel source_rect"
     css_y_offset: int = 0
     css_height: NonNegativeInt = 0
 
@@ -82,6 +87,7 @@ def replay_bundle(bundle: Path, out: Path, model: str | None = None) -> dict:
     return {
         "url": capture["manifest"].get("url"),
         "source_manifest_sha256": files["manifest.json"]["sha256"],
+        "tile_manifest_sha256": files[TILE_MANIFEST]["sha256"] if TILE_MANIFEST in files else None,
         "capture_file_hashes_verified": bool(capture["manifest"].get("artifact_sha256")),
         "original_markdown_sha256": files["out.md"]["sha256"],
         "markdown_sha256": hashlib.sha256(content).hexdigest(),
