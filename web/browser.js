@@ -718,12 +718,18 @@ function savedCaptureRow(job) {
     const date = job.finished_at || job.created_at;
     detail.textContent = [
         date && new Date(date).toLocaleString(), job.id,
+        job.hit && `Line ${job.hit.line_number}`,
         job.cache_hit && 'Cache hit', ...(job.tags || []),
     ].filter(Boolean).join(' · ');
     button.append(detail);
+    if (job.hit) {
+        const excerpt = textNode('span', job.hit.quote);
+        excerpt.className = 'saved-excerpt';
+        button.append(excerpt);
+    }
     button.addEventListener('click', () => {
         closeSavedCaptures();
-        loadUrl(job.url, { savedJobId: job.id });
+        loadUrl(job.url, { savedJobId: job.id, hit: job.hit });
     });
     row.append(button);
     if (state.currentMarkdown !== null && job.id !== state.currentJobId) {
@@ -737,7 +743,7 @@ function savedCaptureRow(job) {
     return row;
 }
 
-async function listSavedCaptures(offset = 0, filters = new FormData(elements.savedForm)) {
+async function listSavedCaptures(offset = 0, filters = new FormData(elements.savedForm), cursors = []) {
     const limit = 10;
     const params = new URLSearchParams({ state: 'DONE', limit, offset });
     for (const [name, value] of filters) {
@@ -751,6 +757,40 @@ async function listSavedCaptures(offset = 0, filters = new FormData(elements.sav
     savedPrevious.disabled = savedNext.disabled = true;
     savedStatus.textContent = 'Finding saved captures…';
     try {
+        if (params.has('query')) {
+            // Keep private queries out of history and URL logs. A page cursor
+            // belongs to the submitted filters, even while the form is edited.
+            const request = {
+                ...Object.fromEntries(params), limit, mode: 'lexical', distinct_revisions: true,
+                cursor: cursors.at(-1),
+            };
+            delete request.offset;
+            const response = await fetch('/jobs/search', {
+                method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify(request), signal, cache: 'no-store', redirect: 'error',
+            });
+            if (response.status === 409) throw new Error('Saved captures changed. Search again for current matches.');
+            if (response.status === 401) throw new Error('Sign in to search saved captures.');
+            if (!response.ok) throw new Error(`Could not search captures (HTTP ${response.status}).`);
+            const page = await response.json();
+            signal.throwIfAborted();
+            savedResults.replaceChildren(...page.matches.map(hit => savedCaptureRow({
+                id: hit.job_id, url: hit.url, hit,
+            })));
+            savedResults.scrollTop = 0;
+            const end = offset + page.matches.length;
+            const summary = page.matches.length ? `Matches ${offset + 1}–${end}` : 'No matching captures';
+            savedStatus.textContent = [
+                summary, `${page.total_scanned} scanned`,
+                page.unreadable && `${page.unreadable} unreadable`,
+                page.rank_window_exhausted && 'Refine your search for more results',
+            ].filter(Boolean).join(' · ');
+            savedPrevious.disabled = !cursors.length;
+            savedNext.disabled = !page.next_cursor;
+            savedPrevious.onclick = () => listSavedCaptures(Math.max(0, offset - limit), filters, cursors.slice(0, -1));
+            savedNext.onclick = () => listSavedCaptures(end, filters, [...cursors, page.next_cursor]);
+            return;
+        }
         const response = await fetch(`/jobs?${params}`, { headers: authHeaders(), signal, cache: 'no-store' });
         if (response.status === 401) throw new Error('Sign in to find your saved captures.');
         if (!response.ok) throw new Error(`Could not list captures (HTTP ${response.status}).`);
@@ -1047,6 +1087,24 @@ function normalizeInput(input) {
 // MAIN LOAD FUNCTION
 // ============================================================================
 
+async function verifiedExcerptOffset(markdown, hit) {
+    const digest = await exportDigest(new TextEncoder().encode(markdown));
+    if (digest !== hit.markdown_sha256) throw new Error('This capture changed. Search again for the current text.');
+    // API offsets count Unicode code points. Convert to UTF-16 without
+    // materializing an array of every character in a multi-megabyte document.
+    let index = 0, units = 0;
+    for (const character of markdown) {
+        if (index === hit.match_start) break;
+        units += character.length;
+        index++;
+    }
+    if (index !== hit.match_start || !hit.quote || !markdown.startsWith(hit.quote, units) ||
+        index + Array.from(hit.quote).length !== hit.match_end) {
+        throw new Error('The saved passage could not be verified. Search again.');
+    }
+    return units;
+}
+
 async function loadUrl(url, options = {}) {
     const { skipHistory = false, reuseCache = true, resumeCapture = null, savedJobId = null } = options;
     // A lost admission response must recover the original request even when
@@ -1075,7 +1133,7 @@ async function loadUrl(url, options = {}) {
     elements.urlInput.value = url;
 
     // Update history
-    const entry = { url, mode, ocrPolicy, savedJobId };
+    const entry = { url, mode, ocrPolicy, savedJobId, hit: options.hit };
     if (!skipHistory) {
         state.pushEntry(entry);
     } else if (state.currentIndex >= 0) {
@@ -1111,13 +1169,25 @@ async function loadUrl(url, options = {}) {
                 savedCaptureSettings(savedJobId, signal),
             ]);
             signal.throwIfAborted();
+            const offset = entry.hit ? await verifiedExcerptOffset(markdown, entry.hit) : null;
+            signal.throwIfAborted();
             Object.assign(entry, settings);
             elements.captureMode.value = entry.mode;
             elements.ocrPolicy.value = entry.ocrPolicy;
             state.currentJobId = savedJobId;
             displayMarkdown(markdown);
-            setStatus(`Saved capture ${savedJobId} · ${url}`);
             setLoading(false);
+            if (offset !== null) {
+                const mark = textNode('mark', entry.hit.quote);
+                elements.rawContent.replaceChildren(
+                    markdown.slice(0, offset), mark, markdown.slice(offset + entry.hit.quote.length),
+                );
+                switchView('raw');
+                mark.scrollIntoView({ block: 'center' });
+                setStatus(`Verified match · Line ${entry.hit.line_number} · ${savedJobId}`);
+            } else {
+                setStatus(`Saved capture ${savedJobId} · ${url}`);
+            }
             return;
         }
         setLoading(true, 'Submitting capture job...');
@@ -1402,7 +1472,7 @@ function clearExports() {
 
 async function exportDigest(bytes) {
     if (!globalThis.crypto?.subtle) {
-        throw new Error('Use HTTPS or localhost to verify exports in the browser, or use the mdwb export command.');
+        throw new Error('Use HTTPS or localhost to verify the Markdown revision in the browser.');
     }
     const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
     return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');

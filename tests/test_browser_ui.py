@@ -1359,6 +1359,58 @@ async def test_saved_comparison_pins_both_revisions_and_verifies_the_source(sear
     assert search_browser.errors == []
 
 
+async def test_saved_search_paginates_and_opens_exact_unicode_match(search_browser):
+    page, store = search_browser.page, search_browser.store
+    token = AUTH_CONTEXT.set(authenticate(search_browser.keys["alice"], store, main.settings))
+    try:
+        records = {}
+        for i in range(11):
+            job_id = f"ledger-{i}"
+            url = f"https://example.org/{job_id}"
+            claim_resource(store, f"job:{job_id}")
+            paths = store.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
+            body = f"# Ledger 🏦 {i}\n\nUnpaid invoice {i} for February."
+            paths.markdown_path.write_text(body, encoding="utf-8")
+            records[url] = (paths.markdown_path, body)
+            store.write_manifest(job_id=job_id, manifest={"url": url})
+            store.update_status(job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc))
+    finally:
+        AUTH_CONTEXT.reset(token)
+    await page.goto(urljoin(page.url, "/browser"))
+    await page.locator("#saved-btn").click()
+    field = page.get_by_label("Captured text", exact=True)
+    await field.fill('invoice')
+    await field.press("Enter")
+    await expect(page.locator("#saved-status")).to_contain_text("13 scanned")
+    await expect(page.locator("#saved-results")).not_to_contain_text("7391")
+    await page.get_by_label("URL contains").fill("ledger")
+    await field.fill('"Unpaid invoice"')
+    await field.press("Enter")
+    await expect(page.locator("#saved-status")).to_contain_text("11 scanned")
+    await field.fill("edited but not submitted")
+    await page.locator("#saved-next").click()
+    await expect(page.locator("#saved-status")).to_contain_text("Matches 11–11")
+    await page.locator("#saved-previous").click()
+    await expect(page.locator("#saved-status")).to_contain_text("Matches 1–10")
+    await page.locator("#saved-next").click()
+    await expect(page.locator(".saved-excerpt")).to_have_count(1)
+    excerpt = await page.locator(".saved-excerpt").inner_text()
+    await page.locator(".saved-open").click()
+    await expect(page.locator("#raw-content mark")).to_have_text(excerpt)
+    path, body = records[await page.locator("#url-input").input_value()]
+    assert await page.locator("#raw-content").text_content() == body
+    await page.locator("#saved-btn").click()
+    await page.get_by_label("URL contains").fill(await page.locator("#url-input").input_value())
+    await field.fill("unpaid")
+    await field.press("Enter")
+    await expect(page.locator(".saved-excerpt")).to_have_count(1)
+    path.write_text(body + "\nRevised.", encoding="utf-8")
+    await page.locator(".saved-open").click()
+    await expect(page.locator("#error-message")).to_contain_text("capture changed")
+    assert not any(method == "POST" and path == "/jobs" for method, path, _ in search_browser.requests)
+    assert search_browser.errors == []
+
+
 async def _search_captures(page, query, *, mode="lexical", scope="all"):
     await page.locator('[data-tab-target="search"]').click()
     await page.locator("[data-search-query]").fill(query)

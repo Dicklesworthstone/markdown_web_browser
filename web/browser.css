@@ -212,6 +212,18 @@ body {
 #saved-results button:hover { background: var(--color-bg-secondary); }
 #saved-results button:focus-visible { outline: 2px solid var(--color-primary); outline-offset: -2px; }
 #saved-results small { display: block; color: var(--color-text-secondary); margin-top: var(--spacing-xs); }
+#saved-results .saved-excerpt {
+    display: block;
+    margin-top: var(--spacing-xs);
+    line-height: 1.45;
+    white-space: pre-wrap;
+}
+#raw-content mark {
+    background: #ffe28a;
+    color: #241600;
+    border-radius: 2px;
+    scroll-margin: 5rem;
+}
 
 #compare-content, #source-content {
     overflow: auto;
