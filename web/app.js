@@ -1,4 +1,4 @@
-import { renderSafeHtml, safeLink, setupAuthentication, setupProfiles } from './client.js';
+import { renderSafeHtml, safeLink, setupAuthentication, setupProfiles, sourceHighlight, verifiedCitationTile } from './client.js';
 
 const MAX_EVENT_ROWS = 50;
 const EVENTS_RETRY_INTERVAL_MS = 2000;
@@ -1835,28 +1835,6 @@ function initSearchPanel(openJob) {
     report(accountChanged ? 'Access changed. Search your captures again.' : 'Search your completed captures. Exact text works without an index.');
   };
 
-  // Keep the source download bounded even when an intermediary omits Content-Length.
-  const readTile = async (response, signal) => {
-    if (!response.ok) throw new Error(`Source screenshot unavailable (HTTP ${response.status}).`);
-    const maxBytes = 32 * 1024 * 1024;
-    const reader = response.body.getReader();
-    const chunks = [];
-    let size = 0;
-    try {
-      while (true) {
-        const { value, done } = await reader.read();
-        signal.throwIfAborted();
-        if (done) break;
-        size += value.byteLength;
-        if (size > maxBytes) throw new Error('Source screenshot exceeds the 32 MiB preview limit.');
-        chunks.push(value);
-      }
-    } finally {
-      await reader.cancel();
-      reader.releaseLock();
-    }
-    return new Blob(chunks, { type: 'image/png' });
-  };
   const inspectSource = async (match, trigger) => {
     clearSource();
     sourceTrigger = trigger;
@@ -1871,30 +1849,9 @@ function initSearchPanel(openJob) {
       const citation = await request(`/jobs/${encodeURIComponent(match.job_id)}/cite`, controller.signal, {
         span: match.quote, start_char: match.match_start, markdown_sha256: match.markdown_sha256,
       });
-      if (citation.job_id !== match.job_id || citation.span !== match.quote
-        || citation.start_char !== match.match_start || citation.end_char !== match.match_end
-        || citation.markdown_sha256 !== match.markdown_sha256
-        || !Number.isSafeInteger(citation.tile_index) || citation.tile_index < 0
-        || !/^[a-f0-9]{64}$/.test(citation.tile_sha256)
-        || !['tile', 'dom_element'].includes(citation.support)) {
-        throw new Error('The source response does not match this search result. Search again.');
-      }
-      const path = `artifact/tiles/tile_${String(citation.tile_index).padStart(4, '0')}.png`;
-      if (citation.path !== path) throw new Error('The source screenshot path is invalid.');
-      const response = await fetch(`/jobs/${encodeURIComponent(match.job_id)}/artifact/${path}`, {
-        headers: authHeaders(), credentials: 'same-origin', cache: 'no-store',
-        redirect: 'error', signal: controller.signal,
-      });
-      const blob = await readTile(response, controller.signal);
-      const bytes = await blob.arrayBuffer();
-      const signature = new Uint8Array(bytes, 0, Math.min(8, bytes.byteLength));
-      if (signature.length !== 8 || ![137, 80, 78, 71, 13, 10, 26, 10].every((value, i) => value === signature[i])) {
-        throw new Error('The source screenshot is not a PNG.');
-      }
-      if (!window.crypto?.subtle) throw new Error('Screenshot verification needs HTTPS or localhost.');
-      const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)))
-        .map(value => value.toString(16).padStart(2, '0')).join('');
-      if (digest !== citation.tile_sha256) throw new Error('The screenshot changed after source verification. Search again.');
+      const blob = await verifiedCitationTile(citation, match.job_id, match.markdown_sha256, {
+        quote: match.quote, start_char: match.match_start, end_char: match.match_end,
+      }, authHeaders(), controller.signal);
       controller.signal.throwIfAborted();
       sourceObjectUrl = URL.createObjectURL(blob);
       const image = document.createElement('img');
@@ -1907,15 +1864,9 @@ function initSearchPanel(openJob) {
       const frame = node('div', '', 'search-source-frame');
       frame.append(image);
       if (citation.support === 'dom_element') {
-        if (!Number.isInteger(citation.y0_px) || !Number.isInteger(citation.y1_px)
-          || citation.y0_px < 0 || citation.y1_px <= citation.y0_px || citation.y1_px > image.naturalHeight) {
-          throw new Error('The source highlight has invalid screenshot coordinates.');
-        }
-        const band = node('div', '', 'search-source-band');
+        const band = sourceHighlight(citation, image.naturalHeight);
+        band.className = 'search-source-band';
         band.dataset.searchSourceBand = '';
-        band.style.top = `${100 * citation.y0_px / image.naturalHeight}%`;
-        band.style.height = `${100 * (citation.y1_px - citation.y0_px) / image.naturalHeight}%`;
-        band.setAttribute('aria-label', 'Matching DOM element band');
         frame.append(band);
       }
       figure.append(frame, node('figcaption', `Tile ${citation.tile_index} · SHA-256 ${citation.tile_sha256}`));

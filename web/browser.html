@@ -165,6 +165,7 @@
             <div>
                 <h2 id="saved-title">Saved captures</h2>
                 <p>Open a completed capture without revisiting its URL. Refresh starts a new capture with your current settings.</p>
+                <p id="saved-compare-note"></p>
             </div>
             <button type="button" id="saved-close" class="export-btn">Close</button>
         </div>
@@ -179,6 +180,33 @@
             <button type="button" class="export-btn" id="saved-next" disabled>Next</button>
         </div>
         <ol id="saved-results"></ol>
+    </dialog>
+
+    <dialog id="compare-captures" class="export-preview" aria-labelledby="compare-title">
+        <div class="export-preview-heading">
+            <div>
+                <h2 id="compare-title">Compare captures</h2>
+                <p>Changes from the selected capture to the open page. Excerpts show the first difference in each section.</p>
+            </div>
+            <button id="compare-close" class="export-btn" type="button" autofocus>Back to results</button>
+        </div>
+        <div class="saved-pages">
+            <p id="compare-status" role="status"></p>
+            <button id="compare-previous" class="export-btn" type="button" disabled>Previous</button>
+            <button id="compare-next" class="export-btn" type="button" disabled>Next</button>
+        </div>
+        <div id="compare-content" tabindex="0" aria-label="Capture changes"></div>
+    </dialog>
+
+    <dialog id="source-preview" class="export-preview" aria-labelledby="source-title">
+        <div class="export-preview-heading">
+            <div>
+                <h2 id="source-title">Source screenshot</h2>
+                <p id="source-status" role="status"></p>
+            </div>
+            <button id="source-close" type="button" class="export-btn" autofocus>Close</button>
+        </div>
+        <div id="source-content" tabindex="0" aria-label="Source evidence"></div>
     </dialog>
 
     <dialog id="export-preview" class="export-preview" aria-labelledby="export-preview-title">

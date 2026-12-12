@@ -190,15 +190,22 @@ body {
 .saved-pages { align-items: center; }
 #saved-status { flex: 1; color: var(--color-text-secondary); }
 #saved-results { overflow-y: auto; list-style: none; }
-#saved-results button {
-    width: 100%;
+#saved-results li {
+    display: flex;
+    gap: var(--spacing-sm);
+    align-items: center;
+    padding-right: var(--spacing-lg);
+    border-top: 1px solid var(--color-border);
+}
+#saved-results .saved-open {
+    flex: 1;
+    min-width: 0;
     background: transparent;
     color: inherit;
     font: inherit;
     text-align: left;
     overflow-wrap: anywhere;
     border: none;
-    border-top: 1px solid var(--color-border);
     padding: var(--spacing-md) var(--spacing-lg);
     cursor: pointer;
 }
@@ -206,12 +213,47 @@ body {
 #saved-results button:focus-visible { outline: 2px solid var(--color-primary); outline-offset: -2px; }
 #saved-results small { display: block; color: var(--color-text-secondary); margin-top: var(--spacing-xs); }
 
+#compare-content, #source-content {
+    overflow: auto;
+    overflow-wrap: anywhere;
+    padding: 0 var(--spacing-lg) var(--spacing-lg);
+    font-size: 14px;
+}
+#compare-content > *, #source-content > * { margin-block: var(--spacing-md); }
+#compare-content h3 { font-size: 1rem; }
+#compare-content summary { cursor: pointer; }
+#compare-content details p { white-space: pre-wrap; }
+#compare-content summary, #compare-content small { color: var(--color-text-secondary); }
+.compare-pair {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--spacing-sm);
+}
+.compare-pair > div {
+    background: var(--color-bg-secondary);
+    padding: var(--spacing-md);
+    border-radius: var(--radius-md);
+}
+.compare-pair blockquote { margin: var(--spacing-sm) 0; white-space: pre-wrap; }
+.compare-pair > div:empty { visibility: hidden; }
+#source-content figure { position: relative; width: fit-content; max-width: 100%; margin-inline: auto; }
+#source-content img { display: block; max-width: 100%; height: auto; }
+#source-content figure > div {
+    position: absolute;
+    inset-inline: 0;
+    background: rgba(255, 215, 0, 0.27);
+    outline: 2px solid #b7730c;
+    pointer-events: none;
+}
+
 @media (max-width: 1100px) {
     .browser-chrome { flex-wrap: wrap; }
     .export-controls { margin-left: auto; }
 }
 
 @media (max-width: 600px) {
+    .compare-pair { grid-template-columns: minmax(0, 1fr); }
+    .compare-pair > div:empty { display: none; }
     .export-preview-heading { flex-wrap: wrap; }
     .export-preview-heading > div { flex-basis: 100%; }
 }

@@ -1,5 +1,5 @@
 // Markdown Web Browser - Main logic
-import { renderSafeHtml, setupAuthentication, setupProfiles } from './client.js';
+import { renderSafeHtml, setupAuthentication, setupProfiles, sourceHighlight, verifiedCitationTile } from './client.js';
 
 // ============================================================================
 // CONSTANTS & CONFIGURATION
@@ -424,6 +424,9 @@ let navigationController = null;
 let exportController = null;
 let previewExport = null;
 let savedController = null;
+let comparisonController = null;
+let sourceController = null;
+let sourceObjectUrl = null;
 
 class CaptureStoppedError extends Error {}
 
@@ -449,6 +452,8 @@ const elements = {
     savedResults: null,
     savedPrevious: null,
     savedNext: null,
+    compareDialog: null,
+    sourceDialog: null,
 
     // View toggle
     renderedBtn: null,
@@ -526,6 +531,8 @@ function init() {
     elements.savedResults = document.getElementById('saved-results');
     elements.savedPrevious = document.getElementById('saved-previous');
     elements.savedNext = document.getElementById('saved-next');
+    elements.compareDialog = document.getElementById('compare-captures');
+    elements.sourceDialog = document.getElementById('source-preview');
 
     elements.renderedBtn = document.getElementById('rendered-btn');
     elements.rawBtn = document.getElementById('raw-btn');
@@ -610,10 +617,20 @@ function attachEventListeners() {
     elements.goBtn.addEventListener('click', handleGo);
     elements.stopCaptureBtn?.addEventListener('click', handleStopCapture);
     document.getElementById('saved-btn').addEventListener('click', () => {
+        document.getElementById('saved-compare-note').textContent = state.currentMarkdown !== null
+            ? 'Compare any other capture with the open page.' : '';
         elements.savedDialog.showModal();
         listSavedCaptures();
     });
     document.getElementById('saved-close').addEventListener('click', closeSavedCaptures);
+    document.getElementById('compare-close').addEventListener('click', closeComparison);
+    document.getElementById('source-close').addEventListener('click', closeSource);
+    elements.compareDialog.addEventListener('close', () => {
+        if (!elements.compareDialog.open) closeComparison();
+    });
+    elements.sourceDialog.addEventListener('close', () => {
+        if (!elements.sourceDialog.open) closeSource();
+    });
     elements.savedDialog.addEventListener('close', () => {
         if (!elements.savedDialog.open) closeSavedCaptures();
     });
@@ -681,6 +698,7 @@ function attachEventListeners() {
 // ============================================================================
 
 function closeSavedCaptures() {
+    closeComparison();
     if (elements.savedDialog.open) elements.savedDialog.close();
     savedController?.abort();
     savedController = null;
@@ -694,6 +712,7 @@ function savedCaptureRow(job) {
     const row = document.createElement('li');
     const button = document.createElement('button');
     button.type = 'button';
+    button.className = 'saved-open';
     button.textContent = job.url;
     const detail = document.createElement('small');
     const date = job.finished_at || job.created_at;
@@ -707,6 +726,14 @@ function savedCaptureRow(job) {
         loadUrl(job.url, { savedJobId: job.id });
     });
     row.append(button);
+    if (state.currentMarkdown !== null && job.id !== state.currentJobId) {
+        const compare = textNode('button', 'Compare');
+        compare.type = 'button';
+        compare.className = 'export-btn';
+        compare.setAttribute('aria-label', `Compare ${job.id} with the open capture`);
+        compare.addEventListener('click', () => compareCaptures(job.id));
+        row.append(compare);
+    }
     return row;
 }
 
@@ -739,6 +766,178 @@ async function listSavedCaptures(offset = 0, filters = new FormData(elements.sav
         savedNext.onclick = () => listSavedCaptures(end, filters);
     } catch (error) {
         if (!signal.aborted) savedStatus.textContent = error.message;
+    }
+}
+
+// Keep comparison content separate from Markdown rendering. Headings, excerpts
+// and link targets can all include literal HTML from a captured page.
+function textNode(tag, text) {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    return node;
+}
+
+async function postCaptureQuery(jobId, action, body, signal) {
+    const response = await fetch(`/jobs/${encodeURIComponent(jobId)}/${action}`, {
+        method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(body), signal, redirect: 'error', cache: 'no-store',
+    });
+    if (!response.ok) {
+        const { detail } = await response.json().catch(() => ({}));
+        throw new Error(detail?.message || (typeof detail === 'string' && detail) || `HTTP ${response.status}`);
+    }
+    return response.json();
+}
+
+function closeSource() {
+    if (elements.sourceDialog.open) elements.sourceDialog.close();
+    sourceController?.abort();
+    sourceController = null;
+    if (sourceObjectUrl) URL.revokeObjectURL(sourceObjectUrl);
+    sourceObjectUrl = null;
+    document.getElementById('source-content').textContent = '';
+    document.getElementById('source-status').textContent = '';
+}
+
+async function displaySourceImage(blob, citation, signal) {
+    signal.throwIfAborted();
+    sourceObjectUrl = URL.createObjectURL(blob);
+    const image = document.createElement('img');
+    image.alt = `Verified screenshot from tile ${citation.tile_index}`;
+    image.src = sourceObjectUrl;
+    await image.decode();
+    signal.throwIfAborted();
+    const frame = document.createElement('figure');
+    frame.append(image);
+    if (citation.support === 'dom_element') frame.append(sourceHighlight(citation, image.naturalHeight));
+    document.getElementById('source-content').append(frame);
+}
+
+async function inspectExcerpt(jobId, hash, span) {
+    closeSource();
+    sourceController = new AbortController();
+    const { signal } = sourceController;
+    const status = document.getElementById('source-status');
+    status.textContent = 'Checking the excerpt and screenshot…';
+    document.getElementById('source-content').append(textNode('blockquote', span.quote));
+    elements.sourceDialog.showModal();
+    try {
+        const citation = await postCaptureQuery(jobId, 'cite', {
+            span: span.quote, start_char: span.start_char, markdown_sha256: hash,
+        }, signal);
+        const blob = await verifiedCitationTile(citation, jobId, hash, span, authHeaders(), signal);
+        await displaySourceImage(blob, citation, signal);
+        signal.throwIfAborted();
+        const tile = citation.page_number ? `Page ${citation.page_number}` : `Tile ${citation.tile_index}`;
+        status.textContent = `${jobId} · ${tile} · ` + (citation.support === 'dom_element'
+            ? 'The highlighted band matches the excerpt.'
+            : 'Verified screenshot. The exact position of the text is unknown.');
+    } catch (error) {
+        if (!signal.aborted) status.textContent = `Source could not be verified. ${error.message}`;
+    }
+}
+
+function closeComparison() {
+    closeSource();
+    if (elements.compareDialog.open) elements.compareDialog.close();
+    comparisonController?.abort();
+    comparisonController = null;
+    document.getElementById('compare-status').textContent = '';
+    document.getElementById('compare-content').textContent = '';
+    document.getElementById('compare-previous').onclick = null;
+    document.getElementById('compare-next').onclick = null;
+}
+
+function renderComparison(data, content) {
+    const { added, removed, changed, unchanged } = data.counts;
+    const labels = { a: 'Selected', b: 'Open' };
+    const headings = document.createElement('div');
+    headings.className = 'compare-pair';
+    for (const side of ['a', 'b']) {
+        const title = document.createElement('div');
+        title.append(textNode('strong', `${labels[side]} · ${data[side + '_job_id']}`),
+            textNode('p', data[side + '_url']), textNode('small', `${data[side + '_word_count']} words`));
+        headings.append(title);
+    }
+    content.append(headings, textNode('p',
+        `${changed} changed · ${added} added · ${removed} removed · ${unchanged} unchanged`));
+    if (data.partial) content.append(textNode('strong', 'One or both captures may be incomplete.'));
+    for (const warning of data.warnings) content.append(textNode('p', warning));
+    for (const [label, links] of [['Added links', data.links_b_only], ['Removed links', data.links_a_only]]) {
+        if (!links.length) continue;
+        const details = document.createElement('details');
+        details.append(textNode('summary', `${label} (${links.length})`), textNode('p', links.join('\n')));
+        content.append(details);
+    }
+    for (const section of data.sections) {
+        const number = section.occurrence ? ` (${section.occurrence + 1})` : '';
+        content.append(textNode('h3', `${section.state} · ${section.heading || 'Introduction'}${number}`));
+        const pair = document.createElement('div');
+        pair.className = 'compare-pair';
+        for (const side of ['a', 'b']) {
+            const span = section[side + '_source'];
+            const column = document.createElement('div');
+            pair.append(column);
+            if (!span && !section[side + '_chars']) continue;
+            column.append(textNode('small', labels[side] + (span ? ` · Line ${span.source_line}` : '')));
+            column.append(textNode('blockquote', span?.quote || 'No visible excerpt available.'));
+            if (span?.tile_index == null) continue;
+            const button = textNode('button', 'Show source');
+            button.type = 'button';
+            button.className = 'export-btn';
+            button.addEventListener('click', () => inspectExcerpt(
+                data[side + '_job_id'], data[side + '_markdown_sha256'], span,
+            ));
+            column.append(button);
+        }
+        content.append(pair);
+    }
+}
+
+async function compareCaptures(selectedId, offset = 0, revisions = null) {
+    const openId = state.currentJobId;
+    if (!openId || state.currentMarkdown === null) return;
+    comparisonController?.abort();
+    comparisonController = new AbortController();
+    const { signal } = comparisonController;
+    const limit = 10;
+    const status = document.getElementById('compare-status');
+    const content = document.getElementById('compare-content');
+    const previous = document.getElementById('compare-previous');
+    const next = document.getElementById('compare-next');
+    previous.disabled = next.disabled = true;
+    content.replaceChildren();
+    status.textContent = 'Comparing saved captures…';
+    if (!elements.compareDialog.open) elements.compareDialog.showModal();
+    try {
+        // Bind the first page to the Markdown visible in this tab, then pin
+        // both revisions so paging cannot quietly mix two different results.
+        if (!globalThis.crypto?.subtle) throw new Error('Verifying revisions needs HTTPS or localhost.');
+        const pins = revisions || { b_markdown_sha256: await exportDigest(new TextEncoder().encode(state.currentMarkdown)) };
+        signal.throwIfAborted();
+        const data = await postCaptureQuery(selectedId, 'diff', {
+            other_job_id: openId, changes_only: true, limit, offset, max_chars_per_section: 420, ...pins,
+        }, signal);
+        signal.throwIfAborted();
+        const { a_markdown_sha256, b_markdown_sha256 } = data;
+        if (data.a_job_id !== selectedId || data.b_job_id !== openId || data.offset !== offset ||
+            !/^[a-f0-9]{64}$/.test(a_markdown_sha256) || b_markdown_sha256 !== pins.b_markdown_sha256 ||
+            (revisions && a_markdown_sha256 !== pins.a_markdown_sha256)) {
+            throw new Error('The comparison does not match the selected captures.');
+        }
+        renderComparison(data, content);
+        content.scrollTop = 0;
+        status.textContent = data.total ? `Changes ${offset + 1}–${offset + data.sections.length} of ${data.total}`
+            : 'No section changes.';
+        const hashes = { a_markdown_sha256, b_markdown_sha256 };
+        previous.disabled = offset === 0;
+        next.disabled = data.next_offset == null;
+        previous.onclick = () => compareCaptures(selectedId, Math.max(0, offset - limit), hashes);
+        next.onclick = () => compareCaptures(selectedId, data.next_offset, hashes);
+    } catch (error) {
+        if (signal.aborted) return;
+        content.replaceChildren();
+        status.textContent = `Could not compare. ${error.message}`;
     }
 }
 

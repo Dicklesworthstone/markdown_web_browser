@@ -436,7 +436,7 @@ async def test_saved_versions_preserve_job_and_policy_until_refresh(browser_page
     ))
     await page.evaluate("url => window.mdwbBrowser.loadUrl(url)", url)
     await page.locator("#saved-btn").click()
-    await page.locator("#saved-results button").first.click()
+    await page.locator("#saved-results .saved-open").first.click()
     content = page.locator("#rendered-content")
     await expect(content).to_contain_text("Job: old-0")
     await page.locator("#saved-btn").click()
@@ -451,7 +451,7 @@ async def test_saved_versions_preserve_job_and_policy_until_refresh(browser_page
         "url_contains": ["example.com/report"], "tag": ["work & notes"],
     }
     await page.route("**/jobs/old-10/result.md", lambda route: route.fulfill(status=404), times=1)
-    await page.locator("#saved-results button").click()
+    await page.locator("#saved-results .saved-open").click()
     await expect(page.locator("#error-title")).to_contain_text("Could not open saved capture")
     await expect(page.locator("#download-md-btn")).to_be_disabled()
     await page.locator("#retry-btn").click()
@@ -1292,6 +1292,70 @@ async def test_saved_browser_opens_owned_markdown_and_exports_without_recapture(
     assert not any(
         method == "POST" and path == "/jobs" for method, path, _ in search_browser.requests
     )
+    assert search_browser.errors == []
+
+
+async def test_saved_comparison_pins_both_revisions_and_verifies_the_source(search_browser):
+    page, store = search_browser.page, search_browser.store
+    token = AUTH_CONTEXT.set(authenticate(search_browser.keys["alice"], store, main.settings))
+    try:
+        url = "https://example.org/alice-pricing"
+        claim_resource(store, "job:alice-old")
+        paths = store.allocate_run(job_id="alice-old", url=url, started_at=datetime.now(timezone.utc))
+        old_quote = "The monthly invoice costs $9."
+        old_tile = _fixture_tile(old_quote)
+        store.write_tiles(job_id="alice-old", tiles=[old_tile])
+        store.write_manifest(job_id="alice-old", manifest={"url": url, "tiles_total": 1})
+        store.write_links(job_id="alice-old", links=[{"href": "https://example.org/retired"}])
+        body = f"# Plans\n\n{old_quote}\n" + "".join(
+            f"\n## Archived {i}\n\nPrevious offer {i}.\n" for i in range(12)
+        )
+        old_text = stitch_markdown([body], [old_tile], job_id="alice-old").markdown
+        paths.markdown_path.write_text(old_text, encoding="utf-8")
+        store.update_status(job_id="alice-old", status="DONE", finished_at=datetime.now(timezone.utc))
+    finally:
+        AUTH_CONTEXT.reset(token)
+
+    await page.goto(urljoin(page.url, "/browser"))
+    await page.locator("#saved-btn").click()
+    await page.locator(".saved-open").filter(has_text="· alice-pricing").click()
+    await expect(page.locator("#rendered-content")).to_contain_text("$19.")
+    await page.locator("#saved-btn").click()
+    await page.get_by_role("button", name="Compare alice-old with the open capture").click()
+    content = page.locator("#compare-content")
+    await expect(content).to_contain_text("1 changed")
+    await expect(content).to_contain_text(old_quote)
+    await expect(content).to_contain_text("The monthly invoice costs $19.")
+    await content.get_by_text("Removed links (1)").click()
+    await expect(content).to_contain_text("https://example.org/retired")
+    proof = content.locator(".compare-pair > div").filter(has_text="$19.").get_by_role("button")
+    await proof.click()
+    await expect(page.locator("#source-content img")).to_be_visible()
+    await expect(page.locator("#source-content [aria-label='Matching DOM element band']")).to_be_visible()
+    await page.keyboard.press("Escape")
+    await expect(page.locator("#source-content img")).to_have_count(0)
+    await page.set_viewport_size({"width": 390, "height": 844})
+    await page.locator("#compare-next").click()
+    await expect(content).to_contain_text("Archived 11")
+    assert await content.locator("img, script").count() == 0
+    assert await page.evaluate("window.searchMarker || 0") == 0
+    assert await content.evaluate("el => el.scrollWidth <= el.clientWidth")
+    comparisons = [
+        data for method, path, data in search_browser.requests
+        if method == "POST" and path == "/jobs/alice-old/diff"
+    ]
+    assert len(comparisons) == 2
+    digest = hashlib.sha256(search_browser.markdown["alice-pricing"].encode()).hexdigest()
+    assert comparisons[0]["b_markdown_sha256"] == comparisons[1]["b_markdown_sha256"] == digest
+    assert comparisons[1]["a_markdown_sha256"] == hashlib.sha256(old_text.encode()).hexdigest()
+    paths.markdown_path.write_text(old_text + "\nUpdated after comparison.", encoding="utf-8")
+    await page.locator("#compare-previous").click()
+    await expect(page.locator("#compare-status")).to_contain_text("changed")
+    await expect(content).to_have_text("")
+    await page.locator("#compare-close").click()
+    await page.locator("#saved-close").click()
+    await expect(page.locator("#rendered-content")).to_contain_text("$19.")
+    assert not any(method == "POST" and path == "/jobs" for method, path, _ in search_browser.requests)
     assert search_browser.errors == []
 
 
