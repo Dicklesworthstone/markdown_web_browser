@@ -3482,6 +3482,87 @@ def agent_heading(
     _run_agent("heading", operation, json_output=json_output, api_base=api_base)
 
 
+@agent_cli.command("diff")
+def agent_diff(
+    job_a: str = typer.Argument(..., help="Earlier completed capture"),
+    job_b: str = typer.Argument(..., help="Later completed capture"),
+    offset: int = typer.Option(0, "--offset", help="Zero-based section offset. Continuing requires both hashes."),
+    limit: int = typer.Option(10, "--limit", help="Sections per page, from 1 to 100"),
+    changes_only: bool = typer.Option(True, "--changes-only/--all-sections"),
+    a_markdown_sha256: Optional[str] = typer.Option(None, "--a-markdown-sha256"),
+    b_markdown_sha256: Optional[str] = typer.Option(None, "--b-markdown-sha256"),
+    api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
+    json_output: bool = typer.Option(True, "--json/--text"),
+) -> None:
+    """Compare saved revisions and read or verify the text on each side of a change."""
+    def operation(outcome: dict[str, Any]) -> None:
+        from app.schemas import JobDiffRequest, JobDiffResponse
+
+        try:
+            request = JobDiffRequest(
+                other_job_id=job_b, include_links=False, max_chars_per_section=240,
+                changes_only=changes_only, offset=offset, limit=limit,
+                a_markdown_sha256=a_markdown_sha256, b_markdown_sha256=b_markdown_sha256,
+            )
+        except ValueError as exc:
+            raise _AgentFailure(
+                "invalid_request", "Use a nonnegative offset and limit 1–100. Supply both SHA-256 hashes to resume.",
+            ) from exc
+        with _client_ctx(_resolve_settings(api_base)) as client:
+            response = client.post(
+                f"/jobs/{quote(job_a, safe='')}/diff", json=request.model_dump(exclude_none=True),
+            )
+            response.raise_for_status()
+            page = JobDiffResponse.model_validate_json(response.content, strict=True)
+        for job, expected, returned, digest in (
+            (job_a, a_markdown_sha256, page.a_job_id, page.a_markdown_sha256),
+            (job_b, b_markdown_sha256, page.b_job_id, page.b_markdown_sha256),
+        ):
+            if (job != returned or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                    or (expected is not None and expected.lower() != digest)):
+                raise ValueError("Comparison identity changed")
+        end = offset + len(page.sections)
+        if (page.changes_only != changes_only or page.offset != offset or page.limit != limit
+                or len(page.sections) != min(limit, max(0, page.total - offset))
+                or page.next_offset != (end if end < page.total else None)
+                or page.links_a_only or page.links_b_only or page.links_common):
+            raise ValueError("Unexpected comparison page")
+
+        actions: list[str] = []
+        if page.next_offset is not None:
+            options = [] if changes_only else ["--all-sections"]
+            actions.append(_agent_command(
+                "diff", "--a-markdown-sha256", page.a_markdown_sha256,
+                "--b-markdown-sha256", page.b_markdown_sha256,
+                "--offset", str(page.next_offset), "--limit", str(limit), *options, "--", job_a, job_b,
+            ))
+        for section in page.sections:
+            if section.state == "unchanged" and not changes_only:
+                continue
+            if section.state not in {"added", "changed", "removed"}:
+                raise ValueError("Unexpected comparison state")
+            for job, digest, source in (
+                (job_a, page.a_markdown_sha256, section.a_source),
+                (job_b, page.b_markdown_sha256, section.b_source),
+            ):
+                if source is None:
+                    continue
+                if len(source.quote) > request.max_chars_per_section:
+                    raise ValueError("Unexpected comparison quote length")
+                actions.append(_agent_read_command(job, digest, source.start_char))
+                if source.tile_index is not None and "\x00" not in source.quote:
+                    actions.append(_agent_command(
+                        "cite", "--markdown-sha256", digest, "--start-char", str(source.start_char),
+                        "--", job, source.quote,
+                    ))
+        outcome["data"] = page.model_dump(mode="json")
+        outcome["next_actions"] = actions
+        outcome["warnings"].extend(page.warnings)
+        if page.partial:
+            outcome["status"] = "partial"
+    _run_agent("diff", operation, json_output=json_output, api_base=api_base)
+
+
 @agent_cli.command("find")
 def agent_find(
     job_id: str = typer.Argument(..., help="Completed capture to search"),

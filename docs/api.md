@@ -720,6 +720,67 @@ and the maximum is 100. Set `case_sensitive` to true for case-sensitive matching
 mdwb agent find <job-id> "annual fee" --limit 10
 ```
 
+### Compare two saved captures
+
+`POST /jobs/{id}/diff` compares the completed capture in the path (A) to
+`other_job_id` (B). Both must be accessible to the caller. The comparison uses
+the saved Markdown and makes no network request to the original page.
+
+```json
+{
+  "other_job_id": "later-capture",
+  "changes_only": true,
+  "include_links": false,
+  "limit": 10,
+  "max_chars_per_section": 240
+}
+```
+
+Sections appear in B's order, followed by removals in A's order. Matching uses
+the case-folded heading and its zero-based `occurrence`. The preamble has an
+empty heading. A change to the heading's case, level or body counts as a change.
+Source comments and the generated links appendix are excluded. Literal code
+examples remain part of their sections.
+
+- `counts` gives `added`, `removed`, `changed` and `unchanged` totals across both
+  documents. `total` counts sections matching the current filter before paging.
+- Each changed section can include `a_source` and `b_source`. These contain the
+  exact `quote`, half-open Unicode offsets `start_char` and `end_char`, a one-based
+  `source_line` and an optional `tile_index`. The comparison looks for the first
+  visible difference even deep in a long section. A missing side or a change
+  confined to a hidden link target can leave a source null.
+- With `changes_only: true`, each excerpt shows the corresponding quotation,
+  up to the smaller of `max_chars_per_section` and 512 characters. Use zero for
+  counts and section metadata without quotations.
+- Resume with the same filters, `offset` set to `next_offset`, and both returned
+  digests `a_markdown_sha256` and `b_markdown_sha256`. A null `next_offset` marks
+  the end. A stale digest returns HTTP 409 with `stale_capture`. Nonzero offsets
+  without both hashes return HTTP 422. The page limit is 1–100 and defaults
+  to 25 in changes-only mode.
+
+By default the API includes unchanged sections, prefix excerpts and the full
+link sets (`links_a_only`, `links_b_only` and `links_common`). Omit `limit` for
+the full comparison or use `include_links: false` to keep each page small.
+Each Markdown input can be up to 4 MiB. Check `partial` and `warnings` before
+interpreting a missing section as a removal from the original page.
+
+### Review and verify changes from the CLI
+
+```bash
+mdwb agent diff "$before" "$after" --limit 10
+mdwb agent diff "$before" "$after" --limit 10 --offset "$next_offset" \
+  --a-markdown-sha256 "$a_markdown_sha256" --b-markdown-sha256 "$b_markdown_sha256"
+```
+
+The agent command returns ten changes per page by default, omits link sets
+and limits excerpts to 240 characters. Add `--all-sections` to see unchanged
+sections and prefix excerpts. If another page is available, the first entry
+in `next_actions` is the complete continuation command. Each available source
+also has an `agent read` command and, when a source tile is identified, an
+`agent cite` command to verify the quotation against the saved PNG. These
+commands carry the digest and source offset for the correct side of the
+comparison. A partial capture returns exit status 2 with its warnings.
+
 ### Page through extracted numbers and dates
 
 `GET /jobs/{id}/values` returns visible numeric and date occurrences from a
