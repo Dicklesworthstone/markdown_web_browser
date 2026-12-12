@@ -352,7 +352,7 @@ class BrowserState {
     constructor() {
         this.history = [];
         this.currentIndex = -1;
-        this.cache = new Map(); // [capture mode, URL] -> { markdown, jobId, timestamp }
+        this.cache = new Map(); // Live captures only. Saved results are addressed by job ID.
         this.currentView = 'rendered'; // 'rendered' or 'raw'
         this.currentJobId = null;
         this.currentMarkdown = null;
@@ -387,16 +387,15 @@ class BrowserState {
         return null;
     }
 
-    pushUrl(url, mode) {
+    pushEntry(entry) {
         // Remove any forward history when navigating to new URL
         this.history = this.history.slice(0, this.currentIndex + 1);
-        this.history.push({ url, mode });
+        this.history.push(entry);
         this.currentIndex = this.history.length - 1;
-        this.currentUrl = url;
     }
 
-    getCached(url, mode = 'screenshot') {
-        const key = JSON.stringify([mode, url]);
+    getCached(url, mode = 'screenshot', ocrPolicy = '') {
+        const key = JSON.stringify([mode, ocrPolicy, url]);
         const cached = this.cache.get(key);
         if (!cached) return null;
 
@@ -411,8 +410,8 @@ class BrowserState {
         return cached;
     }
 
-    setCached(url, markdown, jobId, mode = 'screenshot') {
-        this.cache.set(JSON.stringify([mode, url]), {
+    setCached(url, markdown, jobId, mode = 'screenshot', ocrPolicy = '') {
+        this.cache.set(JSON.stringify([mode, ocrPolicy, url]), {
             markdown,
             jobId,
             timestamp: Date.now()
@@ -424,6 +423,7 @@ const state = new BrowserState();
 let navigationController = null;
 let exportController = null;
 let previewExport = null;
+let savedController = null;
 
 class CaptureStoppedError extends Error {}
 
@@ -442,10 +442,18 @@ const elements = {
     captureControlStatus: null,
     profileSelect: null,
     captureMode: null,
+    ocrPolicy: null,
+    savedDialog: null,
+    savedForm: null,
+    savedStatus: null,
+    savedResults: null,
+    savedPrevious: null,
+    savedNext: null,
 
     // View toggle
     renderedBtn: null,
     rawBtn: null,
+    downloadMdBtn: null,
     previewHtmlBtn: null,
     exportPdfBtn: null,
     exportPreview: null,
@@ -511,9 +519,17 @@ function init() {
     elements.captureControlStatus = document.getElementById('capture-control-status');
     elements.profileSelect = document.getElementById('profile');
     elements.captureMode = document.getElementById('capture-mode');
+    elements.ocrPolicy = document.getElementById('ocr-policy');
+    elements.savedDialog = document.getElementById('saved-captures');
+    elements.savedForm = document.getElementById('saved-search');
+    elements.savedStatus = document.getElementById('saved-status');
+    elements.savedResults = document.getElementById('saved-results');
+    elements.savedPrevious = document.getElementById('saved-previous');
+    elements.savedNext = document.getElementById('saved-next');
 
     elements.renderedBtn = document.getElementById('rendered-btn');
     elements.rawBtn = document.getElementById('raw-btn');
+    elements.downloadMdBtn = document.getElementById('download-md-btn');
     elements.previewHtmlBtn = document.getElementById('preview-html-btn');
     elements.exportPdfBtn = document.getElementById('export-pdf-btn');
     elements.exportPreview = document.getElementById('export-preview');
@@ -560,6 +576,8 @@ function init() {
         state.currentIndex = -1;
         state.currentUrl = null;
         elements.urlInput.value = '';
+        elements.captureMode.value = 'screenshot';
+        elements.ocrPolicy.value = '';
         updateNavigationButtons();
         clearCaptureDisplay();
         setStatus('Access changed. Load a page to continue.');
@@ -568,6 +586,7 @@ function init() {
 
 function clearCaptureDisplay() {
     navigationController?.abort();
+    closeSavedCaptures();
     resetCaptureControls();
     state.cache.clear();
     state.currentJobId = null;
@@ -590,6 +609,18 @@ function attachEventListeners() {
     elements.refreshBtn.addEventListener('click', handleRefresh);
     elements.goBtn.addEventListener('click', handleGo);
     elements.stopCaptureBtn?.addEventListener('click', handleStopCapture);
+    document.getElementById('saved-btn').addEventListener('click', () => {
+        elements.savedDialog.showModal();
+        listSavedCaptures();
+    });
+    document.getElementById('saved-close').addEventListener('click', closeSavedCaptures);
+    elements.savedDialog.addEventListener('close', () => {
+        if (!elements.savedDialog.open) closeSavedCaptures();
+    });
+    elements.savedForm.addEventListener('submit', event => {
+        event.preventDefault();
+        listSavedCaptures();
+    });
 
     // URL input
     elements.urlInput.addEventListener('keydown', (e) => {
@@ -601,6 +632,11 @@ function attachEventListeners() {
     // View toggle
     elements.renderedBtn.addEventListener('click', () => switchView('rendered'));
     elements.rawBtn.addEventListener('click', () => switchView('raw'));
+    elements.downloadMdBtn.addEventListener('click', () => {
+        if (!state.currentJobId || state.currentMarkdown === null) return;
+        const blob = new Blob([state.currentMarkdown], { type: 'text/markdown;charset=utf-8' });
+        downloadDocument(blob, state.currentJobId, 'md');
+    });
     elements.previewHtmlBtn?.addEventListener('click', () => exportCapture('html'));
     elements.exportPdfBtn?.addEventListener('click', () => exportCapture('pdf'));
     elements.closeExportBtn?.addEventListener('click', closeExportPreview);
@@ -644,17 +680,79 @@ function attachEventListeners() {
 // NAVIGATION HANDLERS
 // ============================================================================
 
+function closeSavedCaptures() {
+    if (elements.savedDialog.open) elements.savedDialog.close();
+    savedController?.abort();
+    savedController = null;
+    elements.savedForm.reset?.();
+    elements.savedResults.textContent = '';
+    elements.savedStatus.textContent = '';
+    elements.savedPrevious.onclick = elements.savedNext.onclick = null;
+}
+
+function savedCaptureRow(job) {
+    const row = document.createElement('li');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = job.url;
+    const detail = document.createElement('small');
+    const date = job.finished_at || job.created_at;
+    detail.textContent = [
+        date && new Date(date).toLocaleString(), job.id,
+        job.cache_hit && 'Cache hit', ...(job.tags || []),
+    ].filter(Boolean).join(' · ');
+    button.append(detail);
+    button.addEventListener('click', () => {
+        closeSavedCaptures();
+        loadUrl(job.url, { savedJobId: job.id });
+    });
+    row.append(button);
+    return row;
+}
+
+async function listSavedCaptures(offset = 0, filters = new FormData(elements.savedForm)) {
+    const limit = 10;
+    const params = new URLSearchParams({ state: 'DONE', limit, offset });
+    for (const [name, value] of filters) {
+        if (value.trim()) params.set(name, value.trim());
+    }
+    savedController?.abort();
+    savedController = new AbortController();
+    const { signal } = savedController;
+    const { savedResults, savedStatus, savedPrevious, savedNext } = elements;
+    savedResults.replaceChildren();
+    savedPrevious.disabled = savedNext.disabled = true;
+    savedStatus.textContent = 'Finding saved captures…';
+    try {
+        const response = await fetch(`/jobs?${params}`, { headers: authHeaders(), signal, cache: 'no-store' });
+        if (response.status === 401) throw new Error('Sign in to find your saved captures.');
+        if (!response.ok) throw new Error(`Could not list captures (HTTP ${response.status}).`);
+        const { items, total } = await response.json();
+        signal.throwIfAborted();
+        const end = offset + items.length;
+        savedResults.replaceChildren(...items.map(savedCaptureRow));
+        savedResults.scrollTop = 0;
+        savedStatus.textContent = items.length ? `${offset + 1}–${end} of ${total}` : 'No completed captures found.';
+        savedPrevious.disabled = offset === 0;
+        savedNext.disabled = end >= total || !items.length;
+        savedPrevious.onclick = () => listSavedCaptures(Math.max(0, offset - limit), filters);
+        savedNext.onclick = () => listSavedCaptures(end, filters);
+    } catch (error) {
+        if (!signal.aborted) savedStatus.textContent = error.message;
+    }
+}
+
 async function handleBack() {
     const entry = state.goBack();
     if (entry) {
-        await loadUrl(entry.url, { skipHistory: true, mode: entry.mode });
+        await loadUrl(entry.url, { ...entry, skipHistory: true });
     }
 }
 
 async function handleForward() {
     const entry = state.goForward();
     if (entry) {
-        await loadUrl(entry.url, { skipHistory: true, mode: entry.mode });
+        await loadUrl(entry.url, { ...entry, skipHistory: true });
     }
 }
 
@@ -678,10 +776,13 @@ async function handleGo() {
 async function handleRetry() {
     if (state.currentUrl) {
         const pending = state.pendingCapture;
-        if (pending && !['FAILED', 'CANCELLED'].includes(pending.state) && pending.payload.url === state.currentUrl) {
+        const entry = state.history[state.currentIndex];
+        if (entry?.savedJobId) {
+            await loadUrl(entry.url, { ...entry, skipHistory: true });
+        } else if (pending && !['FAILED', 'CANCELLED'].includes(pending.state) && pending.payload.url === state.currentUrl) {
             await loadUrl(state.currentUrl, { skipHistory: true, resumeCapture: pending });
         } else {
-            await loadUrl(state.currentUrl, { skipHistory: true, reuseCache: false });
+            await loadUrl(state.currentUrl, { ...entry, skipHistory: true, reuseCache: false });
         }
     }
 }
@@ -748,14 +849,18 @@ function normalizeInput(input) {
 // ============================================================================
 
 async function loadUrl(url, options = {}) {
-    const { skipHistory = false, reuseCache = true, resumeCapture = null } = options;
+    const { skipHistory = false, reuseCache = true, resumeCapture = null, savedJobId = null } = options;
     // A lost admission response must recover the original request even when
     // the selector has since changed. Keep history and the cache on that mode.
     const mode = resumeCapture ? (resumeCapture.payload.capture_mode || 'screenshot')
-        : (options.mode || elements.captureMode.value);
+        : (options.mode || elements.captureMode.value || 'screenshot');
+    const ocrPolicy = resumeCapture ? (resumeCapture.payload.ocr_policy || '')
+        : (options.ocrPolicy ?? elements.ocrPolicy.value ?? '');
     elements.captureMode.value = mode;
-    if (!reuseCache) state.cache.delete(JSON.stringify([mode, url]));
+    elements.ocrPolicy.value = ocrPolicy;
+    if (!reuseCache) state.cache.delete(JSON.stringify([mode, ocrPolicy, url]));
     navigationController?.abort();
+    if (elements.savedDialog.open) closeSavedCaptures();
     resetCaptureControls();
     const controller = new AbortController();
     navigationController = controller;
@@ -771,10 +876,11 @@ async function loadUrl(url, options = {}) {
     elements.urlInput.value = url;
 
     // Update history
+    const entry = { url, mode, ocrPolicy, savedJobId };
     if (!skipHistory) {
-        state.pushUrl(url, mode);
+        state.pushEntry(entry);
     } else if (state.currentIndex >= 0) {
-        state.history[state.currentIndex] = { url, mode };
+        state.history[state.currentIndex] = entry;
     }
     state.currentUrl = url;
 
@@ -787,7 +893,8 @@ async function loadUrl(url, options = {}) {
     // Check cache first
     // Profile state may be refreshed by another tab or capture. Let the server
     // compare the current revision before reusing an authenticated result.
-    const cached = !resumeCapture && reuseCache && !elements.profileSelect?.value ? state.getCached(url, mode) : null;
+    const cached = !savedJobId && !resumeCapture && reuseCache && !elements.profileSelect?.value
+        ? state.getCached(url, mode, ocrPolicy) : null;
     if (cached) {
         state.currentJobId = cached.jobId;
         setStatus(`Loaded from cache: ${url}`);
@@ -798,13 +905,29 @@ async function loadUrl(url, options = {}) {
 
     // Start loading
     try {
+        if (savedJobId) {
+            setLoading(true, 'Opening saved capture…');
+            const [markdown, settings] = await Promise.all([
+                fetchMarkdown(savedJobId, signal),
+                savedCaptureSettings(savedJobId, signal),
+            ]);
+            signal.throwIfAborted();
+            Object.assign(entry, settings);
+            elements.captureMode.value = entry.mode;
+            elements.ocrPolicy.value = entry.ocrPolicy;
+            state.currentJobId = savedJobId;
+            displayMarkdown(markdown);
+            setStatus(`Saved capture ${savedJobId} · ${url}`);
+            setLoading(false);
+            return;
+        }
         setLoading(true, 'Submitting capture job...');
         setStatus(`Loading: ${url}`);
 
         // Retain the original options and operation key before the first POST.
         // A lost response is uncertain admission, including an HTTP 5xx from a
         // proxy. Retry must recover this operation without changing cache policy.
-        const operation = resumeCapture || newCaptureOperation(url, reuseCache, mode);
+        const operation = resumeCapture || newCaptureOperation(url, reuseCache, mode, ocrPolicy);
         state.pendingCapture = operation;
         const jobId = operation.jobId || await submitCaptureJob(operation, signal);
         signal.throwIfAborted();
@@ -824,7 +947,7 @@ async function loadUrl(url, options = {}) {
         signal.throwIfAborted();
 
         // Cache the result
-        state.setCached(url, markdown, jobId, mode);
+        state.setCached(url, markdown, jobId, mode, ocrPolicy);
 
         // Display
         displayMarkdown(markdown);
@@ -836,6 +959,11 @@ async function loadUrl(url, options = {}) {
     } catch (error) {
         if (signal.aborted) return;
         resetCaptureControls();
+        if (savedJobId) {
+            showError('Could not open saved capture', error.message);
+            setLoading(false);
+            return;
+        }
         const stopped = error instanceof CaptureStoppedError;
         if (!stopped) console.error('Failed to load URL:', error);
         if (state.currentPreview?.markdown) {
@@ -853,9 +981,27 @@ async function loadUrl(url, options = {}) {
 // API CALLS
 // ============================================================================
 
-function newCaptureOperation(url, reuseCache, mode) {
+async function savedCaptureSettings(jobId, signal) {
+    const response = await fetch(`/jobs/${encodeURIComponent(jobId)}/manifest.json`, {
+        headers: authHeaders(), signal, cache: 'no-store',
+    });
+    // Older captures can retain Markdown after the manifest has been pruned.
+    const manifest = response.ok ? await response.json() : {};
+    const request = manifest.request_options || {};
+    const mode = request.capture_mode || (manifest.browser_transport === 'pdfium' ? 'pdf' : 'screenshot');
+    const ocrPolicy = String(request.ocr_policy ?? manifest.requested_ocr_policy ??
+        (['focr', 'tesseract'].includes(manifest.backend_id) ? manifest.backend_id : '')).toLowerCase();
+    // Only restore supported controls. A saved login remains a user's explicit choice.
+    return {
+        mode: Array.from(elements.captureMode.options).some(o => o.value === mode) ? mode : 'screenshot',
+        ocrPolicy: Array.from(elements.ocrPolicy.options).some(o => o.value === ocrPolicy) ? ocrPolicy : '',
+    };
+}
+
+function newCaptureOperation(url, reuseCache, mode, ocrPolicy) {
     const payload = { url, reuse_cache: reuseCache };
     if (mode !== 'screenshot') payload.capture_mode = mode;
+    if (ocrPolicy) payload.ocr_policy = ocrPolicy;
     if (elements.profileSelect?.value) payload.profile_id = elements.profileSelect.value;
     const bytes = new Uint8Array(16);
     crypto.getRandomValues(bytes);
@@ -980,6 +1126,7 @@ async function fetchMarkdownPreview(jobId, after, signal) {
 async function fetchMarkdown(jobId, signal) {
     const response = await fetch(`/jobs/${encodeURIComponent(jobId)}/result.md`, {
         headers: authHeaders(),
+        cache: 'no-store',
         signal,
     });
 
@@ -1036,6 +1183,7 @@ function displayMarkdown(markdown) {
 
 function updateExportButtons() {
     const disabled = !state.currentJobId || state.currentMarkdown === null || exportController !== null;
+    elements.downloadMdBtn.disabled = disabled;
     if (elements.previewHtmlBtn) elements.previewHtmlBtn.disabled = disabled;
     if (elements.exportPdfBtn) elements.exportPdfBtn.disabled = disabled;
 }
@@ -1263,6 +1411,7 @@ function updateProgress(percentage, text = '') {
 // ============================================================================
 
 function handleKeyboardShortcuts(e) {
+    if (elements.savedDialog.open || elements.exportPreview?.open) return;
     // Alt + Left Arrow = Back
     if (e.altKey && e.key === 'ArrowLeft') {
         e.preventDefault();

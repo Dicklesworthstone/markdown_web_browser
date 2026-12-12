@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TypedDict
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import pytest
 import uvicorn
@@ -385,6 +385,93 @@ async def test_capture_mode_isolated_cache_history_and_retry(browser_page, ui_se
     assert errors == []
 
 
+async def test_ocr_policy_isolated_cache_history_and_retry(browser_page, ui_server):
+    page, errors = browser_page
+    _, state = ui_server
+    policy = page.get_by_role("combobox", name="OCR policy")
+    url = "https://example.com/document.pdf"
+    await page.locator("#capture-mode").select_option("pdf")
+    for value in ("", "tesseract", "focr", "tesseract"):
+        await policy.select_option(value)
+        await page.evaluate("url => window.mdwbBrowser.loadUrl(url)", url)
+    assert [item.get("ocr_policy") for item in state["requests"]] == [None, "tesseract", "focr"]
+    await expect(page.locator("#rendered-content")).to_contain_text("Job: 2")
+    await page.keyboard.press("Alt+ArrowLeft")
+    await expect(policy).to_have_value("focr")
+    await expect(page.locator("#rendered-content")).to_contain_text("Job: 3")
+    state["fail_next"] = True
+    await page.locator("#refresh-btn").click()
+    await expect(page.locator("#error-message")).to_contain_text("fixture failure")
+    await policy.select_option("")
+    await page.locator("#retry-btn").click()
+    await expect(policy).to_have_value("focr")
+    await expect(page.locator("#rendered-content")).to_contain_text("Job: 4")
+    assert state["requests"][-1] == state["requests"][-2] == {
+        "url": url, "reuse_cache": False, "capture_mode": "pdf", "ocr_policy": "focr",
+    }
+    assert state["idempotency_keys"][-1] == state["idempotency_keys"][-2]
+    assert errors == []
+
+
+async def test_saved_versions_preserve_job_and_policy_until_refresh(browser_page, ui_server):
+    page, errors = browser_page
+    _, state = ui_server
+    url = "https://example.com/report.pdf"
+    jobs = [{"id": f"old-{i}", "url": url, "state": "DONE"} for i in range(11)]
+    state["jobs"].update({job["id"]: url for job in jobs})
+    seen = []
+
+    async def versions(route):
+        params = parse_qs(urlparse(route.request.url).query)
+        seen.append(params)
+        offset = int(params["offset"][0])
+        await route.fulfill(json={"items": jobs[offset:offset + 10], "total": len(jobs)})
+
+    await page.route("**/jobs?*", versions)
+    await page.route("**/jobs/old-0/manifest.json", lambda route: route.fulfill(
+        json={"backend_id": "focr"}
+    ))
+    await page.route("**/jobs/old-10/manifest.json", lambda route: route.fulfill(
+        json={"request_options": {"capture_mode": "pdf", "ocr_policy": "Tesseract"}}
+    ))
+    await page.evaluate("url => window.mdwbBrowser.loadUrl(url)", url)
+    await page.locator("#saved-btn").click()
+    await page.locator("#saved-results button").first.click()
+    content = page.locator("#rendered-content")
+    await expect(content).to_contain_text("Job: old-0")
+    await page.locator("#saved-btn").click()
+    await page.get_by_label("URL contains").fill("example.com/report")
+    await page.get_by_label("Exact tag").fill("work & notes")
+    async with page.expect_response("**/jobs?*tag=*"):
+        await page.get_by_role("button", name="Search", exact=True).click()
+    await page.locator("#saved-next").click()
+    await expect(page.locator("#saved-status")).to_have_text("11–11 of 11")
+    assert seen[-1] == {
+        "state": ["DONE"], "offset": ["10"], "limit": ["10"],
+        "url_contains": ["example.com/report"], "tag": ["work & notes"],
+    }
+    await page.route("**/jobs/old-10/result.md", lambda route: route.fulfill(status=404), times=1)
+    await page.locator("#saved-results button").click()
+    await expect(page.locator("#error-title")).to_contain_text("Could not open saved capture")
+    await expect(page.locator("#download-md-btn")).to_be_disabled()
+    await page.locator("#retry-btn").click()
+    await expect(content).to_contain_text("Job: old-10")
+    await page.keyboard.press("Alt+ArrowLeft")
+    await expect(content).to_contain_text("Job: old-0")
+    await expect(page.locator("#ocr-policy")).to_have_value("focr")
+    await page.keyboard.press("Alt+ArrowRight")
+    await expect(content).to_contain_text("Job: old-10")
+    await expect(page.locator("#capture-mode")).to_have_value("pdf")
+    await expect(page.locator("#ocr-policy")).to_have_value("tesseract")
+    assert len(state["requests"]) == 1
+    await page.locator("#refresh-btn").click()
+    await expect(content).to_contain_text("Job: 13")
+    assert state["requests"][-1] == {
+        "url": url, "reuse_cache": False, "capture_mode": "pdf", "ocr_policy": "tesseract",
+    }
+    assert errors == []
+
+
 async def test_dashboard_forwards_explicit_pdf_mode(browser_page, ui_server):
     page, errors = browser_page
     base, state = ui_server
@@ -568,6 +655,12 @@ async def test_account_switch_in_another_tab_clears_private_navigation(browser_p
     await page.evaluate("window.mdwbBrowser.loadUrl('https://example.com/private-error')")
     await expect(page.locator("#back-btn")).to_be_enabled()
     await expect(page.locator("#error-message")).to_contain_text("fixture failure")
+    await page.route("**/jobs?*", lambda route: route.fulfill(json={
+        "items": [{"id": "1", "url": "https://example.com/private-success"}], "total": 1,
+    }))
+    await page.locator("#saved-btn").click()
+    await expect(page.locator("#saved-results")).to_contain_text("private-success")
+    await page.get_by_label("Exact tag").fill("private-tag")
 
     peer = await page.context.new_page()
     try:
@@ -579,6 +672,9 @@ async def test_account_switch_in_another_tab_clears_private_navigation(browser_p
         await expect(page.locator("#back-btn")).to_be_disabled()
         await expect(page.locator("#forward-btn")).to_be_disabled()
         await expect(page.locator("#error-message")).to_have_text("")
+        await expect(page.locator("#saved-captures")).to_be_hidden()
+        await expect(page.locator("#saved-results")).to_have_text("")
+        await expect(page.locator("#saved-search input[name=tag]")).to_have_value("")
         await expect(page.locator("#rendered-content")).to_have_text("")
         await expect(page.locator("#raw-content")).to_have_text("")
         assert await page.evaluate("""() => {
@@ -1163,6 +1259,40 @@ async def search_browser(tmp_path, monkeypatch):
         listener.close()
         store.engine.dispose()
         assert not thread.is_alive(), "actual search API server did not shut down"
+
+
+async def test_saved_browser_opens_owned_markdown_and_exports_without_recapture(search_browser, monkeypatch):
+    page = search_browser.page
+    monkeypatch.setattr(main, "settings", replace(
+        main.settings, rendering=replace(main.settings.rendering, executable="missing-fmd")
+    ))
+    await page.goto(urljoin(page.url, "/browser"))
+    await page.set_viewport_size({"width": 390, "height": 844})
+    await page.locator("#saved-btn").click()
+    await expect(page.locator("#saved-results button")).to_have_count(2)
+    assert "bob-private" not in await page.content()
+    assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    await page.get_by_label("URL contains").fill("pricing")
+    await page.get_by_label("URL contains").press("Enter")
+    await expect(page.locator("#saved-results button")).to_have_count(1)
+    await page.locator("#saved-results button").click()
+    await expect(page.locator("#rendered-content")).to_contain_text("The monthly invoice costs $19.")
+    await expect(page.locator("#url-input")).to_have_value("https://example.org/alice-pricing")
+    async with page.expect_download() as saving:
+        await page.locator("#download-md-btn").click()
+    download = await saving.value
+    assert download.suggested_filename == "mdwb-alice-pricing.md"
+    markdown = search_browser.markdown["alice-pricing"].encode()
+    assert (await download.path()).read_bytes() == markdown
+    await page.locator("#preview-html-btn").click()
+    await expect(page.locator("#status-text")).to_contain_text("Install fmd")
+    assert ("POST", "/jobs/alice-pricing/exports", {
+        "format": "html", "markdown_sha256": hashlib.sha256(markdown).hexdigest(),
+    }) in search_browser.requests
+    assert not any(
+        method == "POST" and path == "/jobs" for method, path, _ in search_browser.requests
+    )
+    assert search_browser.errors == []
 
 
 async def _search_captures(page, query, *, mode="lexical", scope="all"):

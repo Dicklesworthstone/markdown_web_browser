@@ -49,6 +49,7 @@
 
             <!-- View toggle -->
             <div class="export-controls" aria-label="Export captured page">
+                <button id="download-md-btn" class="export-btn" disabled>Download .md</button>
                 <button id="preview-html-btn" class="export-btn" disabled>HTML preview</button>
                 <button id="export-pdf-btn" class="export-btn" disabled>Download PDF</button>
             </div>
@@ -73,14 +74,29 @@
 
         <!-- Status bar (below chrome, above content) -->
         <div class="profile-controls">
-            <label for="capture-mode">Capture</label>
-            <select id="capture-mode" name="capture_mode" title="PDF capture uses direct downloads without saved logins">
-                <option value="screenshot">Web page</option>
-                <option value="auto">Auto (.pdf links)</option>
-                <option value="pdf">PDF document</option>
-            </select>
-            <label for="profile">Saved login</label>
-            <select id="profile" name="profile_id"><option value="">No saved login</option></select>
+            <button id="saved-btn" type="button" class="export-btn" aria-haspopup="dialog">Saved captures</button>
+            <label>Capture
+                <select id="capture-mode" name="capture_mode" title="PDF capture uses direct downloads without saved logins">
+                    <option value="screenshot">Web page</option>
+                    <option value="auto">Auto (.pdf links)</option>
+                    <option value="pdf">PDF document</option>
+                </select>
+            </label>
+            <label>OCR policy
+                <select id="ocr-policy" name="ocr_policy">
+                    <option value="">Server default</option>
+                    <option value="luna">GPT-6 Luna (OpenAI)</option>
+                    <option value="haiku">Claude Haiku 5.5 (Anthropic)</option>
+                    <option value="hydrogen">Gemini 4 Hydrogen (Google)</option>
+                    <option value="tesseract">Tesseract (local CPU text)</option>
+                    <option value="focr">FrankenOCR (local)</option>
+                    <option value="olmocr-2-7b-1025-fp8">olmOCR-2-7B-1025-FP8</option>
+                    <option value="olmocr-2-7b-1025">olmOCR-2-7B-1025 (FP16)</option>
+                </select>
+            </label>
+            <label>Saved login
+                <select id="profile" name="profile_id"><option value="">No saved login</option></select>
+            </label>
             <div data-profile-manager></div>
         </div>
         <div class="status-bar" id="status-bar">
@@ -111,10 +127,10 @@
                         <p>Enter a URL in the address bar above to capture and view any webpage as markdown.</p>
                         <h2>How it works:</h2>
                         <ol>
+                            <li>Choose Web page, PDF document, or Auto for links ending in .pdf</li>
                             <li>Enter a URL and press Enter or click Go</li>
-                            <li>The page will be captured using headless Chrome</li>
-                            <li>Screenshots are sent to OLMoCR for text extraction</li>
-                            <li>You get clean, readable markdown!</li>
+                            <li>The selected OCR policy extracts text from the captured pages</li>
+                            <li>Use Saved captures to read a previous result without visiting the site again</li>
                         </ol>
                         <h2>Features:</h2>
                         <ul>
@@ -143,6 +159,27 @@
             </div>
         </div>
     </div>
+
+    <dialog id="saved-captures" aria-labelledby="saved-title" class="export-preview">
+        <div class="export-preview-heading">
+            <div>
+                <h2 id="saved-title">Saved captures</h2>
+                <p>Open a completed capture without revisiting its URL. Refresh starts a new capture with your current settings.</p>
+            </div>
+            <button type="button" id="saved-close" class="export-btn">Close</button>
+        </div>
+        <form id="saved-search" autocomplete="off" role="search">
+            <label>URL contains<input type="search" name="url_contains" autofocus></label>
+            <label>Exact tag<input type="search" name="tag"></label>
+            <button type="submit" class="export-btn">Search</button>
+        </form>
+        <div class="saved-pages">
+            <p id="saved-status" role="status"></p>
+            <button type="button" class="export-btn" id="saved-previous" disabled>Previous</button>
+            <button type="button" class="export-btn" id="saved-next" disabled>Next</button>
+        </div>
+        <ol id="saved-results"></ol>
+    </dialog>
 
     <dialog id="export-preview" class="export-preview" aria-labelledby="export-preview-title">
         <div class="export-preview-heading">
