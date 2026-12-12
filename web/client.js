@@ -50,6 +50,28 @@ export function renderSafeHtml(element, value) {
   }
 }
 
+// Bound reads even when an intermediary omits Content-Length.
+export async function readSourceBytes(response, signal, maxMiB, label) {
+  if (!response.ok) throw new Error(`${label} unavailable (HTTP ${response.status}).`);
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxMiB * 1024 * 1024) throw new Error(`${label} exceeds the ${maxMiB} MiB preview limit.`);
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel();
+    reader.releaseLock();
+  }
+  return new Blob(chunks).arrayBuffer();
+}
+
 // Resolve a PNG only on our authenticated origin. A source record is never
 // authority to send credentials to a URL supplied in capture metadata.
 export async function verifiedTile(jobId, tile, headers, signal) {
@@ -62,26 +84,7 @@ export async function verifiedTile(jobId, tile, headers, signal) {
   const response = await fetch(`/jobs/${encodeURIComponent(jobId)}/artifact/${path}`, {
     headers, credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal,
   });
-  if (!response.ok) throw new Error(`Source screenshot unavailable (HTTP ${response.status}).`);
-  // Bound reads even when an intermediary omits Content-Length.
-  const reader = response.body.getReader();
-  const chunks = [];
-  let size = 0;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      signal.throwIfAborted();
-      if (done) break;
-      size += value.byteLength;
-      if (size > 32 * 1024 * 1024) throw new Error('Source screenshot exceeds the 32 MiB preview limit.');
-      chunks.push(value);
-    }
-  } finally {
-    await reader.cancel();
-    reader.releaseLock();
-  }
-  const blob = new Blob(chunks, { type: 'image/png' });
-  const bytes = await blob.arrayBuffer();
+  const bytes = await readSourceBytes(response, signal, 32, 'Source screenshot');
   const signature = new Uint8Array(bytes, 0, Math.min(8, bytes.byteLength));
   if (signature.length !== 8 || ![137, 80, 78, 71, 13, 10, 26, 10].every((value, i) => value === signature[i])) {
     throw new Error('The source screenshot is not a PNG.');
@@ -89,8 +92,13 @@ export async function verifiedTile(jobId, tile, headers, signal) {
   const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)))
     .map(value => value.toString(16).padStart(2, '0')).join('');
   if (digest !== tile.sha256) throw new Error('The screenshot changed after source verification. Try again.');
+  const png = new DataView(bytes);
+  if (bytes.byteLength < 24 || png.getUint32(12) !== 0x49484452 ||
+      png.getUint32(16) * png.getUint32(20) > 32 * 1024 * 1024) {
+    throw new Error('Invalid PNG header or screenshot above the 32 megapixel preview limit.');
+  }
   signal.throwIfAborted();
-  return blob;
+  return new Blob([bytes], { type: 'image/png' });
 }
 
 export function verifiedCitationTile(citation, jobId, hash, span, headers, signal) {

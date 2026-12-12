@@ -1335,6 +1335,56 @@ async def test_saved_browser_opens_owned_markdown_and_exports_without_recapture(
     assert search_browser.errors == []
 
 
+async def test_source_gallery_verifies_one_private_page_at_a_time(search_browser):
+    page, store = search_browser.page, search_browser.store
+    job_id = "alice-pricing"
+    second = replace(_fixture_tile("Another page."), index=1)
+    store.write_tiles(job_id=job_id, tiles=[search_browser.tile, second])
+    manifest = {
+        **store.read_manifest(job_id), "tiles_total": 2, "browser_transport": "pdfium",
+        "artifact_sha256": store.capture_file_hashes(job_id),
+    }
+    store.write_manifest(job_id=job_id, manifest=manifest)
+    await page.goto(urljoin(page.url, "/browser"))
+    await expect(page.locator("#source-open")).to_be_hidden()
+    await page.locator("#saved-btn").click()
+    await page.locator(".saved-open").filter(has_text=job_id).click()
+    await page.locator("#source-open").click()
+    status = page.locator("#source-status")
+    await expect(status).to_contain_text("PDF page 1 · Verified")
+    await expect(page.locator("#source-prev")).to_be_disabled()
+    await expect(page.locator("#source-count")).to_have_text("2")
+    images = [path for _, path, _ in search_browser.requests if path.endswith(".png")]
+    assert images == ["/jobs/alice-pricing/artifact/artifact/tiles/tile_0000.png"]
+    await page.locator("#source-next").click()
+    await expect(status).to_contain_text("PDF page 2 · Verified")
+    await expect(page.locator("#source-next")).to_be_disabled()
+    async with page.expect_download() as saving:
+        await page.locator("#source-download").click()
+    download = await saving.value
+    assert (await download.path()).read_bytes() == second.png_bytes
+
+    # A changed screenshot must neither render nor remain downloadable.
+    await page.route("**/tiles/tile_0000.png", lambda route: route.fulfill(
+        content_type="image/png", body=second.png_bytes,
+    ), times=1)
+    await page.locator("#source-position").fill("1")
+    await page.locator("#source-position").press("Enter")
+    await expect(status).to_contain_text("changed after source verification")
+    await expect(page.locator("#source-content img")).to_have_count(0)
+    await expect(page.locator("#source-download")).to_be_disabled()
+    await page.keyboard.press("Escape")
+    await expect(page.locator("#source-controls")).to_be_hidden()
+
+    # Even a correctly hashed PNG cannot replace the published tile index.
+    store.write_tiles(job_id=job_id, tiles=[replace(second, index=0), second])
+    await page.locator("#source-open").click()
+    await expect(status).to_contain_text("screenshot index differs")
+    await expect(page.locator("#source-content img")).to_have_count(0)
+    assert not any(method == "POST" and path == "/jobs" for method, path, _ in search_browser.requests)
+    assert search_browser.errors == []
+
+
 async def test_saved_comparison_pins_both_revisions_and_verifies_the_source(search_browser):
     page, store = search_browser.page, search_browser.store
     token = AUTH_CONTEXT.set(authenticate(search_browser.keys["alice"], store, main.settings))

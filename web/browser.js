@@ -1,5 +1,5 @@
 // Markdown Web Browser - Main logic
-import { renderSafeHtml, setupAuthentication, setupProfiles, sourceHighlight, verifiedCitationTile } from './client.js';
+import { readSourceBytes, renderSafeHtml, setupAuthentication, setupProfiles, sourceHighlight, verifiedCitationTile, verifiedTile } from './client.js';
 
 // ============================================================================
 // CONSTANTS & CONFIGURATION
@@ -456,6 +456,7 @@ const elements = {
     savedNext: null,
     compareDialog: null,
     sourceDialog: null,
+    sourceBtn: null,
 
     // View toggle
     renderedBtn: null,
@@ -537,6 +538,7 @@ function init() {
     elements.savedNext = document.getElementById('saved-next');
     elements.compareDialog = document.getElementById('compare-captures');
     elements.sourceDialog = document.getElementById('source-preview');
+    elements.sourceBtn = document.getElementById('source-open');
 
     elements.renderedBtn = document.getElementById('rendered-btn');
     elements.rawBtn = document.getElementById('raw-btn');
@@ -633,6 +635,7 @@ function attachEventListeners() {
     document.getElementById('saved-close').addEventListener('click', closeSavedCaptures);
     document.getElementById('compare-close').addEventListener('click', closeComparison);
     document.getElementById('source-close').addEventListener('click', closeSource);
+    elements.sourceBtn?.addEventListener('click', openSourceGallery);
     elements.compareDialog.addEventListener('close', () => {
         if (!elements.compareDialog.open) closeComparison();
     });
@@ -837,14 +840,34 @@ async function postCaptureQuery(jobId, action, body, signal) {
     return response.json();
 }
 
-function closeSource() {
-    if (elements.sourceDialog.open) elements.sourceDialog.close();
+function clearSourceImage() {
     sourceController?.abort();
     sourceController = null;
     if (sourceObjectUrl) URL.revokeObjectURL(sourceObjectUrl);
     sourceObjectUrl = null;
+    const download = document.getElementById('source-download');
+    if (download) {
+        download.disabled = true;
+        download.onclick = null;
+    }
     document.getElementById('source-content').textContent = '';
     document.getElementById('source-status').textContent = '';
+}
+
+function closeSource() {
+    if (!elements.sourceDialog?.open && !sourceController) return;
+    if (elements.sourceDialog.open) elements.sourceDialog.close();
+    clearSourceImage();
+    const controls = document.getElementById('source-controls');
+    if (controls) {
+        controls.hidden = true;
+        controls.onsubmit = null;
+        document.getElementById('source-prev').onclick = null;
+        document.getElementById('source-next').onclick = null;
+        document.getElementById('source-position').value = '';
+        document.getElementById('source-position').removeAttribute('max');
+        document.getElementById('source-count').textContent = '';
+    }
 }
 
 async function displaySourceImage(blob, citation, signal) {
@@ -859,6 +882,93 @@ async function displaySourceImage(blob, citation, signal) {
     frame.append(image);
     if (citation.support === 'dom_element') frame.append(sourceHighlight(citation, image.naturalHeight));
     document.getElementById('source-content').append(frame);
+}
+
+async function loadSourceIndex(jobId, markdown, signal) {
+    const root = `/jobs/${encodeURIComponent(jobId)}`;
+    const options = { signal, headers: authHeaders(), cache: 'no-store', redirect: 'error' };
+    const read = async (path, label) => readSourceBytes(await fetch(root + path, options), signal, 8, label);
+    const [manifestBytes, indexBytes] = await Promise.all([
+        read('/manifest.json', 'Capture manifest'),
+        read('/artifact/artifact/artifacts.json', 'Screenshot index'),
+    ]);
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    const manifest = JSON.parse(decoder.decode(manifestBytes));
+    const hashes = manifest.artifact_sha256;
+    const published = hashes && Object.keys(hashes).length > 0;
+    if (published) {
+        const [textHash, indexHash] = await Promise.all([
+            exportDigest(new TextEncoder().encode(markdown)), exportDigest(indexBytes),
+        ]);
+        if (hashes['out.md'] !== textHash || hashes['artifact/artifacts.json'] !== indexHash) {
+            throw new Error('The open Markdown or screenshot index differs from the saved capture.');
+        }
+    }
+    const tiles = JSON.parse(decoder.decode(indexBytes));
+    if (!Array.isArray(tiles) || !tiles.length) throw new Error('No screenshots were retained for this capture.');
+    if (manifest.tiles_total != null && tiles.length !== manifest.tiles_total) {
+        throw new Error('The screenshot index has an unexpected number of images.');
+    }
+    return { tiles, published, pdf: manifest.browser_transport === 'pdfium' };
+}
+
+async function openSourceGallery() {
+    const jobId = state.currentJobId;
+    if (!jobId || state.currentMarkdown === null) return;
+    closeSource();
+    sourceController = new AbortController();
+    const { signal } = sourceController;
+    const status = document.getElementById('source-status');
+    const prev = document.getElementById('source-prev');
+    const next = document.getElementById('source-next');
+    const position = document.getElementById('source-position');
+    const download = document.getElementById('source-download');
+    const controls = document.getElementById('source-controls');
+    status.textContent = 'Checking the saved capture…';
+    elements.sourceDialog.showModal();
+    try {
+        const { tiles, published, pdf } = await loadSourceIndex(jobId, state.currentMarkdown, signal);
+        signal.throwIfAborted();
+        document.getElementById('source-count').textContent = tiles.length;
+        position.max = tiles.length;
+        controls.hidden = false;
+
+        // Fetch just the visible image, releasing the previous one even when
+        // the user advances while its bytes are still in flight.
+        async function show(index) {
+            if (!Number.isInteger(index) || index < 0 || index >= tiles.length) return;
+            clearSourceImage();
+            sourceController = new AbortController();
+            const { signal: imageSignal } = sourceController;
+            position.value = index + 1;
+            prev.disabled = index === 0;
+            next.disabled = index + 1 === tiles.length;
+            prev.onclick = () => show(index - 1);
+            next.onclick = () => show(index + 1);
+            status.textContent = 'Verifying screenshot…';
+            try {
+                const tile = tiles[index];
+                const blob = await verifiedTile(jobId, tile, authHeaders(), imageSignal);
+                await displaySourceImage(blob, { tile_index: tile.index }, imageSignal);
+                imageSignal.throwIfAborted();
+                const label = pdf ? `PDF page ${tile.index + 1}` : `Web page tile ${tile.index}`;
+                status.textContent = `${label} · ` + (published
+                    ? 'Verified against the saved capture.'
+                    : 'Image hash verified. This older capture has no published Markdown hash.');
+                download.onclick = () => downloadDocument(blob, `${jobId}-tile-${tile.index}`, 'png');
+                download.disabled = false;
+            } catch (error) {
+                if (!imageSignal.aborted) status.textContent = `Cannot show screenshot. ${error.message}`;
+            }
+        }
+        controls.onsubmit = event => {
+            event.preventDefault();
+            show(position.valueAsNumber - 1);
+        };
+        await show(0);
+    } catch (error) {
+        if (!signal.aborted) status.textContent = `Cannot open source images. ${error.message}`;
+    }
 }
 
 async function inspectExcerpt(jobId, hash, span) {
@@ -1532,6 +1642,7 @@ function updateReprocessButton() {
 function updateExportButtons() {
     updateReprocessButton();
     const disabled = !state.currentJobId || state.currentMarkdown === null || exportController !== null;
+    if (elements.sourceBtn) elements.sourceBtn.hidden = disabled;
     elements.downloadMdBtn.disabled = disabled;
     if (elements.previewHtmlBtn) elements.previewHtmlBtn.disabled = disabled;
     if (elements.exportPdfBtn) elements.exportPdfBtn.disabled = disabled;
@@ -1544,6 +1655,7 @@ function closeExportPreview() {
 }
 
 function clearExports() {
+    closeSource();
     exportController?.abort();
     exportController = null;
     closeExportPreview();
@@ -1761,7 +1873,7 @@ function updateProgress(percentage, text = '') {
 
 function handleKeyboardShortcuts(e) {
     if (elements.reprocessDialog?.open) return;
-    if (elements.savedDialog.open || elements.exportPreview?.open) return;
+    if (elements.savedDialog.open || elements.exportPreview?.open || elements.sourceDialog?.open) return;
     // Alt + Left Arrow = Back
     if (e.altKey && e.key === 'ArrowLeft') {
         e.preventDefault();

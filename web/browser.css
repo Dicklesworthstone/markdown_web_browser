@@ -208,6 +208,9 @@ body {
     border-radius: var(--radius-md);
 }
 .saved-pages { align-items: center; }
+#source-controls[hidden] { display: none; }
+#source-position { width: 5.5rem; padding: var(--spacing-xs); font: inherit; }
+#source-open { padding: 3px var(--spacing-sm); margin-left: var(--spacing-sm); }
 #saved-status { flex: 1; color: var(--color-text-secondary); }
 #saved-results { overflow-y: auto; list-style: none; }
 #saved-results li {

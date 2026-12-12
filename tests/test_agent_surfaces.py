@@ -2205,10 +2205,12 @@ const context = vm.createContext({
 });
 (async () => {
   const client = new vm.SyntheticModule(
-    ['renderSafeHtml', 'safeLink', 'setupAuthentication', 'setupProfiles'],
+    ['renderSafeHtml', 'safeLink', 'setupAuthentication', 'setupProfiles', 'sourceHighlight', 'verifiedCitationTile'],
     function() {
       this.setExport('renderSafeHtml', () => { throw new Error('Unexpected renderer call'); });
       this.setExport('safeLink', () => { throw new Error('Unexpected link renderer call'); });
+      this.setExport('sourceHighlight', () => { throw new Error('Unexpected highlight call'); });
+      this.setExport('verifiedCitationTile', () => { throw new Error('Unexpected screenshot request'); });
       this.setExport('setupAuthentication', async () => {});
       this.setExport('setupProfiles', ({ select, host }) => {
         assert.equal(select, null, 'Controls are mounted after module startup');
@@ -2260,7 +2262,7 @@ const context = vm.createContext({
     return run
 
 
-@pytest.mark.parametrize("policy", [None, "luna", "haiku", "hydrogen"])
+@pytest.mark.parametrize("policy", [None, "luna", "haiku", "hydrogen", "focr", "tesseract"])
 def test_frontend_capture_policy_submission_matches_public_schema(policy, run_stream_controls_in_node):
     from pathlib import Path
 
@@ -2276,7 +2278,7 @@ def test_frontend_capture_policy_submission_matches_public_schema(policy, run_st
     assert len(selected) == 1 and selected[0].get("value") == ""
     assert selected[0].get_text(strip=True) == "Server default"
     values = {option.get("value") for option in options}
-    assert {"luna", "haiku", "hydrogen"} <= values
+    assert {"luna", "haiku", "hydrogen", "focr", "tesseract"} <= values
 
     payload = run_stream_controls_in_node(policy if policy is not None else selected[0]["value"])
     validated = JobCreateRequest.model_validate(payload)
