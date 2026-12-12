@@ -39,6 +39,7 @@ from app.capture import (
     resolve_browser_transport,
 )
 from app.capture_warnings import CaptureWarningEntry
+from app.citations import _SourceEvidence
 from app.dedup import summarize_dedup_events
 from app.dom_links import (
     LinkRecord,
@@ -5154,12 +5155,14 @@ def _slugify(text: str) -> str:
 def _parse_markdown_sections(
     markdown: str, *, include_preamble: bool = False,
     navigation_base: str | None = None,
+    source_evidence: _SourceEvidence | None = None,
 ) -> list[dict[str, Any]]:
     """Split a stitched Markdown into heading + body sections.
 
     Keep Markdown links and literal code in bodies, but use the same parsed
     visibility/provenance as retrieval to distinguish real headings and source
-    comments from examples. Comparisons may include text before the first heading.
+    comments from examples. Comparisons reuse the canonical evidence to locate
+    their sections, including the text before the first heading.
     """
     if not markdown:
         return []
@@ -5168,7 +5171,7 @@ def _parse_markdown_sections(
     from app.citations import MarkdownHeading, _source_evidence, inline_markdown_links
     from app.dom_links import _http_source_url, is_hash_route
 
-    evidence = _source_evidence(markdown)
+    evidence = source_evidence or _source_evidence(markdown)
     headings: dict[int, MarkdownHeading] = {}
     links = inline_markdown_links(markdown, headings=headings)
     document_end = evidence.regions[-1][1]
@@ -5176,6 +5179,7 @@ def _parse_markdown_sections(
     anchors: set[str] = set()
     suffixes: dict[str, int] = {}
     sections: list[dict[str, Any]] = []
+    body_lines: list[str] = []
     current: dict[str, Any] | None = None
     offset = region_index = visible_index = body_start = 0
     for raw_line in markdown.splitlines(keepends=True):
@@ -5224,6 +5228,8 @@ def _parse_markdown_sections(
         heading = headings.get(line_start)
         if heading and heading_visible and not in_code:
             if current is not None:
+                current["body"] = "\n".join(body_lines)
+                body_lines.clear()
                 if "end_char" in current:
                     current["end_char"] = line_start
                 sections.append(current)
@@ -5240,7 +5246,7 @@ def _parse_markdown_sections(
                 "anchor": anchor,
                 "tile_indices": tiles,
             }
-            if navigation_base is not None:
+            if navigation_base is not None or source_evidence is not None:
                 key = heading.text.casefold()
                 occurrence = occurrences.get(key, 0)
                 occurrences[key] = occurrence + 1
@@ -5253,14 +5259,15 @@ def _parse_markdown_sections(
                 if not include_preamble or not line.strip():
                     continue
                 current = {"level": 0, "heading": "", "anchor": None, "body": "", "tile_indices": []}
+                if source_evidence is not None:
+                    current.update(occurrence=0, start_char=0, body_start_char=0, end_char=document_end)
             current["tile_indices"].extend(tile for tile in tiles if tile not in current["tile_indices"])
             if line_start < body_start:  # Setext continuation or underline
                 continue
-            if current["body"]:
-                current["body"] += "\n" + line
-            else:
-                current["body"] = line
+            if line or body_lines:
+                body_lines.append(line)
     if current is not None:
+        current["body"] = "\n".join(body_lines)
         sections.append(current)
     if navigation_base is not None and sections:
         starts = [s.get("start_char", -1) for s in sections]

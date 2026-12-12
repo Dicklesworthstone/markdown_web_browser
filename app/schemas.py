@@ -1111,6 +1111,28 @@ class JobDiffRequest(BaseModel):
     other_job_id: str = Field(..., min_length=1, max_length=128)
     include_links: bool = Field(default=True, description="Also diff link sets")
     max_chars_per_section: int = Field(default=2000, ge=0, le=50_000)
+    changes_only: bool = Field(default=False, strict=True, description="Show only changes with source-context excerpts")
+    offset: int = Field(default=0, ge=0, strict=True)
+    limit: int | None = Field(default=None, ge=1, le=100, strict=True)
+    a_markdown_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
+    b_markdown_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
+
+    @model_validator(mode="after")
+    def validate_page(self) -> JobDiffRequest:
+        if self.offset and not (self.a_markdown_sha256 and self.b_markdown_sha256):
+            raise ValueError("Continuing a diff requires both Markdown revisions")
+        if self.limit is None and (self.changes_only or self.offset):
+            self.limit = 25
+        return self
+
+
+class JobDiffCounts(BaseModel):
+    """Counts for the entire comparison before filtering or paging."""
+
+    added: int = 0
+    removed: int = 0
+    changed: int = 0
+    unchanged: int = 0
 
 
 class JobDiffSection(BaseModel):
@@ -1123,6 +1145,9 @@ class JobDiffSection(BaseModel):
     b_chars: int = 0
     a_excerpt: str = ""
     b_excerpt: str = ""
+    occurrence: int = Field(default=0, ge=0, description="Zero-based occurrence of the case-folded heading")
+    a_source: ArticleReadSpan | None = None
+    b_source: ArticleReadSpan | None = None
 
 
 class JobDiffResponse(BaseModel):
@@ -1143,6 +1168,16 @@ class JobDiffResponse(BaseModel):
     links_a_only: list[str] = Field(default_factory=list)
     links_b_only: list[str] = Field(default_factory=list)
     links_common: list[str] = Field(default_factory=list)
+    a_markdown_sha256: str
+    b_markdown_sha256: str
+    counts: JobDiffCounts
+    total: int = Field(ge=0, description="Number of matching sections before paging")
+    changes_only: bool
+    offset: int
+    limit: int | None
+    next_offset: int | None = None
+    partial: bool = False
+    warnings: list[str] = Field(default_factory=list)
 
 
 class CitationRequest(BaseModel):

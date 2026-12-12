@@ -34,6 +34,7 @@ from app.citations import (
     CitationError, SpanCitation, artifact_source_identities, cite_span, strip_markdown_comments,
 )
 from app.auth import AUTH_CONTEXT, authenticate, current_owner, owns_resource
+from app.comparison import ComparisonCapture, compare_captures
 from app.rate_limit import consume_shared
 from app.queue import JobQueue
 from app.crawler import CrawlStatus, get_crawler
@@ -72,7 +73,6 @@ from app.jobs import (
     JobState,
     _await_admitted_task,
     _await_thread_write,
-    _parse_markdown_sections,
     build_signed_webhook_sender,
     request_from_manifest,
     validate_idempotency_key,
@@ -101,7 +101,6 @@ from app.schemas import (
     JobSubmissionRequest,
     JobDiffRequest,
     JobDiffResponse,
-    JobDiffSection,
     JobListItem,
     JobListResponse,
     JobRerunResponse,
@@ -1371,55 +1370,13 @@ async def rerun_job(
     )
 
 
-def _diff_sections(markdown_a: str, markdown_b: str, excerpt_limit: int) -> list[JobDiffSection]:
-    def index_sections(markdown: str) -> dict[tuple[str, int], dict[str, Any]]:
-        indexed = {}
-        occurrences: dict[str, int] = {}
-        for section in _parse_markdown_sections(markdown, include_preamble=True):
-            title = section["heading"].casefold()
-            occurrence = occurrences.get(title, 0)
-            indexed[title, occurrence] = section
-            occurrences[title] = occurrence + 1
-        return indexed
-
-    before = index_sections(markdown_a)
-    after = index_sections(markdown_b)
-    sections = []
-    # Target document order, followed by removed sections in their original order.
-    for key in dict.fromkeys((*after, *before)):
-        a = before.get(key)
-        b = after.get(key)
-        if b is None:
-            section = before[key]
-            state = "removed"
-        elif a is None:
-            section = b
-            state = "added"
-        else:
-            section = b
-            changed = any(a[field] != b[field] for field in ("heading", "body", "level"))
-            state = "changed" if changed else "unchanged"
-        body_a = a["body"] if a is not None else ""
-        body_b = b["body"] if b is not None else ""
-        sections.append(JobDiffSection(
-            heading=section["heading"],
-            anchor=section["anchor"],
-            state=state,
-            a_chars=len(body_a),
-            b_chars=len(body_b),
-            a_excerpt=body_a[:excerpt_limit],
-            b_excerpt=body_b[:excerpt_limit],
-        ))
-    return sections
-
-
 @app.post("/jobs/{job_id}/diff", response_model=JobDiffResponse)
 async def diff_jobs(job_id: str, request: JobDiffRequest, http_request: Request) -> JobDiffResponse:
-    """Compare complete capture artifacts, pairing repeated headings by occurrence."""
+    """Compare saved revisions. Continue a page with next_offset and both returned Markdown hashes."""
     await asyncio.to_thread(check_job_owner_access, http_request, request.other_job_id)
     active_store = _active_store()
 
-    async def read_capture(identifier: str) -> tuple[str, str, set[str]]:
+    async def read_capture(identifier: str, pin: str | None) -> ComparisonCapture:
         snapshot = await _async_get_snapshot(identifier)
         if snapshot is None:
             raise HTTPException(status_code=404, detail=f"Job {identifier} not found")
@@ -1429,30 +1386,27 @@ async def diff_jobs(job_id: str, request: JobDiffRequest, http_request: Request)
             if run is None or run.status != JobState.DONE:
                 raise HTTPException(status_code=409, detail=f"Job {identifier} has no completed capture")
         try:
-            markdown = await _async_read_markdown(active_store, identifier)
-            links = set()
-            if request.include_links:
-                payload = await _async_read_links(active_store, identifier)
-                links = {str(a["href"]) for a in _normalize_links_anchors(payload) if a.get("href")}
+            return await asyncio.to_thread(
+                ComparisonCapture, active_store, identifier, str(snapshot.get("url") or ""), pin,
+                request.include_links, _normalize_links_anchors,
+            )
+        except CitationError as exc:
+            raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": str(exc)}) from exc
         except (FileNotFoundError, KeyError) as exc:
             raise HTTPException(status_code=404, detail=f"Capture artifacts missing for {identifier}") from exc
-        return str(snapshot.get("url") or ""), markdown, links
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise HTTPException(status_code=409, detail={
+                "code": "source_mismatch", "message": f"Unreadable capture evidence for {identifier}",
+            }) from exc
 
-    url_a, md_a, links_a = await read_capture(job_id)
-    url_b, md_b, links_b = await read_capture(request.other_job_id)
-    diffs = await asyncio.to_thread(_diff_sections, md_a, md_b, request.max_chars_per_section)
-    return JobDiffResponse(
-        a_job_id=job_id,
-        b_job_id=request.other_job_id,
-        a_word_count=len(md_a.split()),
-        b_word_count=len(md_b.split()),
-        a_url=url_a,
-        b_url=url_b,
-        sections=diffs,
-        links_a_only=sorted(links_a - links_b),
-        links_b_only=sorted(links_b - links_a),
-        links_common=sorted(links_a & links_b),
-    )
+    before = await read_capture(job_id, request.a_markdown_sha256)
+    after = await read_capture(request.other_job_id, request.b_markdown_sha256)
+    result = await asyncio.to_thread(compare_captures, before, after, request)
+    for capture in (before, after):
+        start = len(result.warnings)
+        _article_capture_warnings(result, capture.manifest)
+        result.warnings[start:] = [f"{capture.job_id}: {warning}" for warning in result.warnings[start:]]
+    return result
 
 
 def _search_cursor_error(error: SearchCursorError) -> HTTPException:
@@ -3113,7 +3067,7 @@ async def _article_extraction_input(job_id: str) -> tuple[Any, str, str, dict[st
 
 
 def _article_capture_warnings(
-    result: TextExtraction | FindResponse | ArticleReadPage | ValuePage | LinkPage,
+    result: TextExtraction | FindResponse | ArticleReadPage | ValuePage | LinkPage | JobDiffResponse,
     manifest: dict[str, Any],
 ) -> None:
     sweeps = manifest.get("sweep_stats")
