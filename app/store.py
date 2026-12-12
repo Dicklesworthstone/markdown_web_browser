@@ -1788,6 +1788,19 @@ class Store:
         return value or "Capture admission failed"
 
     @staticmethod
+    def _bind_child_ocr(options: dict[str, Any], local_backend: str | None) -> dict[str, Any]:
+        """Pin a deferred child after validating its original public request."""
+        policy = options.get("ocr_policy")
+        selected = policy.casefold() if isinstance(policy, str) else None
+        if local_backend is not None:
+            if local_backend not in ("tesseract", "focr") or (policy is not None and selected != local_backend):
+                raise ValueError(f"The server is configured for local {local_backend} captures only")
+            selected = local_backend
+        if selected in ("tesseract", "focr"):
+            return {**options, "ocr_policy": selected}
+        return options
+
+    @staticmethod
     def _batch_submission(
         request: dict[str, Any], items: list[dict[str, Any]],
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -1864,6 +1877,7 @@ class Store:
     def reserve_batch(
         self, *, owner: str | None, admission: CaptureAdmission,
         request: dict[str, Any], items: list[dict[str, Any]], limit: int,
+        local_ocr_backend: str | None = None,
     ) -> str:
         """Commit the complete ordered frontier and consume its caller key once."""
         owner_scope = self._capture_admission_scope(owner=owner, admission=admission)
@@ -1884,6 +1898,18 @@ class Store:
             saved_request, saved_items = self._batch_submission(request, items)
             if self._batch_request_digest(saved_request) != admission.request_sha256:
                 raise ValueError("Batch request conflicts with its admission identity")
+            # The parent keeps its exact public fingerprint for retries. Pending
+            # members carry the effective route across capacity waits and restarts.
+            for item in saved_items:
+                if item.get("request") is not None:
+                    item["request"] = self._bind_child_ocr(item["request"], local_ocr_backend)
+            if local_ocr_backend is not None and saved_request.get("ocr_policy") is None:
+                # The pinned string takes more space than JSON null in each slot.
+                expanded = json.dumps(
+                    {"request": saved_request, "items": saved_items}, separators=(",", ":"), ensure_ascii=False,
+                )
+                if len(expanded.encode("utf-8")) > BATCH_REQUEST_MAX_BYTES:
+                    raise ValueError("Batch request exceeds its limit")
             pending = select(BatchMemberRecord.batch_id).where(
                 col(BatchMemberRecord.batch_id) == col(BatchRunRecord.id),
                 col(BatchMemberRecord.admission_status) == "pending",

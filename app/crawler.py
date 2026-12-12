@@ -940,7 +940,7 @@ class CrawlOrchestrator:
         if (self._durable is None or capture_fn is not None) and config.max_concurrency != 1:
             raise ValueError("Parallel crawls require a JobManager-backed durable frontier")
         if self._durable is not None and capture_fn is None:
-            from app.jobs import _await_admitted_task
+            from app.jobs import _await_admitted_task, _local_ocr_backend
             from app.schemas import JobCreateRequest
 
             # Validate replayable child options before committing the parent.
@@ -956,6 +956,7 @@ class CrawlOrchestrator:
                     mode="json", include={"profile_id", "ocr_policy", "capture_mode", "reuse_cache", "priority"},
                 ), limit=self._max_active_crawls,
                 admission=admission, admission_request=admission_request,
+                local_ocr_backend=_local_ocr_backend(),
             ))
             self._admissions.add(creation)
             try:

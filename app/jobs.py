@@ -279,6 +279,12 @@ def _capture_admission(
     )
 
 
+def _local_ocr_backend() -> str | None:
+    """Freeze a local-only server's route before delayed child admission."""
+    ocr = global_settings.ocr
+    return ocr.backend if ocr.local_engine else None
+
+
 class EventHistoryGap(ValueError):
     """The requested event cursor cannot be replayed from retained history."""
 
@@ -403,6 +409,14 @@ def build_initial_snapshot(
 RunnerType = Callable[..., Awaitable[tuple[CaptureResult, list[dict[str, object]]]]]
 
 
+def _recorded_local_ocr(*policies: object) -> str | None:
+    """Recover server-default OCR from captures that stored a null public policy."""
+    for policy in policies:
+        if isinstance(policy, str) and policy.casefold() in ("focr", "tesseract"):
+            return policy.casefold()
+    return None
+
+
 def request_from_manifest(manifest: Mapping[str, Any]) -> JobCreateRequest:
     """Rebuild validated capture inputs, including OCR and semantic options."""
     stored_options = manifest.get("request_options")
@@ -425,9 +439,11 @@ def request_from_manifest(manifest: Mapping[str, Any]) -> JobCreateRequest:
             options[name] = manifest[name]
     if "ocr_policy" not in options:
         options["ocr_policy"] = manifest.get("requested_ocr_policy")
-    if options.get("ocr_policy") is None and manifest.get("backend_id") in ("focr", "tesseract"):
-        # Replaying a server-default local capture must still request local OCR.
-        options["ocr_policy"] = manifest["backend_id"]
+    if options.get("ocr_policy") is None:
+        # Early failures may record the local policy before any backend response.
+        options["ocr_policy"] = _recorded_local_ocr(
+            manifest.get("backend_id"), manifest.get("selected_ocr_policy"), manifest.get("requested_ocr_policy"),
+        )
     return JobCreateRequest.model_validate(options)
 
 
@@ -904,7 +920,7 @@ class JobManager:
                     batch_id = await _await_thread_write(
                         self.store.reserve_batch, owner=owner, admission=identity,
                         request=request.model_dump(mode="json"), items=items,
-                        limit=self._admission_limit,
+                        limit=self._admission_limit, local_ocr_backend=_local_ocr_backend(),
                     )
                 except DispatchCapacityError as exc:
                     raise JobCapacityError(str(exc)) from exc
@@ -1209,12 +1225,27 @@ class JobManager:
             checkpoint_job_id = resolved.checkpoint.job_id
             saved_identity = resolved.checkpoint.request_identity
             source_digest = resolved.checkpoint.descriptor_sha256
+            capture = self.store.read_capture_source(
+                job_id=checkpoint_job_id, owner=owner, request_identity=saved_identity,
+            )
+            if capture is None:
+                raise ValueError("Saved capture source lost its durable checkpoint")
             options = dict(resolved.request)
             options.update(overrides.model_dump(exclude_none=True))
             options["reuse_cache"] = False
             options["tags"] = list(source.tags or [])
+            if options.get("ocr_policy") is None:
+                # Consult only the immutable source, never an edited result manifest.
+                options["ocr_policy"] = _recorded_local_ocr(
+                    capture.manifest.backend_id, capture.manifest.selected_ocr_policy,
+                    capture.manifest.requested_ocr_policy,
+                )
             request = JobCreateRequest.model_validate(options)
             settings = settings_for_policy(global_settings, request.ocr_policy)
+            if settings.ocr.local_engine and request.ocr_policy is None:
+                # Dispatch must exactly match the prepared source identity, so
+                # pin this server default before creating either durable record.
+                request.ocr_policy = settings.ocr.backend
             config = _build_reprocess_config(request, settings)
             captured_profile = _saved_capture_profile(config=config, identity=saved_identity)
             identity = _capture_source_identity(
@@ -1223,11 +1254,6 @@ class JobManager:
             )
             config.cache_seed = identity["capture_cache_seed"]
             config.cache_key = identity["capture_cache_key"]
-            capture = self.store.read_capture_source(
-                job_id=checkpoint_job_id, owner=owner, request_identity=saved_identity,
-            )
-            if capture is None:
-                raise ValueError("Saved capture source lost its durable checkpoint")
             _validate_reprocess_tiles(capture=capture, config=config)
             prepared = self.store.prepare_capture_source_admission(
                 job_id=job_id, source_job_id=source_job_id, owner=owner, request_identity=identity,

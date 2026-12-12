@@ -301,6 +301,7 @@ class CrawlStore:
         limit: int,
         admission: CaptureAdmission | None = None,
         admission_request: dict[str, Any] | None = None,
+        local_ocr_backend: str | None = None,
     ) -> PersistedCrawl:
         from app.store import CaptureAdmissionGone, CaptureAdmissionRecord
 
@@ -364,6 +365,9 @@ class CrawlStore:
                     raise ValueError("Crawl configuration conflicts with its admission request")
                 frozen = json.loads(self._admission_json({"config": config, "options": options}))
                 config, options = frozen["config"], frozen["options"]
+            # Keep the public request hash unchanged. The separate configuration
+            # digest covers the actual options recovered for every future page.
+            options = self.store._bind_child_ocr(options, local_ocr_backend)
             active = connection.exec_driver_sql(
                 "SELECT count(*) FROM crawl_runs WHERE status IN ('pending','running') "
                 f"AND {_CRAWL_GRANTED}"
