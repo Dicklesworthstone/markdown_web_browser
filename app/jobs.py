@@ -425,9 +425,9 @@ def request_from_manifest(manifest: Mapping[str, Any]) -> JobCreateRequest:
             options[name] = manifest[name]
     if "ocr_policy" not in options:
         options["ocr_policy"] = manifest.get("requested_ocr_policy")
-    if options.get("ocr_policy") is None and manifest.get("backend_id") == "focr":
+    if options.get("ocr_policy") is None and manifest.get("backend_id") in ("focr", "tesseract"):
         # Replaying a server-default local capture must still request local OCR.
-        options["ocr_policy"] = "focr"
+        options["ocr_policy"] = manifest["backend_id"]
     return JobCreateRequest.model_validate(options)
 
 
@@ -1313,7 +1313,7 @@ class JobManager:
                 # reservation could not attest to its original route. Only a
                 # job with no frozen source can start under the new identity.
                 allow_unbound_ocr = (
-                    saved_identity is None and active_settings.ocr.backend != "focr"
+                    saved_identity is None and not active_settings.ocr.local_engine
                     and not active_settings.ocr.remote_provider
                 )
                 previous_identities = (
@@ -1367,7 +1367,9 @@ class JobManager:
         # The CLI cannot attest to the loaded weights and tokenizer.
         # An interrupted job must finish the exact page it already captured.
         # A later cache entry or in-flight peer could contain a changed page.
-        reuse_cache = request.reuse_cache and active_settings.ocr.backend != "focr" and not has_source
+        # Executables and trained data can change between captures. Only reuse
+        # native tile receipts after the worker verifies its installation.
+        reuse_cache = request.reuse_cache and not active_settings.ocr.local_engine and not has_source
         is_remote = self.dispatch_queue is not None and job_id is None
         cache_record = None
         # A matching capture may have completed between queue admission and
@@ -1708,8 +1710,8 @@ class JobManager:
         backend = backend or ("redis" if self.dispatch_queue is not None else "local")
         owner = current_owner()
         options = request.model_dump(mode="json")
-        if settings.ocr.backend == "focr" and prepared_source is None:
-            options["ocr_policy"] = "focr"
+        if settings.ocr.local_engine and prepared_source is None:
+            options["ocr_policy"] = settings.ocr.backend
             options["long_side_px"] = config.long_side_px
         options["tags"] = list(dict.fromkeys([*request.tags, *(tags or [])]))
         snapshot = build_initial_snapshot(
@@ -4472,7 +4474,7 @@ async def _run_ocr_pipeline(
     capture_result.manifest.requested_ocr_policy = request.ocr_policy if request else None
     capture_result.manifest.selected_ocr_model = effective_settings.ocr.model
     capture_result.manifest.selected_ocr_policy = (
-        "focr" if effective_settings.ocr.backend == "focr" else effective_settings.ocr.model
+        effective_settings.ocr.backend if effective_settings.ocr.local_engine else effective_settings.ocr.model
     )
     capture_result.manifest.ocr_model = effective_settings.ocr.model
     capture_result.manifest.ocr_use_fp8 = effective_settings.ocr.use_fp8
@@ -4732,10 +4734,10 @@ def _build_capture_config(request: JobCreateRequest, settings: Settings) -> Capt
     color_scheme = (request.color_scheme or settings.browser.color_scheme or "light").lower()
     if color_scheme not in {"light", "dark"}:
         color_scheme = "light"
-    policy_name = "focr" if settings.ocr.backend == "focr" else request.ocr_policy
+    policy_name = settings.ocr.backend if settings.ocr.local_engine else request.ocr_policy
     policy = resolve_model_policy(policy_name) if policy_name else None
     limit = policy.long_side_px if policy else settings.browser.long_side_px
-    default_size = min(settings.browser.long_side_px, limit) if policy_name == "focr" else limit
+    default_size = min(settings.browser.long_side_px, limit) if settings.ocr.local_engine else limit
     if pdf:
         from app.pdf_raster import MAX_PDF_LONG_SIDE
 
@@ -4774,7 +4776,7 @@ def _build_reprocess_config(request: JobCreateRequest, settings: Settings) -> Ca
         _, backend_mode, _, _, _ = resolve_ocr_backend_defaults(settings.ocr)
         remote_endpoint(settings=settings.ocr, backend_mode=backend_mode)
         remote_headers(settings=settings.ocr, backend_mode=backend_mode)
-    policy_name = "focr" if settings.ocr.backend == "focr" else request.ocr_policy
+    policy_name = settings.ocr.backend if settings.ocr.local_engine else request.ocr_policy
     policy = resolve_model_policy(policy_name) if policy_name else None
     # Saved render options describe the original capture. The selected model
     # limit is checked against actual PNG dimensions; no tile is rescaled.
@@ -4876,6 +4878,12 @@ def _build_cache_seed(
     if settings.ocr.backend == "focr":
         payload["focr_executable"] = settings.ocr.focr_executable
         payload["focr_model"] = settings.ocr.focr_model
+    elif settings.ocr.backend == "tesseract":
+        payload["tesseract"] = {
+            "executable": settings.ocr.tesseract_executable,
+            "language": settings.ocr.tesseract_language,
+            "protocol": "tesseract-text-v1",
+        }
     elif not settings.ocr.remote_provider and not legacy_unbound_ocr:
         payload["compatible_ocr_routes"] = compatible_ocr_cache_fingerprints(settings)
     if settings.ocr.remote_provider:

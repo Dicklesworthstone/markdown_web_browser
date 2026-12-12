@@ -58,6 +58,14 @@ gemini-4-hydrogen:
   refs:
     - "https://aistudio.google.com/docs/models/gemini-4-hydrogen"
 
+tesseract:
+  provider: "tesseract"
+  display_name: "Tesseract (local CPU text)"
+  long_side_px: 4096
+  fp8_preferred: false
+  max_tiles_in_flight: 2
+  prompt_template: "tesseract-text"
+
 focr:
   provider: "franken_ocr"
   display_name: "FrankenOCR local batch"

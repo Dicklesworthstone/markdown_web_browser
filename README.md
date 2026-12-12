@@ -97,6 +97,25 @@ This screenshot from Finviz shows a financial visualization dashboard with vario
 - ✅ **Full provenance** - Every section links back to exact pixel coordinates
 - ✅ **Works on protected sites** - finviz.com (Cloudflare), financial dashboards, SPAs
 
+## Read screenshots and scanned PDFs with local CPU OCR
+
+Install Tesseract 5 and its English language pack on each capture worker, or use the
+Docker image. Check the installation on the worker, then submit a capture to the running API.
+
+```sh
+mdwb ocr-doctor --ocr-policy tesseract --inference
+mdwb fetch https://example.org --ocr-policy tesseract --watch
+mdwb fetch https://example.org/report.pdf --capture-mode pdf --ocr-policy tesseract --watch
+```
+
+The check verifies the executable and language files and reads a generated test image.
+Set `MDWB_TESSERACT_LANGUAGE=eng+deu` for installed English and German packs.
+Set `MDWB_OCR_BACKEND=tesseract` on the API and workers to require this engine.
+Local OCR sends no tiles to a hosted provider. Fetching the original URL still uses
+the network. Tesseract transcribes text and paragraphs and does not infer complex
+tables or describe images. A restarted job can reuse completed tiles when the pixels,
+executable and language data match. New jobs bypass the whole-capture cache for local engines.
+
 ## 🌐 Browser UI - Interactive Web Browsing
 
 **NEW:** A complete browser-like interface for viewing web pages as clean, readable markdown in real-time.

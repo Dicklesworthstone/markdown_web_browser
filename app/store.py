@@ -1088,11 +1088,21 @@ class Store:
         for name, minimum in (("latency_ms", 0), ("payload_bytes", 0), ("attempts", 1)):
             if type(telemetry[name]) is not int or telemetry[name] < minimum:
                 raise ValueError("Invalid OCR checkpoint request counters")
-        if type(telemetry["status_code"]) is not int or not 200 <= telemetry["status_code"] < 300:
-            raise ValueError("OCR checkpoint requires a successful provider response")
         requested = telemetry["requested_model"]
         if not isinstance(requested, str) or not requested.strip():
             raise ValueError("OCR checkpoint requires the requested model")
+        status = telemetry["status_code"]
+        if type(status) is not int:
+            raise ValueError("Invalid OCR checkpoint status")
+        if result["prompt_template"] == "tesseract-text":
+            if (
+                status != 0 or not requested.startswith("tesseract:")
+                or result["served_model"] != requested or telemetry["served_model"] != requested
+                or telemetry["request_id"] is not None or telemetry["usage"]
+            ):
+                raise ValueError("OCR checkpoint requires a successful local Tesseract receipt")
+        elif not 200 <= status < 300:
+            raise ValueError("OCR checkpoint requires a successful provider response")
         for value in (
             result["served_model"], result["prompt_template"], telemetry["served_model"], telemetry["request_id"],
         ):
@@ -2248,7 +2258,14 @@ class Store:
                     )
                     or request.get("tags") != list(dict.fromkeys(batch_request.get("tags", [])))
                     or (
-                        request.get("ocr_policy") != "focr"
+                        not (
+                            request.get("ocr_policy") in ("focr", "tesseract")
+                            and (
+                                batch_request.get("ocr_policy") is None
+                                or str(batch_request["ocr_policy"]).casefold() == request["ocr_policy"]
+                            )
+                            and batch_request.get("long_side_px") in (None, request.get("long_side_px"))
+                        )
                         and any(request.get(key) != batch_request.get(key) for key in ("ocr_policy", "long_side_px"))
                     )
                 ):

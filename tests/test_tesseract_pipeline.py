@@ -1,0 +1,204 @@
+"""Exercise local OCR, persisted recovery, and real page evidence through the public API."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from io import BytesIO
+import shutil
+
+import httpx
+from PIL import Image, ImageDraw, ImageFont
+import pytest
+
+from app import capture, jobs, main, tesseract
+from app.ocr_client import (
+    OCRCheckpointError,
+    OCRRequest,
+    healthcheck_ocr_backend,
+    probe_ocr_backend,
+    resolve_ocr_backend,
+    submit_tiles,
+)
+from app.ocr_policy import settings_for_policy
+from app.settings import get_settings
+from app.store import StorageConfig, Store
+from tests.test_ocr_client import _MemoryOCRCheckpoints
+from tests.test_pdf_capture import _done
+
+
+@pytest.fixture
+def local(tmp_path):
+    settings = get_settings()
+    base = replace(
+        settings,
+        storage=replace(settings.storage, db_path=tmp_path / "runs.db"),
+        ocr=replace(
+            settings.ocr, backend="auto", remote_provider="openai", max_concurrency=4,
+            tesseract_executable="tesseract", tesseract_language="eng",
+        ),
+    )
+    return settings_for_policy(base, "Tesseract")
+
+
+async def test_explicit_policy_cannot_route_pixels_to_network(local, monkeypatch):
+    assert local.ocr.max_concurrency == 2 and local.ocr.model == "tesseract:eng"
+    assert not local.ocr.remote_provider and not local.ocr.local_autostart
+    assert resolve_ocr_backend(local).fallback_chain == ("tesseract",)
+    for name in ("luna", "focr", "olmocr-2-7b-1025"):
+        with pytest.raises(ValueError, match="local tesseract captures only"):
+            settings_for_policy(local, name)
+    with pytest.raises(ValueError, match="language"):
+        replace(local.ocr, tesseract_language="../eng").for_tesseract()
+    missing = replace(local, ocr=replace(local.ocr, tesseract_executable="uninstalled-mdwb-ocr"))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: pytest.fail("opened an HTTP client"))
+    probe = await probe_ocr_backend(settings=missing)
+    assert not probe.capabilities["supports_submit"]
+    health = await healthcheck_ocr_backend(settings=missing)
+    assert not health.healthy and health.reason_code == "tesseract-unavailable"
+    with pytest.raises(tesseract.TesseractError):
+        await submit_tiles(settings=missing, requests=[OCRRequest("first", b"private")])
+    empty = await submit_tiles(settings=missing, requests=[])
+    assert empty.markdown_chunks == [] and empty.backend.backend_id == "tesseract"
+
+
+async def test_resume_binds_pixels_and_installed_engine_without_billing(local, monkeypatch):
+    checkpoint = _MemoryOCRCheckpoints()
+    fingerprint = "1" * 64
+    calls = []
+    progress = []
+    previews = []
+
+    async def probe(**kwargs):
+        return "5.5.0", fingerprint
+
+    async def recognize(pixels, **kwargs):
+        calls.append(pixels)
+        if len(calls) == 2:
+            raise tesseract.TesseractError("interrupted")
+        return pixels.decode()
+
+    monkeypatch.setattr(tesseract, "probe_identity", probe)
+    monkeypatch.setattr(tesseract, "recognize_tile", recognize)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: pytest.fail("opened an HTTP client"))
+    single = replace(local, ocr=replace(local.ocr, max_concurrency=1))
+    requests = [OCRRequest("a", b"First"), OCRRequest("b", b"")]
+
+    async def run():
+        return await submit_tiles(
+            requests=requests, settings=single, checkpoint_store=checkpoint,
+            on_progress=lambda done, total, row: progress.append((done, total, row["reused"])),
+            on_preview=lambda event, row: previews.append((event, row.get("markdown"))),
+        )
+
+    with pytest.raises(tesseract.TesseractError, match="interrupted"):
+        await run()
+    assert len(checkpoint.rows) == 1
+    result = await run()
+    assert result.reused_tiles == 1 and result.markdown_chunks == ["First", ""]
+    assert calls == [b"First", b"", b""]
+    assert result.quota.used is None and result.failover_events == []
+    assert result.served_model == "tesseract:eng" and result.prompt_template == "tesseract-text"
+    assert progress == [(1, 2, False), (1, 2, True), (2, 2, False)]
+    assert previews[-3:] == [("markdown-reset", None), ("markdown-chunk", "First"), ("markdown-chunk", "")]
+    assert (await run()).reused_tiles == 2 and len(calls) == 3
+    requests[1] = OCRRequest("b", b"Second")
+    assert (await run()).reused_tiles == 1 and calls[-1] == b"Second"
+    fingerprint = "2" * 64
+    assert (await run()).reused_tiles == 0 and len(calls) == 6
+    for row in checkpoint.rows.values():
+        row["telemetry"]["status_code"] = 200
+    with pytest.raises(OCRCheckpointError):
+        await run()
+
+
+async def test_pool_is_bounded_and_results_follow_input_order(local, monkeypatch):
+    active = high_water = 0
+    started = asyncio.Barrier(2)
+    second_done = asyncio.Event()
+
+    async def probe(**kwargs):
+        return "5.5.0", "a" * 64
+
+    async def recognize(pixels, **kwargs):
+        nonlocal active, high_water
+        active += 1
+        high_water = max(active, high_water)
+        if pixels in (b"0", b"1"):
+            await asyncio.wait_for(started.wait(), timeout=3)
+        if pixels == b"0":
+            await asyncio.wait_for(second_done.wait(), timeout=3)
+        else:
+            second_done.set()
+        active -= 1
+        return pixels.decode()
+
+    monkeypatch.setattr(tesseract, "probe_identity", probe)
+    monkeypatch.setattr(tesseract, "recognize_tile", recognize)
+    texts = [str(index) for index in range(12)]
+    result = await submit_tiles(settings=local, requests=[OCRRequest(t, t.encode()) for t in texts])
+    assert high_water == 2 and result.markdown_chunks == texts
+
+
+@pytest.mark.skipif(not shutil.which("tesseract"), reason="Optional local Tesseract unavailable")
+async def test_real_scanned_pdf_citation_and_frozen_reprocess(local, tmp_path, monkeypatch):
+    pages = []
+    for label in ("INVOICE 7319", "INVOICE 4826"):
+        page = Image.new("RGB", (960, 640), "white")
+        ImageDraw.Draw(page).text((85, 85), label, fill="black", font=ImageFont.load_default(size=64))
+        pages.append(page)
+    pdf = BytesIO()
+    pages[0].save(pdf, "PDF", save_all=True, append_images=pages[1:])
+    downloads = []
+
+    async def serve(reader, writer):
+        try:
+            downloads.append(await reader.readuntil(b"\r\n\r\n"))
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\n\r\n" + pdf.getvalue())
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    settings = replace(
+        local, REQUIRE_API_KEY=False, NETWORK_TRUST_LOCAL_OPERATOR=True,
+        NETWORK_PRIVATE_CIDRS=("127.0.0.1/32",),
+    )
+    health = await healthcheck_ocr_backend(settings=settings)
+    assert health.healthy and health.local_service is not None
+    assert health.local_service["model_inference_verified"]
+    store = Store(StorageConfig(tmp_path / "cache", settings.storage.db_path))
+    manager = jobs.JobManager(store=store)
+    monkeypatch.setenv("REQUIRE_API_KEY", "false")
+    monkeypatch.setattr(main, "settings", settings)
+    monkeypatch.setattr(main, "store", store)
+    monkeypatch.setattr(main, "JOB_MANAGER", manager)
+    monkeypatch.setattr(jobs, "global_settings", settings)
+    monkeypatch.setattr(capture, "get_settings", lambda: settings)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+            async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
+                port = server.sockets[0].getsockname()[1]
+                body = {"url": f"http://127.0.0.1:{port}/scans.pdf", "capture_mode": "pdf", "long_side_px": 960}
+                response = await client.post("/jobs", json=body)
+                assert response.is_success, response.text
+                first = response.json()["id"]
+                await _done(client, first)
+            await manager.wait_for_job_cleanup(first)
+            manifest = store.read_manifest(first)
+            assert manifest["backend_id"] == manifest["selected_ocr_policy"] == "tesseract"
+            assert manifest["fallback_chain"] == ["tesseract"]
+            assert manifest["ocr_local_service"]["recognizer_sha256"] == health.local_service["recognizer_sha256"]
+            assert jobs.request_from_manifest(manifest).ocr_policy == "tesseract"
+            first_text = store.read_markdown(first)
+            assert first_text.index("7319") < first_text.index("4826")
+            cite = await client.post(f"/jobs/{first}/cite", json={"span": "4826"})
+            assert cite.is_success and cite.json()["page_number"] == 2, cite.text
+            child = await client.post(f"/jobs/{first}/reprocess", json={"ocr_policy": "tesseract"})
+            assert child.is_success, child.text
+            second = child.json()["new_job_id"]
+            await _done(client, second)
+            assert "4826" in store.read_markdown(second) and len(downloads) == 1
+    finally:
+        await manager.shutdown()
+        await store.aclose()

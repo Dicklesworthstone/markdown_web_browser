@@ -106,6 +106,34 @@ class OCRSettings:
     focr_model: str | None = None
     focr_timeout_seconds: int = 300
     global_max_concurrency: int = 8
+    tesseract_executable: str = "tesseract"
+    tesseract_language: str = "eng"
+    tesseract_timeout_seconds: int = 60
+
+    @property
+    def local_engine(self) -> bool:
+        return self.backend in {"focr", "tesseract"}
+
+    def for_tesseract(self) -> OCRSettings:
+        from app.tesseract import TesseractError, validate_language
+
+        if not self.tesseract_executable or not 1 <= self.tesseract_timeout_seconds <= 600:
+            raise ValueError("Tesseract requires an executable and a 1–600 second timeout")
+        try:
+            language = validate_language(self.tesseract_language)
+        except TesseractError as exc:
+            raise ValueError(str(exc)) from exc
+        return replace(
+            self,
+            backend="tesseract",
+            model=f"tesseract:{language}",
+            use_fp8=False,
+            min_concurrency=1,
+            max_concurrency=min(2, self.max_concurrency),
+            remote_provider=None,
+            local_autostart=False,
+            local_url=None,
+        )
 
     def for_focr(self) -> OCRSettings:
         if not self.focr_model:
@@ -361,6 +389,8 @@ def resolve_ocr_backend_defaults(
 
     if ocr.backend == "focr":
         return "focr", "focr-batch", "cpu", ("focr",), "franken_ocr"
+    if ocr.backend == "tesseract":
+        return "tesseract", "tesseract-cli", "cpu", ("tesseract",), "tesseract"
     if ocr.remote_provider:
         modes = {
             "openai": "openai-responses",
@@ -545,13 +575,18 @@ def get_settings(env_path: str = ".env") -> Settings:
         focr_executable=cfg("MDWB_FOCR_EXECUTABLE", default="focr").strip(),
         focr_model=cfg("MDWB_FOCR_MODEL", default="").strip() or None,
         focr_timeout_seconds=_int(cfg, "MDWB_FOCR_TIMEOUT_SECONDS", default=300),
+        tesseract_executable=cfg("MDWB_TESSERACT_EXECUTABLE", default="tesseract").strip(),
+        tesseract_language=cfg("MDWB_TESSERACT_LANGUAGE", default="eng").strip(),
+        tesseract_timeout_seconds=_int(cfg, "MDWB_TESSERACT_TIMEOUT_SECONDS", default=60),
     )
-    if ocr.backend not in {"auto", "focr"}:
-        raise ValueError("MDWB_OCR_BACKEND must be auto or focr")
+    if ocr.backend not in {"auto", "focr", "tesseract"}:
+        raise ValueError("MDWB_OCR_BACKEND must be auto or focr or tesseract")
     if not ocr.focr_executable or ocr.focr_timeout_seconds < 1:
         raise ValueError("focr requires an executable name and a positive timeout")
     if ocr.backend == "focr":
         ocr = ocr.for_focr()
+    elif ocr.backend == "tesseract":
+        ocr = ocr.for_tesseract()
     if ocr.max_concurrency < ocr.min_concurrency:
         msg = "OCR_MAX_CONCURRENCY must be >= OCR_MIN_CONCURRENCY"
         raise ValueError(msg)

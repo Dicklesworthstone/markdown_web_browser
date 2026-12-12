@@ -751,10 +751,10 @@ def resolve_ocr_backend(
     backend_id, backend_mode, hardware_path, fallback_chain, provider = (
         resolve_ocr_backend_defaults(cfg.ocr)
     )
-    if cfg.ocr.backend == "focr":
+    if cfg.ocr.local_engine:
         return OCRBackendRuntime(
             backend_id, backend_mode, hardware_path, fallback_chain, provider,
-            reason_codes=("policy.focr.explicit",),
+            reason_codes=(f"policy.{backend_id}.explicit",),
         )
     ordered_ids = [backend_id, *fallback_chain]
     deduped_ids: list[str] = []
@@ -804,6 +804,27 @@ async def probe_ocr_backend(
     capabilities_snapshot = get_host_capabilities()
     backend = resolve_ocr_backend(cfg, capabilities=capabilities_snapshot)
     local_service: dict[str, object] | None = None
+    if backend.backend_id == "tesseract":
+        from app.tesseract import TesseractError, probe_identity
+
+        local_service = {"model_inference_verified": False, "language": cfg.ocr.tesseract_language}
+        try:
+            version, digest = await probe_identity(
+                executable=cfg.ocr.tesseract_executable,
+                language=cfg.ocr.tesseract_language,
+                timeout_seconds=min(cfg.ocr.tesseract_timeout_seconds, 5),
+            )
+            local_service.update(binary_ready=True, cli_version=version, recognizer_sha256=digest)
+        except TesseractError as exc:
+            local_service.update(binary_ready=False, error=str(exc))
+        return OCRBackendProbe(
+            backend=backend, endpoint=cfg.ocr.tesseract_executable, model=cfg.ocr.model,
+            capabilities={
+                "supports_submit": local_service["binary_ready"], "supports_probe": True,
+                "supports_health": True, "protocol": "tesseract stdin stdout",
+            },
+            local_service=local_service,
+        )
     if backend.backend_id == "focr":
         from app.focr import FocrError, probe_focr_version
 
@@ -900,6 +921,40 @@ async def healthcheck_ocr_backend(
 
     probe = await probe_ocr_backend(settings=settings, client=client)
     cfg = settings or get_settings()
+    if probe.backend.backend_id == "tesseract":
+        from io import BytesIO
+
+        from PIL import Image, ImageDraw, ImageFont
+
+        from app.tesseract import TesseractError
+
+        local_service = dict(probe.local_service or {})
+        if not local_service.get("binary_ready"):
+            return OCRBackendHealth(
+                backend=probe.backend, healthy=False, reason_code="tesseract-unavailable",
+                detail=str(local_service.get("error")), local_service=local_service,
+            )
+        image = Image.new("RGB", (480, 128), "white")
+        ImageDraw.Draw(image).text(
+            (24, 28), "INVOICE 7319", fill="black", font=ImageFont.load_default(size=42),
+        )
+        png = BytesIO()
+        image.save(png, format="PNG")
+        started = time.perf_counter()
+        try:
+            async with asyncio.timeout(cfg.ocr.tesseract_timeout_seconds):
+                result = await submit_tiles(requests=[OCRRequest("health-check", png.getvalue())], settings=cfg)
+            if "7319" not in result.markdown_chunks[0]:
+                raise TesseractError("Tesseract could not read the test digits")
+        except (TesseractError, CapacityConfigurationError, TimeoutError) as exc:
+            return OCRBackendHealth(
+                backend=probe.backend, healthy=False, reason_code="tesseract-inference-failed",
+                detail=str(exc) or "Tesseract health check timed out", local_service=local_service,
+            )
+        return OCRBackendHealth(
+            backend=probe.backend, healthy=True, latency_ms=int((time.perf_counter() - started) * 1000),
+            local_service={**(result.local_service or {}), "model_inference_verified": True},
+        )
     if probe.backend.backend_id == "focr":
         from io import BytesIO
 
@@ -1079,11 +1134,11 @@ async def submit_tiles(
             host_capabilities=capabilities_snapshot.to_dict(),
             local_service=None,
             served_model=(
-                None if backend.backend_id == "focr" or backend.backend_mode in NATIVE_REMOTE_MODES
+                None if cfg.ocr.local_engine or backend.backend_mode in NATIVE_REMOTE_MODES
                 else cfg.ocr.model
             ),
             prompt_template=(
-                None if backend.backend_id == "focr"
+                None if cfg.ocr.local_engine
                 else PROMPT_TEMPLATE_GENERIC_OCR
                 if backend.backend_mode in NATIVE_REMOTE_MODES
                 else resolve_prompt_template(cfg.ocr.model)
@@ -1161,6 +1216,14 @@ async def submit_tiles(
                 "markdown": preview,
                 "truncated": preview != markdown,
             },
+        )
+
+    if backend.backend_id == "tesseract":
+        reset_preview("tesseract", 1)
+        return await _submit_tesseract(
+            requests, settings=cfg, backend=backend, capabilities=capabilities_snapshot,
+            checkpoint_store=checkpoint_store, on_progress=notify_progress,
+            on_chunk=lambda i, request, text: preview_chunk(i, request, text, candidate_id="tesseract", attempt=1),
         )
 
     if backend.backend_id == "focr":
@@ -1411,6 +1474,101 @@ async def submit_tiles(
     ) from last_error
 
 
+async def _submit_tesseract(
+    requests: Sequence[OCRRequest],
+    *,
+    settings: Settings,
+    backend: OCRBackendRuntime,
+    capabilities: HardwareCapabilitySnapshot,
+    checkpoint_store: OCRCheckpointStore | None,
+    on_progress: Callable[[int, dict[str, Any]], None],
+    on_chunk: Callable[[int, OCRRequest, str], None],
+) -> SubmitTilesResult:
+    """Run a bounded pool of local processes. Never enter the network failover chain."""
+    from app.tesseract import probe_identity, recognize_tile
+
+    ocr = settings.ocr
+    if any(request.model not in (None, ocr.model) for request in requests):
+        raise ValueError("Tesseract requires the configured local language")
+    capacity = SharedResourceCapacity(settings.storage.db_path, ocr.global_max_concurrency, resource="ocr")
+    chunks = [""] * len(requests)
+    telemetry: list[OCRBatchTelemetry] = []
+    try:
+        async with async_capacity_slot(capacity) as lease:
+            version, digest = await probe_identity(
+                executable=ocr.tesseract_executable, language=ocr.tesseract_language,
+                timeout_seconds=min(ocr.tesseract_timeout_seconds, 5), inherited_fds=lease.inherited_fds,
+            )
+        checkpoints = None
+        if checkpoint_store is not None:
+            checkpoints = await _load_checkpoints(
+                checkpoint_store, requests, settings=settings, backend=backend, local_fingerprint=digest,
+            )
+        reused = sum(batch is not None for _, batch in checkpoints) if checkpoints else 0
+
+        def accept(index: int, batch: _BatchResult) -> None:
+            chunks[index] = batch.markdown[0]
+            telemetry.append(batch.telemetry)
+            on_chunk(index, requests[index], chunks[index])
+            on_progress(len(telemetry), {
+                "tile_ids": list(batch.tile_ids), "backend_id": backend.backend_id,
+                "backend_attempt": 1, "attempt_done": len(telemetry), "retrying": False,
+                "reused": batch.telemetry.reused, "reused_tiles": reused,
+            })
+
+        if checkpoints:
+            for index, (_, restored) in enumerate(checkpoints):
+                if restored is not None:
+                    accept(index, restored)
+        pending = (
+            (index, request) for index, request in enumerate(requests)
+            if checkpoints is None or checkpoints[index][1] is None
+        )
+
+        async def worker() -> None:
+            for index, request in pending:
+                async with async_capacity_slot(capacity) as slot:
+                    started = time.perf_counter()
+                    text = await recognize_tile(
+                        request.tile_bytes, executable=ocr.tesseract_executable,
+                        language=ocr.tesseract_language, timeout_seconds=ocr.tesseract_timeout_seconds,
+                        inherited_fds=slot.inherited_fds,
+                    )
+                    tile_ids = (request.tile_id,)
+                    batch = _BatchResult(
+                        tile_ids=tile_ids, markdown=[text], served_model=ocr.model,
+                        prompt_template="tesseract-text",
+                        telemetry=OCRBatchTelemetry(
+                            tile_ids=tile_ids, latency_ms=int((time.perf_counter() - started) * 1000),
+                            status_code=0, request_id=None, payload_bytes=len(request.tile_bytes),
+                            attempts=1, requested_model=ocr.model, served_model=ocr.model,
+                        ),
+                    )
+                    if checkpoint_store is not None and checkpoints is not None:
+                        await _save_checkpoint(checkpoint_store, checkpoints[index][0], batch)
+                accept(index, batch)
+
+        try:
+            async with asyncio.TaskGroup() as group:
+                for _ in range(min(2, ocr.max_concurrency, len(requests) - reused)):
+                    group.create_task(worker())
+        except ExceptionGroup as errors:
+            raise errors.exceptions[0]
+    finally:
+        await capacity.aclose()
+
+    return SubmitTilesResult(
+        markdown_chunks=chunks, batches=telemetry,
+        quota=OCRQuotaStatus(None, None, _QUOTA_WARNING_RATIO, False),
+        backend=backend, host_capabilities=capabilities.to_dict(),
+        local_service={
+            "cli_version": version, "recognizer_sha256": digest,
+            "language": ocr.tesseract_language, "model_inference_verified": bool(telemetry),
+        },
+        served_model=ocr.model, prompt_template="tesseract-text", reused_tiles=reused,
+    )
+
+
 async def _submit_tiles_single_backend(
     *,
     requests: Sequence[OCRRequest],
@@ -1644,6 +1802,7 @@ class _CheckpointIdentity:
     request_fingerprint: str
     allowed_models: frozenset[tuple[str, str]]
     native_remote: bool
+    local_process: bool = False
 
 
 def compatible_ocr_cache_fingerprints(settings: Settings) -> tuple[str, ...]:
@@ -1669,6 +1828,7 @@ def compatible_ocr_cache_fingerprints(settings: Settings) -> tuple[str, ...]:
 
 def _checkpoint_identity(
     index: int, request: OCRRequest, *, settings: Settings, backend: OCRBackendRuntime,
+    local_fingerprint: str | None = None,
 ) -> _CheckpointIdentity:
     """Hash exact request variants, including aliases, without saving secrets."""
     tile_sha256 = hashlib.sha256(request.tile_bytes).hexdigest()
@@ -1684,7 +1844,15 @@ def _checkpoint_identity(
         "requested_model": model,
         "use_fp8": settings.ocr.use_fp8,
     }
-    if native_remote:
+    if backend.backend_id == "tesseract":
+        if not local_fingerprint:
+            raise ValueError("Tesseract checkpoints require a verified installation")
+        identity["request"] = {
+            "recognizer_sha256": local_fingerprint, "language": settings.ocr.tesseract_language,
+            "protocol": "tesseract-text-v1",
+        }
+        allowed_models = {(model, "tesseract-text")}
+    elif native_remote:
         identity["request"] = remote_request_identity(
             model=model, settings=settings.ocr, backend_mode=backend.backend_mode,
         )
@@ -1714,6 +1882,7 @@ def _checkpoint_identity(
     ).encode("utf-8")).hexdigest()
     return _CheckpointIdentity(
         index, request.tile_id, tile_sha256, fingerprint, frozenset(allowed_models), native_remote,
+        local_process=backend.backend_id == "tesseract",
     )
 
 
@@ -1735,7 +1904,9 @@ def _validated_checkpoint(identity: _CheckpointIdentity, result: Any) -> _BatchR
     for key in ("latency_ms", "status_code", "payload_bytes", "attempts"):
         if type(telemetry[key]) is not int or telemetry[key] < 0:
             raise invalid
-    if not 200 <= telemetry["status_code"] < 300 or telemetry["attempts"] < 1:
+    status = telemetry["status_code"]
+    success = status == 0 if identity.local_process else 200 <= status < 300
+    if not success or telemetry["attempts"] < 1:
         raise invalid
     if not isinstance(telemetry["requested_model"], str) or not telemetry["requested_model"]:
         raise invalid
@@ -1751,6 +1922,8 @@ def _validated_checkpoint(identity: _CheckpointIdentity, result: Any) -> _BatchR
     if (telemetry["requested_model"], result["prompt_template"]) not in identity.allowed_models:
         raise invalid
     expected_served = telemetry["served_model"] if identity.native_remote else telemetry["requested_model"]
+    if identity.local_process and telemetry["served_model"] != expected_served:
+        raise invalid
     if result["served_model"] != expected_served:
         raise invalid
     return _BatchResult(
@@ -1775,11 +1948,14 @@ async def _load_checkpoints(
     checkpoint_store: OCRCheckpointStore,
     requests: Sequence[OCRRequest],
     *, settings: Settings, backend: OCRBackendRuntime, complete_only: bool = False,
+    local_fingerprint: str | None = None,
 ) -> list[tuple[_CheckpointIdentity, _BatchResult | None]] | None:
     restored = []
     try:
         for index, request in enumerate(requests):
-            identity = _checkpoint_identity(index, request, settings=settings, backend=backend)
+            identity = _checkpoint_identity(
+                index, request, settings=settings, backend=backend, local_fingerprint=local_fingerprint,
+            )
             saved = await checkpoint_store.load(
                 request_index=index, tile_id=identity.tile_id, tile_sha256=identity.tile_sha256,
                 request_fingerprint=identity.request_fingerprint,

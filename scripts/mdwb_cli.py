@@ -237,7 +237,7 @@ def profiles_import(
 @cli.command("ocr-doctor")
 def ocr_doctor(
     ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy", help="Inspect a named OCR policy."),
-    inference: bool = typer.Option(False, "--inference", help="Run a one-image local focr batch."),
+    inference: bool = typer.Option(False, "--inference", help="Run a local focr or Tesseract inference check."),
 ) -> None:
     """Check the OCR backend configured on this machine."""
     import asyncio
@@ -249,8 +249,8 @@ def ocr_doctor(
 
     try:
         settings = settings_for_policy(get_settings(), ocr_policy)
-        if inference and settings.ocr.backend != "focr":
-            raise ValueError("--inference requires the focr backend")
+        if inference and not settings.ocr.local_engine:
+            raise ValueError("--inference requires the focr backend or tesseract")
         if inference:
             health = asyncio.run(healthcheck_ocr_backend(settings=settings))
             result, ok = asdict(health), health.healthy

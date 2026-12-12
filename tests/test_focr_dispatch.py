@@ -128,7 +128,7 @@ async def test_partial_local_decode_cannot_publish_or_finish_capture(
     store.allocate_run(job_id="source-fixture", url=url, started_at=datetime.now())
     captured, _ = await _fake_runner(job_id="source-fixture", url=url, store=store)
     captured.tiles.append(replace(
-        captured.tiles[0], index=1, png_bytes=b"tile two", sha256="sha1", source_y_offset=100,
+        captured.tiles[0], index=1, source_y_offset=100,
     ))
     captured.manifest.tiles_total = 2
     captured.manifest.cft_version = settings.browser.cft_version

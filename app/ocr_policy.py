@@ -61,9 +61,10 @@ def resolve_model_policy(name: str) -> OCRModelPolicy:
             if policy.disabled:
                 raise ValueError(f"OCR policy {policy.key} is disabled")
             native_remote = policy.provider in {"openai", "anthropic", "gemini"}
-            expected_prompt = "focr-native" if policy.key == "focr" else "olmocr_v4"
+            local_templates = {"focr": "focr-native", "tesseract": "tesseract-text"}
+            expected_prompt = local_templates.get(policy.key, "olmocr_v4")
             if policy.prompt_template != expected_prompt and not (
-                policy.key != "focr" and native_remote and policy.prompt_template == "generic_ocr"
+                policy.key not in local_templates and native_remote and policy.prompt_template == "generic_ocr"
             ):
                 raise ValueError(f"OCR prompt {policy.prompt_template} is not implemented")
             return policy
@@ -79,10 +80,12 @@ def settings_for_policy(settings: Settings, name: str | None) -> Settings:
     if name is None:
         return settings
     policy = resolve_model_policy(name)
+    if settings.ocr.local_engine and policy.key != settings.ocr.backend:
+        raise ValueError(f"The server is configured for local {settings.ocr.backend} captures only")
+    if policy.key == "tesseract":
+        return replace(settings, ocr=settings.ocr.for_tesseract())
     if policy.key == "focr":
         return replace(settings, ocr=settings.ocr.for_focr())
-    if settings.ocr.backend == "focr":
-        raise ValueError("The server is configured for local focr captures only")
     limit = min(settings.ocr.max_concurrency, policy.max_tiles_in_flight)
     return replace(
         settings,
@@ -112,6 +115,7 @@ VALID_PROMPT_TEMPLATES = frozenset(
         PROMPT_TEMPLATE_GLM_OCR_DEFAULT,
         PROMPT_TEMPLATE_GENERIC_OCR,
         "focr-native",
+        "tesseract-text",
     }
 )
 
