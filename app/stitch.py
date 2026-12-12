@@ -213,6 +213,81 @@ class HeadingGuide:
         return None
 
 
+class _TesseractHeadings:
+    """Use captured heading boxes to add structure without replacing OCR text."""
+
+    def __init__(self, overlays: Sequence[DomTextOverlay] | None) -> None:
+        from app.tesseract import _literal_markdown
+
+        self._seen: set[int] = set()
+        self._boxes: dict[str, list[DomTextOverlay]] = {}
+        by_text: dict[str, list[DomTextOverlay]] = {}
+        for box in overlays or ():
+            # The viewport collector truncates at 500 JavaScript string units.
+            # A truncated title could falsely match the start of a longer one.
+            if re.search(r"[\x00\ud800-\udfff]", box.text) or len(box.text.encode("utf-16-le")) >= 1000:
+                continue
+            by_text.setdefault(" ".join(box.text.split()), []).append(box)
+        for text, boxes in by_text.items():
+            if text and any(re.fullmatch("h[1-6]", box.source) for box in boxes):
+                # Compare escaped text exactly, including punctuation and case.
+                # HeadingGuide's lossy normalization is unsuitable for granting
+                # heading status to a line of otherwise ordinary prose.
+                key = _literal_markdown(text.encode("utf-8"))
+                self._boxes.setdefault(key, []).extend(boxes)
+
+    def match(
+        self, lines: list[str], tile: TileSlice | None, protected: set[int],
+    ) -> dict[str, int]:
+        if not self._boxes or tile is None or tile.coordinate_space.startswith("PDF page "):
+            return {}
+        unique: dict[str, int] = {}
+        for index, line in enumerate(lines):
+            key = " ".join(line.split())
+            if key in self._boxes:
+                unique[key] = -1 if key in unique else index
+
+        matches: dict[str, int] = {}
+        for key, index in unique.items():
+            # A title can run directly into its first body line in Tesseract,
+            # but a line inside a paragraph may simply be wrapped prose.
+            if index < 0 or index in protected or (index and lines[index - 1].strip()):
+                continue
+            visible = [box for box in self._boxes[key] if _overlay_matches_tile_bounds(box, tile)]
+            # Require a single occurrence in both sources. A second matching
+            # paragraph, caption or navigation link makes this indeterminate.
+            if len(visible) != 1:
+                continue
+            box = visible[0]
+            if id(box) in self._seen or not re.fullmatch("h[1-6]", box.source):
+                continue
+            if not _heading_inside_tile(box, tile):
+                continue
+            line = lines[index]
+            if re.search(r"\s#+$", line):  # ATX closing hashes would hide visible text.
+                continue
+            matches[line] = int(box.source[1])
+            self._seen.add(id(box))
+        return matches
+
+
+def _heading_inside_tile(box: DomTextOverlay, tile: TileSlice) -> bool:
+    """Require the complete captured rectangle, including horizontal bounds."""
+    if box.x is None or box.y is None or box.width is None or box.height is None:
+        return False
+    dpr = tile.device_scale_factor
+    factor = dpr if box.coordinate_space == "screenshot_document" else 1
+    x, y = box.x / factor, box.y / factor
+    width, height = box.width / factor, box.height / factor
+    left, top = tile.source_crop_x / dpr, tile.source_y_offset
+    pixels_per_css = (tile.scale_x or tile.scale) * dpr
+    if not math.isfinite(pixels_per_css) or pixels_per_css <= 0:
+        return False
+    right = left + tile.width / pixels_per_css
+    bottom = top + tile.height / ((tile.scale_y or tile.scale) * dpr)
+    return math.isfinite(right) and left <= x < x + width <= right and top <= y < y + height <= bottom
+
+
 def _overlay_matches_tile_bounds(overlay: DomTextOverlay, tile: TileSlice | None) -> bool:
     """Require positive intersection in the same CSS document coordinate space."""
     if tile is None:
@@ -421,6 +496,7 @@ def stitch_markdown(
     dom_overlays: Sequence[DomTextOverlay] | None = None,
     job_id: str | None = None,
     deduplicate_overlaps: bool | None = None,
+    tesseract_text: bool = False,
 ) -> StitchResult:
     """Join OCR-derived Markdown segments with provenance + DOM assists."""
 
@@ -441,8 +517,9 @@ def stitch_markdown(
     previous_literal: set[int] = set()
     fence: _Fence | None = None
     math_delimiter: str | None = None
-    heading_guide = HeadingGuide(dom_headings) if dom_headings else None
-    overlay_index = DomOverlayIndex(dom_overlays)
+    captured_headings = _TesseractHeadings(dom_overlays) if tesseract_text else None
+    heading_guide = HeadingGuide(dom_headings) if dom_headings and not tesseract_text else None
+    overlay_index = DomOverlayIndex(dom_overlays) if dom_overlays and not tesseract_text else None
     dom_assists: list[DomAssistEntry] = []
     seam_events: list[SeamMarkerEvent] = []
     dedup_events: list[DeduplicationResult] = []
@@ -450,7 +527,7 @@ def stitch_markdown(
     for idx, raw_chunk in enumerate(chunks):
         # A continuation may consist entirely of literal content such as "null".
         chunk = (
-            raw_chunk if fence is not None or math_delimiter is not None
+            raw_chunk if tesseract_text or fence is not None or math_delimiter is not None
             else clean_ocr_chunk(raw_chunk)
         )
         lines = _split_lines(chunk)
@@ -462,6 +539,11 @@ def stitch_markdown(
         literal, raw_protected, fence, math_delimiter = _literal_lines(
             lines, incoming_fence, incoming_math,
         )
+        titles = captured_headings.match(lines, tile, raw_protected) if captured_headings else {}
+        if titles:
+            # Only exact overlap can remove a witnessed heading. Leave the raw
+            # lines unprefixed so the following tile can still match the seam.
+            raw_protected.update(i for i, line in enumerate(lines) if line in titles)
         protected = raw_protected
         markers: list[str] = []
         # A repeated table header is structure. Comparing the entire table as
@@ -527,9 +609,21 @@ def stitch_markdown(
             if dedup_result.lines_removed > 0 and settings.deduplication.log_events:
                 markers.append(_format_dedup_comment(dedup_result))
 
-        lines, last_heading_level, heading_changes = _normalize_headings(
-            lines, last_heading_level, heading_guide, literal
-        )
+        heading_changes: list[str] = []
+        if titles and tile:
+            lines = lines.copy()
+            for index, line in enumerate(lines):
+                if level := titles.get(line):
+                    lines[index] = f"{'#' * level} {line}"
+                    reason = f"heading-h{level}"
+                    dom_assists.append(DomAssistEntry(tile.index, index, reason, line, line))
+                    markers.append(
+                        f"<!-- dom-assist: tile={tile.index}, line={index}, reason={reason} -->"
+                    )
+        elif not tesseract_text:
+            lines, last_heading_level, heading_changes = _normalize_headings(
+                lines, last_heading_level, heading_guide, literal
+            )
 
         if overlay_index:
             lines, assists = _apply_dom_overlays(

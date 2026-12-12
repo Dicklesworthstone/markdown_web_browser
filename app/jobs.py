@@ -4329,7 +4329,13 @@ def _stitch_capture_markdown(
     dom_headings = None
     dom_overlays = None
     dom_snapshot = capture_result.dom_snapshot
-    if dom_snapshot:
+    tesseract_text = (
+        getattr(capture_result.manifest, "selected_ocr_policy", None) == "tesseract"
+        and capture_result.manifest.browser_transport != "pdfium"
+    )
+    # For plain text, only the boxes actually observed in each captured
+    # viewport can support a heading. The final HTML may have changed.
+    if dom_snapshot and not tesseract_text:
         try:
             dom_headings = extract_headings_from_html(dom_snapshot)
         except Exception as exc:  # pragma: no cover - defensive logging
@@ -4352,6 +4358,7 @@ def _stitch_capture_markdown(
         chunks,
         capture_result.tiles,
         deduplicate_overlaps=False if capture_result.manifest.browser_transport == "pdfium" else None,
+        tesseract_text=tesseract_text,
         dom_headings=dom_headings,
         dom_overlays=dom_overlays,
         job_id=job_id,
