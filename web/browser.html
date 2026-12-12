@@ -102,6 +102,7 @@
         </div>
         <div class="status-bar" id="status-bar">
             <div class="status-text" id="status-text" role="status" aria-live="polite">Ready</div>
+            <button id="cite-selection" type="button" class="export-btn" aria-haspopup="dialog" hidden>Verify selection</button>
             <button id="source-open" type="button" class="export-btn" aria-haspopup="dialog" hidden>Source images</button>
             <div class="loading-spinner" id="loading-spinner" style="display: none;">
                 <div class="spinner"></div>
@@ -223,6 +224,7 @@
                 <h2 id="source-title">Source screenshot</h2>
                 <p id="source-status" role="status"></p>
             </div>
+            <button id="citation-download" type="button" class="export-btn" hidden>Save citation JSON</button>
             <button id="source-close" type="button" class="export-btn" autofocus>Close</button>
         </div>
         <form id="source-controls" class="saved-pages" hidden>

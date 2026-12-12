@@ -987,6 +987,8 @@ async def test_xss_negative_control_confirms_browser_oracle(browser_page):
         "document.body.appendChild(document.createElement('div')).innerHTML = new marked.Marked().parse('[unsafe](javascript:window.auditMarker=9)')"
     )
     await page.get_by_text("unsafe", exact=True).click()
+    # Chromium schedules the control's navigation after click dispatch.
+    await page.wait_for_function("window.auditMarker === 9", timeout=3000)
     assert await page.evaluate("window.auditMarker") == 9
 
 
@@ -1333,6 +1335,72 @@ async def test_saved_browser_opens_owned_markdown_and_exports_without_recapture(
         method == "POST" and path == "/jobs" for method, path, _ in search_browser.requests
     )
     assert search_browser.errors == []
+
+
+async def test_reader_cites_verified_search_match_and_selected_occurrence(search_browser):
+    from app.citations import SpanCitation
+
+    page, store = search_browser.page, search_browser.store
+    await page.goto(urljoin(page.url, "/browser"))
+    await page.locator("#saved-btn").click()
+    query = page.get_by_label("Captured text", exact=True)
+    await query.fill("monthly")
+    await query.press("Enter")
+    await page.locator(".saved-excerpt").click()
+    await page.get_by_role("button", name="Verify match").click()
+    await expect(page.locator("#source-content img")).to_be_visible()
+    await page.locator("#source-close").click()
+    await page.locator("#rendered-btn").click()
+    await page.locator("#rendered-content p").filter(has_text="monthly").evaluate(
+        "node => { const sel = window.getSelection(); sel.selectAllChildren(node); }"
+    )
+    await page.get_by_role("button", name="Verify selection").click()
+    await expect(page.locator("#source-content img")).to_be_visible()
+    async with page.expect_download() as saved:
+        await page.locator("#citation-download").click()
+    artifact = await saved.value
+    receipt = SpanCitation.model_validate_json((await artifact.path()).read_bytes())
+    assert receipt.span == "The monthly invoice costs $19."
+    assert receipt.job_id == "alice-pricing" and receipt.tile_sha256 == search_browser.tile.sha256
+    source = search_browser.markdown[receipt.job_id]
+    assert source[receipt.start_char:receipt.end_char] == receipt.span
+    assert hashlib.sha256(source.encode()).hexdigest() == receipt.markdown_sha256
+    await page.locator("#source-close").click()
+
+    # The same literal on two tiles requires an exact raw selection.
+    first = replace(search_browser.tile, index=0)
+    second = replace(search_browser.tile, index=1)
+    job_id = "alice-guide"
+    store.write_tiles(job_id=job_id, tiles=[first, second])
+    text = stitch_markdown(
+        ["# Page one 🧭\n\nShared line", "Shared line"], [first, second],
+        job_id=job_id, deduplicate_overlaps=False,
+    ).markdown
+    store.write_manifest(job_id=job_id, manifest={"url": "https://example.org/alice-guide", "tiles_total": 2})
+    store.resolve_artifact(job_id, "out.md").write_text(text, encoding="utf-8")
+    await page.locator("#saved-btn").click()
+    await page.locator(".saved-open").filter(has_text=job_id).click()
+    await expect(page.locator("#rendered-content")).to_contain_text("Shared line")
+    await page.locator("#rendered-content p").filter(has_text="Shared line").last.evaluate(
+        "node => window.getSelection().selectAllChildren(node)"
+    )
+    await page.get_by_role("button", name="Verify selection").click()
+    await expect(page.locator("#status-text")).to_contain_text("repeated")
+    await page.locator("#raw-btn").click()
+    await page.locator("#raw-content").evaluate("""root => {
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        let node, last;
+        while ((node = walker.nextNode())) if (node.data.includes('Shared line')) last = node;
+        const start = last.data.lastIndexOf('Shared line');
+        window.getSelection().setBaseAndExtent(last, start, last, start + 'Shared line'.length);
+    }""")
+    await page.get_by_role("button", name="Verify selection").click()
+    await expect(page.locator("#source-status")).to_contain_text("Tile 1")
+    assert ("POST", f"/jobs/{job_id}/cite", {
+        "span": "Shared line", "start_char": text.rindex("Shared line"),
+        "markdown_sha256": hashlib.sha256(text.encode()).hexdigest(),
+    }) in search_browser.requests
+    assert not search_browser.errors
 
 
 async def test_source_gallery_verifies_one_private_page_at_a_time(search_browser):

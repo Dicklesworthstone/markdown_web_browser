@@ -118,7 +118,31 @@ executable and language data match. New jobs bypass the whole-capture cache for 
 
 ## 🌐 Browser UI - Interactive Web Browsing
 
-**NEW:** A complete browser-like interface for viewing web pages as clean, readable markdown in real-time.
+Open a URL or return to a capture you already have. The browser preserves separate
+versions of the same URL and can show the screenshot behind a passage.
+
+### Work with saved evidence
+
+1. Open **Saved captures**. Search the captured text using words or a quoted phrase.
+   You can narrow results by URL or exact tag. Opening a text hit checks the saved
+   revision and highlights the matching passage in raw Markdown.
+2. Click **Verify match**, or select text in the reading view and click **Verify
+   selection**. For repeated or formatted text, select the exact occurrence in the
+   raw view. The browser checks the quotation and image hash before showing the
+   source. **Save citation JSON** records the revision, offsets, tile and available
+   page or element information. Use HTTPS or localhost for browser verification.
+3. Choose **Source images** to page through saved screenshots or PDF pages and
+   download an original PNG. **Rerun OCR** creates a separate job using those
+   images and the original or newly selected OCR engine. **Refresh** visits the
+   site again.
+4. With a capture open, go to **Saved captures** and choose **Compare** beside
+   an earlier capture. You can check the changed text against either source.
+   The command `mdwb agent diff OLD_JOB NEW_JOB` also returns revision-bound
+   commands for reading, citing and paging through changes.
+
+On web captures, Tesseract can promote a recognized line to a Markdown heading
+when it matches an unambiguous heading observed within the same screenshot.
+Scanned PDFs and offline replay retain the recognized text without this DOM step.
 
 ### Access the Browser
 

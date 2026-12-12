@@ -910,7 +910,7 @@ def test_structured_result_minimum_payload() -> None:
         "cache_hit": False,
         "profile_id": None,
     }
-    res = StructuredResult(**payload)
+    res = StructuredResult.model_validate(payload)
     assert res.job_id == "abc"
     assert res.sections == []
 

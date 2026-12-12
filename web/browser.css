@@ -504,7 +504,10 @@ body {
     font-weight: 500;
 }
 
+#cite-selection { margin-right: var(--spacing-xs); }
+#cite-selection[hidden], #citation-download[hidden] { display: none; }
 .status-text {
+    min-width: 0;
     flex: 1;
     overflow: hidden;
     white-space: nowrap;

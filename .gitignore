@@ -160,6 +160,7 @@ query_logs/
 
 *.db
 *.worker-capacity/
+*.browser-capacity/
 *.ocr-capacity/
 *.ocr-local-capacity/
 *.sqlite3

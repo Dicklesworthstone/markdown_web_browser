@@ -457,6 +457,7 @@ const elements = {
     compareDialog: null,
     sourceDialog: null,
     sourceBtn: null,
+    citeBtn: null,
 
     // View toggle
     renderedBtn: null,
@@ -539,6 +540,7 @@ function init() {
     elements.compareDialog = document.getElementById('compare-captures');
     elements.sourceDialog = document.getElementById('source-preview');
     elements.sourceBtn = document.getElementById('source-open');
+    elements.citeBtn = document.getElementById('cite-selection');
 
     elements.renderedBtn = document.getElementById('rendered-btn');
     elements.rawBtn = document.getElementById('raw-btn');
@@ -636,6 +638,9 @@ function attachEventListeners() {
     document.getElementById('compare-close').addEventListener('click', closeComparison);
     document.getElementById('source-close').addEventListener('click', closeSource);
     elements.sourceBtn?.addEventListener('click', openSourceGallery);
+    elements.citeBtn?.addEventListener('mousedown', event => event.preventDefault());
+    elements.citeBtn?.addEventListener('click', verifySelectedText);
+    document.addEventListener('selectionchange', updateCitationControl);
     elements.compareDialog.addEventListener('close', () => {
         if (!elements.compareDialog.open) closeComparison();
     });
@@ -845,6 +850,11 @@ function clearSourceImage() {
     sourceController = null;
     if (sourceObjectUrl) URL.revokeObjectURL(sourceObjectUrl);
     sourceObjectUrl = null;
+    const citationDownload = document.getElementById('citation-download');
+    if (citationDownload) {
+        citationDownload.hidden = true;
+        citationDownload.onclick = null;
+    }
     const download = document.getElementById('source-download');
     if (download) {
         download.disabled = true;
@@ -971,6 +981,73 @@ async function openSourceGallery() {
     }
 }
 
+function selectedTextRange() {
+    const selection = window.getSelection?.();
+    if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return null;
+    const range = selection.getRangeAt(0);
+    const root = state.currentView === 'raw' ? elements.rawContent : elements.renderedContent;
+    return root.contains(range.commonAncestorContainer) ? range : null;
+}
+
+function currentSearchHit() {
+    const entry = state.history[state.currentIndex];
+    return entry?.savedJobId === state.currentJobId ? entry.hit : null;
+}
+
+function updateCitationControl() {
+    if (!elements.citeBtn) return;
+    const ready = state.currentJobId && state.currentMarkdown !== null;
+    const selected = ready && selectedTextRange();
+    elements.citeBtn.hidden = !ready || (!selected && !currentSearchHit());
+    elements.citeBtn.textContent = selected ? 'Verify selection' : 'Verify match';
+}
+
+function verifySelectedText() {
+    const markdown = state.currentMarkdown;
+    if (markdown === null || !state.currentJobId) return;
+    const range = selectedTextRange();
+    if (!range) {
+        const hit = currentSearchHit();
+        if (hit) inspectExcerpt(state.currentJobId, hit.markdown_sha256, {
+            quote: hit.quote, start_char: hit.match_start, end_char: hit.match_end,
+        });
+        return;
+    }
+    const raw = range.toString();
+    const quote = raw.trim();
+    if (!quote || quote.length > 16384 || Array.from(quote).length > 8192) {
+        setStatus('Select between 1 and 8,192 characters of article text.');
+        return;
+    }
+    let offset = -1;
+    if (state.currentView === 'raw') {
+        // Preserve the selected occurrence even if syntax highlighting splits
+        // it across spans or the same sentence occurs on several PDF pages.
+        const before = document.createRange();
+        before.selectNodeContents(elements.rawContent);
+        before.setEnd(range.startContainer, range.startOffset);
+        const prefix = before.toString();
+        const index = prefix.length + raw.indexOf(quote);
+        if (markdown.startsWith(prefix) && markdown.startsWith(quote, index)) offset = index;
+    } else {
+        const visible = elements.renderedContent.textContent;
+        const index = markdown.indexOf(quote);
+        if (index >= 0 && index === markdown.lastIndexOf(quote) &&
+            visible.indexOf(quote) === visible.lastIndexOf(quote)) offset = index;
+    }
+    if (offset < 0) {
+        setStatus('This passage is repeated or formatted. Select its exact occurrence in the raw Markdown view.');
+        return;
+    }
+    let start = 0;
+    for (let units = 0; units < offset; start++) {
+        units += markdown.codePointAt(units) > 0xffff ? 2 : 1;
+    }
+    inspectExcerpt(state.currentJobId, null, {
+        quote, start_char: start, end_char: start + Array.from(quote).length,
+    });
+}
+
 async function inspectExcerpt(jobId, hash, span) {
     closeSource();
     sourceController = new AbortController();
@@ -980,6 +1057,8 @@ async function inspectExcerpt(jobId, hash, span) {
     document.getElementById('source-content').append(textNode('blockquote', span.quote));
     elements.sourceDialog.showModal();
     try {
+        hash ??= await exportDigest(new TextEncoder().encode(state.currentMarkdown));
+        signal.throwIfAborted();
         const citation = await postCaptureQuery(jobId, 'cite', {
             span: span.quote, start_char: span.start_char, markdown_sha256: hash,
         }, signal);
@@ -987,6 +1066,12 @@ async function inspectExcerpt(jobId, hash, span) {
         await displaySourceImage(blob, citation, signal);
         signal.throwIfAborted();
         const tile = citation.page_number ? `Page ${citation.page_number}` : `Tile ${citation.tile_index}`;
+        const download = document.getElementById('citation-download');
+        download.hidden = false;
+        download.onclick = () => downloadDocument(
+            new Blob([JSON.stringify(citation, null, 2) + '\n'], { type: 'application/json' }),
+            `${jobId}-citation-${citation.start_char}`, 'json',
+        );
         status.textContent = `${jobId} · ${tile} · ` + (citation.support === 'dom_element'
             ? 'The highlighted band matches the excerpt.'
             : 'Verified screenshot. The exact position of the text is unknown.');
@@ -1641,6 +1726,7 @@ function updateReprocessButton() {
 
 function updateExportButtons() {
     updateReprocessButton();
+    updateCitationControl();
     const disabled = !state.currentJobId || state.currentMarkdown === null || exportController !== null;
     if (elements.sourceBtn) elements.sourceBtn.hidden = disabled;
     elements.downloadMdBtn.disabled = disabled;
@@ -1776,6 +1862,7 @@ function renderRawMarkdown(markdown) {
 
 function switchView(viewName) {
     state.currentView = viewName;
+    updateCitationControl();
 
     if (viewName === 'rendered') {
         elements.renderedBtn.classList.add('active');
