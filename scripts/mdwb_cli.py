@@ -6709,15 +6709,19 @@ def jobs_replay_bundle(
     bundle: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
     out: Path = typer.Option(..., "--out", help="Destination for the newly recognized Markdown."),
     model: Optional[str] = typer.Option(None, "--model", help="Installed focr model. Defaults to MDWB_FOCR_MODEL."),
+    ocr_policy: Optional[str] = typer.Option(
+        None, "--ocr-policy", help="Offline engine (focr or tesseract). Defaults to focr unless Tesseract is required.",
+    ),
 ) -> None:
-    """Run local focr on the bundle's verified screenshot tiles and print a JSON receipt."""
+    """Run local OCR on the bundle's verified screenshot tiles and print a JSON receipt."""
     from app.bundle_replay import replay_bundle
     from app.focr import FocrError
+    from app.tesseract import TesseractError
     from PIL import Image
 
     try:
-        receipt = replay_bundle(bundle, out, model)
-    except (OSError, ValueError, FocrError, Image.DecompressionBombError, SyntaxError) as exc:
+        receipt = replay_bundle(bundle, out, model, ocr_policy=ocr_policy)
+    except (OSError, ValueError, FocrError, TesseractError, Image.DecompressionBombError, SyntaxError) as exc:
         typer.echo(f"Bundle replay failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     typer.echo(json.dumps(receipt))

@@ -13,6 +13,7 @@ from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveFloat, PositiveInt
 
 from app.ocr_client import OCRRequest, submit_tiles
+from app.ocr_policy import settings_for_policy
 from app.settings import get_settings
 from app.stitch import stitch_markdown
 from app.store import TILE_MANIFEST, Store
@@ -62,12 +63,23 @@ class _ArchivedTile(BaseModel):
         )
 
 
-def replay_bundle(bundle: Path, out: Path, model: str | None = None) -> dict:
+def replay_bundle(
+    bundle: Path, out: Path, model: str | None = None, *, ocr_policy: str | None = None
+) -> dict:
     if bundle.resolve() == out.resolve() or (out.exists() and bundle.samefile(out)):
         raise ValueError("Choose a Markdown output distinct from the input archive")
     settings = get_settings()
-    ocr = replace(settings.ocr, focr_model=model) if model else settings.ocr
-    local = replace(settings, ocr=ocr.for_focr())
+    # A portable bundle can come from any provider. Only the local operator
+    # selects its replay engine and no archived bytes may go to a remote API.
+    default = settings.ocr.backend if settings.ocr.local_engine else "focr"
+    policy = ocr_policy.casefold() if ocr_policy is not None else default
+    if policy not in {"focr", "tesseract"}:
+        raise ValueError("Offline replay requires --ocr-policy focr or tesseract")
+    if model is not None:
+        if policy != "focr":
+            raise ValueError("--model is only available with focr. Set MDWB_TESSERACT_LANGUAGE for Tesseract")
+        settings = replace(settings, ocr=replace(settings.ocr, focr_model=model))
+    local = settings_for_policy(settings, policy)
 
     capture = Store.load_bundle(bundle, replay_pixels=True)
     files = {f["path"]: f for f in capture["files"]}

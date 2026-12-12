@@ -21,9 +21,30 @@ Set `MDWB_FOCR_MODEL` on the API and worker, then submit `{"url": "https://examp
 
 Run `mdwb ocr-doctor --ocr-policy focr` on the worker to verify the CLI version. Add `--inference` to load the model and run a generated image through the same batch adapter. This second check can take as long as the batch timeout.
 
-For a downloaded full capture, `mdwb jobs replay bundle CAPTURE.tar.zst --model got-ocr2 --out replayed.md` runs the same local OCR adapter on the archived PNGs in their recorded order. It verifies their hashes and dimensions before inference and stitches the new Markdown with tile provenance. The JSON receipt includes both Markdown revisions and the ordered tile digests. The command uses the locally installed model, works without the API server or original website, and retains up to 256 MiB of decompressed replay inputs. Omit `--model` to use `MDWB_FOCR_MODEL`.
-
 The manifest records the requested model, CLI version, decode mode, tile IDs, and batch diagnostics. A successful local batch records the process exit status as `ocr_batches[].status_code=0`. The v0.10.0 batch protocol omits the loaded weights and tokenizer identity, so each capture runs OCR independently, including when `reuse_cache` is enabled.
+
+## Local Tesseract on CPU
+
+The worker image includes Tesseract and the English language pack. On a host installation, install the Tesseract CLI and the language packs you need in its standard data directory. Run `mdwb ocr-doctor --ocr-policy tesseract --inference` on the worker to verify the installation and read a generated test image.
+
+Submit `{"url": "https://example.com", "ocr_policy": "tesseract"}` to `POST /jobs` or set `MDWB_OCR_BACKEND=tesseract` to require local CPU transcription for every capture. Each process reads a single PNG tile up to 4096 pixels per side. Tesseract preserves text lines and paragraphs. It escapes Markdown syntax in recognized text so that printed links, headings and source markers remain literal.
+
+For multilingual pages, install every required language pack and set `MDWB_TESSERACT_LANGUAGE=eng+deu` for English followed by German. The adapter checks the installed packs before inference. It starts the CLI with a minimal environment, so a custom `TESSDATA_PREFIX` in the parent process has no effect.
+
+## Replay a full capture offline
+
+Run either command on a downloaded archive that includes screenshot tiles.
+
+```sh
+mdwb jobs replay bundle CAPTURE.tar.zst --ocr-policy tesseract --out cpu.md
+mdwb jobs replay bundle CAPTURE.tar.zst --ocr-policy focr --model got-ocr2 --out model.md
+```
+
+Replay verifies the archived PNG hashes and dimensions before inference, uses the recorded tile order, and stitches new Markdown with tile provenance. It works without the original website or an API server and retains up to 256 MiB of decompressed inputs. The destination is replaced only after recognition and stitching succeed.
+
+Replay defaults to `focr` unless `MDWB_OCR_BACKEND=tesseract`. A required local backend applies to replay too. The command rejects remote policies and ignores the engine recorded in the archive. Only `focr` accepts `--model`, which defaults to `MDWB_FOCR_MODEL`.
+
+The JSON receipt includes hashes of the original and replayed Markdown and the ordered tile digests. For Tesseract, `inference.cli_version` and `inference.language` identify the selected engine and packs. `inference.recognizer_sha256` binds the version, executable bytes, language order and each selected traineddata file.
 
 ## HTML and PDF exports
 
@@ -89,7 +110,10 @@ source or damaged export. Missing/wrong-version binaries return an actionable
 | `API_KEY_HEADER` | `X-API-Key` | HTTP header inspected for API keys alongside `Authorization: Bearer`. |
 | `RATE_LIMIT_PER_MINUTE` | `60` | Token-bucket rate limit per minute per identity/IP. |
 | `OCR_LOCAL_URL` | *(unset)* | Optional self-hosted olmOCR endpoint; overrides `OLMOCR_SERVER` when set. |
-| `MDWB_OCR_BACKEND` | `auto` | Select `focr` to require the local batch backend for all jobs. `auto` uses the existing HTTP policy unless a job explicitly requests `focr`. |
+| `MDWB_OCR_BACKEND` | `auto` | Select `focr` or `tesseract` to require that local backend for all jobs. `auto` uses the HTTP policy unless a job explicitly requests a local engine. |
+| `MDWB_TESSERACT_EXECUTABLE` | `tesseract` | Local Tesseract CLI executable name or path. |
+| `MDWB_TESSERACT_LANGUAGE` | `eng` | Ordered list of up to eight installed language IDs separated by `+`. |
+| `MDWB_TESSERACT_TIMEOUT_SECONDS` | `60` | Per-tile wall-clock limit in seconds, from 1 to 600. |
 | `MDWB_FOCR_MODEL` | *(unset)* | Installed model identifier or absolute artifact path on the worker. Setting this enables jobs to request `"ocr_policy": "focr"`. |
 | `MDWB_FOCR_EXECUTABLE` | `focr` | Operator-installed FrankenOCR v0.10.0 executable name or path. |
 | `MDWB_FOCR_TIMEOUT_SECONDS` | `300` | Positive wall-clock budget in seconds for the local batch. |

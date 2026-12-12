@@ -2,12 +2,14 @@
 import hashlib
 import io
 import json
+import shutil
 import tarfile
+from dataclasses import replace
 from datetime import datetime, timezone
 
 import pytest
 import zstandard
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 from typer.testing import CliRunner
 
 from app.store import BundleNotReadyError, StorageConfig, Store
@@ -191,8 +193,6 @@ def test_external_bundles_bind_each_declared_tile_once(tmp_path, case, error):
 
 @pytest.mark.parametrize("case", ["ok", "corrupt-png", "not-png", "failed-inference", "input-as-output"])
 def test_replay_bundle_uses_retained_pixels_and_preserves_input(retained_capture, tmp_path, monkeypatch, case):
-    from dataclasses import replace
-
     from app import bundle_replay
     from app.settings import get_settings
 
@@ -262,3 +262,90 @@ print(json.dumps({"schema_version": 1, "command": "ocr-batch", "count": len(name
     assert "tile_0000" in text and "tile_0001" in text and "Original output" not in text
     assert receipt["markdown_sha256"] == hashlib.sha256(out.read_bytes()).hexdigest()
     assert receipt["original_markdown_sha256"] == hashlib.sha256(b"# Original output").hexdigest()
+
+
+@pytest.mark.skipif(not shutil.which("tesseract"), reason="Optional local Tesseract unavailable")
+def test_offline_cpu_replay_reads_verified_pixels_in_order(retained_capture, tmp_path, monkeypatch):
+    from app import bundle_replay
+    from app.settings import get_settings
+
+    store, job, _ = retained_capture
+    tiles = []
+    for index, label in enumerate(("Invoice number 7359", "The total is 483 dollars")):
+        page = Image.new("RGB", (720, 160), "white")
+        ImageDraw.Draw(page).text((32, 36), label, font=ImageFont.load_default(size=36), fill="black")
+        encoded = io.BytesIO()
+        page.save(encoded, format="PNG")
+        data = encoded.getvalue()
+        tiles.append(TileSlice(
+            index=index, png_bytes=data, sha256=hashlib.sha256(data).hexdigest(),
+            width=page.width, height=page.height, scale=1, source_y_offset=index * page.height,
+            viewport_y_offset=index * page.height, overlap_px=0,
+            top_overlap_sha256=None, bottom_overlap_sha256=None,
+        ))
+    store.write_tiles(job_id=job, tiles=tiles)
+    manifest = store.read_manifest(job)
+    manifest.update(artifact_sha256=store.capture_file_hashes(job), ocr_policy="gpt-6-luna")
+    store.write_manifest(job_id=job, manifest=manifest)
+    archive = store.build_bundle(job_id=job)
+    original = archive.read_bytes()
+    out = tmp_path / "replayed.md"
+    settings = get_settings()
+    local = replace(
+        settings,
+        ocr=replace(settings.ocr, backend="auto", tesseract_language="eng"),
+        storage=replace(settings.storage, db_path=tmp_path / "capacity.db"),
+    )
+    monkeypatch.setattr(bundle_replay, "get_settings", lambda: local)
+    command = ["jobs", "replay", "bundle", str(archive), "--out", str(out)]
+    fingerprints = set()
+    for options in (["--ocr-policy", "tesseract"], []):
+        if not options:
+            local = replace(local, ocr=local.ocr.for_tesseract())
+        result = CliRunner().invoke(cli, [*command, *options])
+        assert result.exit_code == 0, (result.output, result.exception)
+        assert archive.read_bytes() == original
+        receipt = json.loads(result.output)
+        assert receipt["backend"] == "tesseract" and receipt["model"] == "tesseract:eng"
+        assert receipt["capture_file_hashes_verified"]
+        assert receipt["tile_sha256"] == [tile.sha256 for tile in tiles]
+        inference = receipt["inference"]
+        assert inference["language"] == "eng" and inference["cli_version"]
+        assert inference["model_inference_verified"]
+        assert len(inference["recognizer_sha256"]) == 64
+        fingerprints.add(inference["recognizer_sha256"])
+        text = out.read_text()
+        assert text.index("tile_0000") < text.index("7359") < text.index("tile_0001") < text.index("483 dollars")
+        assert "Original output" not in text
+        assert receipt["markdown_sha256"] == hashlib.sha256(out.read_bytes()).hexdigest()
+    assert len(fingerprints) == 1
+
+
+@pytest.mark.parametrize(("backend", "options", "message"), [
+    ("auto", ["--ocr-policy", "gpt-6-luna"], "Offline replay requires"),
+    ("auto", ["--ocr-policy", "tesseract", "--model", "got-ocr2"], "--model"),
+    ("auto", ["--ocr-policy", "tesseract"], "Tesseract executable unavailable"),
+    ("focr", ["--ocr-policy", "tesseract"], "local focr captures only"),
+    ("tesseract", ["--ocr-policy", "focr"], "local tesseract captures only"),
+    ("tesseract", ["--model", "got-ocr2"], "--model"),
+])
+def test_offline_replay_fails_closed(retained_capture, tmp_path, monkeypatch, backend, options, message):
+    from app import bundle_replay
+    from app.settings import get_settings
+
+    store, job, _ = retained_capture
+    archive = store.build_bundle(job_id=job)
+    out = tmp_path / "replayed.md"
+    out.write_text("prior output")
+    settings = get_settings()
+    local = replace(
+        settings,
+        ocr=replace(settings.ocr, backend=backend, tesseract_executable=str(tmp_path / "missing")),
+        storage=replace(settings.storage, db_path=tmp_path / "capacity.db"),
+    )
+    monkeypatch.setattr(bundle_replay, "get_settings", lambda: local)
+    result = CliRunner().invoke(cli, [
+        "jobs", "replay", "bundle", str(archive), "--out", str(out), *options,
+    ])
+    assert result.exit_code == 1 and message in result.output, (result.output, result.exception)
+    assert out.read_text() == "prior output"
