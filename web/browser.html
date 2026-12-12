@@ -94,6 +94,7 @@
                     <option value="olmocr-2-7b-1025">olmOCR-2-7B-1025 (FP16)</option>
                 </select>
             </label>
+            <button type="button" class="export-btn" id="reprocess-btn" aria-haspopup="dialog" hidden>Rerun OCR</button>
             <label>Saved login
                 <select id="profile" name="profile_id"><option value="">No saved login</option></select>
             </label>
@@ -159,6 +160,22 @@
             </div>
         </div>
     </div>
+
+    <dialog id="reprocess-dialog" aria-labelledby="reprocess-title" class="export-preview">
+        <form id="reprocess-form">
+            <h2 id="reprocess-title">Rerun OCR on saved images</h2>
+            <p>Read the original screenshots or PDF pages again without visiting the site. The new result is saved separately.</p>
+            <p id="reprocess-source"></p>
+            <label>Recognition engine
+                <select id="reprocess-policy"></select>
+            </label>
+            <p>Hosted engines send these images to their provider. Choose Tesseract or FrankenOCR for local recognition.</p>
+            <div>
+                <button type="button" id="reprocess-cancel" class="export-btn">Cancel</button>
+                <button type="submit" class="export-btn">Read saved images</button>
+            </div>
+        </form>
+    </dialog>
 
     <dialog id="saved-captures" aria-labelledby="saved-title" class="export-preview">
         <div class="export-preview-heading">

@@ -447,6 +447,8 @@ const elements = {
     captureMode: null,
     ocrPolicy: null,
     savedDialog: null,
+    reprocessBtn: null,
+    reprocessDialog: null,
     savedForm: null,
     savedStatus: null,
     savedResults: null,
@@ -527,6 +529,8 @@ function init() {
     elements.ocrPolicy = document.getElementById('ocr-policy');
     elements.savedDialog = document.getElementById('saved-captures');
     elements.savedForm = document.getElementById('saved-search');
+    elements.reprocessBtn = document.getElementById('reprocess-btn');
+    elements.reprocessDialog = document.getElementById('reprocess-dialog');
     elements.savedStatus = document.getElementById('saved-status');
     elements.savedResults = document.getElementById('saved-results');
     elements.savedPrevious = document.getElementById('saved-previous');
@@ -593,6 +597,7 @@ function init() {
 
 function clearCaptureDisplay() {
     navigationController?.abort();
+    closeReprocess();
     closeSavedCaptures();
     resetCaptureControls();
     state.cache.clear();
@@ -622,6 +627,9 @@ function attachEventListeners() {
         elements.savedDialog.showModal();
         listSavedCaptures();
     });
+    elements.reprocessBtn?.addEventListener('click', openReprocess);
+    document.getElementById('reprocess-form')?.addEventListener('submit', startReprocess);
+    document.getElementById('reprocess-cancel')?.addEventListener('click', closeReprocess);
     document.getElementById('saved-close').addEventListener('click', closeSavedCaptures);
     document.getElementById('compare-close').addEventListener('click', closeComparison);
     document.getElementById('source-close').addEventListener('click', closeSource);
@@ -1012,11 +1020,50 @@ async function handleGo() {
     await loadUrl(url);
 }
 
+function closeReprocess() {
+    if (elements.reprocessDialog?.open) elements.reprocessDialog.close();
+    const source = document.getElementById('reprocess-source');
+    if (source) source.textContent = '';
+}
+
+function openReprocess() {
+    if (!state.currentJobId || state.captureActive) return;
+    const policy = document.getElementById('reprocess-policy');
+    policy.replaceChildren(new Option('Use original OCR settings', ''));
+    for (const option of elements.ocrPolicy.options) {
+        if (option.value) policy.append(new Option(option.textContent, option.value));
+    }
+    document.getElementById('reprocess-source').textContent = `Source · ${state.currentJobId}`;
+    elements.reprocessDialog.showModal();
+}
+
+function startReprocess(event) {
+    event.preventDefault();
+    if (!elements.reprocessDialog.open || !state.currentJobId || state.captureActive) return;
+    const choice = document.getElementById('reprocess-policy').value;
+    const source = state.history[state.currentIndex];
+    const sourceJobId = state.currentJobId;
+    if (!source) return;
+    // Back must reopen the parent by ID even after the live cache expires.
+    // If OCR failed, keep the parent's failure tied to that job as well.
+    source.savedJobId = sourceJobId;
+    closeReprocess();
+    loadUrl(source.url, {
+        mode: source.mode, ocrPolicy: choice || source.ocrPolicy,
+        reprocess: newReprocessOperation(sourceJobId, choice),
+    });
+}
+
 async function handleRetry() {
     if (state.currentUrl) {
         const pending = state.pendingCapture;
         const entry = state.history[state.currentIndex];
-        if (entry?.savedJobId) {
+        if (entry?.reprocess) {
+            const op = entry.reprocess;
+            const retry = ['FAILED', 'CANCELLED'].includes(op.state)
+                ? newReprocessOperation(op.sourceJobId, op.payload.ocr_policy) : op;
+            await loadUrl(entry.url, { ...entry, reprocess: retry, skipHistory: true });
+        } else if (entry?.savedJobId) {
             await loadUrl(entry.url, { ...entry, skipHistory: true });
         } else if (pending && !['FAILED', 'CANCELLED'].includes(pending.state) && pending.payload.url === state.currentUrl) {
             await loadUrl(state.currentUrl, { skipHistory: true, resumeCapture: pending });
@@ -1107,6 +1154,8 @@ async function verifiedExcerptOffset(markdown, hit) {
 
 async function loadUrl(url, options = {}) {
     const { skipHistory = false, reuseCache = true, resumeCapture = null, savedJobId = null } = options;
+    const reprocess = options.reprocess || null;
+    if (elements.reprocessDialog?.open) closeReprocess();
     // A lost admission response must recover the original request even when
     // the selector has since changed. Keep history and the cache on that mode.
     const mode = resumeCapture ? (resumeCapture.payload.capture_mode || 'screenshot')
@@ -1133,7 +1182,7 @@ async function loadUrl(url, options = {}) {
     elements.urlInput.value = url;
 
     // Update history
-    const entry = { url, mode, ocrPolicy, savedJobId, hit: options.hit };
+    const entry = { url, mode, ocrPolicy, savedJobId, hit: options.hit, reprocess };
     if (!skipHistory) {
         state.pushEntry(entry);
     } else if (state.currentIndex >= 0) {
@@ -1150,7 +1199,7 @@ async function loadUrl(url, options = {}) {
     // Check cache first
     // Profile state may be refreshed by another tab or capture. Let the server
     // compare the current revision before reusing an authenticated result.
-    const cached = !savedJobId && !resumeCapture && reuseCache && !elements.profileSelect?.value
+    const cached = !savedJobId && !resumeCapture && !reprocess && reuseCache && !elements.profileSelect?.value
         ? state.getCached(url, mode, ocrPolicy) : null;
     if (cached) {
         state.currentJobId = cached.jobId;
@@ -1190,13 +1239,13 @@ async function loadUrl(url, options = {}) {
             }
             return;
         }
-        setLoading(true, 'Submitting capture job...');
+        setLoading(true, reprocess ? 'Verifying saved images…' : 'Submitting capture job...');
         setStatus(`Loading: ${url}`);
 
         // Retain the original options and operation key before the first POST.
         // A lost response is uncertain admission, including an HTTP 5xx from a
         // proxy. Retry must recover this operation without changing cache policy.
-        const operation = resumeCapture || newCaptureOperation(url, reuseCache, mode, ocrPolicy);
+        const operation = reprocess || resumeCapture || newCaptureOperation(url, reuseCache, mode, ocrPolicy);
         state.pendingCapture = operation;
         const jobId = operation.jobId || await submitCaptureJob(operation, signal);
         signal.throwIfAborted();
@@ -1215,19 +1264,24 @@ async function loadUrl(url, options = {}) {
         const markdown = await fetchMarkdown(jobId, signal);
         signal.throwIfAborted();
 
-        // Cache the result
-        state.setCached(url, markdown, jobId, mode, ocrPolicy);
+        if (reprocess) {
+            entry.savedJobId = jobId;
+            entry.reprocess = null;
+        } else {
+            state.setCached(url, markdown, jobId, mode, ocrPolicy);
+        }
 
         // Display
         displayMarkdown(markdown);
         state.pendingCapture = null;
         resetCaptureControls();
-        setStatus(`Successfully loaded: ${url}`);
+        setStatus(reprocess ? `Reran OCR · ${jobId} · from ${reprocess.sourceJobId}` : `Successfully loaded: ${url}`);
         setLoading(false);
 
     } catch (error) {
         if (signal.aborted) return;
         resetCaptureControls();
+        updateReprocessButton();
         if (savedJobId) {
             showError('Could not open saved capture', error.message);
             setLoading(false);
@@ -1239,7 +1293,7 @@ async function loadUrl(url, options = {}) {
             displayMarkdownPreview(state.currentPreview);
             setStatus((stopped ? 'Capture stopped: ' : 'Capture incomplete: ') + error.message);
         } else {
-            showError(stopped ? 'Capture stopped' : 'Failed to load page', error.message);
+            showError(stopped ? 'Capture stopped' : reprocess ? 'Could not rerun OCR' : 'Failed to load page', error.message);
             if (stopped) setStatus('Capture stopped. No finalized Markdown was saved.');
         }
         setLoading(false);
@@ -1272,6 +1326,14 @@ function newCaptureOperation(url, reuseCache, mode, ocrPolicy) {
     if (mode !== 'screenshot') payload.capture_mode = mode;
     if (ocrPolicy) payload.ocr_policy = ocrPolicy;
     if (elements.profileSelect?.value) payload.profile_id = elements.profileSelect.value;
+    return newOperation(payload);
+}
+
+function newReprocessOperation(sourceJobId, policy) {
+    return { ...newOperation(policy ? { ocr_policy: policy } : {}), sourceJobId };
+}
+
+function newOperation(payload) {
     const bytes = new Uint8Array(16);
     crypto.getRandomValues(bytes);
     const key = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
@@ -1279,8 +1341,11 @@ function newCaptureOperation(url, reuseCache, mode, ocrPolicy) {
 }
 
 async function submitCaptureJob(operation, signal) {
-    const response = await fetch('/jobs', {
+    const path = operation.sourceJobId
+        ? `/jobs/${encodeURIComponent(operation.sourceJobId)}/reprocess` : '/jobs';
+    const response = await fetch(path, {
         method: 'POST',
+        redirect: 'error',
         headers: authHeaders({
             'Content-Type': 'application/json',
             'Idempotency-Key': operation.key,
@@ -1295,6 +1360,13 @@ async function submitCaptureJob(operation, signal) {
     }
 
     const data = await response.json();
+    if (operation.sourceJobId) {
+        if (data?.original_job_id !== operation.sourceJobId || !/^[a-f0-9]{64}$/.test(data.source_checkpoint_sha256) ||
+            typeof data.new_job_id !== 'string' || !data.new_job_id.trim() || data.new_job_id === operation.sourceJobId) {
+            throw new Error('Could not verify the saved-image job receipt.');
+        }
+        return data.new_job_id;
+    }
     if (typeof data?.id !== 'string' || !data.id.trim()) {
         throw new Error('No valid job ID in response');
     }
@@ -1450,7 +1522,15 @@ function displayMarkdown(markdown) {
     showContentView();
 }
 
+function updateReprocessButton() {
+    const failed = ['FAILED', 'CANCELLED'].includes(state.pendingCapture?.state);
+    if (elements.reprocessBtn) {
+        elements.reprocessBtn.hidden = !state.currentJobId || (state.currentMarkdown === null && !failed);
+    }
+}
+
 function updateExportButtons() {
+    updateReprocessButton();
     const disabled = !state.currentJobId || state.currentMarkdown === null || exportController !== null;
     elements.downloadMdBtn.disabled = disabled;
     if (elements.previewHtmlBtn) elements.previewHtmlBtn.disabled = disabled;
@@ -1680,6 +1760,7 @@ function updateProgress(percentage, text = '') {
 // ============================================================================
 
 function handleKeyboardShortcuts(e) {
+    if (elements.reprocessDialog?.open) return;
     if (elements.savedDialog.open || elements.exportPreview?.open) return;
     // Alt + Left Arrow = Back
     if (e.altKey && e.key === 'ArrowLeft') {

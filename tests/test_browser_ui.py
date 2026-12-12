@@ -413,6 +413,46 @@ async def test_ocr_policy_isolated_cache_history_and_retry(browser_page, ui_serv
     assert errors == []
 
 
+async def test_browser_reprocess_recovers_lost_receipt_without_live_recapture(browser_page, ui_server):
+    page, errors = browser_page
+    _, state = ui_server
+    url = "https://example.com/report.pdf"
+    await page.locator("#capture-mode").select_option("pdf")
+    await page.evaluate("url => window.mdwbBrowser.loadUrl(url)", url)
+    calls = []
+
+    async def reprocess(route):
+        calls.append((route.request.headers.get("idempotency-key"), route.request.post_data_json))
+        state["jobs"]["second"] = url
+        if len(calls) == 1:
+            return await route.fulfill(status=503, json={"detail": "Lost response"})
+        await route.fulfill(status=202, json={
+            "original_job_id": "1", "new_job_id": "second", "url": url,
+            "state": "QUEUED", "source_checkpoint_sha256": "3" * 64,
+        })
+
+    await page.route("**/jobs/1/reprocess", reprocess)
+    await page.locator("#reprocess-btn").click()
+    await page.locator("#reprocess-cancel").click()
+    assert not calls
+    await page.locator("#reprocess-btn").click()
+    await page.locator("#reprocess-policy").select_option("tesseract")
+    await page.get_by_role("button", name="Read saved images").click()
+    await expect(page.locator("#error-message")).to_contain_text("Lost response")
+    await page.locator("#ocr-policy").select_option("luna")
+    await page.locator("#retry-btn").click()
+    content = page.locator("#rendered-content")
+    await expect(content).to_contain_text("Job: second")
+    assert calls[0] == calls[1] and calls[0][0] and calls[0][1] == {"ocr_policy": "tesseract"}
+    await expect(page.locator("#ocr-policy")).to_have_value("tesseract")
+    await page.locator("#back-btn").click()
+    await expect(content).to_contain_text("Job: 1")
+    await page.locator("#forward-btn").click()
+    await expect(content).to_contain_text("Job: second")
+    assert len(calls) == 2 and len(state["requests"]) == 1
+    assert errors == []
+
+
 async def test_saved_versions_preserve_job_and_policy_until_refresh(browser_page, ui_server):
     page, errors = browser_page
     _, state = ui_server

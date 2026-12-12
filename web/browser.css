@@ -162,6 +162,26 @@ body {
 }
 .profile-controls select { min-width: 0; }
 
+#reprocess-dialog {
+    width: min(460px, 95vw);
+    height: auto;
+    overflow-y: auto;
+}
+#reprocess-form { display: grid; padding: var(--spacing-lg); gap: var(--spacing-md); font-size: 14px; }
+#reprocess-form h2 { font-size: 18px; }
+#reprocess-form p { overflow-wrap: anywhere; color: var(--color-text-secondary); line-height: 1.5; }
+#reprocess-form select {
+    display: block;
+    width: 100%;
+    padding: var(--spacing-sm);
+    margin-top: var(--spacing-xs);
+    background: var(--color-bg-secondary);
+    color: inherit;
+    font: inherit;
+}
+#reprocess-form div { display: flex; justify-content: flex-end; gap: var(--spacing-sm); }
+#reprocess-btn[hidden] { display: none; }
+
 #saved-captures {
     width: min(720px, 96vw);
     height: auto;
