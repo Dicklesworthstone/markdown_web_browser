@@ -39,6 +39,7 @@ from app.rate_limit import consume_shared
 from app.queue import JobQueue
 from app.crawler import CrawlStatus, get_crawler
 from app.crawl_store import CrawlNotFoundError
+from app.crawl_export import CrawlExportDownload, CrawlExportError, export_crawl
 from app.dom_links import (
     _http_source_url, blend_dom_with_ocr, demo_dom_links, demo_ocr_links, is_hash_route,
     serialize_links, source_identity,
@@ -911,6 +912,7 @@ async def schema_discovery() -> dict[str, Any]:
                 "GET /crawl/{id}": "Live crawl status with per-URL outcomes.",
             },
             "artifacts": {
+                "GET /crawl/{id}/export.jsonl": "Download a terminal crawl as a verified JSONL corpus: exact Markdown, source hashes, published evidence, and every page outcome.",
                 "GET /jobs/{id}/links.json": "DOM-harvested anchors/forms/headings.",
                 "GET /jobs/{id}/navigation": "Inspect a completed capture's links with q and source filters. Keep links_sha256 for paging and absolute indices for following.",
                 "GET /jobs/{id}/manifest.json": "Full CfT + timings + OCR telemetry + autotune + warnings.",
@@ -1313,6 +1315,39 @@ async def cancel_crawl(crawl_id: str, http_request: Request) -> CrawlStatusRespo
     await get_crawl_status(crawl_id, http_request)
     await _crawler.cancel_crawl(crawl_id)
     return await get_crawl_status(crawl_id, http_request)
+
+
+@app.exception_handler(CrawlExportError)
+async def crawl_export_failed(request: Request, exc: CrawlExportError) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status,
+        content={"detail": {"code": exc.code, "message": str(exc)}},
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@app.get("/crawl/{crawl_id}/export.jsonl")
+async def crawl_export_document(crawl_id: str) -> Response:
+    """Verify an entire terminal crawl before sending its portable source corpus."""
+    document = await export_crawl(_active_store(), crawl_id)
+    try:
+        return ExportDocumentResponse(
+            document,
+            media_type="application/x-ndjson",
+            headers={
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+                "Content-Security-Policy": "sandbox; default-src 'none'",
+                "Content-Disposition": 'attachment; filename="crawl.jsonl"',
+                "Content-Length": str(len(document.content)),
+                "ETag": f'"{document.sha256}"',
+                "X-Content-SHA256": document.sha256,
+            },
+        )
+    except BaseException:
+        document.release()
+        raise
 
 
 async def _request_for_recapture(
@@ -3697,7 +3732,9 @@ async def job_export(job_id: str, request: ExportRequest) -> ExportResponse:
 class ExportDocumentResponse(StreamingResponse):
     """Hold verified download capacity through success, disconnect and send errors."""
 
-    def __init__(self, document: ExportDownload, *, media_type: str, headers: dict[str, str]) -> None:
+    def __init__(
+        self, document: ExportDownload | CrawlExportDownload, *, media_type: str, headers: dict[str, str],
+    ) -> None:
         self.document = document
         super().__init__(self.chunks(), media_type=media_type, headers=headers)
 

@@ -1261,6 +1261,10 @@ def crawl_workspace_api(tmp_path, monkeypatch):
             index_sections=False,
         )
         store.write_links(job_id=job_id, links=[{"href": link, "text": "Page"} for link in links])
+        # Publish the authored capture through the same hash contract as the
+        # production pipeline, after its final Markdown and navigation writes.
+        result.manifest.artifact_sha256 = store.capture_file_hashes(job_id)
+        store.write_manifest(job_id=job_id, manifest=result.manifest)
         return result, artifacts
 
     monkeypatch.setattr(RobotsChecker, "can_fetch", robots_allow)
@@ -1400,6 +1404,7 @@ const window = {
 };
 const requests = [];
 let cookie = '', loseAdmission = false, delayedSearch = null, damagedMarkdown = false;
+let damagedCrawlExport = false;
 let responseObserver = null, delayedResponse = null;
 async function fetchLocal(path, options = {}) {
   const url = new URL(path, base);
@@ -1428,6 +1433,12 @@ async function fetchLocal(path, options = {}) {
   if (damagedMarkdown && url.pathname.endsWith('/result.md')) {
     damagedMarkdown = false;
     return new Response((await response.text()) + '\nChanged after search', { status: 200 });
+  }
+  if (damagedCrawlExport && url.pathname.endsWith('/export.jsonl')) {
+    damagedCrawlExport = false;
+    return new Response((await response.text()).replace('invoice', 'receipt'), {
+      status: response.status, headers: response.headers,
+    });
   }
   if (responseObserver) await responseObserver(record, response);
   if (delayedResponse?.match(record)) {
@@ -1528,6 +1539,37 @@ def test_crawl_workspace_modules_use_real_durable_api(crawl_workspace_api):
     child.tagName === 'BUTTON' && child.textContent === 'Open capture')).length, 27);
   await click('crawl-pages-previous');
 
+  assert.equal(el('crawl-export').disabled, false);
+  await click('crawl-export');
+  assert.match(el('crawl-export-status').textContent, /Verified crawl downloaded.*capture warnings or pages left incomplete/);
+  assert.equal(downloads.length, 1);
+  assert.match(downloads[0].name, /^mdwb-crawl_.*\.jsonl$/);
+  const corpus = (await downloads[0].blob.text()).trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(corpus[0].schema, 'mdwb.crawl-export.v1');
+  assert.equal(corpus[0].capture_count, 27);
+  assert.equal(corpus[0].page_count, 28);
+  assert.equal(corpus.at(-1).counts.failed, 1);
+  assert.equal(corpus.at(-1).partial, true);
+  assert.equal(corpus.filter(row => row.type === 'page' && row.status === 'success').length, 27);
+  assert.ok(corpus.filter(row => row.type === 'page' && row.status === 'success').every(row =>
+    row.markdown.includes('invoice') && row.artifact_sha256['out.md'] === row.markdown_sha256));
+  damagedCrawlExport = true;
+  await click('crawl-export');
+  assert.match(el('crawl-export-status').textContent, /Could not export crawl/);
+  assert.equal(downloads.length, 1, 'altered download never produces a corpus');
+  let releaseExport;
+  const blockedExport = { started: false, match: record => record.path.endsWith('/export.jsonl'),
+    gate: new Promise(resolve => { releaseExport = resolve; }) };
+  delayedResponse = blockedExport;
+  const exporting = click('crawl-export');
+  await until(() => blockedExport.started, 'in-flight corpus download');
+  await click('crawl-export-cancel');
+  releaseExport();
+  await exporting;
+  assert.equal(downloads.length, 1, 'cancelled download never saves a late response');
+  assert.match(el('crawl-export-status').textContent, /Download cancelled/);
+  assert.equal(el('crawl-export').disabled, false);
+
   el('crawl-query').value = 'invoice';
   await submit('crawl-search');
   await until(() => el('crawl-search-results').children.length === 10, 'crawl search first page');
@@ -1586,6 +1628,7 @@ def test_crawl_workspace_modules_use_real_durable_api(crawl_workspace_api):
   el('crawl-depth').value = '0';
   await submit('crawl-create');
   await until(() => el('crawl-counts').textContent.includes('1 active'), 'active child');
+  assert.equal(el('crawl-export').disabled, true, 'active frontiers cannot be exported');
   const beforeClose = requests.filter(item => item.path.endsWith('/cancel')).length;
   await click('crawl-close');
   await delay(2200);
@@ -1682,6 +1725,18 @@ async def test_crawl_workspace_native_controls_search_and_owner_reset(crawl_work
             await page.locator("#crawl-start").click()
             await expect(page.locator("#crawl-status")).to_have_text("completed", timeout=20000)
             await expect(page.locator("#crawl-counts")).to_contain_text("2 completed")
+            async with page.expect_download() as transfer:
+                await page.locator("#crawl-export").click()
+            download = await transfer.value
+            exported_path = await download.path()
+            assert exported_path is not None
+            corpus = [json.loads(line) for line in Path(exported_path).read_text().splitlines()]
+            assert corpus[0]["schema"] == "mdwb.crawl-export.v1"
+            assert corpus[0]["capture_count"] == 2
+            assert corpus[-1]["counts"]["pending"] == 26
+            assert corpus[-1]["partial"] is True
+            assert all("invoice" in row["markdown"] for row in corpus if row.get("status") == "success")
+            await expect(page.locator("#crawl-export-status")).to_contain_text("Verified crawl downloaded")
             # Page limits leave queued URLs; terminal state must still stop polling.
             await expect(page.locator("#crawl-cancel")).to_be_disabled()
             assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")

@@ -1,5 +1,6 @@
 """Recover uncertain crawl submissions without starting another frontier."""
 
+import hashlib
 import json
 from pathlib import Path
 import shlex
@@ -363,3 +364,164 @@ def test_crawl_unreadable_local_configuration_has_a_controlled_json_error(monkey
     assert result.exit_code == 1, result.output
     assert json.loads(result.stdout)["error"]["code"] == "configuration_error"
     assert "private configuration path" not in result.output
+
+
+def _export_rows(*, partial=False):
+    markdown = "# Captured report\r\n\r\nRevenue: $42. Résumé.\r\n"
+    source = markdown.encode("utf-8")
+    digest = hashlib.sha256(source).hexdigest()
+    rows = [{
+        "schema": "mdwb.crawl-export.v1", "type": "crawl", "crawl_id": "crawl-operation",
+        "status": "completed", "binary_artifacts_included": False,
+        "page_count": 2 if partial else 1, "capture_count": 1,
+    }, {
+        "type": "page", "crawl_id": "crawl-operation", "url": _SEED,
+        "status": "success", "depth": 0, "job_id": "capture-operation",
+        "markdown": markdown, "markdown_bytes": len(source), "markdown_sha256": digest,
+        "artifact_sha256": {"out.md": digest}, "warnings": [],
+    }]
+    if partial:
+        rows.append({
+            "type": "page", "crawl_id": "crawl-operation", "url": _SEED + "/unvisited",
+            "status": "pending", "depth": 1, "job_id": None,
+        })
+    rows.append({
+        "type": "summary", "crawl_id": "crawl-operation", "page_count": len(rows) - 1,
+        "capture_count": 1, "markdown_bytes": len(source), "partial": partial,
+        "counts": {"success": 1, "failed": 0, "cancelled": 0, "skipped": 0, "pending": int(partial)},
+    })
+    return rows
+
+
+def _encoded_corpus(rows):
+    return b"".join(json.dumps(row, ensure_ascii=False).encode("utf-8") + b"\n" for row in rows)
+
+
+def _export_headers(content):
+    return {
+        "Content-Length": str(len(content)), "Content-Type": "application/x-ndjson",
+        "X-Content-SHA256": hashlib.sha256(content).hexdigest(),
+    }
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("json_output", [False, True])
+def test_crawl_export_saves_verified_exact_bytes_and_reports_incomplete_pages(
+    install_http, tmp_path, partial, json_output,
+):
+    content = _encoded_corpus(_export_rows(partial=partial))
+    requests = []
+
+    def serve(request):
+        requests.append(request)
+        assert request.method == "GET" and request.url.path == "/prefix/crawl/crawl-operation/export.jsonl"
+        return httpx.Response(200, content=content, headers=_export_headers(content))
+
+    clients, options, _ = install_http(serve, api_base="https://api.example/prefix")
+    target = tmp_path / "exports" / "corpus.jsonl"
+    args = ["crawls", "export", "crawl-operation", "--out", str(target), "--no-http2", "--timeout", "42"]
+    if json_output:
+        args.append("--json")
+    result = CliRunner().invoke(mdwb_cli.cli, args)
+    assert result.exit_code == 0, result.output
+    assert target.read_bytes() == content and len(requests) == 1
+    assert list(target.parent.iterdir()) == [target]
+    assert options[0]["timeout"] == 42 and options[0]["http2"] is False
+    assert all(client.is_closed for client in clients)
+    if json_output:
+        receipt = json.loads(result.stdout)
+        assert receipt["partial"] is partial and receipt["capture_count"] == 1
+        assert receipt["sha256"] == hashlib.sha256(content).hexdigest()
+        assert receipt["size_bytes"] == len(content) and receipt["saved_to"] == str(target)
+    else:
+        assert "Saved verified crawl corpus" in result.stdout
+        assert ("incomplete or unsuccessful" in result.stderr) is partial
+
+
+@pytest.mark.parametrize("damage", [
+    "transport_digest", "missing_footer", "changed_markdown", "wrong_crawl", "false_complete",
+    "short_transfer", "oversized_receipt", "wrong_type", "undeclared_growth",
+])
+def test_crawl_export_refuses_corruption_without_replacing_an_existing_corpus(
+    install_http, tmp_path, damage,
+):
+    rows = _export_rows(partial=True)
+    if damage == "missing_footer":
+        rows.pop()
+    elif damage == "changed_markdown":
+        rows[1]["markdown"] = "The server returned a different revision"
+    elif damage == "wrong_crawl":
+        rows[0]["crawl_id"] = "unrelated-crawl"
+    elif damage == "false_complete":
+        rows[-1]["partial"] = False
+    content = _encoded_corpus(rows)
+    headers = _export_headers(content)
+    if damage == "transport_digest":
+        headers["X-Content-SHA256"] = "a" * 64
+    elif damage == "short_transfer":
+        headers["Content-Length"] = str(len(content) + 1)
+    elif damage == "oversized_receipt":
+        headers["Content-Length"] = str(32 * 1024 * 1024 + 1)
+    elif damage == "wrong_type":
+        headers["Content-Type"] = "text/html"
+    elif damage == "undeclared_growth":
+        headers["Content-Length"] = str(len(content) - 1)
+    clients, _, _ = install_http(lambda request: httpx.Response(200, content=content, headers=headers))
+    target = tmp_path / "corpus.jsonl"
+    target.write_bytes(b"Prior verified corpus")
+    result = CliRunner().invoke(mdwb_cli.cli, [
+        "crawls", "export", "crawl-operation", "--out", str(target), "--json",
+    ])
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.stdout)["error"]["code"] == "invalid_export"
+    assert target.read_bytes() == b"Prior verified corpus"
+    assert list(tmp_path.iterdir()) == [target] and all(client.is_closed for client in clients)
+
+
+def test_crawl_export_transport_failure_keeps_prior_file_and_closes_stream(install_http, tmp_path):
+    content = _encoded_corpus(_export_rows())
+
+    class InterruptedStream(httpx.SyncByteStream):
+        closed = False
+
+        def __iter__(self):
+            yield content[:100]
+            raise httpx.ReadError("private-key and server internals must not leak")
+
+        def close(self):
+            self.closed = True
+
+    stream = InterruptedStream()
+    clients, _, _ = install_http(lambda request: httpx.Response(200, stream=stream, headers=_export_headers(content)))
+    target = tmp_path / "corpus.jsonl"
+    target.write_bytes(b"Prior verified corpus")
+    result = CliRunner().invoke(mdwb_cli.cli, [
+        "crawls", "export", "crawl-operation", "--out", str(target), "--json",
+    ])
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.stdout)["error"]["code"] == "unavailable"
+    assert "private-key" not in result.output and "server internals" not in result.output
+    assert target.read_bytes() == b"Prior verified corpus" and stream.closed
+    assert list(tmp_path.iterdir()) == [target] and all(client.is_closed for client in clients)
+
+
+@pytest.mark.parametrize("status_code", [307, 404, 409, 413, 429])
+def test_crawl_export_http_refusal_never_follows_redirects_or_saves_error_bodies(
+    install_http, tmp_path, status_code,
+):
+    requests = []
+
+    def serve(request):
+        requests.append(request)
+        return httpx.Response(status_code, headers={"Location": "https://elsewhere.example/private"},
+                              text="private-key and server internals must not leak")
+
+    clients, _, _ = install_http(serve)
+    target = tmp_path / "corpus.jsonl"
+    result = CliRunner().invoke(mdwb_cli.cli, [
+        "crawls", "export", "crawl-operation", "--out", str(target), "--json",
+    ])
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.stdout)["error"]["code"] == f"http_{status_code}"
+    assert "private-key" not in result.output and "server internals" not in result.output
+    assert not target.exists() and len(requests) == 1 and all(client.is_closed for client in clients)

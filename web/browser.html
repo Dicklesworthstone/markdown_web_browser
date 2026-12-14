@@ -273,7 +273,7 @@
         <div class="export-preview-heading">
             <div>
                 <h2 id="crawl-title">Site crawls</h2>
-                <p>Capture linked pages, reopen saved crawls, and search their completed captures. Closing this window leaves the crawl running.</p>
+                <p>Capture linked pages, reopen saved crawls, search their completed captures, and download the captured text. Closing this window leaves the crawl running.</p>
             </div>
             <button id="crawl-close" type="button" class="export-btn">Close</button>
         </div>
@@ -328,6 +328,12 @@
                     <button id="crawl-cancel" type="button" class="export-btn" disabled>Stop crawl</button>
                 </div>
                 <p id="crawl-counts"></p>
+                <div class="crawl-actions">
+                    <button id="crawl-export" type="button" class="export-btn" disabled>Download crawl JSONL</button>
+                    <button id="crawl-export-cancel" type="button" class="export-btn" hidden>Cancel download</button>
+                </div>
+                <p class="crawl-help">After the crawl stops, download its captured Markdown, source evidence, and all page outcomes. Pages left by a limit, failure, or cancellation remain listed.</p>
+                <p id="crawl-export-status" role="status" aria-live="polite"></p>
                 <div class="crawl-actions">
                     <p id="crawl-pages-status" role="status"></p>
                     <button id="crawl-pages-previous" type="button" class="export-btn" disabled>Previous pages</button>

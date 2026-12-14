@@ -6,7 +6,9 @@ import asyncio
 from collections import Counter
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
-from threading import Event
+import hashlib
+import json
+from threading import BoundedSemaphore, Event
 from typing import cast
 
 import pytest
@@ -114,7 +116,8 @@ async def test_recovery_applies_canonical_domain_scope_to_the_saved_frontier(
         assert tuple(refused) == ("skipped", None)
         child = next(row for row in result["results"] if row["url"] == allowed)
         assert child["status"] == "success"
-        assert reopened_store.fetch_run(child["job_id"]).status == "DONE"
+        saved_child = reopened_store.fetch_run(child["job_id"])
+        assert saved_child is not None and saved_child.status == "DONE"
     finally:
         await crawler.shutdown()
         await manager.shutdown()
@@ -152,9 +155,11 @@ async def test_http_error_page_keeps_artifacts_and_cannot_expand_the_frontier(tm
         failed = next(row for row in result["results"] if row["status"] == "failed")
         assert failed["error"] == f"Main document navigation returned HTTP {status}"
         assert failed["discovered_links"] == 0
-        assert store.fetch_run(failed["job_id"]).status == "DONE"
+        saved_child = store.fetch_run(failed["job_id"])
+        assert saved_child is not None and saved_child.status == "DONE"
         assert store.read_manifest(failed["job_id"])["navigation"]["status"] == status
-        assert store.read_links(failed["job_id"])[0]["href"] == "/trap"
+        links = store.read_links(failed["job_id"])
+        assert isinstance(links, list) and links[0]["href"] == "/trap"
         with pytest.raises(RuntimeError, match=f"HTTP {status}") as exc:
             await submit_and_wait_for_job(manager, url=failed["url"], reuse_cache=False)
         assert getattr(exc.value, "job_id", None)
@@ -2250,3 +2255,179 @@ async def test_retired_parent_grants_cannot_fill_recovery_catalog_or_capacity(tm
         await crawler.shutdown()
         await manager.shutdown()
         await store.aclose()
+
+
+@pytest.fixture
+async def crawl_export_http(tmp_path, monkeypatch):
+    """Publish through real files and read through the API's independent Store."""
+    import app.main as api
+    from app import crawl_export
+    from tests.test_crawl_export import _crawl
+
+    storage = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    writer, reader = Store(storage), Store(storage)
+    journal, page, paths = _crawl(writer, owner="owner:alice", finish=False)
+    with writer.session() as session:
+        alice, _ = create_api_key(session, "Alice", owner="alice", rate_limit=1000)
+        bob, _ = create_api_key(session, "Bob", owner="bob", rate_limit=1000)
+    monkeypatch.setattr(api, "store", reader)
+    monkeypatch.setattr(api, "settings", replace(api.settings, REQUIRE_API_KEY=True))
+    monkeypatch.setattr(crawl_export, "_EXPORT_SLOTS", BoundedSemaphore(1))
+    alice_headers = {api.settings.API_KEY_HEADER: alice}
+    bob_headers = {api.settings.API_KEY_HEADER: bob}
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as client:
+            yield writer, journal, page, paths, client, alice_headers, bob_headers
+    finally:
+        await writer.aclose()
+        await reader.aclose()
+
+
+@pytest.mark.parametrize("terminal", ["completed", "failed", "cancelled"])
+async def test_crawl_export_api_streams_verified_terminal_corpus_from_cold_store(crawl_export_http, terminal):
+    from app.crawl_export import validate_crawl_export
+
+    _, journal, page, paths, client, headers, _ = crawl_export_http
+    if terminal == "failed":
+        journal.request_failure("corpus", owner="owner:alice", error="Capture admission refused")
+    elif terminal == "cancelled":
+        assert journal.request_cancel("corpus", owner="owner:alice")
+    assert journal.finish_if_idle("corpus", owner="owner:alice")
+    response = await client.get("/crawl/corpus/export.jsonl", headers=headers)
+    assert response.status_code == 200, response.text
+    digest = hashlib.sha256(response.content).hexdigest()
+    assert response.headers["content-type"].startswith("application/x-ndjson")
+    assert int(response.headers["content-length"]) == len(response.content)
+    assert response.headers["x-content-sha256"] == digest
+    assert response.headers["etag"] == f'"{digest}"'
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers["content-disposition"] == 'attachment; filename="crawl.jsonl"'
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    assert response.headers["content-security-policy"] == "sandbox; default-src 'none'"
+    header, capture, summary = [json.loads(line) for line in response.content.splitlines()]
+    assert header["status"] == terminal
+    assert capture["job_id"] == page.job_id
+    assert capture["markdown"].encode("utf-8") == paths.markdown_path.read_bytes()
+    assert summary["partial"] is (terminal != "completed")
+    assert validate_crawl_export(response.content, "corpus", digest) == summary
+    assert b"owner:alice" not in response.content
+    assert b"operator_setting" not in response.content
+    # The real response must release its single admission slot after sending.
+    repeated = await client.get("/crawl/corpus/export.jsonl", headers=headers)
+    assert repeated.status_code == 200, repeated.text
+    assert repeated.content == response.content
+    assert repeated.headers["etag"] == response.headers["etag"]
+
+
+@pytest.mark.parametrize("resource", ["parent", "child"])
+async def test_crawl_export_api_enforces_current_parent_and_child_grants(crawl_export_http, resource):
+    writer, journal, page, _, client, headers, other_headers = crawl_export_http
+    assert journal.finish_if_idle("corpus", owner="owner:alice")
+    assert (await client.get("/crawl/corpus/export.jsonl")).status_code == 401
+    assert (await client.get("/crawl/corpus/export.jsonl", headers=other_headers)).status_code == 404
+    allowed = await client.get("/crawl/corpus/export.jsonl", headers=headers)
+    assert allowed.status_code == 200, allowed.text
+    key = "crawl:corpus" if resource == "parent" else f"job:{page.job_id}"
+    with writer.engine.begin() as connection:
+        connection.exec_driver_sql("DELETE FROM resourceowner WHERE resource=?", (key,))
+    revoked = await client.get("/crawl/corpus/export.jsonl", headers=headers)
+    assert revoked.status_code == 404
+    if resource == "parent":
+        assert revoked.json() == {"detail": "Resource not found"}
+    else:
+        assert revoked.headers["cache-control"] == "private, no-store"
+        assert revoked.json()["detail"]["code"] == "capture_not_found"
+    assert page.job_id not in revoked.text
+    assert "Quarterly report" not in revoked.text
+    assert "owner:alice" not in revoked.text
+
+
+@pytest.mark.parametrize("condition", ["active", "missing-crawl", "missing-source", "bad-source", "bad-journal"])
+async def test_crawl_export_api_refuses_unavailable_or_unverified_sources_safely(crawl_export_http, condition):
+    writer, journal, _, paths, client, headers, _ = crawl_export_http
+    route = "/crawl/corpus/export.jsonl"
+    if condition != "active":
+        assert journal.finish_if_idle("corpus", owner="owner:alice")
+    if condition == "missing-crawl":
+        route = "/crawl/unknown/export.jsonl"
+    elif condition == "missing-source":
+        paths.markdown_path.rename(paths.markdown_path.with_suffix(".held"))
+    elif condition == "bad-source":
+        paths.markdown_path.write_bytes(b"PRIVATE changed source must never be sent")
+    elif condition == "bad-journal":
+        with writer.engine.begin() as connection:
+            connection.exec_driver_sql("UPDATE crawl_runs SET config='{' WHERE crawl_id='corpus'")
+    response = await client.get(route, headers=headers)
+    expected_code = {
+        "active": "crawl_not_complete", "missing-crawl": "crawl_not_found",
+        "missing-source": "source_mismatch", "bad-source": "source_mismatch", "bad-journal": "crawl_invalid",
+    }[condition]
+    assert response.status_code == (404 if condition == "missing-crawl" else 409), response.text
+    if condition == "missing-crawl":
+        assert response.json() == {"detail": "Resource not found"}
+    else:
+        assert response.json()["detail"]["code"] == expected_code
+        assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers["content-type"].startswith("application/json")
+    assert "x-content-sha256" not in response.headers
+    assert "content-disposition" not in response.headers
+    assert "PRIVATE" not in response.text
+    assert str(paths.root) not in response.text
+    assert "Traceback" not in response.text
+
+
+@pytest.mark.parametrize("termination", ["cancel", "disconnect", "send-error"])
+async def test_crawl_export_api_holds_capacity_during_send_and_releases_after_disconnect(
+    crawl_export_http, termination,
+):
+    import app.main as api
+    from starlette.requests import ClientDisconnect
+
+    _, journal, _, _, client, headers, _ = crawl_export_http
+    assert journal.finish_if_idle("corpus", owner="owner:alice")
+    with queued_owner("owner:alice"):
+        response = await api.crawl_export_document("corpus")
+    assert isinstance(response, api.ExportDocumentResponse)
+    entered, release, disconnected = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def receive():
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            entered.set()
+            await release.wait()
+            if termination == "send-error":
+                raise OSError("Fixture connection closed while sending")
+
+    scope = {"type": "http", "asgi": {"spec_version": "2.3" if termination == "disconnect" else "2.4"}}
+    sending = asyncio.create_task(response(scope, receive, send))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        busy = await client.get("/crawl/corpus/export.jsonl", headers=headers)
+        assert busy.status_code == 429, busy.text
+        assert busy.json()["detail"]["code"] == "export_capacity"
+        if termination == "cancel":
+            sending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await sending
+        elif termination == "disconnect":
+            disconnected.set()
+            await asyncio.wait_for(sending, 3)
+        else:
+            release.set()
+            with pytest.raises(ClientDisconnect):
+                await asyncio.wait_for(sending, 3)
+        assert response.document.released
+        assert response.document.content == b""
+        retry = await client.get("/crawl/corpus/export.jsonl", headers=headers)
+        assert retry.status_code == 200, retry.text
+    finally:
+        release.set()
+        disconnected.set()
+        if not sending.done():
+            sending.cancel()
+            await asyncio.gather(sending, return_exceptions=True)
+        response.document.release()

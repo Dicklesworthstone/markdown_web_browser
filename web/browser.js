@@ -449,6 +449,7 @@ let crawlStatusController = null;
 let crawlSubmitController = null;
 let crawlCancelController = null;
 let crawlSearchController = null;
+let crawlExportController = null;
 let crawlPollTimer = null;
 const crawlState = {
     admission: null, selectedId: null, snapshot: null,
@@ -698,6 +699,12 @@ function attachEventListeners() {
     crawlElement('list-refresh').addEventListener('click', () => listCrawls(crawlState.listOffset));
     crawlElement('refresh').addEventListener('click', () => openCrawl(crawlState.selectedId));
     crawlElement('cancel').addEventListener('click', cancelCrawl);
+    crawlElement('export').addEventListener('click', exportCrawl);
+    crawlElement('export-cancel').addEventListener('click', () => {
+        stopCrawlExport();
+        crawlElement('export-status').textContent = 'Download cancelled. The saved crawl is unchanged.';
+        updateCrawlControls();
+    });
     crawlElement('search').addEventListener('submit', event => {
         event.preventDefault();
         searchCrawl();
@@ -947,6 +954,8 @@ function updateCrawlControls() {
         (crawlActive(crawlState.snapshot) && crawlState.snapshot.cancel_requested)
         ? 'Stopping crawl…' : 'Stop crawl';
     crawlElement('search-run').disabled = !crawlState.snapshot || crawlSearchController !== null;
+    crawlElement('export').disabled = !crawlState.snapshot || crawlActive(crawlState.snapshot) || crawlExportController !== null;
+    crawlElement('export-cancel').hidden = crawlExportController === null;
     const payload = crawlState.admission?.payload;
     const label = (control, value) => Array.from(control.options || []).find(option => option.value === value)?.textContent || value;
     const mode = payload?.capture_mode || (payload ? 'screenshot' : elements.captureMode.value);
@@ -982,6 +991,7 @@ function closeCrawls() {
     crawlCancelController?.abort();
     crawlCancelController = null;
     clearCrawlSearch();
+    stopCrawlExport();
     crawlState.view++;
     if (elements.crawlDialog.open) elements.crawlDialog.close();
     updateCrawlControls();
@@ -995,7 +1005,7 @@ function resetCrawls() {
     });
     crawlElement('detail').hidden = true;
     for (const name of ['list', 'pages', 'search-results']) crawlElement(name).replaceChildren();
-    for (const name of ['start-status', 'list-status', 'selected', 'identity', 'status', 'counts', 'pages-status', 'search-status']) {
+    for (const name of ['start-status', 'list-status', 'selected', 'identity', 'status', 'counts', 'pages-status', 'search-status', 'export-status']) {
         crawlElement(name).textContent = '';
     }
     for (const name of ['list-previous', 'list-next', 'pages-previous', 'pages-next']) {
@@ -1239,6 +1249,8 @@ async function openCrawl(id, focus = false) {
     crawlCancelController = null;
     crawlState.view++;
     if (crawlState.selectedId !== id) {
+        stopCrawlExport();
+        crawlElement('export-status').textContent = '';
         clearCrawlSearch();
         crawlElement('query').value = '';
         crawlState.snapshot = null;
@@ -1281,6 +1293,133 @@ async function cancelCrawl() {
     } finally {
         if (crawlCancelController === controller) crawlCancelController = null;
         if (!signal.aborted) updateCrawlControls();
+    }
+}
+
+function stopCrawlExport() {
+    if (crawlExportController) crawlElement('export-status').textContent = 'Download stopped. Start it again to save the corpus.';
+    crawlExportController?.abort();
+    crawlExportController = null;
+}
+
+async function verifyCrawlCorpus(content, id, signal) {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(content);
+    if (!text.endsWith('\n')) throw new Error('The crawl export is missing its final record.');
+    const lines = text.slice(0, -1).split('\n');
+    if (lines.length < 2 || lines.length > 10002) throw new Error('Invalid crawl export record count.');
+    const header = JSON.parse(lines[0]);
+    const summary = JSON.parse(lines.at(-1));
+    if (header.schema !== 'mdwb.crawl-export.v1' || header.type !== 'crawl' || header.crawl_id !== id ||
+        !['completed', 'failed', 'cancelled'].includes(header.status) ||
+        header.binary_artifacts_included !== false ||
+        summary.type !== 'summary' || summary.crawl_id !== id ||
+        !Number.isSafeInteger(header.page_count) || header.page_count !== lines.length - 2 ||
+        summary.page_count !== header.page_count || summary.capture_count !== header.capture_count ||
+        typeof summary.partial !== 'boolean') {
+        throw new Error('The export does not identify a complete corpus for this crawl.');
+    }
+    const counts = { success: 0, failed: 0, cancelled: 0, skipped: 0, pending: 0 };
+    const urls = new Set();
+    const captures = new Set();
+    let markdownBytes = 0;
+    let partial = header.status !== 'completed';
+    for (let index = 1; index < lines.length - 1; index++) {
+        signal.throwIfAborted();
+        const row = JSON.parse(lines[index]);
+        if (row.type !== 'page' || row.crawl_id !== id || typeof row.url !== 'string' || !row.url ||
+            !Object.hasOwn(counts, row.status) || urls.has(row.url) ||
+            !Number.isSafeInteger(row.depth) || row.depth < 0) {
+            throw new Error('The export contains an invalid or repeated page outcome.');
+        }
+        urls.add(row.url);
+        counts[row.status]++;
+        partial ||= ['failed', 'cancelled', 'pending'].includes(row.status);
+        if (row.status === 'success') {
+            if (counts.success > 200 || typeof row.markdown !== 'string' || !validCrawlId(row.job_id) ||
+                captures.has(row.job_id) || !Array.isArray(row.warnings) ||
+                row.warnings.some(warning => typeof warning !== 'string') ||
+                !/^[0-9a-f]{64}$/.test(row.markdown_sha256)) {
+                throw new Error('A captured page is missing its source identity.');
+            }
+            captures.add(row.job_id);
+            partial ||= row.warnings.length > 0;
+            const bytes = new TextEncoder().encode(row.markdown);
+            if (bytes.byteLength > 4 * 1024 * 1024 || bytes.byteLength !== row.markdown_bytes ||
+                await exportDigest(bytes) !== row.markdown_sha256 ||
+                row.artifact_sha256?.['out.md'] !== row.markdown_sha256) {
+                throw new Error('A captured page does not match its source revision.');
+            }
+            markdownBytes += bytes.byteLength;
+        } else if (row.markdown !== undefined) {
+            throw new Error('An unsuccessful page was presented as captured text.');
+        }
+    }
+    if (counts.success !== header.capture_count || markdownBytes !== summary.markdown_bytes ||
+        Object.entries(counts).some(([name, value]) => summary.counts?.[name] !== value)) {
+        throw new Error('The export summary does not account for every page.');
+    }
+    if (partial && !summary.partial) {
+        throw new Error('The export omits its incomplete capture warning.');
+    }
+    return summary;
+}
+
+async function exportCrawl() {
+    const id = crawlState.selectedId;
+    if (!id || !crawlState.snapshot || crawlActive(crawlState.snapshot) || crawlExportController) return;
+    const controller = new AbortController();
+    crawlExportController = controller;
+    const { signal } = controller;
+    updateCrawlControls();
+    crawlElement('export-status').textContent = 'Preparing and verifying the captured pages…';
+    try {
+        const response = await fetch(`/crawl/${encodeURIComponent(id)}/export.jsonl`, {
+            headers: authHeaders(), credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal,
+        });
+        await requireExportResponse(response);
+        signal.throwIfAborted();
+        const declaredSize = response.headers.get('Content-Length') || '';
+        const expectedHash = response.headers.get('X-Content-SHA256') || '';
+        if (!/^[0-9]{1,10}$/.test(declaredSize) || Number(declaredSize) < 1 ||
+            Number(declaredSize) > 32 * 1024 * 1024 || !/^[0-9a-f]{64}$/.test(expectedHash) ||
+            response.headers.get('Content-Type')?.split(';')[0] !== 'application/x-ndjson' || !response.body) {
+            throw new Error('The server returned an invalid crawl export receipt.');
+        }
+        const reader = response.body.getReader();
+        const parts = [];
+        let size = 0;
+        try {
+            while (true) {
+                const { value, done } = await reader.read();
+                signal.throwIfAborted();
+                if (done) break;
+                size += value.byteLength;
+                if (size > Number(declaredSize)) throw new Error('The export exceeds its declared size.');
+                parts.push(value);
+            }
+        } finally {
+            await reader.cancel().catch(() => {});
+            reader.releaseLock();
+        }
+        const blob = new Blob(parts, { type: 'application/x-ndjson' });
+        const content = await blob.arrayBuffer();
+        if (size !== Number(declaredSize) || await exportDigest(content) !== expectedHash) {
+            throw new Error('The download is incomplete or does not match the verified corpus.');
+        }
+        const summary = await verifyCrawlCorpus(content, id, signal);
+        signal.throwIfAborted();
+        if (crawlState.selectedId !== id || !elements.crawlDialog.open) return;
+        downloadDocument(blob, id, 'jsonl');
+        crawlElement('export-status').textContent = summary.partial
+            ? 'Verified crawl downloaded. Its summary records capture warnings or pages left incomplete.'
+            : 'Verified crawl downloaded with all captured pages and source evidence.';
+    } catch (error) {
+        if (!signal.aborted) crawlElement('export-status').textContent = `Could not export crawl. ${error.message}`;
+    } finally {
+        if (crawlExportController === controller) {
+            crawlExportController = null;
+            updateCrawlControls();
+        }
     }
 }
 

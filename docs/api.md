@@ -1765,6 +1765,72 @@ flag. Completed pages remain available in both timeout and cancellation cases.
 
 ---
 
+### Export a Crawl Corpus
+
+```http
+GET /crawl/{crawl_id}/export.jsonl
+```
+
+Download the saved results of a `completed`, `failed`, or `cancelled` crawl as
+`application/x-ndjson`. The response has an attachment disposition,
+`Cache-Control: private, no-store`, an exact `Content-Length`, and
+`X-Content-SHA256` containing the SHA-256 of the complete response bytes. The
+quoted `ETag` contains the same digest. Active crawls return 409; wait for the
+terminal state, including the draining of cancelled children, before exporting.
+
+The first record identifies schema `mdwb.crawl-export.v1`, the crawl ID, seed URL,
+terminal state, timestamps, and page/capture counts. Each following `page` record
+contains its URL, depth, outcome, reserved capture ID when present, error, and
+discovered-link count. Successful pages also include:
+
+- Exact `markdown`, its UTF-8 `markdown_bytes` and `markdown_sha256`.
+- `manifest_sha256`, capture timestamps and URL, and published `artifact_sha256` evidence.
+- Saved `links` and `artifacts` metadata, including tile paths and digest references.
+- `warnings` identifying capture truncation or validation failures.
+
+The final `summary` record gives `page_count`, `capture_count`, total
+`markdown_bytes`, counts for `success`, `failed`, `cancelled`, `skipped`, and
+`pending`, and a `partial` flag. A terminal crawl can still contain pending URLs
+after reaching its page budget. Failed or cancelled traversal, unsuccessful or
+unvisited pages, and capture warnings make `partial` true. These outcomes remain
+in the corpus; they are never silently dropped. A successful export of a partial
+corpus means its recorded results were verified, not that every discovered URL
+was captured.
+
+Binary screenshots are not embedded: the header explicitly sets
+`binary_artifacts_included` to false. Tile references come from the verified
+published artifact metadata; the export does not independently read the PNG
+bytes. Use the existing authorized artifact endpoints to retrieve those files.
+
+Before exposing any response bytes, the server verifies the complete corpus
+against published source hashes and checks current access to both the parent
+crawl and every successful child. It rechecks the journal, capture identities,
+grants and source revisions after reading the files. Missing or revoked access
+returns 404. Missing publication hashes, corrupted source files, or concurrent
+changes return 409 with a controlled error; legacy captures without published
+hashes need recapture before this export can verify them.
+
+Exports are bounded to 32 MiB, 200 successful captures and 10,000 frontier page
+outcomes, with a 4 MiB limit per Markdown or metadata file. Exceeding a limit
+returns 413 instead of truncating the dataset. At most two exports are prepared
+or downloaded concurrently per process; additional requests return 429. A
+cancelled request drains its file reader before returning that capacity.
+
+```bash
+mdwb crawls export crawl_xyz789 --out corpus.jsonl --json
+```
+
+The CLI checks response length, the complete response digest, record identities,
+counts, Markdown bytes and revision hashes before atomically replacing `--out`.
+An interrupted or invalid download leaves an existing output file intact.
+`--json` prints the summary plus the saved path, byte length and digest. A verified
+partial corpus exits successfully and retains `partial: true` in that receipt.
+The browser's **Site crawls** dialog exposes the same download for terminal
+crawls and verifies its receipt and Markdown revisions before saving it. Closing
+the dialog, changing accounts, or choosing **Cancel download** stops the download.
+
+---
+
 ### Metrics
 
 ```http

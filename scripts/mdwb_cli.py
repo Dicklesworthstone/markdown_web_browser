@@ -71,7 +71,7 @@ demo_cli = typer.Typer(help="Demo commands hitting the built-in /jobs/demo endpo
 cli.add_typer(demo_cli, name="demo")
 jobs_cli = typer.Typer(help="Job utilities (events/watch/replay).")
 cli.add_typer(jobs_cli, name="jobs")
-crawls_cli = typer.Typer(help="List, inspect, and cancel durable crawls.")
+crawls_cli = typer.Typer(help="List, inspect, export, and cancel durable crawls.")
 cli.add_typer(crawls_cli, name="crawls")
 batches_cli = typer.Typer(help="List, inspect, and cancel durable batches.")
 cli.add_typer(batches_cli, name="batches")
@@ -2297,6 +2297,82 @@ def crawls_cancel(
         if not http2:
             arguments.append("--no-http2")
         typer.echo(f"Inspect progress with {shlex.join(arguments)}")
+
+
+@crawls_cli.command("export")
+def crawls_export(
+    crawl_id: str = typer.Argument(..., help="Identifier of a completed, failed, or cancelled crawl."),
+    out: Path = typer.Option(..., "--out", help="Save the verified JSONL corpus to this path."),
+    api_base: Optional[str] = typer.Option(None, "--api-base"),
+    timeout: float = typer.Option(60.0, "--timeout", min=1, max=600),
+    json_output: bool = typer.Option(False, "--json", help="Print the export receipt and saved path."),
+    http2: bool = typer.Option(True, "--http2/--no-http2"),
+) -> None:
+    """Download exact captured text, source evidence, and every crawl page outcome."""
+    from app.crawl_export import MAX_EXPORT_BYTES, validate_crawl_export
+
+    if not crawl_id.strip() or not math.isfinite(timeout):
+        raise typer.BadParameter("Use a nonempty crawl identifier and a finite timeout.")
+    try:
+        with _client_ctx(_resolve_settings(api_base), http2=http2, timeout=timeout) as client:
+            with client.stream(
+                "GET", f"/crawl/{quote(crawl_id, safe='')}/export.jsonl", follow_redirects=False,
+            ) as response:
+                response.raise_for_status()
+                length = response.headers.get("Content-Length", "")
+                expected_sha256 = response.headers.get("X-Content-SHA256", "")
+                if (
+                    not re.fullmatch(r"[0-9]{1,10}", length)
+                    or not 0 < int(length) <= MAX_EXPORT_BYTES
+                    or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256)
+                    or response.headers.get("Content-Type", "").split(";", 1)[0] != "application/x-ndjson"
+                ):
+                    raise ValueError("Invalid crawl export receipt")
+                payload = bytearray()
+                for chunk in response.iter_bytes():
+                    if len(payload) + len(chunk) > int(length):
+                        raise ValueError("Crawl export exceeds its declared size")
+                    payload.extend(chunk)
+            if len(payload) != int(length):
+                raise ValueError("Incomplete crawl export")
+            receipt = validate_crawl_export(
+                bytes(payload), crawl_id=crawl_id, expected_sha256=expected_sha256,
+            )
+        target = out.expanduser()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # A failed or interrupted transfer must never replace an existing corpus.
+        with tempfile.TemporaryDirectory(prefix="mdwb-crawl-", dir=target.parent) as temporary:
+            staged = Path(temporary) / "crawl.jsonl"
+            staged.write_bytes(payload)
+            staged.replace(target)
+        result = {**receipt, "sha256": expected_sha256, "size_bytes": len(payload), "saved_to": str(target)}
+        if json_output:
+            typer.echo(json.dumps(result, ensure_ascii=False))
+        else:
+            typer.echo(f"Saved verified crawl corpus to {target} ({len(payload)} bytes)")
+            if receipt.get("partial"):
+                typer.echo("The corpus records incomplete or unsuccessful pages; inspect its summary.", err=True)
+    except httpx.HTTPStatusError as exc:
+        messages = {
+            401: "A valid API key is required to export crawls.",
+            403: "This request is not allowed for the current account.",
+            404: "Crawl or a captured page is unavailable to this account.",
+            409: "The crawl is still active or its saved source evidence is unavailable or has changed.",
+            413: "The crawl corpus exceeds the export size limit.",
+            429: "Crawl export capacity is busy. Retry later.",
+            503: "Crawl export is temporarily unavailable. Retry later.",
+        }
+        _crawl_command_error(
+            f"http_{exc.response.status_code}",
+            messages.get(exc.response.status_code, f"Crawl export failed (HTTP {exc.response.status_code})."),
+            json_output,
+        )
+    except httpx.RequestError:
+        _crawl_command_error("unavailable", "Could not download a complete crawl corpus.", json_output)
+    except (ValueError, TypeError, KeyError, UnicodeError):
+        _crawl_command_error("invalid_export", "The downloaded crawl corpus failed verification.", json_output)
+    except (httpx.InvalidURL, OSError):
+        _crawl_command_error("configuration_error", "Could not load the API configuration or save the corpus.", json_output)
 
 
 def _watch_jobs_blocking(
