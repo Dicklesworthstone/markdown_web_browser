@@ -4769,8 +4769,6 @@ def _effective_settings_for_config(
 
 def _build_capture_config(request: JobCreateRequest, settings: Settings) -> CaptureConfig:
     pdf = uses_pdf_capture(request.url, request.capture_mode)
-    if pdf and request.profile_id:
-        raise ValueError("PDF capture does not accept browser profiles")
     if not pdf:
         resolve_browser_transport(settings.browser.browser_transport)
     if settings.ocr.remote_provider:

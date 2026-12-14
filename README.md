@@ -370,6 +370,7 @@ screenshots.
 
 ```bash
 mdwb fetch 'https://example.org/download?id=7' --capture-mode pdf
+mdwb fetch 'https://example.org/private-download?id=7' --capture-mode pdf --profile research
 mdwb agent capture 'https://example.org/report.pdf' --capture-mode auto
 mdwb agent heading JOB_ID 'Results' --occurrence 1
 mdwb agent cite JOB_ID 'Exact sentence from the report'
@@ -381,9 +382,13 @@ URLs receive a bounded GET that checks the actual document signature and reuses
 that response for PDF rendering. HTML responses then proceed to Chromium, so
 auto mode makes an extra request for ordinary web pages. Saved browser profiles
 skip anonymous detection and keep using Chromium for extensionless paths.
-PDF inputs require a direct URL accessible without a saved login. Each page
-is rendered independently. Citations include a one-based page number and
-the hash of the page image. See the [API limits](docs/api.md#capturing-pdf-documents).
+Direct PDF mode and `.pdf` auto captures can use a saved profile's unexpired,
+unpartitioned login cookies. Choose **PDF document** explicitly for a private
+extensionless download. Cookies received during redirects apply only to that
+download; the saved login stays unchanged. Profiles that depend only on
+JavaScript, local storage or IndexedDB cannot authenticate direct downloads.
+Each page is rendered independently. Citations include a one-based page number
+and the hash of the page image. See the [API limits](docs/api.md#capturing-pdf-documents).
 
 ## Manual Installation
 1. **Install prerequisites**

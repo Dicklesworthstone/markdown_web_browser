@@ -432,13 +432,22 @@ class RecordingQueue:
         pass
 
 
-async def test_mixed_pdf_crawl_survives_restart_and_dispatches_the_saved_mode(tmp_path):
+@pytest.mark.parametrize("profile_id", [None, "work"])
+async def test_mixed_pdf_crawl_survives_restart_and_dispatches_the_saved_mode(tmp_path, monkeypatch, profile_id):
+    from app import jobs
+    from app.profiles import import_profile
     from app.schemas import CrawlRequest, uses_pdf_capture
     from app.store import CaptureAdmissionConflict
 
     seed = "https://example.com/index"
     paper = "https://example.com/report%2EPdF?edition=2"
     article = "https://example.com/story?q=paper.pdf"
+    profiles = tmp_path / "profiles"
+    monkeypatch.setattr(jobs, "global_settings", replace(
+        jobs.global_settings, storage=replace(jobs.global_settings.storage, profiles_root=profiles),
+    ))
+    if profile_id is not None:
+        import_profile(profiles, profile_id, {"cookies": [], "origins": []}, expected_revision=None)
     storage = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
     store, worker_store = Store(storage), Store(storage)
     queue = RecordingQueue()
@@ -447,6 +456,7 @@ async def test_mixed_pdf_crawl_survives_restart_and_dispatches_the_saved_mode(tm
 
     async def runner(**kwargs):
         config = kwargs["config"]
+        assert config.profile_id == profile_id
         modes[config.url] = uses_pdf_capture(config.url, config.capture_mode)
         result = await _fake_runner(**kwargs)
         if config.url == seed:
@@ -461,6 +471,7 @@ async def test_mixed_pdf_crawl_survives_restart_and_dispatches_the_saved_mode(tm
     body = {
         "url": seed, "max_pages": 4, "domain_allowlist": ["example.com"],
         "respect_robots_txt": False, "crawl_delay_ms": 0, "reuse_cache": False,
+        "profile_id": profile_id,
     }
     original = CrawlRequest.model_validate(body)
     assert "capture_mode" not in original.model_dump(mode="json")
@@ -474,13 +485,14 @@ async def test_mixed_pdf_crawl_survives_restart_and_dispatches_the_saved_mode(tm
             await recovered.start_crawl_request(original, idempotency_key="mixed-crawl")
         with pytest.raises(ValueError, match="capture mode conflicts"):
             await manager.ensure_crawl_child(
-                queue.deliveries[0]["job_id"], JobCreateRequest(url=seed, reuse_cache=False),
+                queue.deliveries[0]["job_id"], JobCreateRequest(url=seed, reuse_cache=False, profile_id=profile_id),
             )
         for index in range(3):
             await asyncio.wait_for(queue.enqueued.wait(), 6)
             queue.enqueued.clear()
             delivery = queue.deliveries[index]
             assert delivery["request_options"]["capture_mode"] == "auto"
+            assert delivery["request_options"].get("profile_id") == profile_id
             await worker.run_queued_capture(
                 delivery["job_id"], JobCreateRequest.model_validate(delivery["request_options"]),
                 retry=False, cache_key=delivery["cache_key"],

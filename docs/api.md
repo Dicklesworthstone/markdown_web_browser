@@ -26,13 +26,15 @@ declaring `application/pdf` must contain a valid PDF signature.
 
 Auto mode with a saved browser profile goes directly to Chromium for other
 paths, without an anonymous detection request. Explicit PDF mode and `.pdf`
-auto requests still reject browser profiles. Use `screenshot` when you want
-browser navigation without document detection.
+auto requests accept `profile_id` for cookie-authenticated downloads. Select
+`pdf` explicitly for an authenticated extensionless URL. Use `screenshot`
+when you want browser navigation without document detection.
 
 ```json
 {
   "url": "https://example.org/report.pdf",
   "capture_mode": "auto",
+  "profile_id": "research",
   "long_side_px": 1200
 }
 ```
@@ -40,12 +42,35 @@ browser navigation without document detection.
 The same field on `POST /jobs/batch` and `POST /jobs/crawl` applies to each child.
 Use `auto` for a crawl that follows links from HTML pages to PDF documents.
 PDF input uses an HTTP(S) GET with the owner's network restrictions and up to
-five redirects.
-It accepts no browser profile or cookies. Browser viewport and color settings
-have no effect. Input must be an unencrypted PDF served without HTTP content
+five redirects. Browser viewport and color settings have no effect. Input must
+be an unencrypted PDF served without HTTP content
 compression. The service limits input to 32 MiB, 100 pages, a 4096-pixel
 long side (or the lower OCR policy limit) and 128 MiB of rendered PNG data.
 Failed or incomplete renders fail the job.
+
+When `profile_id` is present, the download uses an immutable snapshot of that
+owner's imported login cookies. Host-only, domain, path, Secure and expiration
+restrictions apply separately to every redirect. Response cookies can establish
+a session for later redirects; Cookie headers are rebuilt for each destination.
+A response may set a parent-domain cookie only when that
+domain is already an imported domain-cookie scope. Without browser site context,
+`SameSite=Strict` cookies conservatively require every hop to remain within the
+cookie's initial domain and scheme; returning after a cross-site hop does not
+restore them. Anonymous downloads continue to ignore response cookies.
+
+Direct PDF capture does not run JavaScript or exchange tokens from local storage
+or IndexedDB. Partitioned cookies are omitted. A profile with no usable,
+unexpired, unpartitioned cookies fails before downloading instead of silently
+using an anonymous session. Login pages, rejected credentials and non-PDF
+responses fail the PDF job; they are not captured as a PDF viewer or login-page
+screenshot.
+
+PDF requests never update saved profile state. The manifest records `profile_id`,
+the admitted `profile_state_sha256`, and `profile_state_status: "read_only"`;
+cache identity stays bound to that owner and revision even if another capture
+or import refreshes the profile during the download. Cookies and browser storage
+values are absent from manifests and events. A fresh profile import changes the
+cache identity for the next capture.
 
 Each PDF page becomes one PNG, in order, with no overlap. OCR reads those
 pixels. The service retains the page images and the original document hash.

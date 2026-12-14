@@ -121,16 +121,11 @@ class JobCreateRequest(_PriorityRequest):
     capture_mode: CaptureMode = Field(
         default="screenshot", exclude_if=lambda value: value == "screenshot",
         description=(
-            "Use Chromium, render a PDF directly, or detect PDFs from URL paths "
-            "and anonymous HTTP responses in auto mode"
+            "Use Chromium, render a PDF with optional saved login cookies, or detect PDFs "
+            "from URL paths and anonymous HTTP responses in auto mode; opaque URLs with "
+            "a profile use Chromium unless PDF mode is selected"
         ),
     )
-
-    @model_validator(mode="after")
-    def _validate_capture_mode(self) -> JobCreateRequest:
-        if self.profile_id and uses_pdf_capture(self.url, self.capture_mode):
-            raise ValueError("PDF capture does not accept browser profiles")
-        return self
 
     @field_validator("url")
     @classmethod
@@ -584,7 +579,7 @@ class ManifestMetadata(BaseModel):
         default=None, description="Saved login revision supplied to this capture, without credentials",
     )
     profile_state_status: str | None = Field(
-        default=None, description="Result of publishing refreshed login state: saved, conflict, invalid_state, invalid_profile, too_large, or unavailable",
+        default=None, description="Login state outcome: read_only for direct PDF cookies; saved, conflict, invalid_state, invalid_profile, too_large, or unavailable for browser publication",
     )
     cache_hit: bool | None = Field(
         default=None,

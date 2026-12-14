@@ -453,7 +453,7 @@ class CrawlOrchestrator:
             JobCapacityError, _await_admitted_task, _await_thread_write, _try_capture_lease,
         )
         from app.profiles import ProfileError
-        from app.schemas import JobCreateRequest, uses_pdf_capture
+        from app.schemas import JobCreateRequest
 
         assert self._durable is not None and self._job_manager is not None and page.job_id
         manager = self._job_manager
@@ -540,14 +540,6 @@ class CrawlOrchestrator:
                             and all(error["loc"] == ("url",) for error in exc.errors())
                         ):
                             return {"state": "FAILED", "error": "Invalid crawl target URL"}
-                        if (
-                            child is None and record.options.get("profile_id")
-                            and record.options.get("capture_mode") == "auto"
-                            and uses_pdf_capture(page.url, "auto")
-                        ):
-                            # Never retry an authenticated link without its profile.
-                            # Other HTML siblings remain eligible for capture.
-                            return {"state": "FAILED", "error": "PDF capture does not accept browser profiles"}
                         raise _CrawlAdmissionError(
                             "Saved crawl request is no longer valid; review its URL, profile and OCR policy"
                         ) from exc

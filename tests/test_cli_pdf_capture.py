@@ -52,25 +52,35 @@ def test_fetch_sends_legacy_or_explicit_capture_mode(monkeypatch, args, url, exp
 
 @pytest.mark.parametrize("command", [["fetch"], ["agent", "capture"]])
 @pytest.mark.parametrize("mode", ["pdf", "auto"])
-def test_pdf_profile_conflict_rejected_before_admission(monkeypatch, command, mode):
-    _serve(monkeypatch, lambda _: pytest.fail("PDF profile reached admission"))
+def test_pdf_profile_and_local_ocr_are_admitted(monkeypatch, command, mode):
+    received = []
+
+    def handler(request):
+        assert request.method == "POST" and request.url.path == "/jobs"
+        received.append(JobCreateRequest.model_validate_json(request.content))
+        return httpx.Response(202, json={"id": "private-pdf", "url": TARGET, "state": "QUEUED"})
+
+    _serve(monkeypatch, handler)
+    waiting = ["--no-wait"] if command == ["agent", "capture"] else []
     result = CliRunner().invoke(
-        mdwb_cli.cli, [*command, TARGET, "--capture-mode", mode, "--profile", "private"]
+        mdwb_cli.cli, [*command, TARGET, "--capture-mode", mode, "--profile", "private", "--ocr-policy", "tesseract", *waiting]
     )
     if command == ["fetch"]:
-        assert result.exit_code == 2
+        assert result.exit_code == 0, (result.output, result.exception)
     else:
-        assert result.exit_code == 1
+        assert result.exit_code == 2, (result.output, result.exception)
         envelope = AgentEnvelope.model_validate_json(result.stdout)
-        assert envelope.diagnostics.error and envelope.diagnostics.error.code == "invalid_request"
-        assert envelope.next_actions == []
+        assert envelope.status == "partial" and envelope.data["job_id"] == "private-pdf"
+    (request,) = received
+    assert (request.profile_id, request.ocr_policy, request.capture_mode) == ("private", "tesseract", mode)
 
 
 @pytest.mark.parametrize("mode", ["pdf", "auto"])
+@pytest.mark.parametrize("target", [TARGET, "https://example.org/download?id=private"])
 @pytest.mark.parametrize(
     "command", [["capture", TARGET], ["follow", "source", "0", "--links-sha256", DIGEST]]
 )
-def test_agent_replay_preserves_pdf_mode_and_link_identity(monkeypatch, mode, command):
+def test_agent_replay_preserves_pdf_mode_profile_policy_and_link_identity(monkeypatch, mode, target, command):
     admissions = []
     reads = []
 
@@ -90,9 +100,9 @@ def test_agent_replay_preserves_pdf_mode_and_link_identity(monkeypatch, mode, co
                         {
                             "index": 0,
                             "text": "Report",
-                            "href": TARGET,
+                            "href": target,
                             "source": "dom",
-                            "target_url": TARGET,
+                            "target_url": target,
                         }
                     ],
                 },
@@ -100,17 +110,23 @@ def test_agent_replay_preserves_pdf_mode_and_link_identity(monkeypatch, mode, co
         admissions.append((request.headers["Idempotency-Key"], request.content))
         if len(admissions) == 1:
             return httpx.Response(202, json={})  # Missing receipt after a successful POST.
-        return httpx.Response(202, json={"id": "recovered", "url": TARGET, "state": "QUEUED"})
+        return httpx.Response(202, json={"id": "recovered", "url": target, "state": "QUEUED"})
 
     _serve(monkeypatch, handler)
     runner = CliRunner()
-    result = runner.invoke(mdwb_cli.cli, ["agent", *command, "--capture-mode", mode, "--no-wait"])
+    selected = ["capture", target] if command[0] == "capture" else command
+    result = runner.invoke(mdwb_cli.cli, [
+        "agent", *selected, "--capture-mode", mode, "--profile", "private",
+        "--ocr-policy", "tesseract", "--no-wait",
+    ])
     assert result.exit_code == 1, (result.output, result.exception)
     lost = AgentEnvelope.model_validate_json(result.stdout)
     (retry,) = lost.next_actions
     args = shlex.split(retry)
     assert args[:3] == ["mdwb", "agent", command[0]]
     assert args[args.index("--capture-mode") + 1] == mode
+    assert args[args.index("--profile") + 1] == "private"
+    assert args[args.index("--ocr-policy") + 1] == "tesseract"
     recovered = runner.invoke(mdwb_cli.cli, args[1:])
     assert recovered.exit_code == 2, (recovered.output, recovered.exception)
     assert AgentEnvelope.model_validate_json(recovered.stdout).data["job_id"] == "recovered"
@@ -118,10 +134,11 @@ def test_agent_replay_preserves_pdf_mode_and_link_identity(monkeypatch, mode, co
     key, body = admissions[0]
     assert key == lost.data["idempotency_key"]
     request = JobCreateRequest.model_validate_json(body)
-    assert request.url == TARGET and request.capture_mode == mode and request.profile_id is None
+    assert request.url == target and request.capture_mode == mode and request.profile_id == "private"
+    assert request.ocr_policy == "tesseract"
     if command[0] == "follow":
         assert reads == [("/jobs/source/navigation", DIGEST)] * 2
-        assert TARGET not in retry
+        assert target not in retry
 
 
 @pytest.mark.parametrize("mode", ["screenshot", "pdf", "auto"])
