@@ -105,6 +105,7 @@
             <div class="status-text" id="status-text" role="status" aria-live="polite">Ready</div>
             <button id="reader-find" type="button" class="export-btn" aria-controls="reader-panel" aria-expanded="false" title="Find in this capture (Ctrl+F)" disabled>Find in page</button>
             <button id="reader-toc" type="button" class="export-btn" aria-controls="reader-panel" aria-expanded="false" disabled>Contents</button>
+            <button id="data-open" type="button" class="export-btn" aria-haspopup="dialog" disabled>Captured data</button>
             <button id="cite-selection" type="button" class="export-btn" aria-haspopup="dialog" hidden>Verify selection</button>
             <button id="source-open" type="button" class="export-btn" aria-haspopup="dialog" hidden>Source images</button>
             <div class="loading-spinner" id="loading-spinner" style="display: none;">
@@ -222,6 +223,50 @@
             <button type="button" class="export-btn" id="saved-next" disabled>Next</button>
         </div>
         <ol id="saved-results"></ol>
+    </dialog>
+
+    <dialog id="data-inspector" aria-labelledby="data-title" class="export-preview">
+        <div class="export-preview-heading">
+            <div>
+                <h2 id="data-title">Captured data</h2>
+                <p>Inspect tables and literal numbers or dates in this saved capture. Each source action refers to an exact occurrence.</p>
+            </div>
+            <button id="data-close" type="button" class="export-btn" autofocus>Close</button>
+        </div>
+        <div class="data-body">
+            <p id="data-identity" class="data-help"></p>
+            <div class="data-controls">
+                <label>Show
+                    <select id="data-kind">
+                        <option value="tables">Tables</option>
+                        <option value="values">Numbers and dates</option>
+                        <option value="number">Numbers</option>
+                        <option value="date">Dates</option>
+                    </select>
+                </label>
+                <form id="data-table-controls" autocomplete="off">
+                    <button id="data-table-previous" type="button" class="export-btn" disabled>Previous table</button>
+                    <label>Table <input id="data-table-index" type="number" min="1" step="1" value="1" required> of <span id="data-table-total">0</span></label>
+                    <button id="data-table-go" type="submit" class="export-btn" disabled>Show table</button>
+                    <button id="data-table-next" type="button" class="export-btn" disabled>Next table</button>
+                </form>
+            </div>
+            <p id="data-warnings" class="data-help" role="status" aria-live="polite"></p>
+            <div class="data-controls">
+                <p id="data-status" role="status" aria-live="polite"></p>
+                <button id="data-previous" type="button" class="export-btn" disabled>Previous rows</button>
+                <button id="data-next" type="button" class="export-btn" disabled>Next rows</button>
+            </div>
+            <div class="data-controls">
+                <button id="data-json" type="button" class="export-btn" disabled>Download complete JSON</button>
+                <button id="data-csv" type="button" class="export-btn" disabled>Download complete CSV</button>
+                <button id="data-export-cancel" type="button" class="export-btn" hidden>Cancel export</button>
+            </div>
+            <p id="data-export-scope" class="data-help">Downloads include every row of the selected table, or every value matching the selected filter.</p>
+            <p class="data-help">JSON retains exact text and source positions. CSV includes capture identity and protects spreadsheet formula prefixes. Values are copied from the captured text, not inferred or corrected.</p>
+            <p id="data-export-status" role="status" aria-live="polite"></p>
+            <div id="data-content" tabindex="0" role="region" aria-label="Extracted capture data"></div>
+        </div>
     </dialog>
 
     <dialog id="crawl-workspace" aria-labelledby="crawl-title" class="export-preview">

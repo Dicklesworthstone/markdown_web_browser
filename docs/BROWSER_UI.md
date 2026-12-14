@@ -99,8 +99,8 @@ its results should not be interpreted as a language model's understanding.
 
 For a completed current capture, **Index current capture** explicitly rebuilds
 its section embeddings from canonical Markdown with the selected model. This
-replaces the capture's existing index. Searching never silently reindexes a
-capture. Coverage notices identify missing, stale, incompatible, unreadable, or
+replaces the capture's existing embedding index. Searching can refresh the local
+source index; embedding generation remains explicit. Coverage notices identify missing, stale, incompatible, unreadable, or
 oversized source data so an empty or partial result set is not mistaken for a
 complete search of the collection.
 
@@ -139,6 +139,48 @@ Fenced examples and headings inside quoted content do not become article
 sections. Both Find and Contents are bound to the open Markdown revision;
 changed source is refused with a message to reopen the saved capture. Navigation,
 login changes and account changes cancel obsolete requests and clear the panel.
+
+### Inspect and Export Captured Data
+
+Open a completed capture and choose **Captured data**. The **Tables** view lists
+all recognized Markdown tables by number, including those beyond the overview's
+first 50 previews. Use **Previous table**, **Next table**, or enter a table number.
+Rows appear 25 at a time with their original column positions, including empty
+cells. The **Numbers**, **Dates**, and **Numbers and dates** views page through
+every matching occurrence, including repeated values and results beyond the
+overview's first 200. Values preserve the captured text; they are not inferred,
+normalized, or corrected.
+
+Expand a cell or value's **Source** details to see its source line and quotation.
+**Show source text** highlights that exact occurrence in Raw view without
+changing the Markdown or browsing history. **Verify screenshot** checks the
+quotation against its retained source image and lets you save a citation receipt.
+Formatted cells can have several source quotations because formatting or hidden
+link destinations interrupt the visible text. Each quotation is verified
+separately. Missing image evidence is reported by the source viewer; a text
+position alone does not claim a precise screenshot location.
+
+**Download complete JSON** and **Download complete CSV** retrieve every page of
+the selected table or value filter, not just the currently displayed page.
+Progress shows the number of records read. **Cancel export**, closing the
+inspector, navigation, and account or saved-login changes cancel unfinished
+downloads. Changed Markdown or inconsistent page totals stop the export without
+saving a partial file. Browser exports are limited to 100,000 records and 32 MiB;
+larger selections require the paginated API.
+
+Both formats include the capture ID, URL, Markdown SHA-256, and any capture
+completeness warnings. A complete export means every selected record in the
+saved Markdown was included; the original capture can still be incomplete.
+JSON preserves each cell or value's exact text and source positions. CSV flattens
+table cells, keeps empty columns, and prefixes potentially executable spreadsheet
+formulas with an apostrophe. Choose JSON when those literal prefixes matter to
+another program. Exported table and row indexes are zero-based; the interface
+shows table and row numbers starting at one.
+
+The inspector uses the already saved capture and never starts a new capture.
+Opening another page, changing saved logins, or signing out aborts outstanding
+data requests and clears the inspector, including late responses from the
+previous account.
 
 ### Capture and Search a Site
 

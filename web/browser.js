@@ -10,6 +10,10 @@ const MAX_POLL_ATTEMPTS = 600; // Max 10 minutes (600 seconds)
 const GOOGLE_SEARCH_URL = 'https://www.google.com/search?q=';
 const READER_FIND_LIMIT = 25;
 const READER_TOC_LIMIT = 50;
+const DATA_PAGE_LIMIT = 25;
+const DATA_EXPORT_PAGE_LIMIT = 200;
+const DATA_EXPORT_MAX_BYTES = 32 * 1024 * 1024;
+const DATA_EXPORT_MAX_RECORDS = 100000;
 const CRAWL_LIST_LIMIT = 10;
 const CRAWL_PAGE_LIMIT = 25;
 const CRAWL_POLL_MS = 2000;
@@ -436,6 +440,10 @@ let sourceObjectUrl = null;
 let readerController = null;
 let readerPage = null;
 let readerHit = null;
+let dataSession = null;
+let dataPage = null;
+let dataPageController = null;
+let dataExportController = null;
 let crawlListController = null;
 let crawlStatusController = null;
 let crawlSubmitController = null;
@@ -488,6 +496,8 @@ const elements = {
     readerResults: null,
     readerPrevious: null,
     readerNext: null,
+    dataDialog: null,
+    dataOpen: null,
 
     // View toggle
     renderedBtn: null,
@@ -582,6 +592,8 @@ function init() {
     elements.readerResults = document.getElementById('reader-results');
     elements.readerPrevious = document.getElementById('reader-previous');
     elements.readerNext = document.getElementById('reader-next');
+    elements.dataDialog = document.getElementById('data-inspector');
+    elements.dataOpen = document.getElementById('data-open');
 
     elements.renderedBtn = document.getElementById('rendered-btn');
     elements.rawBtn = document.getElementById('raw-btn');
@@ -642,6 +654,7 @@ function init() {
 
 function clearCaptureDisplay() {
     navigationController?.abort();
+    closeDataInspector();
     resetCrawls();
     closeReader();
     readerHit = null;
@@ -701,6 +714,19 @@ function attachEventListeners() {
     elements.citeBtn?.addEventListener('click', verifySelectedText);
     elements.readerFind.addEventListener('click', () => openReader('find'));
     elements.readerToc.addEventListener('click', () => openReader('toc'));
+    elements.dataOpen?.addEventListener('click', openDataInspector);
+    elements.dataDialog?.addEventListener('close', closeDataInspector);
+    dataElement('close')?.addEventListener('click', closeDataInspector);
+    dataElement('kind')?.addEventListener('change', () => loadDataPage());
+    dataElement('table-controls')?.addEventListener('submit', event => {
+        event.preventDefault();
+        loadDataPage();
+    });
+    dataElement('table-previous')?.addEventListener('click', () => changeDataTable(-1));
+    dataElement('table-next')?.addEventListener('click', () => changeDataTable(1));
+    dataElement('json')?.addEventListener('click', () => exportCapturedData('json'));
+    dataElement('csv')?.addEventListener('click', () => exportCapturedData('csv'));
+    dataElement('export-cancel')?.addEventListener('click', () => cancelDataExport(true));
     document.getElementById('reader-close').addEventListener('click', () => closeReader(true));
     elements.readerForm.addEventListener('submit', event => {
         event.preventDefault();
@@ -1316,6 +1342,439 @@ async function searchCrawl(offset = 0, query = crawlElement('query').value.trim(
 
 // Keep comparison content separate from Markdown rendering. Headings, excerpts
 // and link targets can all include literal HTML from a captured page.
+function dataElement(name) {
+    return document.getElementById(`data-${name}`);
+}
+
+function dataStillCurrent(context) {
+    return dataSession === context && !context.signal.aborted && elements.dataDialog?.open &&
+        context.jobId === state.currentJobId && context.markdown === state.currentMarkdown;
+}
+
+function updateDataControls() {
+    if (!elements.dataDialog) return;
+    const ready = Boolean(dataSession?.ready);
+    const exporting = dataExportController !== null;
+    const busy = exporting || dataPageController !== null;
+    const tables = dataElement('kind').value === 'tables';
+    const table = Number(dataElement('table-index').value);
+    dataElement('kind').disabled = !ready || exporting;
+    dataElement('table-controls').hidden = !tables;
+    dataElement('table-index').disabled = !ready || !dataSession.totalTables || exporting;
+    dataElement('table-go').disabled = !ready || !dataSession.totalTables || busy;
+    dataElement('table-previous').disabled = !ready || busy || table <= 1;
+    dataElement('table-next').disabled = !ready || busy || table >= dataSession.totalTables;
+    dataElement('previous').disabled = !dataPage || busy || dataPage.data.offset === 0;
+    dataElement('next').disabled = !dataPage || busy || dataPage.data.next_offset === null;
+    dataElement('json').disabled = !dataPage || busy;
+    dataElement('csv').disabled = !dataPage || busy;
+    dataElement('export-cancel').hidden = !exporting;
+}
+
+function cancelDataExport(announce = false) {
+    dataExportController?.abort();
+    dataExportController = null;
+    if (announce && dataSession) dataElement('export-status').textContent = 'Export cancelled. No file was saved.';
+    updateDataControls();
+}
+
+function closeDataInspector() {
+    if (!dataSession && !elements.dataDialog?.open) return;
+    dataSession?.controller.abort();
+    dataPageController?.abort();
+    dataPageController = null;
+    cancelDataExport();
+    dataSession = null;
+    dataPage = null;
+    for (const name of ['identity', 'warnings', 'status', 'content', 'export-status']) {
+        dataElement(name).textContent = '';
+    }
+    dataElement('kind').value = 'tables';
+    dataElement('table-index').value = '1';
+    dataElement('table-index').removeAttribute('max');
+    dataElement('table-total').textContent = '0';
+    dataElement('previous').onclick = null;
+    dataElement('next').onclick = null;
+    dataElement('export-scope').textContent = 'Downloads include every row of the selected table, or every value matching the selected filter.';
+    if (elements.dataDialog.open) elements.dataDialog.close();
+    updateDataControls();
+}
+
+async function dataRequest(context, path, signal = context.signal, optional = false) {
+    const response = await fetch(`/jobs/${encodeURIComponent(context.jobId)}/${path}`, {
+        headers: authHeaders(), signal, cache: 'no-store', redirect: 'error',
+    });
+    signal.throwIfAborted();
+    context.signal.throwIfAborted();
+    if (optional && response.status === 404) return null;
+    if (!response.ok) {
+        const { detail } = await response.json().catch(() => ({}));
+        throw new Error(response.status === 409
+            ? 'This capture changed or is incomplete. Reopen the saved capture before extracting data.'
+            : (detail?.message || (typeof detail === 'string' && detail) || `Captured data unavailable (HTTP ${response.status}).`));
+    }
+    const bytes = await readSourceBytes(response, signal, 16, 'Captured data');
+    context.signal.throwIfAborted();
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+}
+
+async function openDataInspector() {
+    if (!state.currentJobId || state.currentMarkdown === null || elements.dataDialog.open) return;
+    closeDataInspector();
+    const controller = new AbortController();
+    const context = {
+        jobId: state.currentJobId, markdown: state.currentMarkdown,
+        controller, signal: controller.signal, ready: false, totalTables: 0,
+        warnings: [], partial: false,
+    };
+    dataSession = context;
+    elements.dataDialog.showModal();
+    dataElement('status').textContent = 'Reading captured data…';
+    updateDataControls();
+    try {
+        context.digest = await exportDigest(new TextEncoder().encode(context.markdown));
+        context.signal.throwIfAborted();
+        const [overview, manifest] = await Promise.all([
+            dataRequest(context, 'extract?table_preview_rows=0'),
+            dataRequest(context, 'manifest.json', context.signal, true),
+        ]);
+        if (!dataStillCurrent(context)) return;
+        if (overview.job_id !== context.jobId || overview.markdown_sha256 !== context.digest ||
+            typeof overview.url !== 'string' || !Number.isSafeInteger(overview.total_tables) || overview.total_tables < 0) {
+            throw new Error('The extracted data does not match the open Markdown. Reopen the saved capture.');
+        }
+        if (manifest?.artifact_sha256?.['out.md'] && manifest.artifact_sha256['out.md'] !== context.digest) {
+            throw new Error('The open Markdown differs from the saved capture. Reopen it before extracting data.');
+        }
+        if (!manifest) context.warnings.push('Capture completeness could not be checked because its manifest is unavailable.');
+        if (manifest?.sweep_stats?.truncated_by_max_steps) {
+            context.partial = true;
+            context.warnings.push('Capture reached its viewport-sweep limit; the document may be incomplete.');
+        }
+        if (manifest?.validation_failures?.length) {
+            context.partial = true;
+            context.warnings.push('Capture completed with validation failures; inspect its manifest.');
+        }
+        context.url = overview.url;
+        context.totalTables = overview.total_tables;
+        context.ready = true;
+        dataElement('identity').textContent = `${context.jobId} · ${context.url} · Markdown SHA-256 ${context.digest}`;
+        dataElement('table-total').textContent = String(context.totalTables);
+        dataElement('table-index').max = String(Math.max(1, context.totalTables));
+        await loadDataPage();
+    } catch (error) {
+        if (dataStillCurrent(context)) dataElement('status').textContent = `Could not read captured data. ${error.message}`;
+    } finally {
+        if (dataStillCurrent(context)) updateDataControls();
+    }
+}
+
+function dataSelection() {
+    const mode = dataElement('kind').value;
+    if (mode === 'tables') {
+        const number = Number(dataElement('table-index').value);
+        if (!Number.isSafeInteger(number) || number < 1 || number > dataSession.totalTables) {
+            throw new Error(`Choose a table from 1 to ${dataSession.totalTables}.`);
+        }
+        return { mode, tableIndex: number - 1 };
+    }
+    if (!['values', 'number', 'date'].includes(mode)) throw new Error('Choose tables, numbers or dates.');
+    return { mode: 'values', kind: mode === 'values' ? null : mode };
+}
+
+function changeDataTable(direction) {
+    if (!dataPage || dataPage.selection.mode !== 'tables') return;
+    dataElement('table-index').value = String(dataPage.selection.tableIndex + 1 + direction);
+    loadDataPage();
+}
+
+function validateDataSpans(context, spans) {
+    // Walk the source once per page. API positions count Unicode characters,
+    // while browser string offsets count UTF-16 units, including surrogate pairs.
+    let characters = 0, units = 0, previousEnd = 0;
+    for (const span of spans) {
+        if (!Number.isSafeInteger(span.start_char) || span.start_char < previousEnd ||
+            !Number.isSafeInteger(span.end_char) || !Number.isSafeInteger(span.source_line) || span.source_line < 1 ||
+            typeof span.quote !== 'string' || !span.quote || Array.from(span.quote).length > 8192 ||
+            span.end_char !== span.start_char + Array.from(span.quote).length) {
+            throw new Error('An extracted source position is invalid.');
+        }
+        while (characters < span.start_char && units < context.markdown.length) {
+            units += context.markdown.codePointAt(units) > 0xffff ? 2 : 1;
+            characters++;
+        }
+        if (characters !== span.start_char || !context.markdown.startsWith(span.quote, units)) {
+            throw new Error('An extracted quotation does not match the open Markdown. Reopen the saved capture.');
+        }
+        previousEnd = span.end_char;
+    }
+}
+
+async function fetchDataPage(context, selection, offset, limit, signal) {
+    const tables = selection.mode === 'tables';
+    const params = new URLSearchParams({ offset, limit, markdown_sha256: context.digest });
+    if (!tables && selection.kind) params.set('kind', selection.kind);
+    const path = tables ? `tables/${selection.tableIndex}` : 'values';
+    const page = await dataRequest(context, `${path}?${params}`, signal);
+    signal.throwIfAborted();
+    if (page.job_id !== context.jobId || page.url !== context.url || page.markdown_sha256 !== context.digest || page.offset !== offset) {
+        throw new Error('The data page does not match the selected capture and revision.');
+    }
+    const records = tables ? page.rows : page.values;
+    const total = tables ? page.total_rows : page.total_values;
+    if (!Number.isSafeInteger(total) || total < 0 || !Array.isArray(records) ||
+        records.length !== Math.min(limit, Math.max(0, total - offset)) ||
+        page.next_offset !== (offset + records.length < total ? offset + records.length : null)) {
+        throw new Error('The data page has an invalid count or continuation.');
+    }
+    const spans = [];
+    if (tables) {
+        if (page.table_index !== selection.tableIndex || !Number.isSafeInteger(page.source_line) ||
+            page.source_line < 1 || !Array.isArray(page.headers) || !page.headers.length) {
+            throw new Error('The table page does not match the selected table.');
+        }
+        for (const row of [page.headers, ...page.rows]) {
+            if (!Array.isArray(row)) throw new Error('The table contains an invalid row.');
+            for (const cell of row) {
+                if (typeof cell.text !== 'string' || !Array.isArray(cell.spans)) throw new Error('The table contains an invalid cell.');
+                spans.push(...cell.spans);
+            }
+        }
+    } else {
+        if (page.kind !== selection.kind || page.limit !== limit || typeof page.partial !== 'boolean' ||
+            !Array.isArray(page.warnings) || !page.warnings.every(warning => typeof warning === 'string')) {
+            throw new Error('The value page does not match the selected filter.');
+        }
+        for (const value of page.values) {
+            if (!['number', 'date'].includes(value.kind) || (selection.kind && value.kind !== selection.kind)) {
+                throw new Error('The page contains a value outside the selected filter.');
+            }
+            spans.push({ ...value, quote: value.text });
+        }
+    }
+    validateDataSpans(context, spans);
+    return page;
+}
+
+function dataWarnings(context, page = {}) {
+    return [...new Set([...context.warnings, ...(page.warnings || [])])];
+}
+
+async function loadDataPage(offset = 0, selection = null) {
+    const context = dataSession;
+    if (!context?.ready || !dataStillCurrent(context)) return;
+    dataPageController?.abort();
+    cancelDataExport();
+    const controller = new AbortController();
+    dataPageController = controller;
+    dataPage = null;
+    dataElement('content').replaceChildren();
+    dataElement('export-status').textContent = '';
+    dataElement('status').textContent = 'Reading captured data…';
+    dataElement('warnings').textContent = context.warnings.join(' ');
+    dataElement('previous').onclick = null;
+    dataElement('next').onclick = null;
+    updateDataControls();
+    try {
+        if (dataElement('kind').value === 'tables' && context.totalTables === 0) {
+            dataElement('status').textContent = 'No Markdown tables were found in this capture. Choose numbers or dates to inspect values.';
+            return;
+        }
+        selection ??= dataSelection();
+        const page = await fetchDataPage(context, selection, offset, DATA_PAGE_LIMIT, controller.signal);
+        if (!dataStillCurrent(context) || dataPageController !== controller) return;
+        dataPage = { context, selection, data: page };
+        renderDataPage(dataPage);
+    } catch (error) {
+        if (dataStillCurrent(context) && !controller.signal.aborted) {
+            dataElement('status').textContent = `Could not read captured data. ${error.message}`;
+        }
+    } finally {
+        if (dataPageController === controller) {
+            dataPageController = null;
+            updateDataControls();
+        }
+    }
+}
+
+function dataSourceAction(view, span, screenshot) {
+    if (dataPage !== view || !dataStillCurrent(view.context)) return;
+    if (screenshot) {
+        inspectExcerpt(view.context.jobId, view.context.digest, span);
+    } else {
+        const context = view.context;
+        closeDataInspector();
+        highlightSourceSpan(context, span);
+    }
+}
+
+function dataCell(view, cell, tag = 'td') {
+    const node = document.createElement(tag);
+    const text = textNode('span', cell.text);
+    text.className = 'data-cell-text';
+    node.append(text);
+    if (!cell.text) node.setAttribute('aria-label', 'Empty cell');
+    if (cell.spans.length) {
+        const details = document.createElement('details');
+        details.className = 'data-cell-sources';
+        details.append(textNode('summary', cell.spans.length === 1 ? 'Source' : `Sources (${cell.spans.length})`));
+        for (const span of cell.spans) {
+            const actions = document.createElement('div');
+            actions.className = 'data-source-actions';
+            actions.append(textNode('small', `Line ${span.source_line} · ${span.quote.length > 120 ? span.quote.slice(0, 120) + '…' : span.quote}`));
+            for (const [label, screenshot] of [['Show source text', false], ['Verify screenshot', true]]) {
+                const button = textNode('button', label);
+                button.type = 'button';
+                button.className = 'export-btn';
+                button.addEventListener('click', () => dataSourceAction(view, span, screenshot));
+                actions.append(button);
+            }
+            details.append(actions);
+        }
+        node.append(details);
+    }
+    return node;
+}
+
+function renderDataPage(view) {
+    const { context, selection, data: page } = view;
+    const tables = selection.mode === 'tables';
+    const records = tables ? page.rows : page.values;
+    const total = tables ? page.total_rows : page.total_values;
+    const label = tables ? 'Rows' : 'Values';
+    const description = tables ? `Table ${selection.tableIndex + 1} of ${context.totalTables}`
+        : selection.kind === 'number' ? 'Numbers' : selection.kind === 'date' ? 'Dates' : 'Numbers and dates';
+    const range = records.length ? `${label} ${page.offset + 1}–${page.offset + records.length} of ${total}` : `No ${label.toLowerCase()}`;
+    dataElement('status').textContent = `${description} · ${range}`;
+    dataElement('warnings').textContent = (context.partial || page.partial ? 'The original capture may be incomplete. ' : '') + dataWarnings(context, page).join(' ');
+    dataElement('export-scope').textContent = tables
+        ? `Downloads include all ${total} rows of table ${selection.tableIndex + 1}, with capture identity. JSON also includes each cell's source positions.`
+        : `Downloads include all ${total} ${description.toLowerCase()} with exact source positions and capture identity.`;
+    dataElement('previous').textContent = tables ? 'Previous rows' : 'Previous values';
+    dataElement('next').textContent = tables ? 'Next rows' : 'Next values';
+    dataElement('previous').onclick = () => loadDataPage(Math.max(0, page.offset - DATA_PAGE_LIMIT), selection);
+    dataElement('next').onclick = () => loadDataPage(page.next_offset, selection);
+    const table = document.createElement('table');
+    table.append(textNode('caption', `${description} · ${range}`));
+    const head = document.createElement('thead');
+    const header = document.createElement('tr');
+    if (tables) {
+        header.append(textNode('th', 'Row'));
+        for (const cell of page.headers) header.append(dataCell(view, cell, 'th'));
+    } else {
+        for (const label of ['Kind', 'Value and source', 'Line']) header.append(textNode('th', label));
+    }
+    head.append(header);
+    table.append(head);
+    const body = document.createElement('tbody');
+    records.forEach((record, index) => {
+        const row = document.createElement('tr');
+        if (tables) {
+            const number = textNode('th', String(page.offset + index + 1));
+            number.setAttribute('scope', 'row');
+            row.append(number);
+            for (const cell of record) row.append(dataCell(view, cell));
+        } else {
+            row.append(textNode('td', record.kind), dataCell(view, {
+                text: record.text, spans: [{ ...record, quote: record.text }],
+            }), textNode('td', String(record.source_line)));
+        }
+        body.append(row);
+    });
+    table.append(body);
+    dataElement('content').replaceChildren(table);
+}
+
+function dataCsvRow(values) {
+    return values.map(value => {
+        let text = String(value ?? '');
+        // Quoting alone does not prevent spreadsheet formulas. JSON is the
+        // lossless alternative when a consumer needs these literal prefixes.
+        if (/^[\s\uFEFF]*[=+\-@]|^[\t\r\n]/.test(text)) text = "'" + text;
+        return `"${text.replace(/"/g, '""')}"`;
+    }).join(',') + '\r\n';
+}
+
+async function exportCapturedData(format) {
+    const view = dataPage;
+    if (!view || dataExportController || dataPageController || !dataStillCurrent(view.context) || !['json', 'csv'].includes(format)) return;
+    const { context, selection } = view;
+    const controller = new AbortController();
+    dataExportController = controller;
+    const { signal } = controller;
+    const tables = selection.mode === 'tables';
+    const total = tables ? view.data.total_rows : view.data.total_values;
+    const warnings = dataWarnings(context, view.data);
+    const partial = context.partial || Boolean(view.data.partial);
+    const parts = [];
+    let bytes = 0, offset = 0, written = 0;
+    const append = text => {
+        bytes += new TextEncoder().encode(text).byteLength;
+        if (bytes > DATA_EXPORT_MAX_BYTES) throw new Error('The complete export exceeds 32 MiB. Use the paginated API for this capture.');
+        parts.push(text);
+    };
+    updateDataControls();
+    dataElement('export-status').textContent = `Preparing all ${total} ${tables ? 'rows' : 'values'}…`;
+    try {
+        if (total > DATA_EXPORT_MAX_RECORDS) throw new Error('The complete export exceeds 100,000 records. Use the paginated API for this capture.');
+        do {
+            signal.throwIfAborted();
+            const page = await fetchDataPage(context, selection, offset, DATA_EXPORT_PAGE_LIMIT, signal);
+            if (!dataStillCurrent(context)) return;
+            if ((tables ? page.total_rows : page.total_values) !== total ||
+                (tables && JSON.stringify(page.headers) !== JSON.stringify(view.data.headers)) ||
+                JSON.stringify(dataWarnings(context, page)) !== JSON.stringify(warnings) ||
+                (context.partial || Boolean(page.partial)) !== partial) {
+                throw new Error('The selected data changed during export. Reopen the saved capture.');
+            }
+            const records = tables ? page.rows : page.values;
+            const identity = [context.jobId, context.url, context.digest, partial, warnings.join(' ')];
+            if (offset === 0) {
+                if (format === 'json') {
+                    const metadata = {
+                        export_type: tables ? 'table' : 'values', job_id: context.jobId, url: context.url,
+                        markdown_sha256: context.digest, complete: true, capture_partial: partial, warnings,
+                        ...(tables ? { table_index: selection.tableIndex, source_line: page.source_line, headers: page.headers, total_rows: total }
+                            : { kind: selection.kind, total_values: total }),
+                    };
+                    append(JSON.stringify(metadata, null, 2).slice(0, -1) + `,\n  "${tables ? 'rows' : 'values'}": [\n`);
+                } else {
+                    append(dataCsvRow(['job_id', 'url', 'markdown_sha256', 'capture_partial', 'capture_warnings',
+                        ...(tables ? ['table_index', 'row_index', ...page.headers.map(cell => cell.text)]
+                            : ['kind', 'text', 'source_line', 'start_char', 'end_char'])]));
+                }
+            }
+            records.forEach((record, index) => {
+                if (format === 'json') {
+                    append((written ? ',\n' : '') + '    ' + JSON.stringify(record));
+                } else {
+                    append(dataCsvRow([...identity, ...(tables
+                        ? [selection.tableIndex, offset + index, ...record.map(cell => cell.text)]
+                        : [record.kind, record.text, record.source_line, record.start_char, record.end_char])]));
+                }
+                written++;
+            });
+            dataElement('export-status').textContent = `Read ${written} of ${total} ${tables ? 'rows' : 'values'}…`;
+            offset = page.next_offset;
+        } while (offset !== null);
+        if (written !== total) throw new Error('The export did not include every selected record.');
+        if (format === 'json') append('\n  ]\n}\n');
+        signal.throwIfAborted();
+        context.signal.throwIfAborted();
+        if (!dataStillCurrent(context)) return;
+        const suffix = tables ? `table-${selection.tableIndex + 1}` : selection.kind || 'values';
+        downloadDocument(new Blob(parts, { type: format === 'json' ? 'application/json' : 'text/csv;charset=utf-8' }), `${context.jobId}-${suffix}`, format);
+        dataElement('export-status').textContent = `Saved all ${total} ${tables ? 'rows' : 'values'} as ${format.toUpperCase()}.${partial ? ' The original capture may be incomplete; its warnings are included.' : ''}`;
+    } catch (error) {
+        if (!signal.aborted && dataStillCurrent(context)) dataElement('export-status').textContent = `Export failed. No file was saved. ${error.message}`;
+    } finally {
+        if (dataExportController === controller) {
+            dataExportController = null;
+            updateDataControls();
+        }
+    }
+}
+
 function textNode(tag, text) {
     const node = document.createElement(tag);
     node.textContent = text;
@@ -1413,6 +1872,10 @@ function readerSpanOffset(markdown, span) {
 
 function highlightReaderSpan(context, span) {
     if (!readerStillCurrent(context)) return;
+    highlightSourceSpan(context, span);
+}
+
+function highlightSourceSpan(context, span) {
     const offset = readerSpanOffset(context.markdown, span);
     const mark = textNode('mark', span.quote);
     mark.tabIndex = -1;
@@ -2113,6 +2576,7 @@ async function verifiedExcerptOffset(markdown, hit) {
 }
 
 async function loadUrl(url, options = {}) {
+    closeDataInspector();
     if (elements.crawlDialog?.open) closeCrawls();
     closeReader();
     readerHit = null;
@@ -2498,6 +2962,7 @@ function updateExportButtons() {
     const disabled = !state.currentJobId || state.currentMarkdown === null || exportController !== null;
     if (elements.readerFind) elements.readerFind.disabled = !state.currentJobId || state.currentMarkdown === null;
     if (elements.readerToc) elements.readerToc.disabled = !state.currentJobId || state.currentMarkdown === null;
+    if (elements.dataOpen) elements.dataOpen.disabled = !state.currentJobId || state.currentMarkdown === null;
     if (elements.sourceBtn) elements.sourceBtn.hidden = disabled;
     elements.downloadMdBtn.disabled = disabled;
     if (elements.previewHtmlBtn) elements.previewHtmlBtn.disabled = disabled;
@@ -2729,6 +3194,7 @@ function updateProgress(percentage, text = '') {
 // ============================================================================
 
 function handleKeyboardShortcuts(e) {
+    if (elements.dataDialog?.open) return;
     if (elements.crawlDialog?.open) return;
     if (elements.reprocessDialog?.open) return;
     if (elements.savedDialog.open || elements.exportPreview?.open || elements.sourceDialog?.open) return;

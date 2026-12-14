@@ -7,6 +7,7 @@ quality or production capture readiness. All shipped renderer assets are loaded.
 from __future__ import annotations
 
 import asyncio
+import csv
 import hashlib
 import io
 import json
@@ -1289,11 +1290,7 @@ def crawl_workspace_api(tmp_path, monkeypatch):
         assert not thread.is_alive(), "actual crawl API server did not shut down"
 
 
-def test_crawl_workspace_modules_use_real_durable_api(crawl_workspace_api):
-    """No endpoint stubs: test DOM events, real auth/crawl/search and bad transport."""
-    node = shutil.which("node")
-    assert node, "Node is required for browser protocol checks"
-    script = r"""
+_BROWSER_MODULE_HARNESS = r"""
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
@@ -1303,12 +1300,22 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function until(predicate, label) {
   const end = Date.now() + 45000;
   while (!predicate()) {
-    assert.ok(Date.now() < end, `${label}: ${el('crawl-status').textContent}; ${el('crawl-start-status').textContent}; ${profileHost.textContent}; ${el('error-message').textContent}; ${el('source-status').textContent}`);
+    assert.ok(Date.now() < end, `${label}: ${el('crawl-status').textContent}; ${el('crawl-start-status').textContent}; ${profileHost.textContent}; ${el('error-message').textContent}; ${el('source-status').textContent}; ${el('data-status').textContent}; ${el('data-export-status').textContent}`);
     await delay(20);
   }
 }
 const nodes = new Map();
 const htmlAssignments = [];
+const downloads = [], objectUrls = new Map();
+const createObjectURL = URL.createObjectURL.bind(URL);
+URL.createObjectURL = blob => {
+  const url = createObjectURL(blob);
+  objectUrls.set(url, blob);
+  return url;
+};
+const markup = fs.readFileSync(`${root}/browser.html`, 'utf8');
+const nodeSpecs = new Map(Array.from(markup.matchAll(/<([a-z][a-z0-9-]*)\b([^>]*\bid="([^"]+)"[^>]*)>/gi), match =>
+  [match[3], { tag: match[1], attributes: match[2] }]));
 let document;
 function make(tag = 'div') {
   const listeners = new Map(), attributes = new Map();
@@ -1323,7 +1330,7 @@ function make(tag = 'div') {
       // The actual offline Markdown parser assigns its escaped HTML before
       // sanitizeRenderedDom. This DOM model records that boundary; native
       // tests separately qualify parsing/rendering and the full sanitizer.
-      assert.equal(this.id, 'rendered-content', 'crawl rows and errors must use textContent');
+      assert.equal(this.id, 'rendered-content', 'extracted data, crawl rows and errors must use textContent');
       const html = String(value);
       assert.doesNotMatch(html, /<(?:script|iframe|object|embed|svg|math|style|link|meta|base|form|input|button|textarea|select)\b/i);
       assert.doesNotMatch(html, /\son[a-z]+\s*=/i);
@@ -1351,11 +1358,23 @@ function make(tag = 'div') {
     querySelectorAll() { return []; }, querySelector() { return null; }, contains() { return false; },
     showModal() { this.open = true; },
     close() { if (this.open) { this.open = false; this.emit('close'); } },
+    click() {
+      if (this.tagName === 'A' && this.download) downloads.push({ name: this.download, blob: objectUrls.get(this.href) });
+      return this.emit('click');
+    },
     reset() {}, remove() {}, async decode() {}, naturalHeight: 100,
   };
 }
 function el(id) {
-  if (!nodes.has(id)) { const node = make(); node.id = id; nodes.set(id, node); }
+  if (!nodes.has(id)) {
+    const spec = nodeSpecs.get(id);
+    assert.ok(spec, `Missing shipped HTML element ${id}`);
+    const node = make(spec.tag);
+    node.id = id;
+    for (const flag of ['hidden', 'disabled', 'checked']) node[flag] = new RegExp(`\\s${flag}(?:\\s|$|=)`).test(spec.attributes);
+    node.value = spec.attributes.match(/\bvalue="([^"]*)"/)?.[1] || '';
+    nodes.set(id, node);
+  }
   return nodes.get(id);
 }
 const profileHost = make();
@@ -1369,6 +1388,7 @@ document = {
 for (const [id, value] of Object.entries({
   'capture-mode': 'screenshot', 'ocr-policy': '', 'crawl-limit': '10',
   'crawl-depth': '1', 'crawl-parallel': '1',
+  'data-kind': 'tables', 'data-table-index': '1',
 })) el(id).value = value;
 el('crawl-same-site').checked = true;
 const storage = new Map();
@@ -1380,13 +1400,14 @@ const window = {
 };
 const requests = [];
 let cookie = '', loseAdmission = false, delayedSearch = null, damagedMarkdown = false;
+let responseObserver = null, delayedResponse = null;
 async function fetchLocal(path, options = {}) {
   const url = new URL(path, base);
   assert.equal(url.origin, base, 'no external request or credential forwarding');
   const headers = new Headers(options.headers || {});
   headers.set('User-Agent', 'markdown_web_browser-agent (+https://github.com/Dicklesworthstone/markdown_web_browser)');
   if (cookie) headers.set('Cookie', cookie);
-  const record = { path: url.pathname, method: options.method || 'GET', body: options.body,
+  const record = { path: url.pathname, query: url.searchParams, method: options.method || 'GET', body: options.body,
     key: headers.get('Idempotency-Key'), auth: headers.get('X-API-Key'), signal: options.signal };
   requests.push(record);
   const response = await fetch(url, { ...options, headers });
@@ -1408,6 +1429,13 @@ async function fetchLocal(path, options = {}) {
     damagedMarkdown = false;
     return new Response((await response.text()) + '\nChanged after search', { status: 200 });
   }
+  if (responseObserver) await responseObserver(record, response);
+  if (delayedResponse?.match(record)) {
+    const pending = delayedResponse;
+    delayedResponse = null;
+    pending.started = true;
+    await pending.gate;
+  }
   return response;
 }
 const context = vm.createContext({
@@ -1426,6 +1454,14 @@ function chooseCrawl(seed) {
   assert.ok(row, `Missing crawl ${seed}`);
   return row.children[0].emit('click');
 }
+"""
+
+
+def test_crawl_workspace_modules_use_real_durable_api(crawl_workspace_api):
+    """No endpoint stubs: test DOM events, real auth/crawl/search and bad transport."""
+    node = shutil.which("node")
+    assert node, "Node is required for browser protocol checks"
+    script = _BROWSER_MODULE_HARNESS + r"""
 (async () => {
   await client.link(() => { throw new Error('Unexpected client import'); });
   await client.evaluate();
@@ -1669,6 +1705,391 @@ async def test_crawl_workspace_native_controls_search_and_owner_reset(crawl_work
             await page.get_by_role("button", name="Site crawls", exact=True).click()
             await expect(page.locator("#crawl-list > li")).to_have_count(1)
             await expect(page.locator("#crawl-list")).to_contain_text("bob-saved-0")
+            assert captures == []
+            assert errors == []
+        finally:
+            await context.close()
+            await browser.close()
+
+
+@pytest.fixture
+def data_inspector_api(crawl_workspace_api):
+    """Authored stored data with real ownership, extraction and screenshot evidence."""
+    api = crawl_workspace_api
+    store = api["store"]
+    formula = '=HYPERLINK("https://example.org","open")'
+    rows = [f"| {formula} | $42 | | [net](https://example.org/hidden/456) \\| **gross** |"]
+    rows.append("| Repeated | $42 | | " + "x" * 8200 + " |")
+    rows.extend("| Repeated | $42 | | plain |" for _ in range(227))
+    rows.append("| Last row | $42 | | literal &lt;script&gt;example()&lt;/script&gt; |")
+    body = "# Captured data 🧾\n\nEarlier text\u2028More text.\n\n| Name | Amount | Empty | Note |\n|---|---|---|---|\n" + "\n".join(rows)
+    body += "\n\n" + "\n\n".join("Entry 🧾 $19.50 due on 2026-12-14." for _ in range(215))
+    body += "\n\n[Reference](https://example.org/12345)\n\n```text\n$9999 on 2099-01-01\n```\n\n"
+    body += "| Label | Value |\n|---|---|\n| Additional table | Tail |\n\n" * 50
+    body += "| Label | Value |\n|---|---|\n| Final table | Final value |\n"
+    tile = _fixture_tile("Receipt $42")
+    paths = {}
+    for job_id, owner, article in (
+        ("alice-data", "alice", body),
+        ("alice-empty", "alice", "# Empty\n\nNo tabular or numeric data."),
+        ("bob-data", "bob", "# Private\n\nBob's private amount is $7391."),
+    ):
+        token = AUTH_CONTEXT.set(authenticate(api["keys"][owner], store, main.settings))
+        try:
+            claim_resource(store, f"job:{job_id}")
+            url = f"https://example.org/{job_id}"
+            run_paths = store.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
+            store.write_tiles(job_id=job_id, tiles=[tile])
+            store.write_manifest(job_id=job_id, manifest={
+                "url": url, "tiles_total": 1,
+                "sweep_stats": {"truncated_by_max_steps": job_id == "alice-data"},
+            })
+            store.write_markdown(
+                job_id=job_id, content=stitch_markdown([article], [tile], job_id=job_id).markdown,
+                index_sections=False,
+            )
+            store.write_links(job_id=job_id, links=[])
+            store.update_status(job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc))
+            paths[job_id] = str(run_paths.markdown_path)
+        finally:
+            AUTH_CONTEXT.reset(token)
+    return {**api, "paths": paths, "formula": formula}
+
+
+def test_data_inspector_modules_page_verify_export_and_clear_with_real_api(data_inspector_api):
+    """Shipped JS, actual authenticated routes and SQLite; no extraction stubs.
+
+    The DOM adapter handles event/state boundaries and captures download blobs.
+    Native parsing, focus, geometry and CSS remain a separate browser test.
+    """
+    node = shutil.which("node")
+    assert node, "Node is required for browser protocol checks"
+    script = _BROWSER_MODULE_HARNESS + r"""
+const fixture = JSON.parse(process.argv[5]);
+const source = fs.readFileSync(fixture.path, 'utf8');
+function descendants(node) {
+  return [node, ...(node.children || []).flatMap(child => typeof child === 'object' ? descendants(child) : [])];
+}
+function rows() {
+  return el('data-content').children[0].children.find(node => node.tagName === 'TBODY').children;
+}
+function action(node, label) {
+  const button = descendants(node).find(child => child.tagName === 'BUTTON' && child.textContent === label);
+  assert.ok(button, `Missing action ${label}`);
+  return button.emit('click');
+}
+async function chooseData(kind) {
+  el('data-kind').value = kind;
+  await el('data-kind').emit('change');
+  await until(() => !el('data-json').disabled, `${kind} data loaded`);
+  assert.ok(!el('data-json').disabled, el('data-status').textContent);
+}
+async function openSaved(id) {
+  await window.mdwbBrowser.loadUrl(`https://example.org/${id}`, { savedJobId: id });
+  assert.ok(!el('data-open').disabled, el('error-message').textContent);
+}
+function holdResponse(match) {
+  let release;
+  const pending = { match, started: false, gate: new Promise(resolve => { release = resolve; }), release: () => release() };
+  delayedResponse = pending;
+  return pending;
+}
+(async () => {
+  await client.link(() => { throw new Error('Unexpected client import'); });
+  await client.evaluate();
+  await browser.link(() => client);
+  await browser.evaluate();
+  await until(() => document.body.children.length && el('profile').options.length === 2, 'auth/profile initialization');
+  assert.equal(el('data-open').disabled, true);
+  await openSaved('alice-data');
+  const historyCount = window.mdwbBrowser.state.history.length;
+  const renderCount = htmlAssignments.length;
+  await click('data-open');
+  assert.equal(el('data-inspector').open, true);
+  assert.equal(el('data-table-total').textContent, '52');
+  assert.equal(el('data-table-index').max, '52');
+  assert.match(el('data-status').textContent, /Table 1 of 52 · Rows 1–25 of 230/);
+  assert.match(el('data-warnings').textContent, /capture may be incomplete/i);
+  assert.equal(rows().length, 25);
+  assert.ok(el('data-content').textContent.includes(fixture.formula));
+  assert.equal(rows()[0].children[3].getAttribute('aria-label'), 'Empty cell');
+  const visited = [];
+  while (true) {
+    visited.push(...rows().map(row => Number(row.children[0].textContent)));
+    if (el('data-next').disabled) break;
+    await click('data-next');
+  }
+  assert.deepEqual(visited, Array.from({ length: 230 }, (_, index) => index + 1));
+  assert.match(el('data-content').textContent, /Last row/);
+  assert.match(el('data-content').textContent, /example\(\)/);
+  assert.equal(htmlAssignments.length, renderCount, 'extracted cell text never enters the HTML renderer');
+  await click('data-json');
+  assert.equal(downloads.length, 1, el('data-export-status').textContent);
+  const table = JSON.parse(await downloads[0].blob.text());
+  assert.equal(table.complete, true);
+  assert.equal(table.capture_partial, true);
+  assert.match(table.warnings.join(' '), /viewport-sweep limit/);
+  assert.equal(table.total_rows, 230);
+  assert.equal(table.rows.length, 230);
+  assert.equal(table.table_index, 0);
+  assert.equal(table.rows[0][0].text, fixture.formula);
+  assert.equal(table.rows[0][2].text, '');
+  assert.equal(table.rows[0][3].text, 'net | gross');
+  assert.equal(table.headers.length, 4);
+  assert.ok(table.rows[0][3].spans.length > 1, 'hidden link destination splits source quotations');
+  assert.deepEqual(table.rows[1][3].spans.map(span => Array.from(span.quote).length), [8192, 8]);
+  assert.equal(table.rows[229][0].text, 'Last row');
+  const digest = Buffer.from(await webcrypto.subtle.digest('SHA-256', new TextEncoder().encode(source))).toString('hex');
+  assert.equal(table.markdown_sha256, digest);
+  const sourceChars = Array.from(source);
+  for (const cell of [...table.headers, ...table.rows.flat()]) {
+    for (const span of cell.spans) assert.equal(sourceChars.slice(span.start_char, span.end_char).join(''), span.quote);
+  }
+  await click('data-csv');
+  assert.equal(downloads.length, 2, el('data-export-status').textContent);
+  const tableCsv = await downloads[1].blob.text();
+  assert.match(tableCsv, /'=HYPERLINK\(""https:\/\/example.org"",""open""\)/);
+  assert.match(downloads[1].name, /alice-data-table-1\.csv$/);
+
+  el('data-table-index').value = '52';
+  await submit('data-table-controls');
+  await until(() => !el('data-json').disabled, 'table 52 loaded');
+  assert.match(el('data-status').textContent, /Table 52 of 52 · Rows 1–1 of 1/);
+  assert.match(el('data-content').textContent, /Final table/);
+  assert.equal(el('data-table-next').disabled, true);
+  await click('data-table-previous');
+  await until(() => !el('data-json').disabled, 'table 51 loaded');
+  assert.match(el('data-status').textContent, /Table 51 of 52/);
+  await chooseData('number');
+  assert.match(el('data-status').textContent, /Values 1–25 of 445/);
+  assert.ok(!el('data-content').textContent.includes('$9999'));
+  await click('data-next');
+  assert.match(el('data-status').textContent, /Values 26–50 of 445/);
+  await chooseData('date');
+  assert.match(el('data-status').textContent, /Values 1–25 of 215/);
+  await click('data-json');
+  assert.equal(downloads.length, 3, el('data-export-status').textContent);
+  const dates = JSON.parse(await downloads[2].blob.text());
+  assert.equal(dates.kind, 'date');
+  assert.equal(dates.total_values, 215);
+  assert.equal(dates.values.length, 215);
+  assert.ok(dates.values.every(value => value.kind === 'date' && value.text === '2026-12-14'));
+  assert.equal(new Set(dates.values.map(value => value.start_char)).size, 215);
+  for (const value of dates.values) assert.equal(sourceChars.slice(value.start_char, value.end_char).join(''), value.text);
+  await click('data-csv');
+  assert.equal(downloads.length, 4, el('data-export-status').textContent);
+  const valuesCsv = await downloads[3].blob.text();
+
+  await click('data-next');
+  await action(rows()[0], 'Verify screenshot');
+  await until(() => el('source-status').textContent.includes('Verified screenshot'), 'source screenshot verification');
+  const cite = requests.filter(record => record.path.endsWith('/cite')).at(-1);
+  assert.deepEqual(JSON.parse(cite.body), {
+    span: '2026-12-14', start_char: dates.values[25].start_char, markdown_sha256: digest,
+  });
+  assert.ok(descendants(el('source-content')).some(node => node.tagName === 'IMG' && node.src.startsWith('blob:')));
+  await click('source-close');
+  await action(rows()[0], 'Show source text');
+  assert.equal(el('data-inspector').open, false);
+  const mark = el('raw-content').children.find(node => node.tagName === 'MARK');
+  assert.equal(mark.textContent, '2026-12-14');
+  assert.equal(el('raw-content').textContent, source, 'source highlighting preserves original Markdown');
+  assert.equal(Array.from(el('raw-content').children[0]).length, dates.values[25].start_char);
+  assert.equal(window.mdwbBrowser.state.history.length, historyCount);
+  assert.equal(el('profile').value, '');
+
+  await click('data-open');
+  let mutated = false;
+  responseObserver = async (record, response) => {
+    if (record.path.endsWith('/tables/0') && record.query.get('limit') === '200' && record.query.get('offset') === '0') {
+      assert.equal(response.status, 200);
+      await response.clone().arrayBuffer();
+      fs.writeFileSync(fixture.path, source + '\nRevised after the first export page.');
+      mutated = true;
+      responseObserver = null;
+    }
+  };
+  try {
+    await click('data-json');
+    assert.equal(mutated, true);
+    assert.equal(downloads.length, 4, 'a stale second page must not produce a partial file');
+    assert.match(el('data-export-status').textContent, /No file was saved.*changed/);
+  } finally { fs.writeFileSync(fixture.path, source); responseObserver = null; }
+
+  const heldExport = holdResponse(record => record.path.endsWith('/tables/0') && record.query.get('limit') === '200');
+  const exporting = click('data-json');
+  await until(() => heldExport.started, 'held export response');
+  assert.equal(el('data-export-cancel').hidden, false);
+  await click('data-export-cancel');
+  heldExport.release();
+  await exporting;
+  assert.match(el('data-export-status').textContent, /Export cancelled. No file was saved/);
+  assert.equal(downloads.length, 4);
+
+  const heldNavigation = holdResponse(record => record.path.endsWith('/tables/0') && record.query.get('offset') === '25');
+  const navigating = click('data-next');
+  await until(() => heldNavigation.started, 'data response before navigation');
+  await openSaved('alice-empty');
+  heldNavigation.release();
+  await navigating;
+  assert.equal(el('data-inspector').open, false);
+  assert.equal(el('data-content').textContent, '');
+  assert.equal(el('data-identity').textContent, '');
+  await click('data-open');
+  assert.match(el('data-status').textContent, /No Markdown tables/);
+  assert.equal(el('data-json').disabled, true);
+  await chooseData('values');
+  assert.match(el('data-status').textContent, /No values/);
+  await click('data-json');
+  const empty = JSON.parse(await downloads.at(-1).blob.text());
+  assert.equal(empty.total_values, 0);
+  assert.deepEqual(empty.values, []);
+  assert.equal(empty.complete, true);
+
+  await openSaved('alice-data');
+  await click('data-open');
+  const heldProfile = holdResponse(record => record.path.endsWith('/tables/0') && record.query.get('limit') === '200');
+  const profileExport = click('data-json');
+  await until(() => heldProfile.started, 'data response before profile reset');
+  el('profile').value = 'research';
+  await el('profile').emit('change');
+  heldProfile.release();
+  await profileExport;
+  assert.equal(el('data-inspector').open, false);
+  assert.equal(el('data-content').textContent, '');
+  assert.equal(el('data-identity').textContent, '');
+  assert.equal(el('data-export-status').textContent, '');
+  assert.equal(downloads.length, 5, 'profile change cancels private exports');
+  assert.equal(el('data-open').disabled, true);
+
+  await openSaved('alice-data');
+  await click('data-open');
+  const heldLogout = holdResponse(record => record.path.endsWith('/tables/0') && record.query.get('offset') === '25');
+  const signingOut = click('data-next');
+  await until(() => heldLogout.started, 'private response before logout');
+  const accessForm = document.body.children[0];
+  await accessForm.children[2].emit('click');
+  const afterLogout = requests.length;
+  heldLogout.release();
+  await signingOut;
+  assert.equal(el('data-inspector').open, false);
+  assert.equal(el('data-content').textContent, '');
+  assert.equal(el('data-identity').textContent, '');
+  assert.equal(el('data-kind').value, 'tables');
+  assert.equal(el('data-export-status').textContent, '');
+  assert.equal(el('data-open').disabled, true);
+  accessForm.children[0].children[0].value = bob;
+  await accessForm.emit('submit');
+  await openSaved('bob-data');
+  await click('data-open');
+  await chooseData('number');
+  assert.match(el('data-content').textContent, /\$7391/);
+  assert.ok(!el('data-content').textContent.includes('$42'));
+  assert.ok(!requests.slice(afterLogout).some(record => record.auth === alice));
+  await openSaved('alice-data').then(() => assert.fail('cross-owner data must not open'), () => {});
+  assert.equal(el('data-open').disabled, true);
+  assert.match(el('error-title').textContent, /Could not open saved capture/);
+  assert.equal(el('data-content').textContent, '');
+  assert.ok(!requests.some(record => record.method === 'POST' && record.path === '/jobs'), 'data inspection never recaptures');
+  const pages = requests.filter(record => /\/(?:tables\/\d+|values)$/.test(record.path));
+  assert.ok(pages.length > 20);
+  assert.ok(pages.every(record => record.query.get('markdown_sha256')?.length === 64));
+  assert.ok(pages.some(record => record.path.endsWith('/tables/51')));
+  assert.ok(pages.some(record => record.path.endsWith('/tables/0') && record.query.get('offset') === '200' && record.query.get('limit') === '200'));
+  console.log(JSON.stringify({ table_csv: tableCsv, values_csv: valuesCsv, digest, isolated: true, downloads: downloads.length }));
+})().catch(error => { console.error(error.stack); process.exit(1); });
+"""
+    result = subprocess.run(
+        [node, "--experimental-vm-modules", "-e", script, str(WEB_ROOT),
+         data_inspector_api["base"], data_inspector_api["keys"]["alice"],
+         data_inspector_api["keys"]["bob"],
+         json.dumps({"path": data_inspector_api["paths"]["alice-data"], "formula": data_inspector_api["formula"]})],
+        capture_output=True, text=True, timeout=100, check=False,
+    )
+    assert result.returncode == 0, result.stderr[-8000:] + result.stdout[-2000:]
+    output = json.loads(result.stdout.splitlines()[-1])
+    assert output["isolated"] and output["downloads"] == 5
+    table = list(csv.reader(io.StringIO(output["table_csv"])))
+    assert len(table) == 231
+    assert table[0][-4:] == ["Name", "Amount", "Empty", "Note"]
+    assert table[1][-4:] == ["'" + data_inspector_api["formula"], "$42", "", "net | gross"]
+    assert table[-1][-4] == "Last row"
+    assert [int(row[6]) for row in table[1:]] == list(range(230))
+    assert all(row[0] == "alice-data" and row[2] == output["digest"] and row[3] == "true" for row in table[1:])
+    values = list(csv.DictReader(io.StringIO(output["values_csv"])))
+    assert len(values) == 215
+    assert all(row["kind"] == "date" and row["text"] == "2026-12-14" for row in values)
+    assert len({row["start_char"] for row in values}) == 215
+    assert data_inspector_api["captured"] == []
+
+
+async def test_data_inspector_native_table_export_source_and_empty_capture(data_inspector_api):
+    """Actual mobile browser rendering, dialog focus, safe cells and downloads."""
+    base, keys = data_inspector_api["base"], data_inspector_api["keys"]
+    async with async_playwright() as playwright:
+        browser = await _launch_ui_browser(playwright)
+        context = await browser.new_context(viewport={"width": 390, "height": 844}, accept_downloads=True)
+        page = await context.new_page()
+        errors, captures = [], []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("request", lambda request: captures.append(request.url) if (
+            request.method == "POST" and urlparse(request.url).path == "/jobs"
+        ) else None)
+
+        async def local_only(route):
+            if route.request.url.startswith(base + "/"):
+                await route.continue_()
+            else:
+                await route.abort()
+
+        await page.route("**/*", local_only)
+        try:
+            await page.goto(base + "/browser")
+            await page.get_by_role("textbox", name="API key").fill(keys["alice"])
+            await page.get_by_role("button", name="Sign in", exact=True).click()
+            await page.get_by_role("status").filter(has_text="Signed in").wait_for()
+            await page.locator("#saved-btn").click()
+            await page.locator(".saved-open").filter(has_text="alice-data").click()
+            await page.get_by_role("button", name="Captured data", exact=True).click()
+            await expect(page.locator("#data-close")).to_be_focused()
+            await expect(page.locator("#data-status")).to_have_text("Table 1 of 52 · Rows 1–25 of 230")
+            await expect(page.locator("#data-content tbody tr")).to_have_count(25)
+            assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            await page.locator("#data-table-index").fill("52")
+            await page.locator("#data-table-index").press("Enter")
+            await expect(page.locator("#data-content")).to_contain_text("Final table")
+            await page.locator("#data-table-index").fill("1")
+            await page.locator("#data-table-index").press("Enter")
+            await expect(page.locator("#data-status")).to_contain_text("Table 1 of 52")
+            async with page.expect_download() as download_event:
+                await page.locator("#data-json").click()
+            download = await download_event.value
+            path = await download.path()
+            assert path is not None
+            exported = json.loads(Path(path).read_text())
+            assert exported["complete"] and len(exported["rows"]) == 230
+            await page.locator("#data-kind").select_option("date")
+            await expect(page.locator("#data-status")).to_contain_text("Values 1–25 of 215")
+            await page.locator("#data-next").click()
+            await expect(page.locator("#data-status")).to_contain_text("Values 26–50 of 215")
+            first = page.locator("#data-content tbody tr").first
+            await first.locator("summary").click()
+            await first.get_by_role("button", name="Verify screenshot").click()
+            await expect(page.locator("#source-content img")).to_be_visible()
+            await page.locator("#source-close").click()
+            await first.get_by_role("button", name="Show source text").click()
+            await expect(page.locator("#data-inspector")).not_to_be_visible()
+            await expect(page.locator("#raw-content mark")).to_have_text("2026-12-14")
+            await page.locator("#data-open").click()
+            await page.keyboard.press("Escape")
+            await expect(page.locator("#data-inspector")).not_to_be_visible()
+            await expect(page.locator("#data-open")).to_be_focused()
+            await page.locator("#saved-btn").click()
+            await page.locator(".saved-open").filter(has_text="alice-empty").click()
+            await page.locator("#data-open").click()
+            await expect(page.locator("#data-status")).to_contain_text("No Markdown tables")
+            await page.locator("#data-kind").select_option("values")
+            await expect(page.locator("#data-status")).to_contain_text("No values")
             assert captures == []
             assert errors == []
         finally:
