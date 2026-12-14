@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from arq import Retry, create_pool
 from arq.connections import ArqRedis, RedisSettings
-from arq.constants import in_progress_key_prefix, retry_key_prefix
+from arq.constants import abort_jobs_ss, in_progress_key_prefix, retry_key_prefix
 from arq.jobs import DeserializationError, Job, JobStatus, deserialize_result
 from arq.utils import timestamp_ms
 from arq.worker import JobExecutionFailed, Worker, func, get_kwargs
@@ -28,7 +28,10 @@ from app.settings import Settings, get_settings, load_config
 from app.worker_capacity import CapacityLease, SharedResourceCapacity
 
 if TYPE_CHECKING:
+    from arq.jobs import JobResult
+
     from app.jobs import JobManager
+    from app.schemas import CrawlRequest
     from app.store import Store
 
 LOGGER = logging.getLogger(__name__)
@@ -272,30 +275,19 @@ async def process_capture_job(
             await _finalize_job_manager(manager)
 
 
-async def process_crawl_job(
-    ctx: Dict[str, Any],
-    job_id: str,
+def _queued_crawl_request(
     seed_url: str,
     max_depth: int | None = None,
     domain_allowlist: Optional[list[str]] = None,
     *,
     max_pages: int | None = None,
     request_options: dict[str, Any] | None = None,
-    owner: str | None = None,
-) -> Dict[str, Any]:
-    """Resume one owner-scoped crawl across retries of the same queue delivery."""
+) -> CrawlRequest:
+    """Canonicalize the same delivery for execution and pre-start cancellation."""
     from urllib.parse import urlsplit
 
-    from app.auth import queued_owner
-    from app.crawler import CrawlOrchestrator
-    from app.jobs import (
-        JobManager, _await_admitted_task, _await_thread_write, _capture_admission,
-        build_signed_webhook_sender,
-    )
     from app.schemas import CrawlRequest
 
-    if not isinstance(job_id, str) or not job_id or ctx["job_id"] != job_id:
-        raise ValueError("Arq identity does not match the crawl job ID")
     options = dict(request_options or {})
     if options.setdefault("url", seed_url) != seed_url:
         raise ValueError("Crawl URL disagrees with request_options")
@@ -310,8 +302,38 @@ async def process_crawl_job(
     # Preserve the simple queue entry point's seed-domain default. A complete
     # CrawlRequest can still explicitly select an empty expansion allowlist.
     options.setdefault("domain_allowlist", [urlsplit(seed_url).netloc])
-    request = CrawlRequest.model_validate(options)
-    key = "arq-crawl:" + hashlib.sha256(job_id.encode("utf-8")).hexdigest()
+    return CrawlRequest.model_validate(options)
+
+
+def _queued_crawl_key(job_id: str) -> str:
+    return "arq-crawl:" + hashlib.sha256(job_id.encode("utf-8")).hexdigest()
+
+
+async def process_crawl_job(
+    ctx: Dict[str, Any],
+    job_id: str,
+    seed_url: str,
+    max_depth: int | None = None,
+    domain_allowlist: Optional[list[str]] = None,
+    *,
+    max_pages: int | None = None,
+    request_options: dict[str, Any] | None = None,
+    owner: str | None = None,
+) -> Dict[str, Any]:
+    """Resume one owner-scoped crawl across retries of the same queue delivery."""
+    from app.auth import queued_owner
+    from app.crawler import CrawlOrchestrator
+    from app.jobs import (
+        JobManager, _await_admitted_task, _await_thread_write, _capture_admission,
+        build_signed_webhook_sender,
+    )
+
+    if not isinstance(job_id, str) or not job_id or ctx["job_id"] != job_id:
+        raise ValueError("Arq identity does not match the crawl job ID")
+    request = _queued_crawl_request(
+        seed_url, max_depth, domain_allowlist, max_pages=max_pages, request_options=request_options,
+    )
+    key = _queued_crawl_key(job_id)
     with queued_owner(owner):
         manager = JobManager(
             store=ctx["capture_store"],
@@ -741,14 +763,27 @@ class SharedCaptureWorker(Worker):
     async def _finish_failed_job(self, job_id: str, result_data: bytes | None) -> None:
         # Arq can reject a delivery before invoking the capture coroutine.
         store = self.ctx.get("capture_store")
+        try:
+            receipt = (
+                deserialize_result(result_data, deserializer=self.job_deserializer)
+                if result_data is not None else None
+            )
+        except DeserializationError:
+            receipt = None
+        if (
+            store is not None and receipt is not None and receipt.success is False
+            and receipt.job_id == job_id and receipt.queue_name == self.queue_name
+            and isinstance(receipt.result, asyncio.CancelledError)
+            and isinstance(receipt.function, str)
+            and getattr(self.functions.get(receipt.function), "coroutine", None) is process_crawl_job
+        ):
+            from app.jobs import _await_admitted_task
+
+            await _await_admitted_task(asyncio.create_task(
+                self._finish_aborted_crawl(job_id, receipt, result_data)
+            ))
+            return
         if store is not None and await asyncio.to_thread(store.dispatch_backend, job_id) == "redis":
-            try:
-                receipt = (
-                    deserialize_result(result_data, deserializer=self.job_deserializer)
-                    if result_data is not None else None
-                )
-            except DeserializationError:
-                receipt = None
             if (
                 receipt is not None and not receipt.success and receipt.job_id == job_id
                 and receipt.function == "<unknown>" and isinstance(receipt.result, JobExecutionFailed)
@@ -777,6 +812,53 @@ class SharedCaptureWorker(Worker):
                 job_id,
                 delivery_error="Queue rejected the capture before execution",
             )
+        await super().finish_failed_job(job_id, result_data)
+
+    async def _finish_aborted_crawl(
+        self, job_id: str, receipt: JobResult, result_data: bytes | None,
+    ) -> None:
+        """Commit exact-owner crawl cancellation before acknowledging Arq's abort."""
+        from inspect import signature
+
+        from app.auth import queued_owner
+        from app.crawler import CrawlOrchestrator
+        from app.jobs import JobManager, _await_thread_write, _capture_admission, build_signed_webhook_sender
+
+        # Arq consumed this marker before calling finish_failed_job. Retain it
+        # until both durable cancellation and the Redis receipt succeed; a DB
+        # failure or interrupted receipt must not turn the retry into execution.
+        await self.pool.zadd(abort_jobs_ss, {job_id: timestamp_ms()})
+        bound = signature(process_crawl_job).bind(
+            {"job_id": job_id}, *receipt.args, **receipt.kwargs,
+        )
+        bound.apply_defaults()
+        arguments = bound.arguments
+        if arguments["job_id"] != job_id:
+            raise ValueError("Arq identity does not match the crawl job ID")
+        request = _queued_crawl_request(
+            arguments["seed_url"], arguments["max_depth"], arguments["domain_allowlist"],
+            max_pages=arguments["max_pages"], request_options=arguments["request_options"],
+        )
+        owner = arguments["owner"]
+        store = self.ctx["capture_store"]
+        with queued_owner(owner):
+            saved = await _await_thread_write(
+                store.fetch_capture_admission, owner=owner,
+                admission=_capture_admission(_queued_crawl_key(job_id), "crawl", request),
+            )
+            if saved is not None:
+                manager = JobManager(
+                    store=store, job_timeout_seconds=self.ctx["capture_timeout"],
+                    webhook_sender=build_signed_webhook_sender(get_settings().webhook_secret),
+                )
+                crawler = CrawlOrchestrator(job_manager=manager)
+                try:
+                    await crawler.cancel_crawl(saved.job_id)
+                finally:
+                    try:
+                        await crawler.shutdown()
+                    finally:
+                        await _finalize_job_manager(manager)
         await super().finish_failed_job(job_id, result_data)
 
     def _try_capacity(self) -> CapacityLease | None:

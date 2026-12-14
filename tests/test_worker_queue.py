@@ -284,6 +284,296 @@ async def test_crawl_worker_abort_persists_intent_and_repeated_cancel_drains_chi
         await store.aclose()
 
 
+class _AbortRedis:
+    """Only the transactions used by real Arq pre-start abort/receipt handling.
+
+    This fixture exercises Arq serialization and control flow, not Redis
+    networking, transaction isolation, or lease expiry.
+    """
+
+    def __init__(self, job_id, args, kwargs):
+        from arq.constants import abort_jobs_ss, in_progress_key_prefix, job_key_prefix, retry_key_prefix
+        from arq.jobs import serialize_job
+        from arq.utils import timestamp_ms
+
+        self.values = {
+            job_key_prefix + job_id: serialize_job("crawl", args, kwargs, None, timestamp_ms()),
+            retry_key_prefix + job_id: 1,
+            in_progress_key_prefix + job_id: b"owned-delivery",
+        }
+        self.sorted_sets = {
+            abort_jobs_ss: {job_id: timestamp_ms()}, "queue:normal": {job_id: timestamp_ms()},
+        }
+        self.rearmed = 0
+
+    def pipeline(self, *, transaction):
+        assert transaction is True
+        return _AbortPipeline(self)
+
+    async def zadd(self, key, mapping):
+        from arq.constants import abort_jobs_ss
+
+        assert key == abort_jobs_ss
+        self.rearmed += 1
+        self.sorted_sets.setdefault(key, {}).update(mapping)
+        return len(mapping)
+
+    async def delete(self, *keys):
+        return self.apply("delete", keys, {})
+
+    async def aclose(self, **kwargs):
+        pass
+
+    def apply(self, command, args, kwargs):
+        key = args[0]
+        if command == "get":
+            return self.values.get(key)
+        if command == "incr":
+            self.values[key] = int(self.values.get(key, 0)) + 1
+            return self.values[key]
+        if command == "expire":
+            return key in self.values
+        if command == "delete":
+            count = sum(key in self.values for key in args)
+            for key in args:
+                self.values.pop(key, None)
+            return count
+        if command == "set":
+            self.values[key] = args[1]
+            return True
+        members = self.sorted_sets.setdefault(key, {})
+        if command == "zrem":
+            count = sum(member in members for member in args[1:])
+            for member in args[1:]:
+                members.pop(member, None)
+            return count
+        if command == "zrange":
+            assert kwargs == {"start": 0, "end": -1}
+            return [member.encode() for member in sorted(members, key=members.get)]
+        if command == "zremrangebyscore":
+            selected = [member for member, score in members.items() if kwargs["min"] <= score <= kwargs["max"]]
+            for member in selected:
+                members.pop(member)
+            return len(selected)
+        raise AssertionError(f"Unexpected Redis command: {command}")
+
+
+class _AbortPipeline:
+    def __init__(self, pool):
+        self.pool = pool
+        self.commands = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        pass
+
+    def __getattr__(self, name):
+        assert name in {"get", "incr", "expire", "delete", "set", "zrem", "zrange", "zremrangebyscore"}
+
+        def queue(*args, **kwargs):
+            self.commands.append((name, args, kwargs))
+            return self
+
+        return queue
+
+    async def execute(self):
+        return [self.pool.apply(*command) for command in self.commands]
+
+
+def _abort_worker(store, job_id, args, kwargs):
+    worker = create_arq_worker(
+        QueueConfig(job_timeout=30), handle_signals=False, on_shutdown=None,
+        ctx={"capture_store": store},
+    )
+    pool = _AbortRedis(job_id, args, kwargs)
+    worker._pool = pool
+    return worker, pool
+
+
+def _assert_abort_receipt(pool, job_id):
+    from arq.constants import (
+        abort_jobs_ss, in_progress_key_prefix, job_key_prefix, result_key_prefix, retry_key_prefix,
+    )
+    from arq.jobs import deserialize_result
+
+    result = deserialize_result(pool.values[result_key_prefix + job_id])
+    assert result.job_id == job_id and result.function == "crawl" and result.success is False
+    assert isinstance(result.result, asyncio.CancelledError)
+    assert all(prefix + job_id not in pool.values for prefix in (
+        job_key_prefix, retry_key_prefix, in_progress_key_prefix,
+    ))
+    assert job_id not in pool.sorted_sets[abort_jobs_ss]
+    assert job_id not in pool.sorted_sets["queue:normal"]
+
+
+@pytest.fixture
+async def paused_queued_crawl(tmp_path, monkeypatch):
+    from app import jobs
+    from app.crawl_store import CrawlStore
+    from app.queue import process_crawl_job
+    from app.store import StorageConfig, Store
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    owner, job_id = "owner:prestart-abort", "prestart-abort"
+    args = (job_id, "https://example.com/", 1, ["example.com"])
+    kwargs = {"owner": owner, "max_pages": 2, "request_options": {
+        "respect_robots_txt": False, "crawl_delay_ms": 0, "reuse_cache": False,
+    }}
+    entered = asyncio.Event()
+    calls = []
+
+    async def capture(**values):
+        calls.append(values["job_id"])
+        entered.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(jobs, "execute_capture_job", capture)
+    ctx = {"job_id": job_id, "capture_store": store, "capture_timeout": 30}
+    task = asyncio.create_task(process_crawl_job(ctx, *args, **kwargs))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        with store.engine.connect() as connection:
+            crawl_id = connection.exec_driver_sql("SELECT crawl_id FROM crawl_runs").scalar_one()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        assert not CrawlStore(store).get(crawl_id, owner=owner).cancel_requested
+        yield store, crawl_id, args, kwargs, calls, ctx
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await store.aclose()
+
+
+async def test_prestart_abort_cancels_paused_crawl_before_acknowledging(paused_queued_crawl):
+    from app.crawl_store import CrawlStore
+    from app.queue import process_crawl_job
+
+    store, crawl_id, args, kwargs, calls, ctx = paused_queued_crawl
+    worker, pool = _abort_worker(store, args[0], args, kwargs)
+    try:
+        await asyncio.wait_for(worker.run_job(args[0], 1), 10)
+        assert pool.rearmed == 1 and worker.job_tasks == {}
+        assert CrawlStore(store).get(crawl_id, owner=kwargs["owner"]).cancel_requested
+        assert store.fetch_run(calls[0]).status == "CANCELLED"
+        _assert_abort_receipt(pool, args[0])
+        with pytest.raises(RuntimeError, match="ended as cancelled"):
+            await asyncio.wait_for(process_crawl_job(ctx, *args, **kwargs), 10)
+        assert len(calls) == 1
+    finally:
+        await worker.close()
+
+
+@pytest.mark.parametrize("changed", ["owner", "request", "job_id"])
+async def test_prestart_abort_cannot_cancel_a_different_admission(paused_queued_crawl, changed):
+    from arq.constants import abort_jobs_ss, job_key_prefix, result_key_prefix
+    from app.crawl_store import CrawlStore
+    from app.store import CaptureAdmissionConflict
+
+    store, crawl_id, args, kwargs, calls, _ = paused_queued_crawl
+    body = {**kwargs}
+    delivered_args = args
+    if changed == "owner":
+        body["owner"] = "owner:other-prestart-abort"
+    elif changed == "request":
+        body["max_pages"] = 3
+    else:
+        delivered_args = ("different-job", *args[1:])
+    worker, pool = _abort_worker(store, args[0], delivered_args, body)
+    try:
+        if changed == "owner":
+            await asyncio.wait_for(worker.run_job(args[0], 1), 10)
+            _assert_abort_receipt(pool, args[0])
+        else:
+            expected = CaptureAdmissionConflict if changed == "request" else ValueError
+            with pytest.raises(expected):
+                await asyncio.wait_for(worker.run_job(args[0], 1), 10)
+            assert args[0] in pool.sorted_sets[abort_jobs_ss]
+            assert job_key_prefix + args[0] in pool.values
+            assert result_key_prefix + args[0] not in pool.values
+        parent = CrawlStore(store).get(crawl_id, owner=kwargs["owner"])
+        assert parent.status == "running" and not parent.cancel_requested
+        assert store.fetch_run(calls[0]).status == "CAPTURING" and len(calls) == 1
+        with store.engine.connect() as connection:
+            assert connection.exec_driver_sql("SELECT count(*) FROM crawl_runs").scalar_one() == 1
+    finally:
+        await worker.close()
+
+
+async def test_prestart_abort_retains_intent_when_cancellation_write_fails(paused_queued_crawl, monkeypatch):
+    from arq.constants import abort_jobs_ss, job_key_prefix, result_key_prefix
+    from app.crawl_store import CrawlStore
+
+    store, crawl_id, args, kwargs, calls, _ = paused_queued_crawl
+    worker, pool = _abort_worker(store, args[0], args, kwargs)
+    request_cancel = CrawlStore.request_cancel
+
+    def unavailable(self, *values, **options):
+        assert args[0] in pool.sorted_sets[abort_jobs_ss]
+        raise OSError("cancellation storage temporarily unavailable")
+
+    monkeypatch.setattr(CrawlStore, "request_cancel", unavailable)
+    try:
+        with pytest.raises(OSError, match="temporarily unavailable"):
+            await asyncio.wait_for(worker.run_job(args[0], 1), 10)
+        assert not CrawlStore(store).get(crawl_id, owner=kwargs["owner"]).cancel_requested
+        assert job_key_prefix + args[0] in pool.values
+        assert result_key_prefix + args[0] not in pool.values
+        # The real Arq poller must not consume the re-armed marker: a skipped
+        # function has no entry in job_tasks even while its receipt is pending.
+        await worker._cancel_aborted_jobs()
+        assert args[0] in pool.sorted_sets[abort_jobs_ss]
+        monkeypatch.setattr(CrawlStore, "request_cancel", request_cancel)
+        await asyncio.wait_for(worker.run_job(args[0], 1), 10)
+        assert pool.rearmed == 2
+        assert CrawlStore(store).get(crawl_id, owner=kwargs["owner"]).cancel_requested
+        assert store.fetch_run(calls[0]).status == "CANCELLED" and len(calls) == 1
+        _assert_abort_receipt(pool, args[0])
+    finally:
+        await worker.close()
+
+
+async def test_prestart_abort_with_no_admission_creates_no_work(tmp_path):
+    from app.store import StorageConfig, Store
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    args = ("never-started-crawl", "https://example.com/")
+    worker, pool = _abort_worker(store, args[0], args, {"owner": "owner:never-started"})
+    try:
+        await asyncio.wait_for(worker.run_job(args[0], 1), 10)
+        _assert_abort_receipt(pool, args[0])
+        with store.engine.connect() as connection:
+            assert connection.exec_driver_sql("SELECT count(*) FROM capture_admission_receipts").scalar_one() == 0
+            assert connection.exec_driver_sql("SELECT count(*) FROM runs").scalar_one() == 0
+    finally:
+        await worker.close()
+        await store.aclose()
+
+
+async def test_prestart_abort_preserves_an_already_completed_crawl(paused_queued_crawl, monkeypatch):
+    from app import jobs
+    from app.crawl_store import CrawlStore
+    from app.queue import process_crawl_job
+    from tests.test_job_manager import _fake_runner
+
+    store, crawl_id, args, kwargs, calls, ctx = paused_queued_crawl
+    monkeypatch.setattr(jobs, "execute_capture_job", _fake_runner)
+    monkeypatch.setattr(store, "read_links", lambda child_id: [])
+    completed = await asyncio.wait_for(process_crawl_job(ctx, *args, **kwargs), 10)
+    assert completed["result"]["status"] == "completed"
+    worker, pool = _abort_worker(store, args[0], args, kwargs)
+    try:
+        await asyncio.wait_for(worker.run_job(args[0], 1), 10)
+        parent = CrawlStore(store).get(crawl_id, owner=kwargs["owner"])
+        assert parent.status == "completed" and not parent.cancel_requested
+        assert store.fetch_run(calls[0]).status == "DONE"
+        _assert_abort_receipt(pool, args[0])
+    finally:
+        await worker.close()
+
+
 async def test_redis_worker_refuses_a_capture_reserved_for_local_execution(tmp_path, monkeypatch):
     from app import jobs
     from app.auth import queued_owner
