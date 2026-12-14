@@ -2754,9 +2754,13 @@ def _agent_search_command(request: Mapping[str, Any], *, mode: str | None = None
     return _agent_command(*arguments)
 
 
-def _agent_reindex_command(request: Mapping[str, Any], *, timeout: float = 300.0) -> str:
+def _agent_reindex_command(
+    request: Mapping[str, Any], *, timeout: float = 300.0, lexical: bool = False,
+) -> str:
     """Resume one bounded rebuild page without broadening its capture scope."""
     arguments = ["reindex"]
+    if lexical:
+        arguments.append("--lexical")
     for name in ("job_id", "crawl_id"):
         if request.get(name) is not None:
             arguments.extend(["--" + name.replace("_", "-"), str(request[name])])
@@ -3354,6 +3358,7 @@ def agent_reindex(
     crawl_id: Optional[str] = typer.Option(None, "--crawl-id", help="Select completed captures from one owned crawl"),
     all_captures: bool = typer.Option(False, "--all", help="Select all owned completed captures; process one page only"),
     model: Optional[str] = typer.Option(None, "--model", help="Embedding backend; defaults to the server's capture backend"),
+    lexical: bool = typer.Option(False, "--lexical", help="Rebuild local lexical source indexes without an embedding provider"),
     limit: int = typer.Option(1, "--limit", help="Captures to rebuild in this page (1–5)"),
     cursor: Optional[str] = typer.Option(None, "--cursor", help="Opaque continuation from a previous rebuild page"),
     timeout: float = typer.Option(300.0, "--timeout", help="Maximum seconds to wait for the rebuild response"),
@@ -3362,25 +3367,43 @@ def agent_reindex(
 ) -> None:
     """Rebuild one bounded page of captured search indexes and return resume commands."""
     def operation(outcome: dict[str, Any]) -> None:
-        from app.schemas import EmbeddingRebuildRequest, EmbeddingRebuildResponse
+        from app.schemas import (
+            EmbeddingRebuildRequest, EmbeddingRebuildResponse,
+            SourceIndexRebuildRequest, SourceIndexRebuildResponse,
+        )
 
         try:
-            request = EmbeddingRebuildRequest.model_validate({
+            scope = {
                 "job_id": job_id, "crawl_id": crawl_id, "all": all_captures,
-                "model": model, "limit": limit, "cursor": cursor,
-            })
+                "limit": limit, "cursor": cursor,
+            }
+            request: EmbeddingRebuildRequest | SourceIndexRebuildRequest
+            response_model: type[EmbeddingRebuildResponse] | type[SourceIndexRebuildResponse]
+            if lexical:
+                if model is not None:
+                    raise ValueError("Local source indexes do not use an embedding model")
+                request = SourceIndexRebuildRequest.model_validate(scope)
+                response_model = SourceIndexRebuildResponse
+                endpoint = "/source-index/rebuild"
+            else:
+                request = EmbeddingRebuildRequest.model_validate({**scope, "model": model})
+                response_model = EmbeddingRebuildResponse
+                endpoint = "/embeddings/rebuild"
             if not math.isfinite(timeout) or timeout <= 0:
                 raise ValueError("Rebuild timeout must be finite and positive")
         except ValueError as exc:
-            raise _AgentFailure("invalid_request", "Choose exactly one rebuild scope and valid page options.") from exc
+            raise _AgentFailure(
+                "invalid_request",
+                "Choose exactly one rebuild scope and valid page options; --lexical cannot be combined with --model.",
+            ) from exc
         body = request.model_dump(mode="json", exclude_none=True)
-        retry = _agent_reindex_command(body, timeout=timeout)
+        retry = _agent_reindex_command(body, timeout=timeout, lexical=lexical)
         try:
             with _client_ctx(
                 _resolve_settings(api_base),
                 timeout=httpx.Timeout(connect=10.0, read=timeout, write=30.0, pool=10.0),
             ) as client:
-                data = _agent_json(client.post("/embeddings/rebuild", json=body), EmbeddingRebuildResponse)
+                data = _agent_json(client.post(endpoint, json=body), response_model)
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code in {408, 429} or exc.response.status_code >= 500:
                 outcome["next_actions"] = [retry]
@@ -3395,17 +3418,19 @@ def agent_reindex(
         items = data["items"]
         if len(items) > request.limit or len({item["job_id"] for item in items}) != len(items):
             raise ValueError("Rebuild result exceeds the page or repeats a capture")
-        if request.model is not None and data["model"] != request.model:
+        if isinstance(request, EmbeddingRebuildRequest) and request.model is not None and data["model"] != request.model:
             raise ValueError("Rebuild result changed the requested embedding backend")
+        identity_key = "version" if lexical else "model"
         if any(
-            item["model"] != data["model"] or (request.job_id is not None and item["job_id"] != request.job_id)
+            item[identity_key] != data[identity_key] or (request.job_id is not None and item["job_id"] != request.job_id)
             for item in items
         ):
-            raise ValueError("Rebuild result changed the capture or embedding backend")
+            raise ValueError("Rebuild result changed the capture or index identity")
         outcome["data"] = data
+        effective_model = {} if lexical else {"model": data["model"]}
         if data.get("next_cursor"):
             outcome["next_actions"].append(_agent_reindex_command(
-                {**body, "model": data["model"], "cursor": data["next_cursor"]}, timeout=timeout,
+                {**body, **effective_model, "cursor": data["next_cursor"]}, timeout=timeout, lexical=lexical,
             ))
         failed = [item for item in items if item["status"] == "failed"]
         if failed:
@@ -3413,7 +3438,7 @@ def agent_reindex(
             outcome["warnings"].append("Some capture indexes could not be rebuilt; see data.items for each failure.")
             outcome["next_actions"].extend(
                 _agent_reindex_command(
-                    {"job_id": item["job_id"], "model": data["model"], "limit": 1}, timeout=timeout,
+                    {"job_id": item["job_id"], **effective_model, "limit": 1}, timeout=timeout, lexical=lexical,
                 )
                 for item in failed
             )

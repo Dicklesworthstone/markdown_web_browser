@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import math
 from pathlib import Path
+import re
 import threading
 from types import SimpleNamespace
 from typing import Iterator
@@ -15,6 +16,7 @@ from typing import Iterator
 from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy import event
+from sqlmodel import select
 
 from app.auth import ResourceOwner, queued_owner
 from app.crawl_store import CrawlNotFoundError, CrawlStore, PersistedPage
@@ -220,7 +222,7 @@ async def test_owner_and_filters_apply_before_ranking_and_file_reads(
     assert [hit.job_id for hit in result.matches] == ["alice"]
     assert result.total_scanned == 1
     assert hidden.total_scanned == 0
-    assert seen == ["alice"]
+    assert seen and set(seen) == {"alice"}
     anonymous = await _search(store, "needle", vector=_vector(1))
     assert {hit.job_id for hit in anonymous.matches} == {"anonymous"}
 
@@ -1480,6 +1482,29 @@ async def test_crawl_scope_keeps_completed_captures_after_parent_pause_and_reope
     reopened = Store(store.config)
     statements: list[str] = []
 
+    def authoritative_state() -> dict[str, tuple]:
+        tables = {
+            "crawl_runs": "crawl_id", "crawl_pages": "crawl_id,url", "runs": "id",
+            "section_embeddings": "run_id,section_id",
+            "section_embedding_meta": "run_id,section_id",
+            "section_embedding_sources": "run_id,section_id",
+        }
+        with reopened.session() as session:
+            connection = session.connection()
+            connection.exec_driver_sql("BEGIN")
+            snapshot = {
+                table: tuple(tuple(row) for row in connection.exec_driver_sql(
+                    f"SELECT * FROM {table} ORDER BY {ordering}",
+                ).all())
+                for table, ordering in tables.items()
+            }
+            snapshot["ownership"] = tuple(sorted(
+                (grant.resource, grant.owner_key) for grant in session.exec(select(ResourceOwner))
+            ))
+            return snapshot
+
+    before = authoritative_state()
+
     def record_statement(connection, cursor, statement, parameters, context, executemany):
         statements.append(statement.lstrip().upper())
 
@@ -1499,7 +1524,17 @@ async def test_crawl_scope_keeps_completed_captures_after_parent_pause_and_reope
             )
             assert {hit.job_id for hit in result.matches} == expected
             assert result.total_scanned == 3
-        assert not any(sql.startswith(("CREATE", "ALTER", "DROP", "INSERT", "UPDATE", "DELETE")) for sql in statements)
+        assert authoritative_state() == before
+        for sql in statements:
+            assert not sql.startswith(("CREATE", "ALTER", "DROP")), sql
+            if sql.startswith(("INSERT", "UPDATE", "DELETE", "REPLACE")):
+                # A search may repair its derived cache after closing the
+                # reader, while crawl state, captures, grants and vectors stay
+                # unchanged. Restrict publication to these exact tables.
+                assert re.match(
+                    r"^(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+"
+                    r"(?:SOURCE_INDEX_DOCUMENTS|SOURCE_INDEX_TERMS|SOURCE_INDEX_GARBAGE)(?:\s|\()", sql,
+                ), sql
     finally:
         event.remove(reopened.engine, "before_cursor_execute", record_statement)
         await reopened.aclose()
@@ -2007,3 +2042,51 @@ async def test_bounded_rebuild_cancelled_request_drains_atomic_write_and_retains
     assert _saved_index(store, "cancel-rebuild") != before
     total, matches = store.search_section_embeddings(job_id="cancel-rebuild", vector=_vector(1), top_k=1)
     assert total == 1 and matches[0].similarity == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["vector", "hybrid"])
+async def test_persisted_source_index_keeps_semantic_hits_without_literal_terms(
+    store: Store, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    import app.source_index as source_index
+    import app.store as store_module
+
+    documents = {
+        "semantic": "# Orbit\nThe path of the planet is elliptical.\n",
+        "literal": "# Needle\nA needle is explicitly mentioned here.\n",
+    }
+    for job_id, markdown in documents.items():
+        _capture(store, job_id, markdown)
+    _bind(store, "semantic", _vector(1))
+    _bind(store, "literal", _vector(0, 1))
+    # A prior literal search indexes both documents, including its nonmatch.
+    lexical = store.search_markdown(query="needle", owner=None)
+    assert [hit["job_id"] for hit in lexical["matches"]] == ["literal"]
+    request = RetrievalRequest.model_validate({"query": "needle", "mode": mode, "model": "hash-bucket-v1"})
+    expected = await retrieve(store, request, owner=None, query_vector=_vector(1), embedding_space=_space())
+    reads = []
+    original = retrieval._read_markdown
+
+    def canonical_read(active_store, job_id, **kwargs):
+        reads.append(job_id)
+        return original(active_store, job_id, **kwargs)
+
+    def no_reparse(*args, **kwargs):
+        raise AssertionError("Warm semantic retrieval reparsed unchanged source sections")
+
+    monkeypatch.setattr(retrieval, "_read_markdown", canonical_read)
+    monkeypatch.setattr(source_index, "_source_evidence", no_reparse)
+    monkeypatch.setattr(store_module, "_extract_sections_for_embedding", no_reparse)
+    monkeypatch.setattr(retrieval, "_extract_sections_for_embedding", no_reparse)
+    result = await retrieve(store, request, owner=None, query_vector=_vector(1), embedding_space=_space())
+    assert result.model_dump() == expected.model_dump()
+    assert set(reads) == set(documents), "Vector candidates cannot be excluded by literal FTS terms"
+    assert result.total_scanned == 2 and result.unreadable == result.stale == result.unindexed == 0
+    semantic = next(hit for hit in result.matches if hit.job_id == "semantic")
+    assert semantic.vector_rank == 1 and semantic.vector_similarity == 1
+    assert semantic.lexical_rank is None and "needle" not in documents[semantic.job_id].lower()
+    for hit in result.matches:
+        markdown = documents[hit.job_id]
+        assert hit.quote == markdown[hit.match_start:hit.match_end]
+        assert hit.markdown_sha256 == hashlib.sha256(markdown.encode()).hexdigest()

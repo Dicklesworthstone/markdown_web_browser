@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+import base64
 import hashlib
 import json
 import shlex
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
 from pydantic import ValidationError
 from typer.testing import CliRunner
 
-from app.schemas import AgentEnvelope, EmbeddingRebuildRequest, JobCreateRequest, JobSearchRequest
+from app.schemas import (
+    AgentEnvelope, EmbeddingRebuildRequest, JobCreateRequest, JobSearchRequest,
+    SourceIndexRebuildRequest,
+)
 from scripts import mdwb_cli
 
 
@@ -578,11 +584,368 @@ def test_partial_search_continuations_keep_crawl_scope_and_effective_state(
     assert submitted[2] == {**expected, "mode": "lexical", "state": "DONE"}
 
 
+@pytest.fixture
+def source_index_api(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    import app.embedders as embedders
+    import app.main as main
+    from app.auth import create_api_key
+    from app.store import StorageConfig, Store
+
+    instance = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    monkeypatch.setattr(main, "store", instance)
+    monkeypatch.setattr(main, "settings", replace(
+        main.settings, REQUIRE_API_KEY=True,
+        embedders=replace(main.settings.embedders, default_model="unavailable-on-purpose"),
+    ))
+    provider_calls = []
+
+    def forbidden_provider(*args, **kwargs):
+        provider_calls.append((args, kwargs))
+        raise AssertionError("Local source rebuild must not load or call an embedding provider")
+
+    monkeypatch.setattr(main, "_embed_texts", forbidden_provider)
+    monkeypatch.setattr(embedders, "list_embedders", forbidden_provider)
+    monkeypatch.setattr(embedders, "get_embedder", forbidden_provider)
+    with instance.session() as session:
+        alice, _ = create_api_key(session, "Alice", owner="alice", rate_limit=1000)
+        bob, _ = create_api_key(session, "Bob", owner="bob", rate_limit=1000)
+    client = TestClient(main.app)
+    try:
+        yield SimpleNamespace(
+            store=instance, client=client, main=main,
+            alice={main.settings.API_KEY_HEADER: alice}, bob={main.settings.API_KEY_HEADER: bob},
+        )
+        assert provider_calls == []
+    finally:
+        client.close()
+        instance.engine.dispose()
+
+
+def source_capture(
+    store, job_id, markdown="# Topic\nCanonical needle source.\n", *, owner="owner:alice",
+    state="DONE", started_at=None, finished_at=None, url=None,
+):
+    from app.auth import ResourceOwner
+    from app.store import RunRecord
+
+    paths = store.allocate_run(
+        job_id=job_id, url=url or f"https://example.org/{job_id}",
+        started_at=started_at or datetime.now(timezone.utc), owner=owner,
+    )
+    paths.markdown_path.write_text(markdown, encoding="utf-8", newline="")
+    with store.session() as session:
+        run = session.get(RunRecord, job_id)
+        assert run is not None
+        run.status = state
+        run.finished_at = (finished_at or datetime.now(timezone.utc)) if state == "DONE" else None
+        session.add(run)
+        if owner is not None and session.get(ResourceOwner, f"job:{job_id}") is None:
+            session.add(ResourceOwner(resource=f"job:{job_id}", owner_key=owner))
+        session.commit()
+    return paths
+
+
+def test_source_index_rebuild_api_repairs_saved_capture_without_provider(source_index_api):
+    api = source_index_api
+    markdown = "# Evidence\nA searchable needle with an exact source span.\n"
+    paths = source_capture(api.store, "capture", markdown)
+    response = api.client.post("/source-index/rebuild", json={"job_id": "capture"}, headers=api.alice)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    item, = data["items"]
+    assert data["version"] == item["version"] == 1 and data["next_cursor"] is None
+    assert item["job_id"] == "capture" and item["status"] == "rebuilt" and item["stored"] > 0
+    assert item["markdown_sha256"] == hashlib.sha256(markdown.encode()).hexdigest()
+    assert paths.markdown_path.read_text(encoding="utf-8") == markdown
+    search = api.client.post(
+        "/jobs/search", json={"query": "needle", "mode": "lexical", "job_id": "capture"}, headers=api.alice,
+    )
+    assert search.status_code == 200, search.text
+    hit, = search.json()["matches"]
+    assert hit["job_id"] == "capture" and hit["markdown_sha256"] == item["markdown_sha256"]
+    assert markdown[hit["match_start"]:hit["match_end"]] == hit["quote"]
+
+
+def test_source_index_rebuild_api_validates_scope_and_current_access(source_index_api, monkeypatch):
+    import app.source_index as source_index
+    from app.auth import ResourceOwner
+    from app.crawl_store import CrawlStore
+
+    api = source_index_api
+    source_capture(api.store, "owned")
+    source_capture(api.store, "foreign", owner="owner:bob")
+    source_capture(api.store, "revoked")
+    source_capture(api.store, "active", state="CAPTURING")
+    with api.store.session() as session:
+        grant = session.get(ResourceOwner, "job:revoked")
+        assert grant is not None
+        session.delete(grant)
+        session.commit()
+    journal = CrawlStore(api.store)
+    journal.create(
+        crawl_id="owned-crawl", owner="owner:alice", options={}, limit=32,
+        config={"seed_url": "https://example.org/docs", "max_pages": 1, "max_depth": 0},
+    )
+    seed = journal.activate_page("owned-crawl", "https://example.org/docs", owner="owner:alice")
+    assert seed is not None and seed.job_id is not None
+    source_capture(api.store, seed.job_id, url=seed.url)
+    journal.complete_page("owned-crawl", seed, owner="owner:alice", status="success")
+
+    calls = []
+    rebuild = source_index.rebuild_source_index
+
+    def observed_rebuild(*args, **kwargs):
+        calls.append(kwargs)
+        return rebuild(*args, **kwargs)
+
+    monkeypatch.setattr(source_index, "rebuild_source_index", observed_rebuild)
+    assert api.client.post("/source-index/rebuild", json={"all": True}).status_code == 401
+    for invalid in (
+        {}, {"all": False}, {"all": 1}, {"job_id": " "}, {"job_id": "owned", "all": True},
+        {"all": True, "limit": 0}, {"all": True, "limit": 6}, {"all": True, "limit": True},
+        {"all": True, "cursor": " "}, {"all": True, "model": "hash-bucket-v1"},
+    ):
+        response = api.client.post("/source-index/rebuild", json=invalid, headers=api.alice)
+        assert response.status_code == 422, response.text
+    for scope, headers, status in (
+        ({"job_id": "foreign"}, api.alice, 404), ({"job_id": "missing"}, api.alice, 404),
+        ({"job_id": "revoked"}, api.alice, 404), ({"job_id": "active"}, api.alice, 409),
+        ({"crawl_id": "owned-crawl"}, api.bob, 404), ({"crawl_id": "missing"}, api.alice, 404),
+    ):
+        response = api.client.post("/source-index/rebuild", json=scope, headers=headers)
+        assert response.status_code == status, response.text
+    assert calls == []
+    response = api.client.post(
+        "/source-index/rebuild", json={"crawl_id": "owned-crawl", "limit": 5}, headers=api.alice,
+    )
+    assert response.status_code == 200, response.text
+    assert [(item["job_id"], item["status"]) for item in response.json()["items"]] == [(seed.job_id, "rebuilt")]
+    assert calls == [{"job_id": seed.job_id, "owner": "owner:alice", "crawl_id": "owned-crawl"}]
+    corpus = api.client.post("/source-index/rebuild", json={"all": True, "limit": 5}, headers=api.alice)
+    assert corpus.status_code == 200, corpus.text
+    assert {item["job_id"] for item in corpus.json()["items"]} == {"owned", seed.job_id}
+
+
+def test_source_index_rebuild_api_cursor_keeps_cutoff_owner_scope_and_index_mode(source_index_api):
+    from app.store import RunRecord
+
+    api = source_index_api
+    base = datetime.now(timezone.utc) - timedelta(minutes=1)
+    for job_id in ("first", "second", "third"):
+        source_capture(api.store, job_id, started_at=base, finished_at=base + timedelta(seconds=1))
+    source_capture(api.store, "late", state="CAPTURING", started_at=base)
+    first = api.client.post("/source-index/rebuild", json={"all": True}, headers=api.alice)
+    assert first.status_code == 200, first.text
+    assert [item["job_id"] for item in first.json()["items"]] == ["first"]
+    cursor = first.json()["next_cursor"]
+    assert cursor
+    saved = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+    embedding_cursor = {key: value for key, value in saved.items() if key != "source_index"}
+    embedding_cursor["model"] = "hash-bucket-v1"
+
+    def encode(value):
+        return base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
+
+    for path, body, headers in (
+        ("/embeddings/rebuild", {"all": True, "cursor": cursor}, api.alice),
+        ("/source-index/rebuild", {"all": True, "cursor": encode(embedding_cursor)}, api.alice),
+        ("/source-index/rebuild", {"all": True, "cursor": encode({**saved, "source_index": "source-index-v2"})}, api.alice),
+        ("/source-index/rebuild", {"all": True, "cursor": cursor}, api.bob),
+        ("/source-index/rebuild", {"job_id": "first", "cursor": cursor}, api.alice),
+    ):
+        refused = api.client.post(path, json=body, headers=headers)
+        assert refused.status_code == 400 and refused.json()["detail"]["code"] == "invalid_cursor", refused.text
+    with api.store.session() as session:
+        late = session.get(RunRecord, "late")
+        assert late is not None
+        late.status, late.finished_at = "DONE", datetime.now(timezone.utc)
+        session.add(late)
+        session.commit()
+    source_capture(api.store, "new")
+    resumed = api.client.post(
+        "/source-index/rebuild", json={"all": True, "limit": 2, "cursor": cursor}, headers=api.alice,
+    )
+    assert resumed.status_code == 200, resumed.text
+    assert [item["job_id"] for item in resumed.json()["items"]] == ["second", "third"]
+    assert resumed.json()["next_cursor"] is None
+
+
+def test_source_index_rebuild_api_retains_successes_and_sanitizes_individual_failures(source_index_api, monkeypatch):
+    import app.source_index as source_index
+    from app.retrieval import IndexRebuildError
+
+    api = source_index_api
+    for job_id in ("bad", "broken", "good"):
+        source_capture(api.store, job_id)
+    rebuild = source_index.rebuild_source_index
+
+    def fail_selected(store, **kwargs):
+        if kwargs["job_id"] == "bad":
+            raise IndexRebuildError("source_unavailable", "Canonical Markdown is unavailable", 422)
+        if kwargs["job_id"] == "broken":
+            raise RuntimeError("private-database-path-and-secret-token")
+        return rebuild(store, **kwargs)
+
+    monkeypatch.setattr(source_index, "rebuild_source_index", fail_selected)
+    response = api.client.post("/source-index/rebuild", json={"all": True, "limit": 3}, headers=api.alice)
+    assert response.status_code == 200, response.text
+    assert "private-database-path-and-secret-token" not in response.text
+    bad, broken, good = response.json()["items"]
+    assert bad["status"] == broken["status"] == "failed"
+    assert bad["error_code"] == "source_unavailable" and broken["error_code"] == "persistence_failed"
+    assert good["status"] == "rebuilt" and good["job_id"] == "good"
+    assert response.json()["next_cursor"] is None
+
+
 def rebuild_item(job_id="capture", model="sentence-transformers"):
     return {
         "job_id": job_id, "url": "https://example.org/article", "model": model,
         "status": "rebuilt", "markdown_sha256": "b" * 64, "stored": 3, "replaced": 1,
     }
+
+
+def source_rebuild_item(job_id="capture"):
+    return {
+        "job_id": job_id, "url": "https://example.org/article", "version": 1,
+        "status": "rebuilt", "markdown_sha256": "b" * 64, "stored": 3,
+    }
+
+
+@pytest.mark.parametrize("scope", [["--job-id", "capture"], ["--crawl-id", "research-crawl"], ["--all"]])
+def test_agent_lexical_reindex_selects_local_endpoint_without_model(monkeypatch, scope):
+    submitted = []
+    response = {"version": 1, "items": [source_rebuild_item()], "next_cursor": None}
+
+    def handler(request):
+        assert request.method == "POST" and request.url.path == "/source-index/rebuild"
+        SourceIndexRebuildRequest.model_validate_json(request.content)
+        submitted.append(json.loads(request.content))
+        return httpx.Response(200, json=response)
+
+    result, payload = invoke_agent(monkeypatch, handler, ["reindex", "--lexical", *scope])
+    assert result.exit_code == 0 and payload["status"] == "complete", result.output
+    assert payload["data"] == response and payload["next_actions"] == []
+    assert len(submitted) == 1 and submitted[0]["limit"] == 1
+    assert "model" not in submitted[0]
+    assert sum(bool(submitted[0].get(name)) for name in ("job_id", "crawl_id", "all")) == 1
+
+
+@pytest.mark.parametrize("options", [
+    [], ["--all", "--job-id", "capture"], ["--all", "--model", "hash-bucket-v1"],
+    ["--all", "--model", ""], ["--all", "--limit", "6"], ["--all", "--cursor", " "],
+])
+def test_agent_lexical_reindex_rejects_model_and_invalid_scope_before_http(monkeypatch, options):
+    submitted = []
+
+    def handler(request):
+        submitted.append(request)
+        return httpx.Response(500)
+
+    result, payload = invoke_agent(monkeypatch, handler, ["reindex", "--lexical", *options])
+    assert result.exit_code == 1 and payload["diagnostics"]["error"]["code"] == "invalid_request"
+    assert submitted == [] and payload["next_actions"] == []
+
+
+def test_agent_lexical_reindex_resume_and_failure_retry_keep_mode_scope_endpoint_and_timeout(monkeypatch):
+    submitted = []
+    endpoint = "https://api.example/custom/v1"
+    cursor = 'opaque $5; $(echo unsafe) "two"'
+    failed = {
+        **source_rebuild_item("failed-capture"), "status": "failed", "stored": 0,
+        "error_code": "source_unavailable", "error": "Canonical Markdown is unavailable.",
+    }
+
+    def handler(request):
+        assert request.url.path == "/custom/v1/source-index/rebuild"
+        assert request.extensions["timeout"]["read"] == 17.5
+        body = json.loads(request.content)
+        assert "model" not in body
+        submitted.append(body)
+        if len(submitted) == 1:
+            return httpx.Response(200, json={
+                "version": 1, "items": [source_rebuild_item(), failed], "next_cursor": cursor,
+            })
+        return httpx.Response(200, json={
+            "version": 1,
+            "items": [source_rebuild_item("failed-capture")] if body.get("job_id") else [],
+            "next_cursor": None,
+        })
+
+    monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda settings, **kwargs: httpx.Client(
+        base_url=settings.base_url, timeout=kwargs["timeout"], transport=httpx.MockTransport(handler),
+    ))
+    runner = CliRunner()
+    result = runner.invoke(mdwb_cli.cli, [
+        "agent", "reindex", "--lexical", "--crawl-id", "research-crawl", "--limit", "2",
+        "--timeout", "17.5", "--api-base", endpoint,
+    ])
+    envelope = AgentEnvelope.model_validate_json(result.stdout)
+    assert result.exit_code == 2 and envelope.status == "partial", result.output
+    assert len(submitted) == 1 and len(envelope.data["items"]) == 2
+    continuation, retry = envelope.next_actions
+    for command in (continuation, retry):
+        arguments = shlex.split(command)
+        assert arguments[:5] == ["mdwb", "agent", "reindex", "--api-base", endpoint]
+        assert "--lexical" in arguments and "--model" not in arguments
+        resumed = runner.invoke(mdwb_cli.cli, arguments[1:])
+        assert resumed.exit_code == 0, resumed.output
+        assert AgentEnvelope.model_validate_json(resumed.stdout).next_actions == []
+    assert submitted[1] == {**submitted[0], "cursor": cursor}
+    assert submitted[2] == {"job_id": "failed-capture", "all": False, "limit": 1}
+
+
+@pytest.mark.parametrize("failure", ["timeout", 503])
+def test_agent_lexical_reindex_transient_failure_preserves_same_page(monkeypatch, failure):
+    submitted = []
+
+    def handler(request):
+        assert request.url.path == "/source-index/rebuild"
+        submitted.append(json.loads(request.content))
+        if len(submitted) == 1:
+            if failure == "timeout":
+                raise httpx.ReadTimeout("https://user:private-token@api.example", request=request)
+            return httpx.Response(failure, json={"detail": "temporarily unavailable"})
+        return httpx.Response(200, json={"version": 1, "items": [], "next_cursor": None})
+
+    result, payload = invoke_agent(monkeypatch, handler, [
+        "reindex", "--lexical", "--all", "--cursor", "original-token", "--limit", "5", "--timeout", "7.25",
+    ])
+    assert result.exit_code == 1 and payload["status"] == "error"
+    assert len(submitted) == 1 and "private-token" not in result.output
+    retry, = payload["next_actions"]
+    arguments = shlex.split(retry)[2:]
+    assert "--lexical" in arguments and "--model" not in arguments
+    assert arguments[-2:] == ["--timeout", "7.25"]
+    resumed, completed = invoke_agent(monkeypatch, handler, arguments)
+    assert resumed.exit_code == 0 and completed["status"] == "complete"
+    assert submitted[0] == submitted[1]
+
+
+@pytest.mark.parametrize("invalid", ["job", "version", "boolean_version", "duplicate", "limit", "digest", "negative"])
+def test_agent_lexical_reindex_rejects_invalid_response_before_publishing_actions(monkeypatch, invalid):
+    response: dict[str, Any] = {"version": 1, "items": [source_rebuild_item()], "next_cursor": "unsafe-resume"}
+    options = ["--job-id", "capture", "--limit", "2"]
+    if invalid == "job":
+        response["items"][0]["job_id"] = "different-capture"
+    elif invalid == "version":
+        response["items"][0]["version"] = 2
+    elif invalid == "boolean_version":
+        response["version"] = True
+    elif invalid == "duplicate":
+        response["items"].append(source_rebuild_item())
+    elif invalid == "limit":
+        options = ["--all", "--limit", "1"]
+        response["items"].append(source_rebuild_item("second-capture"))
+    elif invalid == "digest":
+        response["items"][0]["markdown_sha256"] = None
+    else:
+        response["items"][0]["stored"] = -1
+    result, payload = invoke_agent(
+        monkeypatch, lambda request: httpx.Response(200, json=response), ["reindex", "--lexical", *options],
+    )
+    assert result.exit_code == 1 and payload["diagnostics"]["error"]["code"] == "invalid_response"
+    assert payload["data"] == {} and payload["next_actions"] == []
 
 
 @pytest.mark.parametrize("scope", [["--job-id", "capture"], ["--crawl-id", "research-crawl"], ["--all"]])

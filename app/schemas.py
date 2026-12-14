@@ -1563,6 +1563,60 @@ class EmbeddingRebuildResponse(BaseModel):
     next_cursor: str | None = None
 
 
+class SourceIndexRebuildRequest(BaseModel):
+    """Rebuild local source indexes for one bounded page of owned captures."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str | None = Field(default=None, min_length=1, max_length=128)
+    crawl_id: str | None = Field(default=None, min_length=1, max_length=128)
+    all: bool = Field(default=False, strict=True, description="Select this owner's completed captures")
+    limit: int = Field(default=1, ge=1, le=5, strict=True)
+    cursor: str | None = Field(default=None, min_length=1, max_length=4096)
+
+    @field_validator("job_id", "crawl_id", "cursor")
+    @classmethod
+    def _nonblank(cls, value: str | None) -> str | None:
+        if value is not None:
+            value = value.strip()
+            if not value:
+                raise ValueError("Rebuild identifiers and cursor must not be blank")
+        return value
+
+    @model_validator(mode="after")
+    def _one_scope(self) -> SourceIndexRebuildRequest:
+        if sum((self.job_id is not None, self.crawl_id is not None, self.all)) != 1:
+            raise ValueError("Select exactly one job_id, crawl_id, or all=true")
+        return self
+
+
+class SourceIndexRebuildItem(BaseModel):
+    job_id: str = Field(min_length=1)
+    url: str
+    version: int = Field(ge=1, strict=True)
+    status: Literal["rebuilt", "failed"]
+    markdown_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    stored: int = Field(default=0, ge=0, strict=True)
+    error_code: str | None = None
+    error: str | None = None
+
+    @model_validator(mode="after")
+    def _rebuilt_source(self) -> SourceIndexRebuildItem:
+        if self.status == "rebuilt" and (
+            self.markdown_sha256 is None or self.error_code is not None or self.error is not None
+        ):
+            raise ValueError("A rebuilt source index requires its source revision and no failure")
+        return self
+
+
+class SourceIndexRebuildResponse(BaseModel):
+    """Local, provider-independent rebuild results and an explicit continuation."""
+
+    version: int = Field(ge=1, strict=True)
+    items: list[SourceIndexRebuildItem] = Field(default_factory=list, max_length=5)
+    next_cursor: str | None = None
+
+
 class JobTocResponse(BaseModel):
     """Response for GET /jobs/{id}/toc — text-only table of contents."""
 

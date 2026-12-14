@@ -665,6 +665,33 @@ mdwb jobs compare <a> <b>                      # alias for `mdwb diff`
 mdwb jobs tree <id>                            # ASCII TOC from /result.json
 ```
 
+### Repair local search indexes for saved captures
+
+Use the provider-independent rebuild when repairing or backfilling local lexical
+search. This reads saved Markdown and publishes its current source revision,
+canonical passages, evidence, and available local FTS terms. It does not submit
+capture, OCR, or embedding work.
+
+```bash
+mdwb agent reindex --lexical --job-id <id>
+mdwb agent reindex --lexical --crawl-id <crawl_id> --limit 5
+mdwb agent reindex --lexical --all --limit 5
+```
+
+Choose exactly one scope. `--all` selects only your completed captures and still
+processes one page of at most five captures. Inspect `data.items` for each source
+digest, index version, passage count, and failure. A complete page exits 0; any
+failed capture makes the envelope `partial` and exits 2. Run the desired command
+from `next_actions` explicitly to continue or retry an individual capture. These
+commands preserve `--lexical`, the API endpoint, and any custom timeout. A resumed
+collection keeps its original completion cutoff and checks access again; newer
+captures can be included by starting a fresh traversal.
+
+The equivalent API is `POST /source-index/rebuild` with exactly one `job_id`,
+`crawl_id`, or `all: true`, plus optional `limit` and `cursor`. Local rebuilds do
+not accept an embedding model. Use `mdwb agent reindex --model <backend>` for
+embedding replacement; the two rebuild modes have separate continuation tokens.
+
 ### Tip: capture → re-embed pipeline
 
 ```bash

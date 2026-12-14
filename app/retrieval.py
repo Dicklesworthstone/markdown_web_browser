@@ -441,6 +441,8 @@ def _retrieve(
     cancelled: threading.Event,
     page: SearchPage | None = None,
 ) -> RetrievalResponse:
+    from app.source_index import SourceRepairs, read_source
+
     vector_mode = request.mode != "lexical"
     if vector_mode:
         if query_vector is None or not embedding_space or not re.fullmatch(
@@ -462,6 +464,7 @@ def _retrieve(
     )
     lexical = _SearchWindow[_Candidate](window + 1)
     vectors = _SearchWindow[_Candidate](window + 1)
+    repairs = SourceRepairs()
     if page is not None:
         page.observe(embedding_space, response.dimension, window)
     with store.session() as session:
@@ -477,7 +480,9 @@ def _retrieve(
             if page is not None:
                 page.observe(run.id, run.url, run.status)
             try:
-                markdown = _read_markdown(store, run.id, record=run)
+                source = read_source(
+                    store, session, run, query=request.query, allow_skip=request.mode == "lexical",
+                )
             except UnicodeError:
                 response.unreadable += 1
                 continue
@@ -488,11 +493,18 @@ def _retrieve(
             except (OSError, KeyError):
                 response.unreadable += 1
                 continue
-            digest = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+            digest = source.markdown_sha256
             if page is not None:
                 page.observe(digest)
-            evidence = _source_evidence(markdown)
-            sections = _extract_sections_for_embedding(markdown, job_id=run.id, evidence=evidence)
+            if source.markdown is None:
+                continue
+            markdown = source.markdown
+            evidence = source.evidence
+            assert evidence is not None
+            sections = source.sections
+            if sections is None:
+                sections = _extract_sections_for_embedding(markdown, job_id=run.id, evidence=evidence)
+            repairs.add(run, source)
             by_id = {str(section["section_id"]): section for section in sections}
             regions = evidence.visible
             newlines = [match.start() for match in re.finditer("\n", markdown)]
@@ -573,6 +585,7 @@ def _retrieve(
                 if eligible_vector:
                     assert similarity is not None
                     vectors.offer(group, (-similarity, incomplete, *candidate.identity), candidate)
+    repairs.publish(store, cancelled=cancelled)
     merged: dict[_HitGroup, RetrievalHit] = {}
     # Identical Markdown has identical lexical evidence. If only one copy has
     # a compatible vector, return that concrete job with its verified binding.

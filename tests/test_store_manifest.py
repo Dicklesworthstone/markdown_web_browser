@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import MutableMapping
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import asdict, replace
@@ -3412,6 +3413,8 @@ async def test_async_session_task_isolation_cancellation_and_engine_disposal(
     }.issubset(idx_names)
 
     seen_session_ids: set[int] = set()
+    # Retain completed sessions so later workers cannot reuse their object IDs.
+    retained_sessions: list[object] = []
 
     async def _worker(idx: int) -> str:
         job_id = f"async-sess-{idx}"
@@ -3422,6 +3425,7 @@ async def test_async_session_task_isolation_cancellation_and_engine_disposal(
             started_at=datetime.now(timezone.utc),
         )
         async with store.async_session() as session:
+            retained_sessions.append(session)
             seen_session_ids.add(id(session))
             await asyncio.sleep(0.01)
             rec = await session.get(RunRecord, job_id)
@@ -3570,7 +3574,7 @@ async def test_slow_db_writer_and_slow_embedder_do_not_stall_health_or_sse_strea
                 await disconnected.wait()
                 return {"type": "http.disconnect"}
 
-            async def send(message: dict[str, Any]) -> None:
+            async def send(message: MutableMapping[str, Any]) -> None:
                 if message["type"] == "http.response.start":
                     stream_status.append(message["status"])
                 elif message["type"] == "http.response.body":

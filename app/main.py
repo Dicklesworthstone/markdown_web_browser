@@ -149,6 +149,9 @@ from app.schemas import (
     EmbeddingRebuildRequest,
     EmbeddingRebuildItem,
     EmbeddingRebuildResponse,
+    SourceIndexRebuildRequest,
+    SourceIndexRebuildItem,
+    SourceIndexRebuildResponse,
     BatchStatusItem,
     BatchStatusRequest,
     BatchStatusResponse,
@@ -931,6 +934,7 @@ async def schema_discovery() -> dict[str, Any]:
                 "POST /jobs/search/text": "Lexical retrieval with optional crawl_id and job_id filters.",
                 "POST /jobs/{id}/embeddings/search": "Search sqlite-vec section embeddings. Body: {vector: [..], top_k: 5}.",
                 "POST /embeddings/rebuild": "Rebuild a bounded page of completed captures selected by job_id, crawl_id, or all=true; resume with next_cursor.",
+                "POST /source-index/rebuild": "Rebuild local lexical source indexes without an embedding provider; select job_id, crawl_id, or all=true and resume with next_cursor.",
             },
             "control": {
                 "POST /crawl/{id}/cancel": "Persist cancellation intent and stop admitting pages; poll until active child captures have drained.",
@@ -956,7 +960,7 @@ async def schema_discovery() -> dict[str, Any]:
             "mdwb crawls cancel <crawl_id> [--json]": "Request cancellation; inspect the returned state to see whether active children have drained.",
             "mdwb search <query> [--crawl-id] [--mode lexical|vector|hybrid]": "Search completed captures in an owned crawl or the matching owned corpus.",
             "mdwb agent search <query> [--crawl-id] [--mode lexical|vector|hybrid]": "Grounded search with revision-bound citation commands and scoped continuations.",
-            "mdwb agent reindex (--job-id ID | --crawl-id ID | --all) [--limit 1..5] [--cursor TOKEN]": "Rebuild one page of owned search indexes without recapturing pages; report per-capture failures and resumable actions.",
+            "mdwb agent reindex (--job-id ID | --crawl-id ID | --all) [--lexical] [--limit 1..5] [--cursor TOKEN]": "Rebuild one page of owned search indexes without recapturing pages; --lexical repairs local source indexes without an embedding provider. Report per-capture failures and resumable actions.",
             "mdwb show <job_id> [--ocr-metrics]": "Dump latest snapshot (table or JSON).",
             "mdwb stream <job_id>": "Tail SSE feed.",
             "mdwb events <job_id>": "Tail NDJSON event log.",
@@ -2151,28 +2155,35 @@ async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> Embed
 
 
 def _rebuild_continuation(
-    request: EmbeddingRebuildRequest, owner: str | None,
+    request: EmbeddingRebuildRequest | SourceIndexRebuildRequest, owner: str | None,
+    *, source_index_version: int | None = None,
 ) -> tuple[str, datetime, tuple[datetime, str] | None, dict[str, Any]]:
     """Validate continuation as untrusted input; every page separately authorizes its scope."""
     scope = request.model_dump(include={"job_id", "crawl_id", "all"})
     owner_binding = hashlib.sha256(json.dumps(owner).encode("utf-8")).hexdigest()
+    identity_key = "source_index" if source_index_version is not None else "model"
+    requested_identity = (
+        f"source-index-v{source_index_version}"
+        if source_index_version is not None
+        else request.model if isinstance(request, EmbeddingRebuildRequest) else None
+    )
     now = datetime.now(timezone.utc)
     if request.cursor is None:
-        model = request.model or settings.embedders.default_model
+        model = requested_identity or settings.embedders.default_model
         return model, now, None, {
             "version": 1, "scope": scope, "owner": owner_binding,
-            "model": model, "cutoff": now.isoformat(),
+            identity_key: model, "cutoff": now.isoformat(),
         }
     try:
         encoded = request.cursor + "=" * (-len(request.cursor) % 4)
         saved = json.loads(base64.b64decode(encoded, altchars=b"-_", validate=True))
         if (
             not isinstance(saved, dict)
-            or set(saved) != {"version", "scope", "owner", "model", "cutoff", "after"}
+            or set(saved) != {"version", "scope", "owner", identity_key, "cutoff", "after"}
             or type(saved["version"]) is not int or saved["version"] != 1
             or saved["scope"] != scope or saved["owner"] != owner_binding
-            or not isinstance(saved["model"], str) or not 1 <= len(saved["model"]) <= 128
-            or request.model is not None and saved["model"] != request.model
+            or not isinstance(saved[identity_key], str) or not 1 <= len(saved[identity_key]) <= 128
+            or requested_identity is not None and saved[identity_key] != requested_identity
             or not isinstance(saved["after"], list) or len(saved["after"]) != 2
             or not isinstance(saved["after"][1], str) or not 1 <= len(saved["after"][1]) <= 128
         ):
@@ -2181,11 +2192,68 @@ def _rebuild_continuation(
         after = datetime.fromisoformat(saved["after"][0])
         if cutoff.tzinfo is None or after.tzinfo is None or cutoff > now or after > cutoff:
             raise ValueError("Invalid continuation timestamps")
-        return saved["model"], cutoff, (after, saved["after"][1]), saved
+        return saved[identity_key], cutoff, (after, saved["after"][1]), saved
     except (ValueError, TypeError, KeyError, UnicodeError) as exc:
         raise HTTPException(
-            400, detail={"code": "invalid_cursor", "message": "Rebuild cursor is invalid for this owner, scope or model"},
+            400, detail={"code": "invalid_cursor", "message": "Rebuild cursor is invalid for this owner, scope or index"},
         ) from exc
+
+
+def _encode_rebuild_cursor(continuation: dict[str, Any], started: datetime, job_id: str) -> str:
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    continuation["after"] = [started.isoformat(), job_id]
+    return base64.urlsafe_b64encode(
+        json.dumps(continuation, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).decode("ascii").rstrip("=")
+
+
+@app.post("/source-index/rebuild", response_model=SourceIndexRebuildResponse)
+async def rebuild_local_source_index(request: SourceIndexRebuildRequest) -> SourceIndexRebuildResponse:
+    """Rebuild one bounded page of local indexes without an embedding provider."""
+    from app.retrieval import IndexRebuildError
+    from app.source_index import SOURCE_INDEX_VERSION, rebuild_source_index
+
+    owner = current_owner()
+    _, cutoff, after, continuation = _rebuild_continuation(
+        request, owner, source_index_version=SOURCE_INDEX_VERSION,
+    )
+    active_store = _active_store()
+    try:
+        records, has_more = await active_store._run_file_io(partial(
+            active_store.index_rebuild_page, owner=owner, cutoff=cutoff, after=after,
+            limit=request.limit, job_id=request.job_id, crawl_id=request.crawl_id,
+        ))
+    except CrawlNotFoundError as exc:
+        raise HTTPException(404, detail="Crawl not found") from exc
+    except IndexRebuildError as exc:
+        raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
+    if request.job_id is not None and not records and request.cursor is None:
+        raise HTTPException(404, detail={"code": "capture_not_found", "message": "Capture not found"})
+
+    result = SourceIndexRebuildResponse(version=SOURCE_INDEX_VERSION)
+    for record in records:
+        item = SourceIndexRebuildItem(
+            job_id=record.id, url=record.url, version=SOURCE_INDEX_VERSION, status="failed",
+        )
+        try:
+            rebuilt = await active_store._run_file_io(partial(
+                rebuild_source_index, active_store, job_id=record.id, owner=owner,
+                crawl_id=request.crawl_id,
+            ))
+            if rebuilt["job_id"] != record.id or rebuilt["version"] != SOURCE_INDEX_VERSION:
+                raise ValueError("Source index returned an inconsistent capture identity")
+            item = SourceIndexRebuildItem(status="rebuilt", **rebuilt)
+        except IndexRebuildError as exc:
+            item.error_code, item.error = exc.code, exc.message
+        except Exception:
+            item.error_code = "persistence_failed"
+            item.error = "Source index publication failed; retry this capture."
+        result.items.append(item)
+    if has_more and records:
+        last = records[-1]
+        result.next_cursor = _encode_rebuild_cursor(continuation, last.started_at, last.id)
+    return result
 
 
 @app.post("/embeddings/rebuild", response_model=EmbeddingRebuildResponse)
@@ -2255,13 +2323,7 @@ async def rebuild_embeddings(request: EmbeddingRebuildRequest) -> EmbeddingRebui
         result.items.append(item)
     if has_more and records:
         last = records[-1]
-        started = last.started_at
-        if started.tzinfo is None:
-            started = started.replace(tzinfo=timezone.utc)
-        continuation["after"] = [started.isoformat(), last.id]
-        result.next_cursor = base64.urlsafe_b64encode(
-            json.dumps(continuation, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).decode("ascii").rstrip("=")
+        result.next_cursor = _encode_rebuild_cursor(continuation, last.started_at, last.id)
     return result
 
 

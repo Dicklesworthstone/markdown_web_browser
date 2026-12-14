@@ -6,16 +6,21 @@ import asyncio
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
+import os
 from pathlib import Path
 import re
+import sqlite3
 from threading import Event
 
 import httpx
 import pytest
+from sqlalchemy.engine import Connection
+from sqlalchemy.exc import OperationalError
 
 from app.auth import ResourceOwner, create_api_key, queued_owner
 from app.crawl_store import CrawlStore
 import app.retrieval as retrieval
+import app.source_index as source_index
 from app.store import RunRecord, StorageConfig, Store, _markdown_search_hit
 
 
@@ -430,7 +435,7 @@ async def test_anonymous_search_keeps_unclaimed_allocations_and_refuses_private_
     result = response.json()
     assert [hit["job_id"] for hit in result["matches"]] == ["anonymous"]
     assert result["total_scanned"] == result["total_matched"] == 1
-    assert reads == ["anonymous"] and "privately-granted" not in response.text
+    assert reads and set(reads) == {"anonymous"} and "privately-granted" not in response.text
 
 
 @pytest.mark.asyncio
@@ -546,3 +551,346 @@ async def test_text_search_keeps_api_responsive_and_drains_cancelled_reader(
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, 2)
     assert finished.is_set()
+    with search_store.engine.connect() as connection:
+        assert connection.exec_driver_sql("SELECT count(*) FROM source_index_documents").scalar_one() == 0
+
+
+def test_source_index_survives_restart_and_reads_canonical_candidates(search_store, monkeypatch):
+    with search_store.session() as session:
+        session.add_all([
+            _run_record(search_store, "match", "# Report\nThe needle is visible.\n"),
+            _run_record(search_store, "other", "# Report\nA different captured account.\n"),
+        ])
+        session.commit()
+    cold = search_store.search_markdown(query="needle", owner=None, context_chars=0)
+    assert [hit["job_id"] for hit in cold["matches"]] == ["match"]
+    with search_store.engine.connect() as connection:
+        assert connection.exec_driver_sql("SELECT count(*) FROM source_index_documents").scalar_one() == 2
+    search_store.engine.dispose()
+    restarted = Store(search_store.config)
+    reads = []
+    original = retrieval._read_markdown
+
+    def canonical_read(active_store, job_id, **kwargs):
+        reads.append(job_id)
+        return original(active_store, job_id, **kwargs)
+
+    def no_reparse(*args, **kwargs):
+        raise AssertionError("An unchanged persisted source was parsed again after restart")
+
+    monkeypatch.setattr(retrieval, "_read_markdown", canonical_read)
+    monkeypatch.setattr(source_index, "_source_evidence", no_reparse)
+    try:
+        warm = restarted.search_markdown(query="needle", owner=None, context_chars=0)
+        assert warm == cold
+        assert reads.count("match") == 1, "Returned evidence must be read from its canonical file"
+        if restarted._source_index_fts:
+            assert reads == ["match"], "An unchanged noncandidate should not need a source read"
+        else:
+            assert set(reads) == {"match", "other"}
+    finally:
+        restarted.engine.dispose()
+
+
+def test_source_index_is_eager_without_vector_indexing(search_store, monkeypatch):
+    content = "# Report\nneedle available without an embedding provider.\n"
+    search_store.allocate_run(
+        job_id="source-only", url="https://example.com/source-only", started_at=datetime.now(timezone.utc),
+    )
+
+    def no_provider(*args, **kwargs):
+        raise AssertionError("Source-only capture called a vector indexer")
+
+    monkeypatch.setattr(search_store, "index_markdown", no_provider)
+    path = search_store.write_markdown(job_id="source-only", content=content, index_sections=False)
+    digest = hashlib.sha256(content.encode()).hexdigest()
+    with search_store.engine.connect() as connection:
+        assert connection.exec_driver_sql(
+            "SELECT markdown_sha256 FROM source_index_documents WHERE run_id = ?", ("source-only",),
+        ).scalar_one() == digest
+        assert connection.exec_driver_sql(
+            "SELECT count(*) FROM section_embeddings WHERE run_id = ?", ("source-only",),
+        ).scalar_one() == 0
+    monkeypatch.setattr(source_index, "_source_evidence", no_provider)
+    result = search_store.search_markdown(query="needle", owner=None)
+    hit = result["matches"][0]
+    assert result["total_matched"] == 1 and hit["markdown_sha256"] == digest
+    assert hit["quote"] == path.read_text(encoding="utf-8")[hit["match_start"]:hit["match_end"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query, expected", [
+    ('needle "   "', {"evidence"}),
+    ("istanbul", {"evidence"}),
+    ('"long s"', {"evidence"}),
+    ("kelvin", {"evidence"}),
+    ("OR NEAR(foo)", {"evidence"}),
+    ("title:value", {"evidence"}),
+    ("a*b", {"evidence"}),
+    ("ab", {"evidence"}),
+    ('" ab "', {"evidence"}),
+    ("secret-token", set()),
+])
+async def test_source_index_public_cold_and_warm_literal_results_agree(
+    search_store, monkeypatch, query, expected,
+):
+    from app import main
+
+    documents = {
+        "evidence": (
+            "# Guide\r\nİstanbul and ıstanbul use a long ſ and Kelvin.\r\n"
+            "A needle rests here.\r\nLiteral OR NEAR(foo) title:value and a*b.\r\n"
+            "Short ab cd.\r\n[Visible](https://hidden.invalid/secret-token)\r\n"
+        ),
+        "other": "# Else\nNothing relevant.\n",
+        "metadata": "# Quiet\n[Read](https://needle.invalid/private)\n<!-- needle secret-token -->\n",
+    }
+    with search_store.session() as session:
+        session.add_all([_run_record(search_store, job_id, body) for job_id, body in documents.items()])
+        session.commit()
+    monkeypatch.setattr(main, "store", search_store)
+    monkeypatch.setattr(main, "settings", replace(main.settings, REQUIRE_API_KEY=False))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=main.app), base_url="http://fixture",
+    ) as client:
+        cold = await client.post("/jobs/search", json={"query": query, "mode": "lexical"})
+        warm = await client.post("/jobs/search", json={"query": query, "mode": "lexical"})
+    assert cold.status_code == warm.status_code == 200, (cold.text, warm.text)
+    assert warm.json() == cold.json()
+    result = warm.json()
+    assert result["total_scanned"] == len(documents) and result["unreadable"] == 0
+    assert {hit["job_id"] for hit in result["matches"]} == expected
+    for hit in result["matches"]:
+        source = documents[hit["job_id"]]
+        assert hit["quote"] == source[hit["match_start"]:hit["match_end"]]
+        assert hit["markdown_sha256"] == hashlib.sha256(source.encode()).hexdigest()
+
+
+def test_source_index_rechecks_same_length_source_with_restored_mtime(search_store):
+    original = "# Report\nquiet!\n"
+    changed = "# Report\nneedle\n"
+    with search_store.session() as session:
+        session.add(_run_record(search_store, "changed", original))
+        session.commit()
+    assert search_store.search_markdown(query="needle", owner=None)["matches"] == []
+    path = search_store._paths_for_job("changed").markdown_path
+    for content, expected in ((changed, 1), (original, 0)):
+        previous = path.stat()
+        path.write_text(content, encoding="utf-8", newline="")
+        os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+        assert path.stat().st_size == previous.st_size
+        assert path.stat().st_mtime_ns == previous.st_mtime_ns
+        result = search_store.search_markdown(query="needle", owner=None, context_chars=0)
+        assert result["total_matched"] == expected
+        for hit in result["matches"]:
+            assert hit["quote"] == "needle"
+            assert hit["markdown_sha256"] == hashlib.sha256(content.encode()).hexdigest()
+
+
+@pytest.mark.parametrize("damage", ["missing-receipt", "payload", "version", "missing-terms", "terms-text"])
+def test_source_index_damaged_rows_fall_back_and_repair(search_store, monkeypatch, damage):
+    with search_store.session() as session:
+        session.add(_run_record(search_store, "recover", "# Report\nneedle recovered from source.\n"))
+        session.commit()
+    expected = search_store.search_markdown(query="needle", owner=None)
+    with search_store.engine.begin() as connection:
+        if damage == "missing-receipt":
+            connection.exec_driver_sql("DELETE FROM source_index_documents WHERE run_id = ?", ("recover",))
+        elif damage == "payload":
+            connection.exec_driver_sql(
+                "UPDATE source_index_documents SET payload = ? WHERE run_id = ?", ("damaged", "recover"),
+            )
+        elif damage == "version":
+            connection.exec_driver_sql(
+                "UPDATE source_index_documents SET version = version + 1 WHERE run_id = ?", ("recover",),
+            )
+        elif damage == "terms-text":
+            connection.exec_driver_sql(
+                "UPDATE source_index_terms SET terms = ? WHERE rowid = "
+                "(SELECT id FROM source_index_documents WHERE run_id = ?)", ("unrelated text", "recover"),
+            )
+        else:
+            connection.exec_driver_sql(
+                "DELETE FROM source_index_terms WHERE rowid = "
+                "(SELECT id FROM source_index_documents WHERE run_id = ?)", ("recover",),
+            )
+    parsed = []
+    parse = source_index._source_evidence
+
+    def parse_source(markdown, **kwargs):
+        parsed.append(markdown)
+        return parse(markdown, **kwargs)
+
+    monkeypatch.setattr(source_index, "_source_evidence", parse_source)
+    assert search_store.search_markdown(query="needle", owner=None) == expected
+    assert parsed == ["# Report\nneedle recovered from source.\n"]
+    parsed.clear()
+    assert search_store.search_markdown(query="needle", owner=None) == expected
+    assert parsed == [], "The repaired structure should be reused on the next search"
+
+
+def _corrupt_source_postings(store, job_id):
+    with store.engine.begin() as connection:
+        row_id, terms = connection.exec_driver_sql(
+            "SELECT d.id, t.terms FROM source_index_documents d "
+            "JOIN source_index_terms t ON t.rowid = d.id WHERE d.run_id = ?", (job_id,),
+        ).one()
+        # Corrupt actual SQLite FTS state: replace postings normally, then
+        # restore the content shadow row without updating those postings.
+        # The cached text/checksum remains valid but MATCH now lies by omission.
+        connection.exec_driver_sql(
+            "UPDATE source_index_terms SET terms = ? WHERE rowid = ?", ("unrelated", row_id),
+        )
+        connection.exec_driver_sql(
+            "UPDATE source_index_terms_content SET c0 = ? WHERE id = ?", (terms, row_id),
+        )
+        assert connection.exec_driver_sql(
+            "SELECT count(*) FROM source_index_terms WHERE source_index_terms MATCH ?", ('"needle"',),
+        ).scalar_one() == 0
+    return row_id
+
+
+def test_source_index_recovers_negative_postings_with_intact_cached_text(search_store):
+    markdown = "# Report\nneedle must remain discoverable.\n"
+    with search_store.session() as session:
+        session.add(_run_record(search_store, "posting", markdown))
+        session.commit()
+    expected = search_store.search_markdown(query="needle", owner=None)
+    _corrupt_source_postings(search_store, "posting")
+    assert search_store.search_markdown(query="needle", owner=None) == expected
+    # Structurally corrupt postings may refuse an ordinary row replacement.
+    # Best-effort repair is optional; complete canonical results must remain
+    # available on subsequent searches even when that repair cannot succeed.
+    assert search_store.search_markdown(query="needle", owner=None) == expected
+
+
+def test_source_index_falls_back_when_trigram_is_unavailable(tmp_path, monkeypatch):
+    execute = Connection.exec_driver_sql
+
+    def without_trigram(connection, statement, *args, **kwargs):
+        if "CREATE VIRTUAL TABLE IF NOT EXISTS source_index_terms" in statement:
+            raise OperationalError(statement, {}, sqlite3.OperationalError("no such tokenizer: trigram"))
+        return execute(connection, statement, *args, **kwargs)
+
+    monkeypatch.setattr(Connection, "exec_driver_sql", without_trigram)
+    fallback = Store(StorageConfig(tmp_path / "fallback-cache", tmp_path / "fallback.db"))
+    try:
+        assert not fallback._source_index_fts
+        with fallback.session() as session:
+            session.add(_run_record(fallback, "fallback", "# Report\nneedle remains available.\n"))
+            session.commit()
+        cold = fallback.search_markdown(query="needle", owner=None)
+
+        def no_reparse(*args, **kwargs):
+            raise AssertionError("Missing FTS must not disable persisted source structure")
+
+        monkeypatch.setattr(source_index, "_source_evidence", no_reparse)
+        assert fallback.search_markdown(query="needle", owner=None) == cold
+        assert cold["returned"] == 1 and cold["matches"][0]["job_id"] == "fallback"
+        assert fallback.search_markdown(query="missing", owner=None)["matches"] == []
+    finally:
+        fallback.engine.dispose()
+
+
+def test_source_index_cleans_replaced_identity_and_deleted_capture(search_store):
+    with search_store.session() as session:
+        session.add(_run_record(search_store, "identity", "# Report\nneedle current source.\n"))
+        session.commit()
+    search_store.search_markdown(query="needle", owner=None)
+    with search_store.session() as session:
+        record = session.get(RunRecord, "identity")
+        assert record is not None
+        record.started_at += timedelta(seconds=1)
+        session.add(record)
+        session.commit()
+    with search_store.engine.connect() as connection:
+        assert connection.exec_driver_sql("SELECT count(*) FROM source_index_documents").scalar_one() == 0
+        assert connection.exec_driver_sql("SELECT count(*) FROM source_index_terms").scalar_one() == 1
+    # The old FTS row cannot supply a result after its document identity was
+    # invalidated. A new canonical read publishes the replacement and reclaims it.
+    search_store._paths_for_job("identity").markdown_path.write_text(
+        "# Report\nnewfact current source.\n", encoding="utf-8",
+    )
+    assert search_store.search_markdown(query="needle", owner=None)["returned"] == 0
+    assert search_store.search_markdown(query="newfact", owner=None)["returned"] == 1
+    with search_store.engine.connect() as connection:
+        assert connection.exec_driver_sql("SELECT count(*) FROM source_index_terms").scalar_one() == 1
+        assert connection.exec_driver_sql("SELECT count(*) FROM source_index_garbage").scalar_one() == 0
+    assert search_store.delete_run("identity")
+    with search_store.engine.connect() as connection:
+        assert connection.exec_driver_sql("SELECT count(*) FROM source_index_documents").scalar_one() == 0
+        assert connection.exec_driver_sql("SELECT count(*) FROM source_index_terms").scalar_one() == 0
+        assert connection.exec_driver_sql("SELECT count(*) FROM source_index_garbage").scalar_one() == 0
+
+
+@pytest.mark.parametrize("operation", ["identity", "delete"])
+def test_corrupt_source_index_preserves_capture_lifecycle_after_legacy_reopen(search_store, operation):
+    markdown = "# Report\nneedle remains canonical.\n"
+    _indexed_record(search_store, "protected", markdown, owner="alice")
+    assert search_store.search_markdown(query="needle", owner="alice")["returned"] == 1
+    # Restore the older trigger to exercise an actual schema upgrade on reopen.
+    with search_store.engine.begin() as connection:
+        connection.exec_driver_sql("DROP TRIGGER source_index_document_delete")
+        connection.exec_driver_sql(
+            "CREATE TRIGGER source_index_document_delete AFTER DELETE ON source_index_documents "
+            "BEGIN DELETE FROM source_index_terms WHERE rowid = old.id; END"
+        )
+    corrupt_id = _corrupt_source_postings(search_store, "protected")
+    reopened = Store(search_store.config)
+    try:
+        if operation == "identity":
+            with reopened.session() as session:
+                record = session.get(RunRecord, "protected")
+                grant = session.get(ResourceOwner, "job:protected")
+                assert record is not None and grant is not None
+                record.owner_key = grant.owner_key = "bob"
+                session.add(record)
+                session.add(grant)
+                session.commit()
+            target, owner = "protected", "bob"
+        else:
+            with queued_owner("alice"):
+                assert reopened.delete_run("protected")
+            with reopened.session() as session:
+                assert session.get(RunRecord, "protected") is None
+                assert session.get(ResourceOwner, "job:protected") is None
+                assert session.connection().exec_driver_sql(
+                    "SELECT count(*) FROM section_embeddings WHERE run_id = ?", ("protected",),
+                ).scalar_one() == 0
+            target, owner = "unrelated", "alice"
+            _indexed_record(reopened, target, markdown, owner=owner)
+        assert reopened.search_markdown(query="needle", owner="alice", job_id="protected")["matches"] == []
+        # An unreclaimable orphan must not donate its row ID to a replacement
+        # or unrelated capture and prevent that capture from being indexed.
+        rebuilt = source_index.rebuild_source_index(reopened, job_id=target, owner=owner)
+        assert rebuilt["stored"] == 1
+        with reopened.engine.connect() as connection:
+            current_id = connection.exec_driver_sql(
+                "SELECT id FROM source_index_documents WHERE run_id = ?", (target,),
+            ).scalar_one()
+            pending = connection.exec_driver_sql(
+                "SELECT row_id FROM source_index_garbage WHERE row_id = ?", (corrupt_id,),
+            ).first()
+            assert pending is None or current_id != corrupt_id
+        result = reopened.search_markdown(query="needle", owner=owner, job_id=target)
+        assert result["returned"] == 1 and result["matches"][0]["job_id"] == target
+        assert result["matches"][0]["markdown_sha256"] == hashlib.sha256(markdown.encode()).hexdigest()
+    finally:
+        reopened.engine.dispose()
+
+
+def test_corrupt_source_index_obeys_revocation_and_restored_grant(search_store):
+    _indexed_record(search_store, "private", "# Report\nneedle belongs to this owner.\n", owner="alice")
+    expected = search_store.search_markdown(query="needle", owner="alice")
+    _corrupt_source_postings(search_store, "private")
+    with search_store.session() as session:
+        grant = session.get(ResourceOwner, "job:private")
+        assert grant is not None
+        session.delete(grant)
+        session.commit()
+    refused = search_store.search_markdown(query="needle", owner="alice")
+    assert refused["total_scanned"] == 0 and refused["matches"] == []
+    with search_store.session() as session:
+        session.add(ResourceOwner(resource="job:private", owner_key="alice"))
+        session.commit()
+    assert search_store.search_markdown(query="needle", owner="alice") == expected

@@ -594,6 +594,63 @@ maximum, use a narrower tag, URL, crawl or job filter to inspect more sources.
 
 ### Rebuild captured search indexes
 
+#### Local lexical source index
+
+`POST /source-index/rebuild` repairs the local source index without loading an
+embedding backend, calling a provider, or recapturing pages. It stores the current
+Markdown revision, canonical passage locations, source evidence, and local FTS
+terms where SQLite supports them. Select exactly one `job_id`, `crawl_id`, or
+`all: true`, with `limit` from 1 to 5 (default 1). Collection scopes include only
+the caller's completed captures and require an active access grant; a crawl scope
+also requires access to that crawl. Each capture is bounded to 4 MiB of Markdown
+and 4,096 canonical passages. An oversized or unavailable source reports a
+per-capture failure.
+
+```json
+{"crawl_id": "crawl_example", "limit": 2}
+```
+
+The response identifies the index format with `version`. Each item includes the
+capture ID, URL, format version, `status` (`rebuilt` or `failed`), and `stored`, the
+number of canonical passages indexed. Successful items include the SHA-256 of the
+canonical Markdown; failures include a safe `error_code` and `error` message.
+
+```json
+{
+  "version": 1,
+  "items": [{
+    "job_id": "capture_one",
+    "url": "https://example.org/article",
+    "version": 1,
+    "status": "rebuilt",
+    "markdown_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "stored": 3
+  }],
+  "next_cursor": "opaque-continuation-token"
+}
+```
+
+Only one bounded page runs per request. Continue with `next_cursor` and the same
+scope. The cursor binds the owner, source-index format version, and the first
+page's completion cutoff; captures completed later do not enter the remaining
+pages. Every page checks current access again. Source-index and embedding-rebuild
+cursors are separate and cannot be interchanged. A null `next_cursor` means the
+selected collection is exhausted. The request does not accept `model`.
+
+```bash
+mdwb agent reindex --lexical --job-id capture_one
+mdwb agent reindex --lexical --crawl-id crawl_example --limit 2
+mdwb agent reindex --lexical --all --limit 5
+```
+
+The CLI retains `--lexical`, scope, page size, API endpoint, and custom timeout in
+its continuation and retry commands. It rejects `--lexical` with `--model` before
+sending a request. A successful page exits 0 even when another page remains;
+per-capture failures exit 2 and provide individual retry commands. Request errors
+exit 1. The commands in `next_actions` are suggestions and never run automatically.
+
+#### Embedding indexes
+
 `POST /embeddings/rebuild` rebuilds current, source-bound passage indexes without
 recapturing pages. Select exactly one scope: `job_id`, `crawl_id`, or `all: true`.
 Collection scopes include only the caller's completed captures; a crawl scope

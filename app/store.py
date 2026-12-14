@@ -30,6 +30,7 @@ import zstandard as zstd
 from sqlalchemy import Column, LargeBinary, String, UniqueConstraint, event, func, literal, or_, text, update
 from sqlalchemy.dialects.sqlite import JSON as SQLITE_JSON
 from sqlalchemy.engine import Connection
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlmodel import Field, Session, SQLModel, col, create_engine, select
 from sqlmodel.sql.expression import SelectOfScalar
@@ -628,6 +629,8 @@ class Store:
         self._io_semaphore = asyncio.Semaphore(32)
         self._active_task_sessions: dict[int, int] = {}
         self.session_sharing_violations: int = 0
+        from app.source_index import ensure_source_index
+
         with self.engine.begin() as conn:
             # API replicas and workers can open the same new or legacy database
             # at once. Acquire SQLite's writer lock before inspecting any schema,
@@ -638,6 +641,7 @@ class Store:
             self._ensure_run_columns(conn)
             self._ensure_dispatch_columns(conn)
             self._ensure_indexes(conn)
+            self._source_index_fts = ensure_source_index(conn)
             columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(api_keys)")}
             if "is_admin" not in columns:
                 conn.exec_driver_sql(
@@ -3940,6 +3944,15 @@ class Store:
         paths = self._paths_for_job(job_id)
         paths.markdown_path.parent.mkdir(parents=True, exist_ok=True)
         paths.markdown_path.write_text(content, encoding="utf-8")
+        from app.retrieval import IndexRebuildError
+        from app.source_index import index_saved_source
+
+        try:
+            # The source index is local and useful without an embedding
+            # provider, including captures that defer vector indexing.
+            index_saved_source(self, job_id=job_id)
+        except (IndexRebuildError, SQLAlchemyError, OSError, ValueError, KeyError) as exc:
+            LOGGER.warning("Indexing captured source for %s failed: %s", job_id, type(exc).__name__)
         if not index_sections:
             return paths.markdown_path
         try:
@@ -4069,9 +4082,9 @@ class Store:
         captures arrive. Disk reads and matching run off the event loop through
         asearch_markdown. Cancellation stops the scan between documents.
         """
-        # Import at call time: retrieval depends on Store for its SQL scope,
-        # while both search modes must share one bounded, confined source read.
-        from app.retrieval import _MarkdownTooLargeError, _read_markdown
+        # Imports stay local because retrieval also uses Store's SQL scope.
+        from app.retrieval import _MarkdownTooLargeError
+        from app.source_index import SourceRepairs, read_source
 
         raw = query.strip()
         quoted = re.findall(r'"([^"]+)"', raw)
@@ -4095,6 +4108,7 @@ class Store:
         end = min(offset + limit, rank_window)
         # The extra distinct hit proves another page exists after grouping.
         best = _SearchWindow[dict[str, Any]](end + 1)
+        repairs = SourceRepairs()
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN")
             statement = self._search_run_statement(
@@ -4110,20 +4124,22 @@ class Store:
                         break
                     response["total_scanned"] += 1
                     try:
-                        markdown = _read_markdown(self, record.id, record=record)
+                        source = read_source(self, session, record, query=raw, allow_skip=True)
                     except (OSError, UnicodeError, ValueError, KeyError) as exc:
                         response["unreadable"] += 1
                         response["oversized"] += int(isinstance(exc, _MarkdownTooLargeError))
                         if page is not None:
                             page.observe(record.id, record.url, record.status, None)
                         continue
-                    hit = _markdown_search_hit(markdown, patterns, context_chars)
+                    repairs.add(record, source)
                     if page is not None:
-                        digest = (
-                            hit["markdown_sha256"] if hit is not None
-                            else hashlib.sha256(markdown.encode()).hexdigest()
-                        )
-                        page.observe(record.id, record.url, record.status, digest)
+                        page.observe(record.id, record.url, record.status, source.markdown_sha256)
+                    if source.markdown is None:
+                        continue
+                    hit = _markdown_search_hit(
+                        source.markdown, patterns, context_chars,
+                        segments=source.evidence.visible if source.evidence is not None else None,
+                    )
                     if hit is None:
                         continue
                     response["total_matched"] += 1
@@ -4141,6 +4157,9 @@ class Store:
                     best.offer(group, (-hit["score"], incomplete, record.id, "", 0), hit)
             finally:
                 rows.close()
+        # Repairs use a separate write transaction after this reader releases
+        # its snapshot, and recheck the owner's grant and canonical revision.
+        repairs.publish(self, cancelled=cancelled)
         response["matches"] = [hit for _, _, hit in best.entries[offset:end]]
         response["returned"] = len(response["matches"])
         if page is not None:
@@ -4754,7 +4773,10 @@ class Store:
             )
             session.exec(_delete(RunRecord).where(col(RunRecord.id) == job_id))
             session.commit()
-            return True
+        from app.source_index import prune_source_index
+
+        prune_source_index(self)
+        return True
 
     def path_reference_count(self, cache_path: str) -> int:
         with self.session() as session:
@@ -5577,12 +5599,14 @@ def build_store(config: StorageConfig | None = None) -> Store:
 
 
 def _markdown_search_hit(
-    markdown: str, patterns: Sequence[re.Pattern[str]], context_chars: int
+    markdown: str, patterns: Sequence[re.Pattern[str]], context_chars: int,
+    *, segments: Sequence[tuple[int, int]] | None = None,
 ) -> dict[str, Any] | None:
     """Match captured content without inventing spans across provenance metadata."""
     from app.citations import _visible_source_regions
 
-    segments = _visible_source_regions(markdown)
+    if segments is None:
+        segments = _visible_source_regions(markdown)
 
     first_matches: list[tuple[int, int, int, int]] = []
     for pattern in patterns:
