@@ -10,10 +10,12 @@ import asyncio
 import hashlib
 import io
 import json
+import shutil
+import subprocess
 import threading
 import socket
 import time
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -28,8 +30,10 @@ from playwright.async_api import Browser, Page, Playwright, async_playwright, ex
 from app import main, jobs
 from app.auth import AUTH_CONTEXT, authenticate, claim_resource, create_api_key
 from app.capture import _launch_browser
-from app.crawler import CrawlOrchestrator
+from app.crawler import CrawlConfig, CrawlOrchestrator, RobotsChecker
+from app.crawl_store import CrawlStore
 from app.jobs import JobManager
+from app.profiles import import_profile
 from app.schemas import JobCreateRequest
 from app.settings import get_settings
 from app.stitch import stitch_markdown
@@ -1194,6 +1198,482 @@ class SearchBrowser:
     requests: list[tuple[str, str, object]]
     errors: list[str]
     tile: TileSlice
+
+
+@pytest.fixture
+def crawl_workspace_api(tmp_path, monkeypatch):
+    """Real durable crawler/API; only source capture and robots are authored.
+
+    No Chrome or OCR service is contacted. The separate native browser case
+    covers rendering; the Node case exercises shipped modules and HTTP state.
+    """
+    from tests.test_job_manager import _fake_runner
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    settings = replace(
+        main.settings, REQUIRE_API_KEY=True, API_KEY_HEADER="X-API-Key",
+        storage=replace(main.settings.storage, profiles_root=tmp_path / "profiles"),
+        telemetry=replace(main.settings.telemetry, prometheus_port=0),
+        embedders=replace(main.settings.embedders, default_model="hash-bucket-v1"),
+    )
+    monkeypatch.setattr(jobs, "global_settings", settings)
+    keys = {}
+    with store.session() as session:
+        for owner in ("alice", "bob"):
+            keys[owner], _ = create_api_key(session, owner, owner=owner, rate_limit=10000)
+    import_profile(
+        settings.storage.profiles_root, "research", {"cookies": [], "origins": []},
+        expected_revision=None, owner=authenticate(keys["alice"], store, settings).owner_key,
+    )
+    journal = CrawlStore(store)
+    for owner, count in (("alice", 11), ("bob", 1)):
+        owner_key = authenticate(keys[owner], store, settings).owner_key
+        for index in range(count):
+            crawl_id = f"{owner}-saved-{index}"
+            journal.create(
+                crawl_id=crawl_id, owner=owner_key,
+                config=asdict(CrawlConfig(seed_url=f"https://example.org/{crawl_id}")),
+                options={}, limit=20,
+            )
+            journal.request_cancel(crawl_id, owner=owner_key)
+            journal.finish_if_idle(crawl_id, owner=owner_key)
+    captured = []
+
+    async def robots_allow(self, url):
+        return True
+
+    async def capture(*, job_id, url, store, config=None, request=None):
+        captured.append({"url": url, "request": request})
+        if url.endswith("/slow"):
+            await asyncio.Event().wait()
+        if url.endswith("/27"):
+            raise RuntimeError("Authored page failed <script>fixtureMarker=1</script>")
+        result, artifacts = await _fake_runner(
+            job_id=job_id, url=url, store=store, config=config, request=request,
+        )
+        article = f"# Captured page\n\n🧾 The invoice for {url} is ready."
+        links = [f"https://example.org/workspace/{index}" for index in range(1, 28)] if url.endswith("/workspace/") else []
+        article += "\n\n" + "\n".join(f"[Page {index}]({link})" for index, link in enumerate(links))
+        store.write_markdown(
+            job_id=job_id,
+            content=stitch_markdown([article], result.tiles, job_id=job_id).markdown,
+            index_sections=False,
+        )
+        store.write_links(job_id=job_id, links=[{"href": link, "text": "Page"} for link in links])
+        return result, artifacts
+
+    monkeypatch.setattr(RobotsChecker, "can_fetch", robots_allow)
+    manager = JobManager(store=store, runner=capture)
+    monkeypatch.setattr(main, "store", store)
+    monkeypatch.setattr(main, "settings", settings)
+    monkeypatch.setattr(main, "JOB_MANAGER", manager)
+    monkeypatch.setattr(main, "_crawler", CrawlOrchestrator(job_manager=manager))
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    base = f"http://127.0.0.1:{listener.getsockname()[1]}"
+    server = uvicorn.Server(uvicorn.Config(main.app, log_level="warning", lifespan="on"))
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        while not server.started and thread.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert server.started, "actual crawl API server failed to start"
+        yield {"base": base, "keys": keys, "store": store, "captured": captured}
+    finally:
+        server.should_exit = True
+        thread.join(5)
+        listener.close()
+        store.engine.dispose()
+        assert not thread.is_alive(), "actual crawl API server did not shut down"
+
+
+def test_crawl_workspace_modules_use_real_durable_api(crawl_workspace_api):
+    """No endpoint stubs: test DOM events, real auth/crawl/search and bad transport."""
+    node = shutil.which("node")
+    assert node, "Node is required for browser protocol checks"
+    script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const { webcrypto } = require('node:crypto');
+const [root, base, alice, bob] = process.argv.slice(1);
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function until(predicate, label) {
+  const end = Date.now() + 45000;
+  while (!predicate()) {
+    assert.ok(Date.now() < end, `${label}: ${el('crawl-status').textContent}; ${el('crawl-start-status').textContent}; ${profileHost.textContent}; ${el('error-message').textContent}; ${el('source-status').textContent}`);
+    await delay(20);
+  }
+}
+const nodes = new Map();
+const htmlAssignments = [];
+let document;
+function make(tag = 'div') {
+  const listeners = new Map(), attributes = new Map();
+  let ownText = '';
+  return {
+    tagName: tag.toUpperCase(), children: [], dataset: {}, value: '', hidden: false,
+    disabled: false, checked: false, open: false,
+    style: { setProperty() {} }, classList: { add() {}, remove() {}, toggle() {} },
+    get textContent() { return ownText + this.children.map(child => child.textContent ?? String(child)).join(''); },
+    set textContent(value) { ownText = String(value); this.children = []; },
+    set innerHTML(value) {
+      // The actual offline Markdown parser assigns its escaped HTML before
+      // sanitizeRenderedDom. This DOM model records that boundary; native
+      // tests separately qualify parsing/rendering and the full sanitizer.
+      assert.equal(this.id, 'rendered-content', 'crawl rows and errors must use textContent');
+      const html = String(value);
+      assert.doesNotMatch(html, /<(?:script|iframe|object|embed|svg|math|style|link|meta|base|form|input|button|textarea|select)\b/i);
+      assert.doesNotMatch(html, /\son[a-z]+\s*=/i);
+      assert.doesNotMatch(html, /(?:href|src)\s*=\s*["']\s*(?:javascript|data|vbscript):/i);
+      htmlAssignments.push(html);
+      ownText = html;
+      this.children = [];
+    },
+    get options() { return this.children; },
+    append(...children) { this.children.push(...children); },
+    appendChild(child) { this.append(child); return child; },
+    prepend(...children) { this.children.unshift(...children); },
+    replaceChildren(...children) { ownText = ''; this.children = children; },
+    setAttribute(name, value) { attributes.set(name, String(value)); },
+    getAttribute(name) { return attributes.get(name) ?? null; },
+    hasAttribute(name) { return attributes.has(name); },
+    removeAttribute(name) { attributes.delete(name); },
+    addEventListener(type, callback) { (listeners.get(type) || listeners.set(type, []).get(type)).push(callback); },
+    async emit(type) {
+      const event = { preventDefault() {}, target: this };
+      for (const callback of listeners.get(type) || []) await callback(event);
+      if (this['on' + type]) await this['on' + type](event);
+    },
+    focus() { document.activeElement = this; }, select() {}, scrollIntoView() {},
+    querySelectorAll() { return []; }, querySelector() { return null; }, contains() { return false; },
+    showModal() { this.open = true; },
+    close() { if (this.open) { this.open = false; this.emit('close'); } },
+    reset() {}, remove() {}, async decode() {}, naturalHeight: 100,
+  };
+}
+function el(id) {
+  if (!nodes.has(id)) { const node = make(); node.id = id; nodes.set(id, node); }
+  return nodes.get(id);
+}
+const profileHost = make();
+document = {
+  readyState: 'complete', body: make('body'), cookie: '', activeElement: null,
+  getElementById: el, createElement: make,
+  createTextNode: value => ({ textContent: String(value) }),
+  querySelector: selector => selector === '[data-profile-manager]' ? profileHost : null,
+  querySelectorAll: () => [], addEventListener() {},
+};
+for (const [id, value] of Object.entries({
+  'capture-mode': 'screenshot', 'ocr-policy': '', 'crawl-limit': '10',
+  'crawl-depth': '1', 'crawl-parallel': '1',
+})) el(id).value = value;
+el('crawl-same-site').checked = true;
+const storage = new Map();
+const window = {
+  location: new URL(`${base}/browser?api_key=${encodeURIComponent(alice)}`), crypto: webcrypto,
+  addEventListener() {}, getSelection: () => null,
+  history: { state: null, replaceState(_state, _title, url) { window.location = new URL(url); } },
+  DOMPurify: { isSupported: true, sanitize: value => ({ textContent: value, querySelectorAll: () => [] }) },
+};
+const requests = [];
+let cookie = '', loseAdmission = false, delayedSearch = null, damagedMarkdown = false;
+async function fetchLocal(path, options = {}) {
+  const url = new URL(path, base);
+  assert.equal(url.origin, base, 'no external request or credential forwarding');
+  const headers = new Headers(options.headers || {});
+  headers.set('User-Agent', 'markdown_web_browser-agent (+https://github.com/Dicklesworthstone/markdown_web_browser)');
+  if (cookie) headers.set('Cookie', cookie);
+  const record = { path: url.pathname, method: options.method || 'GET', body: options.body,
+    key: headers.get('Idempotency-Key'), auth: headers.get('X-API-Key'), signal: options.signal };
+  requests.push(record);
+  const response = await fetch(url, { ...options, headers });
+  const session = response.headers.get('set-cookie');
+  if (session) cookie = session.split(';')[0];
+  if (loseAdmission && url.pathname === '/jobs/crawl') {
+    loseAdmission = false;
+    assert.equal(response.status, 202, await response.clone().text());
+    await response.arrayBuffer();
+    throw new TypeError('Response lost after durable acceptance');
+  }
+  if (delayedSearch && url.pathname === '/jobs/search') {
+    const pending = delayedSearch;
+    delayedSearch = null;
+    pending.started = true;
+    await pending.gate;
+  }
+  if (damagedMarkdown && url.pathname.endsWith('/result.md')) {
+    damagedMarkdown = false;
+    return new Response((await response.text()) + '\nChanged after search', { status: 200 });
+  }
+  return response;
+}
+const context = vm.createContext({
+  window, document, console, URL, URLSearchParams, Headers, Blob, TextEncoder, TextDecoder,
+  AbortController, crypto: webcrypto, fetch: fetchLocal, setTimeout, clearTimeout,
+  Prism: { languages: { markdown: {} }, highlight: text => text },
+  localStorage: { getItem: key => storage.get(key) || null,
+    setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) },
+});
+const client = new vm.SourceTextModule(fs.readFileSync(`${root}/client.js`, 'utf8'), { context });
+const browser = new vm.SourceTextModule(fs.readFileSync(`${root}/browser.js`, 'utf8'), { context });
+function click(id) { return el(id).emit('click'); }
+function submit(id) { return el(id).emit('submit'); }
+function chooseCrawl(seed) {
+  const row = el('crawl-list').children.find(item => item.children[0].textContent.startsWith(seed));
+  assert.ok(row, `Missing crawl ${seed}`);
+  return row.children[0].emit('click');
+}
+(async () => {
+  await client.link(() => { throw new Error('Unexpected client import'); });
+  await client.evaluate();
+  await browser.link(() => client);
+  await browser.evaluate();
+  await until(() => document.body.children.length && el('profile').options.length === 2, 'auth/profile initialization');
+  el('profile').value = 'research';
+  await el('profile').emit('change');
+  el('capture-mode').value = 'auto';
+  el('ocr-policy').value = 'tesseract';
+  await click('crawl-btn');
+  await until(() => el('crawl-list').children.length === 10, 'first catalog page');
+  assert.match(el('crawl-list-status').textContent, /1–10 of 11/);
+  assert.ok(!el('crawl-list').textContent.includes('bob-saved'));
+  await click('crawl-list-next');
+  assert.match(el('crawl-list-status').textContent, /11–11 of 11/);
+  await click('crawl-list-previous');
+  assert.equal(el('crawl-list').children.length, 10);
+
+  el('crawl-url').value = 'https://example.org/workspace/';
+  el('crawl-limit').value = '28';
+  el('crawl-parallel').value = '3';
+  loseAdmission = true;
+  await submit('crawl-create');
+  assert.match(el('crawl-start-status').textContent, /Could not confirm submission/);
+  assert.equal(el('crawl-recover').hidden, false);
+  assert.equal(el('crawl-options').disabled, true);
+  const initial = requests.find(item => item.path === '/jobs/crawl');
+  assert.ok(initial.key && initial.key.length >= 32);
+  assert.deepEqual(JSON.parse(initial.body), {
+    url: 'https://example.org/workspace/', max_pages: 28, max_depth: 1, max_concurrency: 3,
+    domain_allowlist: ['example.org'], respect_robots_txt: true, crawl_delay_ms: 500,
+    reuse_cache: true, capture_mode: 'auto', ocr_policy: 'tesseract', profile_id: 'research',
+  });
+  await click('crawl-close');
+  el('capture-mode').value = 'pdf';
+  el('ocr-policy').value = '';
+  await click('crawl-btn');
+  await click('crawl-recover');
+  const recovered = requests.filter(item => item.path === '/jobs/crawl')[1];
+  assert.equal(recovered.body, initial.body);
+  assert.equal(recovered.key, initial.key);
+  await until(() => el('crawl-list-status').textContent.includes('of 12'), 'one durable admission');
+  await until(() => el('crawl-status').textContent === 'completed', 'completed crawl');
+  assert.equal(el('crawl-counts').textContent, '27 completed · 1 failed · 0 active · 0 queued');
+  assert.equal(el('crawl-pages').children.length, 25);
+  const pageRows = [...el('crawl-pages').children];
+  await click('crawl-pages-next');
+  assert.match(el('crawl-pages-status').textContent, /26–28 of 28/);
+  assert.equal(el('crawl-pages').children.length, 3);
+  pageRows.push(...el('crawl-pages').children);
+  assert.equal(new Set(pageRows.map(row => row.children[0].textContent)).size, 28);
+  const failedRows = pageRows.filter(row => row.children.some(child =>
+    child.tagName === 'SMALL' && child.textContent.startsWith('failed ·')));
+  assert.equal(failedRows.length, 1);
+  assert.match(failedRows[0].textContent, /Authored page failed <script>/);
+  const errorParagraph = failedRows[0].children.find(child =>
+    child.tagName === 'P' && child.textContent.includes('Authored page failed <script>'));
+  assert.ok(errorParagraph);
+  assert.equal(errorParagraph.children.length, 0, 'failure markup remains literal text');
+  assert.equal(htmlAssignments.length, 0, 'crawl outcomes never enter the HTML renderer');
+  assert.equal(failedRows[0].children.some(child => child.tagName === 'BUTTON'), false);
+  assert.equal(pageRows.filter(row => row.children.some(child =>
+    child.tagName === 'BUTTON' && child.textContent === 'Open capture')).length, 27);
+  await click('crawl-pages-previous');
+
+  el('crawl-query').value = 'invoice';
+  await submit('crawl-search');
+  await until(() => el('crawl-search-results').children.length === 10, 'crawl search first page');
+  const firstResults = el('crawl-search-results').textContent;
+  await click('crawl-search-next');
+  assert.match(el('crawl-search-status').textContent, /Matches 11–20/);
+  assert.notEqual(el('crawl-search-results').textContent, firstResults);
+  await click('crawl-search-next');
+  assert.match(el('crawl-search-status').textContent, /Matches 21–27/);
+  assert.equal(el('crawl-search-next').disabled, true);
+  await click('crawl-search-previous');
+  await click('crawl-search-previous');
+  assert.equal(el('crawl-search-results').textContent, firstResults);
+  const searches = requests.filter(item => item.path === '/jobs/search').map(item => JSON.parse(item.body));
+  const expected = { ...searches[0] };
+  for (const request of searches) {
+    const { cursor, ...fields } = request;
+    assert.deepEqual(fields, expected);
+    assert.equal(fields.state, 'DONE');
+    assert.equal(fields.mode, 'lexical');
+  }
+  const capturePosts = requests.filter(item => item.path === '/jobs' && item.method === 'POST').length;
+  await el('crawl-search-results').children[0].children[0].emit('click');
+  await until(() => el('status-text').textContent.includes('Verified match'), 'source-bound reader match');
+  assert.ok(htmlAssignments.some(html => html.includes('<h1>Captured page</h1>')));
+  assert.ok(!htmlAssignments.some(html => html.includes('Authored page failed')));
+  assert.equal(el('crawl-workspace').open, false);
+  assert.ok(el('raw-content').children.some(child => child.tagName === 'MARK'));
+  await click('cite-selection');
+  await until(() => el('source-content').children.some(child => child.tagName === 'FIGURE'), 'verified source screenshot');
+  assert.ok(requests.some(item => item.path.endsWith('/cite')));
+  assert.ok(requests.some(item => item.path.endsWith('/artifact/artifact/tiles/tile_0000.png')));
+  assert.match(el('source-status').textContent, /Verified screenshot/);
+  await click('source-close');
+  assert.equal(requests.filter(item => item.path === '/jobs' && item.method === 'POST').length, capturePosts);
+
+  await click('crawl-btn');
+  await until(() => el('crawl-status').textContent === 'completed', 'reopened completed crawl');
+  el('crawl-query').value = 'invoice';
+  await submit('crawl-search');
+  await until(() => el('crawl-search-results').children.length === 10, 'reopened search');
+  const previousText = el('raw-content').textContent;
+  damagedMarkdown = true;
+  await el('crawl-search-results').children[0].children[0].emit('click');
+  await until(() => el('error-message').textContent.includes('changed'), 'refused changed source');
+  assert.equal(el('raw-view').style.display, 'none');
+  assert.equal(el('rendered-view').style.display, 'none');
+  assert.equal(el('error-view').style.display, 'flex');
+  assert.equal(el('raw-content').textContent, previousText, 'unverified response never replaces reader text');
+
+  await click('crawl-btn');
+  await until(() => el('crawl-status').textContent === 'completed', 'return to workspace');
+  el('crawl-url').value = 'https://example.org/slow';
+  el('capture-mode').value = 'screenshot';
+  el('crawl-limit').value = '1';
+  el('crawl-depth').value = '0';
+  await submit('crawl-create');
+  await until(() => el('crawl-counts').textContent.includes('1 active'), 'active child');
+  const beforeClose = requests.filter(item => item.path.endsWith('/cancel')).length;
+  await click('crawl-close');
+  await delay(2200);
+  assert.equal(requests.filter(item => item.path.endsWith('/cancel')).length, beforeClose);
+  await click('crawl-btn');
+  await until(() => !el('crawl-cancel').disabled, 'reopened running crawl');
+  await click('crawl-cancel');
+  await until(() => el('crawl-status').textContent === 'cancelled', 'cancelled crawl after drain');
+  assert.equal(el('crawl-cancel').disabled, true);
+  assert.equal(requests.filter(item => item.path.endsWith('/cancel')).length, beforeClose + 1);
+
+  await until(() => el('crawl-list').children.some(item =>
+    item.children[0].textContent.startsWith('https://example.org/workspace/')), 'refreshed crawl catalog');
+  await chooseCrawl('https://example.org/workspace/');
+  let release;
+  const pending = { started: false, gate: new Promise(resolve => { release = resolve; }) };
+  delayedSearch = pending;
+  el('crawl-query').value = 'invoice';
+  await submit('crawl-search');
+  await until(() => pending.started, 'delayed private search');
+  const accessForm = document.body.children[0];
+  await accessForm.children[2].emit('click');
+  const afterLogout = requests.length;
+  assert.equal(el('crawl-workspace').open, false);
+  assert.equal(el('crawl-url').value, '');
+  assert.equal(el('crawl-query').value, '');
+  assert.equal(el('crawl-list').children.length, 0);
+  assert.equal(el('crawl-pages').children.length, 0);
+  assert.equal(el('crawl-search-results').children.length, 0);
+  assert.equal(el('crawl-identity').textContent, '');
+  release();
+  await delay(100);
+  assert.equal(el('crawl-search-results').children.length, 0, 'late private response stays cleared');
+  accessForm.children[0].children[0].value = bob;
+  await accessForm.emit('submit');
+  await click('crawl-btn');
+  await until(() => el('crawl-list').children.length === 1, 'new owner catalog');
+  assert.match(el('crawl-list').textContent, /bob-saved-0/);
+  assert.ok(!el('crawl-list').textContent.includes('workspace'));
+  assert.ok(!requests.slice(afterLogout).some(item => item.auth === alice));
+  await click('crawl-close');
+  console.log(JSON.stringify({ captures: 28, searches: searches.length, cancelled: true, isolated: true }));
+})().catch(error => { console.error(error.stack); process.exit(1); });
+"""
+    result = subprocess.run(
+        [node, "--experimental-vm-modules", "-e", script, str(WEB_ROOT),
+         crawl_workspace_api["base"], crawl_workspace_api["keys"]["alice"],
+         crawl_workspace_api["keys"]["bob"]],
+        capture_output=True, text=True, timeout=100, check=False,
+    )
+    assert result.returncode == 0, result.stderr[-8000:] + result.stdout[-2000:]
+    assert json.loads(result.stdout.splitlines()[-1])["isolated"]
+    captured = crawl_workspace_api["captured"]
+    assert len([item for item in captured if "/workspace/" in item["url"]]) == 28
+    assert all(
+        item["request"].profile_id == "research"
+        and item["request"].ocr_policy == "tesseract"
+        and item["request"].capture_mode == "auto"
+        for item in captured if "/workspace/" in item["url"]
+    )
+
+
+async def test_crawl_workspace_native_controls_search_and_owner_reset(crawl_workspace_api):
+    """Use the shipped HTML/CSS and real service, with native keyboard actions."""
+    base, keys = crawl_workspace_api["base"], crawl_workspace_api["keys"]
+    async with async_playwright() as playwright:
+        browser = await _launch_ui_browser(playwright)
+        context = await browser.new_context(viewport={"width": 390, "height": 844})
+        page = await context.new_page()
+        errors, captures = [], []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("request", lambda request: captures.append(request.url) if (
+            request.method == "POST" and urlparse(request.url).path == "/jobs"
+        ) else None)
+
+        async def local_only(route):
+            if route.request.url.startswith(base + "/"):
+                await route.continue_()
+            else:
+                await route.abort()
+
+        await page.route("**/*", local_only)
+        try:
+            await page.goto(base + "/browser")
+            await page.get_by_role("textbox", name="API key").fill(keys["alice"])
+            await page.get_by_role("button", name="Sign in", exact=True).click()
+            await page.get_by_role("status").filter(has_text="Signed in").wait_for()
+            await page.get_by_role("button", name="Site crawls", exact=True).click()
+            await expect(page.locator("#crawl-list > li")).to_have_count(10)
+            await page.locator("#crawl-list-next").click()
+            await expect(page.locator("#crawl-list-status")).to_have_text("Crawls 11–11 of 11")
+            await page.locator("#crawl-url").fill("https://example.org/workspace/")
+            await page.locator("#crawl-limit").fill("2")
+            await page.locator("#crawl-start").click()
+            await expect(page.locator("#crawl-status")).to_have_text("completed", timeout=20000)
+            await expect(page.locator("#crawl-counts")).to_contain_text("2 completed")
+            # Page limits leave queued URLs; terminal state must still stop polling.
+            await expect(page.locator("#crawl-cancel")).to_be_disabled()
+            assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            await page.locator("#crawl-query").fill("invoice")
+            await page.locator("#crawl-query").press("Enter")
+            await expect(page.locator("#crawl-search-results > li")).to_have_count(2)
+            await page.locator("#crawl-search-results button").first.click()
+            await expect(page.locator("#raw-content mark")).to_contain_text("invoice")
+            await page.get_by_role("button", name="Verify match", exact=True).click()
+            await expect(page.locator("#source-content img")).to_be_visible()
+            await page.locator("#source-close").click()
+            await page.get_by_role("button", name="Site crawls", exact=True).click()
+            await page.keyboard.press("Escape")
+            await expect(page.locator("#crawl-workspace")).not_to_be_visible()
+            await page.get_by_role("button", name="Sign out", exact=True).click()
+            await expect(page.locator("#raw-content")).to_be_empty()
+            await expect(page.locator("#crawl-list")).to_be_empty()
+            await page.get_by_role("textbox", name="API key").fill(keys["bob"])
+            await page.get_by_role("button", name="Sign in", exact=True).click()
+            await page.get_by_role("status").filter(has_text="Signed in").wait_for()
+            await page.get_by_role("button", name="Site crawls", exact=True).click()
+            await expect(page.locator("#crawl-list > li")).to_have_count(1)
+            await expect(page.locator("#crawl-list")).to_contain_text("bob-saved-0")
+            assert captures == []
+            assert errors == []
+        finally:
+            await context.close()
+            await browser.close()
 
 
 def _persist_search_captures(store: Store, settings):

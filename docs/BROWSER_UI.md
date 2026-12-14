@@ -140,6 +140,45 @@ sections. Both Find and Contents are bound to the open Markdown revision;
 changed source is refused with a message to reopen the saved capture. Navigation,
 login changes and account changes cancel obsolete requests and clear the panel.
 
+### Capture and Search a Site
+
+Choose **Site crawls** in `/browser` to capture several linked pages as one
+durable operation. Enter the seed URL, the maximum number of pages (1–200),
+link depth (0–2), and parallel captures (1–16). By default, links stay within
+the seed hostname and its subdomains. Clear that restriction only when the
+crawl should follow links to other sites. Crawls respect `robots.txt` and keep
+at least 500 ms between starts on each hostname.
+
+New crawls use the toolbar's capture mode, recognition engine, and saved login.
+The selected settings are shown beside the form. Direct PDF downloads can use
+saved login cookies; choose **PDF document** explicitly for a protected download
+whose URL does not end in `.pdf`. PDF downloads do not run JavaScript or exchange
+tokens from local storage or IndexedDB.
+
+If the submission response is lost, **Recover submission** resends its original
+operation key and settings. The form stays locked while acceptance is uncertain,
+including after closing and reopening the workspace. Recovery does not admit
+a second crawl. This pending request is kept in the current page's memory;
+after a browser reload, use the saved crawl list to find accepted work.
+
+The saved list contains only the current account's crawls, ten at a time.
+Select one to reopen its live progress and captured pages. Closing the workspace
+stops local polling while the server continues its work. **Stop crawl** requests
+cancellation and follows the active captures until the server reports a terminal
+state. Reaching a page limit can leave queued links; the completed status still
+means that crawl has finished. Page outcomes are shown 25 at a time, with errors
+beside failed pages and **Open capture** beside successful pages.
+
+Search within the selected crawl's completed captures, with **Next results** and
+**Previous results** to page through matches. Search warnings identify incomplete
+coverage, including unreadable or oversized source files. An active crawl can
+change between search pages; if that invalidates the cursor, the browser asks
+for a fresh search instead of mixing revisions. Choosing a match opens its saved
+Markdown without recapturing, verifies its revision and exact character offsets,
+and highlights it in Raw view. **Verify match** opens the source screenshot and
+allows downloading the citation receipt. Changing accounts or saved logins
+aborts outstanding requests and clears crawl results and pending submissions.
+
 ### ⚠️ Error Handling
 
 If a capture fails, you'll see:
@@ -209,6 +248,10 @@ The browser maintains:
 - `POST /jobs/{job_id}/cancel` - Request cancellation and follow its final state
 - `GET /jobs/{job_id}/preview` - Read provisional OCR text while capture is active
 - `GET /jobs/{job_id}/result.md` - Fetch the finalized Markdown result
+- `POST /jobs/crawl` - Admit an idempotent site crawl
+- `GET /crawl` and `GET /crawl/{crawl_id}` - Reopen owned crawls and read progress
+- `POST /crawl/{crawl_id}/cancel` - Stop a crawl and follow child cancellation
+- `POST /jobs/search` - Search completed captures, optionally scoped to one crawl
 
 ## Comparison: Browser UI vs Dashboard UI
 
@@ -219,7 +262,8 @@ The browser maintains:
 | **Views** | Rendered/Raw markdown | 7 tabs (rendered, raw, links, artifacts, etc.) |
 | **Focus** | Reading experience | Job telemetry & debugging |
 | **Progress** | Simple status bar | Detailed state machine, warnings, validation |
-| **Saved-capture search** | Open dashboard to search | Lexical, hybrid, and vector search with verified source tiles |
+| **Saved-capture search** | Lexical search with verified reader matches | Lexical, hybrid, and vector search with verified source tiles |
+| **Site crawls** | Start, reopen, stop, and search durable crawls | Capture/job inspection |
 | **Target User** | End users, agents | Developers, operators |
 
 ## Use Cases

@@ -10,6 +10,10 @@ const MAX_POLL_ATTEMPTS = 600; // Max 10 minutes (600 seconds)
 const GOOGLE_SEARCH_URL = 'https://www.google.com/search?q=';
 const READER_FIND_LIMIT = 25;
 const READER_TOC_LIMIT = 50;
+const CRAWL_LIST_LIMIT = 10;
+const CRAWL_PAGE_LIMIT = 25;
+const CRAWL_POLL_MS = 2000;
+const CRAWL_STATES = ['pending', 'running', 'completed', 'failed', 'cancelled'];
 const API_KEY_STORAGE_KEY = 'mdwb_api_key';
 let apiKeyOverride = null;
 
@@ -432,6 +436,16 @@ let sourceObjectUrl = null;
 let readerController = null;
 let readerPage = null;
 let readerHit = null;
+let crawlListController = null;
+let crawlStatusController = null;
+let crawlSubmitController = null;
+let crawlCancelController = null;
+let crawlSearchController = null;
+let crawlPollTimer = null;
+const crawlState = {
+    admission: null, selectedId: null, snapshot: null,
+    listOffset: 0, pageOffset: 0, pageSignature: '', view: 0,
+};
 
 class CaptureStoppedError extends Error {}
 
@@ -459,6 +473,7 @@ const elements = {
     savedResults: null,
     savedPrevious: null,
     savedNext: null,
+    crawlDialog: null,
     compareDialog: null,
     sourceDialog: null,
     sourceBtn: null,
@@ -552,6 +567,7 @@ function init() {
     elements.savedResults = document.getElementById('saved-results');
     elements.savedPrevious = document.getElementById('saved-previous');
     elements.savedNext = document.getElementById('saved-next');
+    elements.crawlDialog = document.getElementById('crawl-workspace');
     elements.compareDialog = document.getElementById('compare-captures');
     elements.sourceDialog = document.getElementById('source-preview');
     elements.sourceBtn = document.getElementById('source-open');
@@ -626,6 +642,7 @@ function init() {
 
 function clearCaptureDisplay() {
     navigationController?.abort();
+    resetCrawls();
     closeReader();
     readerHit = null;
     elements.readerQuery.value = '';
@@ -660,6 +677,19 @@ function attachEventListeners() {
         elements.savedDialog.showModal();
         listSavedCaptures();
     });
+    document.getElementById('crawl-btn').addEventListener('click', openCrawls);
+    crawlElement('close').addEventListener('click', closeCrawls);
+    elements.crawlDialog.addEventListener('close', closeCrawls);
+    crawlElement('create').addEventListener('submit', submitCrawl);
+    crawlElement('recover').addEventListener('click', submitCrawl);
+    crawlElement('list-refresh').addEventListener('click', () => listCrawls(crawlState.listOffset));
+    crawlElement('refresh').addEventListener('click', () => openCrawl(crawlState.selectedId));
+    crawlElement('cancel').addEventListener('click', cancelCrawl);
+    crawlElement('search').addEventListener('submit', event => {
+        event.preventDefault();
+        searchCrawl();
+    });
+    crawlElement('query').addEventListener('input', clearCrawlSearch);
     elements.reprocessBtn?.addEventListener('click', openReprocess);
     document.getElementById('reprocess-form')?.addEventListener('submit', startReprocess);
     document.getElementById('reprocess-cancel')?.addEventListener('click', closeReprocess);
@@ -762,7 +792,7 @@ function closeSavedCaptures() {
     elements.savedPrevious.onclick = elements.savedNext.onclick = null;
 }
 
-function savedCaptureRow(job) {
+function savedCaptureRow(job, canCompare = true) {
     const row = document.createElement('li');
     const button = document.createElement('button');
     button.type = 'button';
@@ -786,7 +816,7 @@ function savedCaptureRow(job) {
         loadUrl(job.url, { savedJobId: job.id, hit: job.hit });
     });
     row.append(button);
-    if (state.currentMarkdown !== null && job.id !== state.currentJobId) {
+    if (canCompare && state.currentMarkdown !== null && job.id !== state.currentJobId) {
         const compare = textNode('button', 'Compare');
         compare.type = 'button';
         compare.className = 'export-btn';
@@ -851,7 +881,7 @@ async function listSavedCaptures(offset = 0, filters = new FormData(elements.sav
         const { items, total } = await response.json();
         signal.throwIfAborted();
         const end = offset + items.length;
-        savedResults.replaceChildren(...items.map(savedCaptureRow));
+        savedResults.replaceChildren(...items.map(job => savedCaptureRow(job)));
         savedResults.scrollTop = 0;
         savedStatus.textContent = items.length ? `${offset + 1}–${end} of ${total}` : 'No completed captures found.';
         savedPrevious.disabled = offset === 0;
@@ -860,6 +890,427 @@ async function listSavedCaptures(offset = 0, filters = new FormData(elements.sav
         savedNext.onclick = () => listSavedCaptures(end, filters);
     } catch (error) {
         if (!signal.aborted) savedStatus.textContent = error.message;
+    }
+}
+
+// Crawl observation has its own lifetime. Reading a child never submits it again,
+// and closing the workspace stops polling without cancelling server-side work.
+function crawlElement(name) {
+    return document.getElementById(`crawl-${name}`);
+}
+
+function crawlActive(snapshot) {
+    return ['pending', 'running'].includes(snapshot?.status);
+}
+
+function stopCrawlObservation() {
+    crawlStatusController?.abort();
+    crawlStatusController = null;
+    clearTimeout(crawlPollTimer);
+    crawlPollTimer = null;
+}
+
+function updateCrawlControls() {
+    const pending = crawlState.admission !== null;
+    crawlElement('options').disabled = pending || crawlSubmitController !== null;
+    crawlElement('recover').hidden = !pending;
+    crawlElement('recover').disabled = crawlSubmitController !== null;
+    crawlElement('cancel').disabled = !crawlActive(crawlState.snapshot) ||
+        crawlState.snapshot.cancel_requested || crawlCancelController !== null;
+    crawlElement('cancel').textContent = crawlCancelController ||
+        (crawlActive(crawlState.snapshot) && crawlState.snapshot.cancel_requested)
+        ? 'Stopping crawl…' : 'Stop crawl';
+    crawlElement('search-run').disabled = !crawlState.snapshot || crawlSearchController !== null;
+    const payload = crawlState.admission?.payload;
+    const label = (control, value) => Array.from(control.options || []).find(option => option.value === value)?.textContent || value;
+    const mode = payload?.capture_mode || (payload ? 'screenshot' : elements.captureMode.value);
+    const policy = payload ? (payload.ocr_policy || '') : elements.ocrPolicy.value;
+    const profile = payload ? payload.profile_id : elements.profileSelect.value;
+    crawlElement('settings').textContent = [
+        label(elements.captureMode, mode), label(elements.ocrPolicy, policy) || 'Server default OCR',
+        profile ? `Saved login: ${profile}` : 'No saved login',
+    ].filter(Boolean).join(' · ');
+}
+
+function clearCrawlSearch() {
+    crawlSearchController?.abort();
+    crawlSearchController = null;
+    crawlElement('search-results').replaceChildren();
+    crawlElement('search-status').textContent = '';
+    for (const name of ['search-previous', 'search-next']) {
+        crawlElement(name).disabled = true;
+        crawlElement(name).onclick = null;
+    }
+    updateCrawlControls();
+}
+
+function closeCrawls() {
+    stopCrawlObservation();
+    crawlListController?.abort();
+    crawlListController = null;
+    if (crawlSubmitController && crawlState.admission) {
+        crawlElement('start-status').textContent = 'Submission interrupted. Recover it with the original settings and operation key.';
+    }
+    crawlSubmitController?.abort();
+    crawlSubmitController = null;
+    crawlCancelController?.abort();
+    crawlCancelController = null;
+    clearCrawlSearch();
+    crawlState.view++;
+    if (elements.crawlDialog.open) elements.crawlDialog.close();
+    updateCrawlControls();
+}
+
+function resetCrawls() {
+    closeCrawls();
+    Object.assign(crawlState, {
+        admission: null, selectedId: null, snapshot: null,
+        listOffset: 0, pageOffset: 0, pageSignature: '',
+    });
+    crawlElement('detail').hidden = true;
+    for (const name of ['list', 'pages', 'search-results']) crawlElement(name).replaceChildren();
+    for (const name of ['start-status', 'list-status', 'selected', 'identity', 'status', 'counts', 'pages-status', 'search-status']) {
+        crawlElement(name).textContent = '';
+    }
+    for (const name of ['list-previous', 'list-next', 'pages-previous', 'pages-next']) {
+        crawlElement(name).disabled = true;
+        crawlElement(name).onclick = null;
+    }
+    crawlElement('url').value = '';
+    crawlElement('query').value = '';
+    crawlElement('limit').value = '10';
+    crawlElement('depth').value = '1';
+    crawlElement('parallel').value = '1';
+    crawlElement('same-site').checked = true;
+    updateCrawlControls();
+    crawlElement('settings').textContent = '';
+}
+
+function openCrawls() {
+    if (!crawlElement('url').value && /^https?:\/\//i.test(state.currentUrl || elements.urlInput.value)) {
+        crawlElement('url').value = state.currentUrl || elements.urlInput.value;
+    }
+    if (!elements.crawlDialog.open) elements.crawlDialog.showModal();
+    updateCrawlControls();
+    listCrawls(crawlState.listOffset);
+    if (crawlState.selectedId) openCrawl(crawlState.selectedId);
+    else crawlElement('url').focus();
+}
+
+async function crawlRequest(path, signal, { body, key } = {}) {
+    const response = await fetch(path, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: authHeaders({
+            ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+            ...(key ? { 'Idempotency-Key': key } : {}),
+        }),
+        body: body === undefined ? undefined : JSON.stringify(body),
+        credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal,
+    });
+    const data = await response.json();
+    signal.throwIfAborted();
+    if (!response.ok) {
+        const message = response.status === 401 ? 'Sign in to access your crawls.'
+            : data.detail?.message || (typeof data.detail === 'string' ? data.detail : `HTTP ${response.status}`);
+        const error = new Error(message);
+        error.status = response.status;
+        throw error;
+    }
+    return data;
+}
+
+function crawlUrl(value) {
+    const url = new URL(value);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
+        throw new Error('Use an HTTP or HTTPS URL without embedded credentials.');
+    }
+    return url;
+}
+
+function validCrawlId(value) {
+    return typeof value === 'string' && value.trim().length > 0;
+}
+
+function validateCrawlSummary(data, id = null) {
+    if (!data || !validCrawlId(data.crawl_id) || (id !== null && data.crawl_id !== id) ||
+        !CRAWL_STATES.includes(data.status) || typeof data.seed_url !== 'string' ||
+        !['completed', 'failed', 'active', 'pending', 'max_pages', 'max_depth', 'max_concurrency'].every(
+            key => Number.isSafeInteger(data[key]) && data[key] >= 0,
+        )) throw new Error('The crawl response has an invalid identity or progress.');
+    crawlUrl(data.seed_url);
+}
+
+async function submitCrawl(event) {
+    event?.preventDefault();
+    if (crawlSubmitController || !elements.crawlDialog.open) return;
+    let operation = crawlState.admission;
+    try {
+        if (!operation) {
+            const url = crawlUrl(crawlElement('url').value.trim());
+            const integer = (name, min, max) => {
+                const raw = crawlElement(name).value;
+                const value = Number(raw);
+                if (!raw.trim() || !Number.isSafeInteger(value) || value < min || value > max) {
+                    throw new Error(`Choose ${name} between ${min} and ${max}.`);
+                }
+                return value;
+            };
+            const payload = {
+                url: url.href, max_pages: integer('limit', 1, 200), max_depth: integer('depth', 0, 2),
+                max_concurrency: integer('parallel', 1, 16),
+                domain_allowlist: crawlElement('same-site').checked ? [url.hostname] : [],
+                respect_robots_txt: true, crawl_delay_ms: 500, reuse_cache: true,
+            };
+            if (elements.captureMode.value !== 'screenshot') payload.capture_mode = elements.captureMode.value;
+            if (elements.ocrPolicy.value) payload.ocr_policy = elements.ocrPolicy.value;
+            if (elements.profileSelect.value) payload.profile_id = elements.profileSelect.value;
+            operation = newOperation(payload);
+            crawlState.admission = operation;
+        }
+    } catch (error) {
+        crawlElement('start-status').textContent = `Could not start crawl. ${error.message}`;
+        return;
+    }
+    const controller = new AbortController();
+    crawlSubmitController = controller;
+    const { signal } = controller;
+    const view = crawlState.view;
+    updateCrawlControls();
+    crawlElement('start-status').textContent = 'Submitting crawl…';
+    try {
+        const data = await crawlRequest('/jobs/crawl', signal, { body: operation.payload, key: operation.key });
+        if (!validCrawlId(data.crawl_id) || !CRAWL_STATES.includes(data.status) ||
+            crawlUrl(data.seed_url).href !== operation.payload.url) {
+            throw new Error('The server did not return a valid crawl receipt.');
+        }
+        crawlState.admission = null;
+        crawlElement('start-status').textContent = `Crawl accepted · ${data.crawl_id}`;
+        listCrawls(0);
+        if (crawlState.view === view) await openCrawl(data.crawl_id);
+    } catch (error) {
+        if (signal.aborted) return;
+        // Explicit request refusals can be corrected. Network errors, malformed
+        // receipts and retryable HTTP responses retain the exact operation.
+        if ([400, 401, 403, 404, 410, 422].includes(error.status)) {
+            crawlState.admission = null;
+            crawlElement('start-status').textContent = `Crawl refused. ${error.message}`;
+        } else {
+            crawlElement('start-status').textContent = `Could not confirm submission. ${error.message} Recover submission to reuse the same request.`;
+        }
+    } finally {
+        if (crawlSubmitController === controller) {
+            crawlSubmitController = null;
+            updateCrawlControls();
+        }
+    }
+}
+
+async function listCrawls(offset = 0) {
+    if (!elements.crawlDialog.open) return;
+    crawlListController?.abort();
+    const controller = new AbortController();
+    crawlListController = controller;
+    const { signal } = controller;
+    crawlState.listOffset = offset;
+    const previous = crawlElement('list-previous'), next = crawlElement('list-next');
+    previous.disabled = next.disabled = true;
+    previous.onclick = next.onclick = null;
+    crawlElement('list').replaceChildren();
+    crawlElement('list-status').textContent = 'Reading saved crawls…';
+    try {
+        const data = await crawlRequest(`/crawl?limit=${CRAWL_LIST_LIMIT}&offset=${offset}`, signal);
+        if (!Array.isArray(data.items) || data.items.length > CRAWL_LIST_LIMIT ||
+            !Number.isSafeInteger(data.total) || data.total < 0) throw new Error('Invalid crawl list.');
+        data.items.forEach(item => validateCrawlSummary(item));
+        for (const item of data.items) {
+            const row = textNode('li', '');
+            const button = textNode('button', item.seed_url);
+            button.type = 'button';
+            button.className = 'crawl-open';
+            button.append(textNode('small', `${item.status} · ${item.completed} completed · ${item.failed} failed · ${item.crawl_id}`));
+            button.addEventListener('click', () => openCrawl(item.crawl_id, true));
+            row.append(button);
+            crawlElement('list').append(row);
+        }
+        const end = offset + data.items.length;
+        crawlElement('list-status').textContent = data.items.length ? `Crawls ${offset + 1}–${end} of ${data.total}` : 'No saved crawls on this page.';
+        previous.disabled = offset === 0;
+        next.disabled = end >= data.total || !data.items.length;
+        previous.onclick = () => listCrawls(Math.max(0, offset - CRAWL_LIST_LIMIT));
+        next.onclick = () => listCrawls(end);
+    } catch (error) {
+        if (!signal.aborted) crawlElement('list-status').textContent = `Could not list crawls. ${error.message}`;
+    }
+}
+
+function renderCrawlPages(offset = crawlState.pageOffset) {
+    const snapshot = crawlState.snapshot;
+    if (!snapshot) return;
+    const rows = snapshot.results;
+    offset = Math.max(0, Math.min(offset, Math.floor(Math.max(0, rows.length - 1) / CRAWL_PAGE_LIMIT) * CRAWL_PAGE_LIMIT));
+    crawlState.pageOffset = offset;
+    const page = rows.slice(offset, offset + CRAWL_PAGE_LIMIT);
+    const signature = JSON.stringify([offset, page]);
+    // Leave focused page buttons in place when a poll changes only counters.
+    if (signature !== crawlState.pageSignature) {
+        crawlState.pageSignature = signature;
+        crawlElement('pages').replaceChildren();
+        for (const item of page) {
+            const row = textNode('li', '');
+            row.append(textNode('p', item.url));
+            row.append(textNode('small', `${item.status === 'pending' ? 'Capturing' : item.status} · depth ${item.depth}`));
+            if (item.error) row.append(textNode('p', item.error));
+            if (item.status === 'success' && validCrawlId(item.job_id)) {
+                const button = textNode('button', 'Open capture');
+                button.type = 'button';
+                button.className = 'export-btn';
+                button.addEventListener('click', () => loadUrl(item.url, { savedJobId: item.job_id }));
+                row.append(button);
+            }
+            crawlElement('pages').append(row);
+        }
+    }
+    crawlElement('pages-status').textContent = page.length ? `Pages ${offset + 1}–${offset + page.length} of ${rows.length}` : 'No page captures have started yet.';
+    const previous = crawlElement('pages-previous'), next = crawlElement('pages-next');
+    previous.disabled = offset === 0;
+    next.disabled = offset + page.length >= rows.length;
+    previous.onclick = () => renderCrawlPages(offset - CRAWL_PAGE_LIMIT);
+    next.onclick = () => renderCrawlPages(offset + CRAWL_PAGE_LIMIT);
+}
+
+function renderCrawlSnapshot(data) {
+    validateCrawlSummary(data, crawlState.selectedId);
+    if (!Array.isArray(data.results) || data.results.length > 200 || data.results.some(item =>
+        typeof item.url !== 'string' || !['success', 'failed', 'cancelled', 'pending', 'skipped'].includes(item.status)
+    )) throw new Error('Invalid crawl page outcomes.');
+    crawlState.snapshot = data;
+    crawlElement('selected').textContent = data.seed_url;
+    crawlElement('identity').textContent = `${data.crawl_id} · page limit ${data.max_pages} · depth ${data.max_depth} · parallel captures ${data.max_concurrency}`;
+    crawlElement('status').textContent = [
+        data.status, data.cancel_requested && crawlActive(data) && 'Cancellation requested; waiting for active captures to stop', data.error,
+    ].filter(Boolean).join(' · ');
+    crawlElement('counts').textContent = `${data.completed} completed · ${data.failed} failed · ${data.active} active · ${data.pending} queued`;
+    renderCrawlPages();
+    updateCrawlControls();
+}
+
+async function pollCrawl(id, controller) {
+    const { signal } = controller;
+    try {
+        const data = await crawlRequest(`/crawl/${encodeURIComponent(id)}`, signal);
+        if (crawlState.selectedId !== id) return;
+        renderCrawlSnapshot(data);
+        if (crawlActive(data)) crawlPollTimer = setTimeout(() => pollCrawl(id, controller), CRAWL_POLL_MS);
+    } catch (error) {
+        if (!signal.aborted) crawlElement('status').textContent = `Progress updates paused. ${error.message} Use Refresh progress to retry.`;
+    }
+}
+
+async function openCrawl(id, focus = false) {
+    if (!id || !elements.crawlDialog.open) return;
+    stopCrawlObservation();
+    crawlCancelController?.abort();
+    crawlCancelController = null;
+    crawlState.view++;
+    if (crawlState.selectedId !== id) {
+        clearCrawlSearch();
+        crawlElement('query').value = '';
+        crawlState.snapshot = null;
+        crawlState.pageOffset = 0;
+        crawlState.pageSignature = '';
+        crawlElement('pages').replaceChildren();
+        crawlElement('selected').textContent = 'Selected crawl';
+        crawlElement('identity').textContent = '';
+        crawlElement('counts').textContent = '';
+        crawlElement('pages-status').textContent = '';
+    }
+    crawlState.selectedId = id;
+    crawlElement('detail').hidden = false;
+    crawlElement('status').textContent = 'Reading crawl progress…';
+    updateCrawlControls();
+    const controller = new AbortController();
+    crawlStatusController = controller;
+    await pollCrawl(id, controller);
+    if (focus && !controller.signal.aborted) crawlElement('selected').focus();
+}
+
+async function cancelCrawl() {
+    if (!crawlActive(crawlState.snapshot) || crawlState.snapshot.cancel_requested || crawlCancelController) return;
+    const id = crawlState.selectedId;
+    stopCrawlObservation();
+    const controller = new AbortController();
+    crawlCancelController = controller;
+    const { signal } = controller;
+    crawlElement('status').textContent = 'Requesting cancellation…';
+    updateCrawlControls();
+    try {
+        const data = await crawlRequest(`/crawl/${encodeURIComponent(id)}/cancel`, signal, { body: {} });
+        if (crawlState.selectedId !== id) return;
+        renderCrawlSnapshot(data);
+        crawlCancelController = null;
+        if (crawlActive(data)) await openCrawl(id);
+        listCrawls(crawlState.listOffset);
+    } catch (error) {
+        if (!signal.aborted) crawlElement('status').textContent = `Could not confirm cancellation. ${error.message} Refresh progress or retry Stop crawl.`;
+    } finally {
+        if (crawlCancelController === controller) crawlCancelController = null;
+        if (!signal.aborted) updateCrawlControls();
+    }
+}
+
+async function searchCrawl(offset = 0, query = crawlElement('query').value.trim(), cursors = []) {
+    const id = crawlState.selectedId;
+    if (!id || !query || !elements.crawlDialog.open) return;
+    clearCrawlSearch();
+    const controller = new AbortController();
+    crawlSearchController = controller;
+    const { signal } = controller;
+    updateCrawlControls();
+    crawlElement('search-status').textContent = 'Searching completed captures in this crawl…';
+    try {
+        const data = await crawlRequest('/jobs/search', signal, { body: {
+            query, crawl_id: id, state: 'DONE', mode: 'lexical', distinct_revisions: true,
+            limit: CRAWL_LIST_LIMIT, context_chars: 100, cursor: cursors.at(-1),
+        } });
+        if (crawlState.selectedId !== id) return;
+        if (data.query !== query || !Array.isArray(data.matches) || data.matches.length > CRAWL_LIST_LIMIT ||
+            (data.next_cursor != null && (typeof data.next_cursor !== 'string' || !data.next_cursor))) {
+            throw new Error('Invalid crawl search response.');
+        }
+        for (const hit of data.matches) {
+            if (!validCrawlId(hit.job_id) || hit.state !== 'DONE' || typeof hit.url !== 'string' ||
+                typeof hit.quote !== 'string' || !hit.quote || !/^[a-f0-9]{64}$/.test(hit.markdown_sha256) ||
+                !Number.isSafeInteger(hit.match_start) || hit.match_start < 0 ||
+                !Number.isSafeInteger(hit.match_end) || hit.match_end <= hit.match_start) {
+                throw new Error('A search result has no verifiable source.');
+            }
+        }
+        crawlElement('search-results').replaceChildren(...data.matches.map(hit => savedCaptureRow({
+            id: hit.job_id, url: hit.url, hit,
+        }, false)));
+        const end = offset + data.matches.length;
+        crawlElement('search-status').textContent = [
+            data.matches.length ? `Matches ${offset + 1}–${end}` : 'No matches in this crawl’s completed captures.',
+            `${data.total_scanned} captures searched`, data.unreadable && `${data.unreadable} unreadable`,
+            data.oversized && `${data.oversized} exceed the source size limit`,
+            (data.partial || data.unreadable || data.oversized) && 'Results may be incomplete',
+            data.rank_window_exhausted && 'Refine your search for more results',
+            ...(Array.isArray(data.warnings) ? data.warnings.filter(warning => typeof warning === 'string') : []),
+        ].filter(Boolean).join(' · ');
+        const previous = crawlElement('search-previous'), next = crawlElement('search-next');
+        previous.disabled = !cursors.length;
+        next.disabled = !data.next_cursor;
+        previous.onclick = () => searchCrawl(Math.max(0, offset - CRAWL_LIST_LIMIT), query, cursors.slice(0, -1));
+        next.onclick = () => searchCrawl(end, query, [...cursors, data.next_cursor]);
+    } catch (error) {
+        if (!signal.aborted) crawlElement('search-status').textContent = error.status === 409
+            ? 'The crawl’s captured content changed. Search again for current results.'
+            : `Could not search this crawl. ${error.message}`;
+    } finally {
+        if (crawlSearchController === controller) {
+            crawlSearchController = null;
+            updateCrawlControls();
+        }
     }
 }
 
@@ -1662,6 +2113,7 @@ async function verifiedExcerptOffset(markdown, hit) {
 }
 
 async function loadUrl(url, options = {}) {
+    if (elements.crawlDialog?.open) closeCrawls();
     closeReader();
     readerHit = null;
     const { skipHistory = false, reuseCache = true, resumeCapture = null, savedJobId = null } = options;
@@ -2277,6 +2729,7 @@ function updateProgress(percentage, text = '') {
 // ============================================================================
 
 function handleKeyboardShortcuts(e) {
+    if (elements.crawlDialog?.open) return;
     if (elements.reprocessDialog?.open) return;
     if (elements.savedDialog.open || elements.exportPreview?.open || elements.sourceDialog?.open) return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && state.currentMarkdown !== null) {

@@ -75,8 +75,9 @@
         <!-- Status bar (below chrome, above content) -->
         <div class="profile-controls">
             <button id="saved-btn" type="button" class="export-btn" aria-haspopup="dialog">Saved captures</button>
+            <button id="crawl-btn" type="button" class="export-btn" aria-haspopup="dialog">Site crawls</button>
             <label>Capture
-                <select id="capture-mode" name="capture_mode" title="PDF capture uses direct downloads without saved logins">
+                <select id="capture-mode" name="capture_mode" title="PDF downloads can use saved login cookies. For protected download URLs, choose PDF document.">
                     <option value="screenshot">Web page</option>
                     <option value="auto">Auto (web page or PDF)</option>
                     <option value="pdf">PDF document</option>
@@ -221,6 +222,88 @@
             <button type="button" class="export-btn" id="saved-next" disabled>Next</button>
         </div>
         <ol id="saved-results"></ol>
+    </dialog>
+
+    <dialog id="crawl-workspace" aria-labelledby="crawl-title" class="export-preview">
+        <div class="export-preview-heading">
+            <div>
+                <h2 id="crawl-title">Site crawls</h2>
+                <p>Capture linked pages, reopen saved crawls, and search their completed captures. Closing this window leaves the crawl running.</p>
+            </div>
+            <button id="crawl-close" type="button" class="export-btn">Close</button>
+        </div>
+        <div class="crawl-body">
+            <form id="crawl-create" autocomplete="off">
+                <fieldset id="crawl-options">
+                    <legend>New crawl</legend>
+                    <label class="crawl-url">Starting URL
+                        <input id="crawl-url" type="url" required placeholder="https://example.com/guide" autocomplete="off">
+                    </label>
+                    <label>Maximum pages
+                        <input id="crawl-limit" type="number" min="1" max="200" step="1" value="10" required>
+                    </label>
+                    <label>Link depth
+                        <select id="crawl-depth">
+                            <option value="0">Starting page only</option>
+                            <option value="1" selected>One link from the start</option>
+                            <option value="2">Two links from the start</option>
+                        </select>
+                    </label>
+                    <label>Parallel captures
+                        <input id="crawl-parallel" type="number" min="1" max="16" step="1" value="1" required>
+                    </label>
+                    <label class="crawl-scope"><input id="crawl-same-site" type="checkbox" checked> Seed hostname and subdomains only</label>
+                    <p id="crawl-settings" class="crawl-help"></p>
+                    <p class="crawl-help">Each page uses the capture mode, OCR policy, and saved login selected above. Crawls respect robots.txt and space new captures at least half a second apart.</p>
+                    <button id="crawl-start" type="submit" class="export-btn">Start crawl</button>
+                </fieldset>
+            </form>
+            <div class="crawl-actions">
+                <p id="crawl-start-status" role="status" aria-live="polite"></p>
+                <button id="crawl-recover" type="button" class="export-btn" hidden>Recover submission</button>
+            </div>
+            <section aria-labelledby="crawl-list-title">
+                <div class="crawl-actions">
+                    <h3 id="crawl-list-title">Saved crawls</h3>
+                    <button id="crawl-list-refresh" type="button" class="export-btn">Refresh list</button>
+                </div>
+                <div class="crawl-actions">
+                    <p id="crawl-list-status" role="status" aria-live="polite"></p>
+                    <button id="crawl-list-previous" type="button" class="export-btn" disabled>Previous crawls</button>
+                    <button id="crawl-list-next" type="button" class="export-btn" disabled>Next crawls</button>
+                </div>
+                <ol id="crawl-list" class="crawl-results" aria-label="Saved crawls"></ol>
+            </section>
+            <section id="crawl-detail" aria-labelledby="crawl-selected" hidden>
+                <h3 id="crawl-selected" tabindex="-1">Selected crawl</h3>
+                <p id="crawl-identity" class="crawl-help"></p>
+                <div class="crawl-actions">
+                    <p id="crawl-status" role="status" aria-live="polite"></p>
+                    <button id="crawl-refresh" type="button" class="export-btn">Refresh progress</button>
+                    <button id="crawl-cancel" type="button" class="export-btn" disabled>Stop crawl</button>
+                </div>
+                <p id="crawl-counts"></p>
+                <div class="crawl-actions">
+                    <p id="crawl-pages-status" role="status"></p>
+                    <button id="crawl-pages-previous" type="button" class="export-btn" disabled>Previous pages</button>
+                    <button id="crawl-pages-next" type="button" class="export-btn" disabled>Next pages</button>
+                </div>
+                <ol id="crawl-pages" class="crawl-results" aria-label="Crawl page outcomes"></ol>
+                <form id="crawl-search" role="search" autocomplete="off">
+                    <label for="crawl-query">Search this crawl</label>
+                    <div class="crawl-actions">
+                        <input id="crawl-query" type="search" required maxlength="512" placeholder='Words or "exact phrase"'>
+                        <button id="crawl-search-run" type="submit" class="export-btn" disabled>Search captured text</button>
+                    </div>
+                </form>
+                <div class="crawl-actions">
+                    <p id="crawl-search-status" role="status" aria-live="polite"></p>
+                    <button id="crawl-search-previous" type="button" class="export-btn" disabled>Previous matches</button>
+                    <button id="crawl-search-next" type="button" class="export-btn" disabled>Next matches</button>
+                </div>
+                <ol id="crawl-search-results" class="crawl-results" aria-label="Crawl search matches"></ol>
+            </section>
+        </div>
     </dialog>
 
     <dialog id="compare-captures" class="export-preview" aria-labelledby="compare-title">
