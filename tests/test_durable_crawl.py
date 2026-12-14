@@ -2431,3 +2431,129 @@ async def test_crawl_export_api_holds_capacity_during_send_and_releases_after_di
             sending.cancel()
             await asyncio.gather(sending, return_exceptions=True)
         response.document.release()
+
+
+# Crawl continuation API tests
+
+@pytest.fixture
+async def crawl_resume_http(tmp_path, monkeypatch):
+    """A partial real crawl with one completed, one failed, and one unvisited URL."""
+    import app.main as api
+
+    storage = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store = Store(storage)
+    calls = Counter()
+
+    async def runner(**kwargs):
+        url, job_id = kwargs["url"], kwargs["job_id"]
+        calls[url] += 1
+        if url.endswith("/1-retry") and calls[url] == 1:
+            raise RuntimeError("Authored transient capture failure")
+        result, artifacts = await _fake_runner(**kwargs)
+        links = ["https://example.com/1-retry", "https://example.com/2-later"] if url == "https://example.com/" else []
+        store.write_links(job_id=job_id, links=[{"href": link, "text": "Continue"} for link in links])
+        result.manifest.artifact_sha256 = store.capture_file_hashes(job_id)
+        store.write_manifest(job_id=job_id, manifest=result.manifest)
+        return result, artifacts
+
+    with store.session() as session:
+        alice, _ = create_api_key(session, "Alice", owner="alice", rate_limit=1000)
+        bob, _ = create_api_key(session, "Bob", owner="bob", rate_limit=1000)
+    manager = JobManager(store=store, runner=runner)
+    crawler = CrawlOrchestrator(job_manager=manager)
+    monkeypatch.setattr(api, "store", store)
+    monkeypatch.setattr(api, "settings", replace(api.settings, REQUIRE_API_KEY=True))
+    monkeypatch.setattr(api, "JOB_MANAGER", manager)
+    monkeypatch.setattr(api, "_crawler", crawler)
+    headers = {api.settings.API_KEY_HEADER: alice}
+    other_headers = {api.settings.API_KEY_HEADER: bob}
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as client:
+            started = await client.post("/jobs/crawl", headers=headers, json={
+                "url": "https://example.com/", "max_pages": 2, "max_depth": 1,
+                "respect_robots_txt": False, "crawl_delay_ms": 0, "reuse_cache": False,
+            })
+            assert started.status_code == 202, started.text
+            source_id = started.json()["crawl_id"]
+            with queued_owner("owner:alice"):
+                source = await wait_status(crawler, source_id, timeout=15)
+            assert (source["completed"], source["failed"], source["pending"]) == (1, 1, 1)
+            yield store, crawler, calls, source, client, headers, other_headers
+    finally:
+        await crawler.shutdown()
+        await manager.shutdown()
+        await store.aclose()
+
+
+async def test_crawl_continuation_api_reuses_successes_and_publishes_a_new_complete_corpus(crawl_resume_http):
+    store, crawler, calls, source, client, headers, other_headers = crawl_resume_http
+    source_id = source["crawl_id"]
+    original = await client.get(f"/crawl/{source_id}/export.jsonl", headers=headers)
+    assert original.status_code == 200, original.text
+    keyed = {**headers, "Idempotency-Key": "resume-original"}
+    resumed = await client.post(f"/crawl/{source_id}/resume", headers=keyed, json={"max_pages": 3})
+    assert resumed.status_code == 202, resumed.text
+    receipt = resumed.json()
+    assert receipt["source_crawl_id"] == source_id and receipt["crawl_id"] != source_id
+    assert receipt["reused_pages"] == 1
+    new_id = receipt["crawl_id"]
+    with queued_owner("owner:alice"):
+        result = await wait_status(crawler, new_id, timeout=15)
+    assert (result["completed"], result["failed"], result["pending"]) == (3, 0, 0)
+    assert calls == Counter({"https://example.com/": 1, "https://example.com/1-retry": 2, "https://example.com/2-later": 1})
+    original_child = next(row["job_id"] for row in source["results"] if row["status"] == "success")
+    assert next(row["job_id"] for row in result["results"] if row["url"] == source["seed_url"]) == original_child
+    assert (await client.get(f"/crawl/{source_id}/export.jsonl", headers=headers)).content == original.content
+    exported = await client.get(f"/crawl/{new_id}/export.jsonl", headers=headers)
+    assert exported.status_code == 200, exported.text
+    corpus = [json.loads(line) for line in exported.content.splitlines()]
+    assert corpus[0]["capture_count"] == 3 and corpus[-1]["counts"]["success"] == 3
+    assert corpus[0]["source_crawl_id"] == source_id and corpus[0]["reused_pages"] == 1
+    assert corpus[-1]["counts"]["failed"] == corpus[-1]["counts"]["pending"] == 0
+    assert original_child in {row.get("job_id") for row in corpus}
+    replay = await client.post(f"/crawl/{source_id}/resume", headers=keyed, json={"max_pages": 3})
+    assert replay.status_code == 202 and replay.json()["crawl_id"] == new_id
+    conflict = await client.post(f"/crawl/{source_id}/resume", headers=keyed, json={"max_pages": 4})
+    assert conflict.status_code == 409
+    assert (await client.get(f"/crawl/{new_id}", headers=other_headers)).status_code == 404
+    # The independently owned admitted parent remains recoverable even when
+    # its original source grant is later revoked; a new operation cannot reuse it.
+    with store.session() as session:
+        grant = session.get(ResourceOwner, f"crawl:{source_id}")
+        assert grant is not None
+        session.delete(grant)
+        session.commit()
+    recovered = await client.post(f"/crawl/{source_id}/resume", headers=keyed, json={"max_pages": 3})
+    assert recovered.status_code == 202 and recovered.json()["crawl_id"] == new_id
+    refused = await client.post(f"/crawl/{source_id}/resume", headers={**headers, "Idempotency-Key": "new-resume"}, json={"max_pages": 3})
+    assert refused.status_code == 404
+
+
+@pytest.mark.parametrize("refusal", ["other-owner", "revoked-child", "tampered-markdown", "too-small"])
+async def test_crawl_continuation_api_refuses_invalid_reuse_without_new_capture(crawl_resume_http, refusal):
+    store, _, calls, source, client, headers, other_headers = crawl_resume_http
+    source_id = source["crawl_id"]
+    expected_status = 409
+    if refusal == "other-owner":
+        headers = other_headers
+        expected_status = 404
+    elif refusal == "revoked-child":
+        child_id = next(row["job_id"] for row in source["results"] if row["status"] == "success")
+        with store.session() as session:
+            grant = session.get(ResourceOwner, f"job:{child_id}")
+            assert grant is not None
+            session.delete(grant)
+            session.commit()
+        expected_status = 404
+    elif refusal == "tampered-markdown":
+        child_id = next(row["job_id"] for row in source["results"] if row["status"] == "success")
+        store.write_markdown(job_id=child_id, content="Unpublished replacement", index_sections=False)
+    before = dict(calls)
+    response = await client.post(
+        f"/crawl/{source_id}/resume", headers={**headers, "Idempotency-Key": "refused-resume"},
+        json={"max_pages": 1 if refusal == "too-small" else 3},
+    )
+    assert response.status_code == expected_status, response.text
+    with store.engine.connect() as connection:
+        assert connection.exec_driver_sql("SELECT count(*) FROM crawl_runs").scalar_one() == 1
+    assert calls == before

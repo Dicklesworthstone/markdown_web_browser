@@ -1658,7 +1658,7 @@ class Store:
         if (
             not isinstance(admission, CaptureAdmission)
             or not isinstance(admission.operation, str)
-            or admission.operation not in {"capture", "reprocess", "batch", "crawl"}
+            or admission.operation not in {"capture", "reprocess", "batch", "crawl", "crawl_resume"}
             or any(
                 not isinstance(value, str) or re.fullmatch(r"[a-f0-9]{64}", value) is None
                 for value in (admission.key_sha256, admission.request_sha256)
@@ -1718,7 +1718,7 @@ class Store:
         if not isinstance(job_id, str) or not job_id:
             raise CaptureAdmissionGone("Capture admission target is unavailable")
         crawl = None
-        if operation == "crawl":
+        if operation in {"crawl", "crawl_resume"}:
             from app.crawl_store import CrawlStore
 
             try:
@@ -1766,13 +1766,21 @@ class Store:
                 raise ValueError("Capture admission result is not canonical")
             if operation == "batch" and result != {"batch_id": job_id}:
                 raise ValueError("Batch admission result conflicts with its parent")
-            if operation == "crawl":
+            if operation in {"crawl", "crawl_resume"}:
                 from app.crawl_store import CrawlStore
 
-                if crawl is None or result != {
+                expected_crawl = {
                     "crawl_id": job_id,
-                    "configuration_sha256": CrawlStore.admission_configuration_digest(crawl.config, crawl.options),
-                }:
+                    "configuration_sha256": (
+                        CrawlStore.admission_configuration_digest(crawl.config, crawl.options)
+                        if crawl is not None else None
+                    ),
+                }
+                if operation == "crawl_resume" and crawl is not None:
+                    expected_crawl.update(source_crawl_id=crawl.source_crawl_id, reused_pages=crawl.reused_pages)
+                    if not crawl.source_crawl_id or type(result.get("reused_pages")) is not int:
+                        raise ValueError("Crawl continuation lineage is invalid")
+                if crawl is None or result != expected_crawl:
                     raise ValueError("Crawl admission result conflicts with its parent")
         except (TypeError, ValueError, UnicodeError, RecursionError):
             raise CaptureAdmissionGone("Capture admission result is unavailable") from None

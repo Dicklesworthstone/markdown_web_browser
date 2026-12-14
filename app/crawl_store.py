@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
 
 
 CRAWL_ADMISSION_MAX_BYTES = 1024 * 1024
+_RESUME_SLOTS = threading.BoundedSemaphore(2)
 # ResourceOwner is SQLModel's existing resourceowner table. Keep this predicate
 # inside every bounded parent selection, so revoked parents cannot fill a page.
 _CRAWL_GRANTED = (
@@ -41,6 +43,15 @@ class CrawlNotFoundError(LookupError):
     """The requested crawl is absent or unavailable to this owner."""
 
 
+class CrawlResumeError(RuntimeError):
+    """A safe, actionable refusal to continue a saved crawl."""
+
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
 @dataclass(frozen=True)
 class PersistedCrawl:
     crawl_id: str
@@ -52,6 +63,8 @@ class PersistedCrawl:
     finished_at: str | None
     error: str | None
     cancel_requested: bool
+    source_crawl_id: str | None = None
+    reused_pages: int = 0
 
 
 @dataclass(frozen=True)
@@ -110,6 +123,8 @@ def _crawl(row: RowMapping) -> PersistedCrawl:
         finished_at=row["finished_at"],
         error=row["error"],
         cancel_requested=bool(row["cancel_requested"]),
+        source_crawl_id=row.get("source_crawl_id"),
+        reused_pages=row.get("reused_pages", 0),
     )
 
 
@@ -148,15 +163,42 @@ class CrawlStore:
                     "CREATE TABLE IF NOT EXISTS crawl_runs ("
                     "crawl_id TEXT PRIMARY KEY, owner_key TEXT, config TEXT NOT NULL, "
                     "options TEXT NOT NULL, status TEXT NOT NULL, started_at TEXT NOT NULL, "
-                    "finished_at TEXT, error TEXT, cancel_requested INTEGER NOT NULL DEFAULT 0)"
+                    "finished_at TEXT, error TEXT, cancel_requested INTEGER NOT NULL DEFAULT 0, "
+                    "source_crawl_id TEXT, reused_pages INTEGER NOT NULL DEFAULT 0)"
                 )
-                connection.exec_driver_sql(
+                columns = {row[1] for row in connection.exec_driver_sql("PRAGMA table_info(crawl_runs)")}
+                if "source_crawl_id" not in columns:
+                    connection.exec_driver_sql("ALTER TABLE crawl_runs ADD COLUMN source_crawl_id TEXT")
+                if "reused_pages" not in columns:
+                    connection.exec_driver_sql(
+                        "ALTER TABLE crawl_runs ADD COLUMN reused_pages INTEGER NOT NULL DEFAULT 0"
+                    )
+                page_schema = (
                     "CREATE TABLE IF NOT EXISTS crawl_pages ("
                     "crawl_id TEXT NOT NULL REFERENCES crawl_runs(crawl_id), "
                     "url TEXT NOT NULL, depth INTEGER NOT NULL, status TEXT NOT NULL, "
-                    "job_id TEXT UNIQUE, started_at TEXT, error TEXT, "
-                    "discovered_links INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(crawl_id,url))"
+                    "job_id TEXT, started_at TEXT, error TEXT, "
+                    "discovered_links INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(crawl_id,url), "
+                    "UNIQUE(crawl_id,job_id))"
                 )
+                connection.exec_driver_sql(page_schema)
+                legacy_unique = any(
+                    index["unique"] and [row[0] for row in connection.exec_driver_sql(
+                        "SELECT name FROM pragma_index_info(?) ORDER BY seqno", (index["name"],),
+                    )] == ["job_id"]
+                    for index in connection.exec_driver_sql("PRAGMA index_list(crawl_pages)").mappings()
+                )
+                if legacy_unique:
+                    # SQLite cannot drop an inline UNIQUE constraint. Rebuild
+                    # atomically, keeping every journal row and real child ID.
+                    connection.exec_driver_sql("ALTER TABLE crawl_pages RENAME TO crawl_pages_before_resume")
+                    connection.exec_driver_sql(page_schema)
+                    connection.exec_driver_sql(
+                        "INSERT INTO crawl_pages(crawl_id,url,depth,status,job_id,started_at,error,discovered_links) "
+                        "SELECT crawl_id,url,depth,status,job_id,started_at,error,discovered_links "
+                        "FROM crawl_pages_before_resume"
+                    )
+                    connection.exec_driver_sql("DROP TABLE crawl_pages_before_resume")
                 connection.exec_driver_sql(
                     "CREATE INDEX IF NOT EXISTS crawl_runs_active ON crawl_runs(status,started_at)"
                 )
@@ -250,6 +292,12 @@ class CrawlStore:
         if (
             crawl is None or not isinstance(crawl.config, dict) or not isinstance(crawl.options, dict)
             or not isinstance(crawl.config.get("seed_url"), str)
+            or type(crawl.reused_pages) is not int or not 0 <= crawl.reused_pages <= 200
+            or (crawl.source_crawl_id is None and crawl.reused_pages != 0)
+            or (crawl.source_crawl_id is not None and (
+                not isinstance(crawl.source_crawl_id, str) or not crawl.source_crawl_id
+                or crawl.source_crawl_id == crawl.crawl_id
+            ))
         ):
             return None
         seed = connection.exec_driver_sql(
@@ -419,6 +467,210 @@ class CrawlStore:
                 return None
             return self._owned(connection, crawl_id, owner)
 
+    def resume(
+        self, *, source_crawl_id: str, crawl_id: str, owner: str | None,
+        max_pages: int | None, limit: int, admission: CaptureAdmission | None = None,
+    ) -> PersistedCrawl:
+        """Atomically create an independent continuation of a terminal journal.
+
+        Reusing a child means retaining its original capture identity and files.
+        Verification and frontier preparation are bounded, then a writer lock
+        fences the final source/grant check and the new parent plus receipt.
+        """
+        actor = current_owner()
+        if actor is not None and actor != owner:
+            raise CrawlResumeError(404, "crawl_not_found", "Crawl not found.")
+        if max_pages is not None and (type(max_pages) is not int or not 1 <= max_pages <= 200):
+            raise ValueError("Continuation max_pages must be an integer between 1 and 200")
+        owner_scope = None
+        if admission is not None:
+            owner_scope = self.store._capture_admission_scope(owner=owner, admission=admission)
+            payload = self._admission_json({
+                "operation": "crawl_resume", "source_job_id": source_crawl_id,
+                "request": {"max_pages": max_pages},
+            })
+            if admission.operation != "crawl_resume" or hashlib.sha256(payload).hexdigest() != admission.request_sha256:
+                raise ValueError("Crawl continuation conflicts with its admission request")
+            # A consumed key remains recoverable even if the source grant or
+            # old files are later removed. Only the new target authorizes replay.
+            receipt = self.store.fetch_capture_admission(owner=owner, admission=admission)
+            if receipt is not None:
+                from app.store import CaptureAdmissionGone
+
+                original = self.get(receipt.job_id, owner=owner)
+                if original is None:
+                    raise CaptureAdmissionGone("The continued crawl is no longer available")
+                return original
+        if not _RESUME_SLOTS.acquire(blocking=False):
+            raise CrawlCapacityError("Crawl continuation is busy, retry later")
+        try:
+            return self._resume_verified(
+                source_crawl_id=source_crawl_id, crawl_id=crawl_id, owner=owner,
+                max_pages=max_pages, limit=limit, admission=admission, owner_scope=owner_scope,
+            )
+        finally:
+            _RESUME_SLOTS.release()
+
+    def _resume_verified(
+        self, *, source_crawl_id: str, crawl_id: str, owner: str | None,
+        max_pages: int | None, limit: int, admission: CaptureAdmission | None,
+        owner_scope: str | None,
+    ) -> PersistedCrawl:
+        from app.crawl_export import (
+            MAX_EXPORT_BYTES, MAX_EXPORT_PAGES, MAX_METADATA_BYTES,
+            CrawlExportError, _capture_row, _json, _read_file, _snapshot,
+        )
+        from app.crawler import CrawlConfig, CrawlOrchestrator
+        from app.dom_links import source_identity
+        from app.schemas import JobCreateRequest
+        from app.store import CaptureAdmissionConflict, CaptureAdmissionGone, CaptureAdmissionRecord
+
+        cancelled = threading.Event()
+        try:
+            source = _snapshot(self.store, source_crawl_id, owner, cancelled)
+            config = CrawlConfig(**source.crawl.config)
+            if (
+                type(config.max_pages) is not int or not 1 <= config.max_pages <= 200
+                or type(config.max_depth) is not int or not 0 <= config.max_depth <= 2
+                or any(page.depth > config.max_depth for page in source.pages)
+            ):
+                raise ValueError("Invalid source crawl limits")
+            target_limit = config.max_pages if max_pages is None else max_pages
+            if target_limit < config.max_pages:
+                raise CrawlResumeError(409, "crawl_budget_decreased", "Continuation cannot decrease the original page budget.")
+            reused = len(source.records)
+            if reused > config.max_pages:
+                raise ValueError("Source capture count exceeds its budget")
+            if reused >= target_limit:
+                raise CrawlResumeError(
+                    409, "crawl_budget_exhausted", "Increase max_pages above the number of successful pages to continue.",
+                )
+            pages = {page.url: page for page in source.pages}
+            checks = []
+            source_bytes = 0
+            for page in source.pages:
+                if page.status != "success":
+                    continue
+                assert page.job_id is not None
+                capture, bindings = _capture_row(self.store, source.records[page.job_id], cancelled)
+                checks.extend(bindings)
+                manifest = None
+                for path, root, bound, digest in bindings:
+                    if digest is None:
+                        continue
+                    # Count bytes actually consumed, not a racing stat result.
+                    # The final recheck binds these same bytes by their hash.
+                    content = _read_file(path, root, min(bound, MAX_EXPORT_BYTES - source_bytes), cancelled)
+                    if not isinstance(content, bytes) or hashlib.sha256(content).hexdigest() != digest:
+                        raise ValueError("Source changed")
+                    source_bytes += len(content)
+                    if path == bindings[0][0]:
+                        manifest = _json(content)
+                if page.depth >= config.max_depth:
+                    continue
+                if not isinstance(manifest, dict):
+                    raise ValueError("Invalid source manifest")
+                base_url = source_identity(page.url, manifest).get("document_url") or page.url
+                links = CrawlOrchestrator._links_from_payload(capture["links"], base_url=base_url)
+                for url in links:
+                    if url in pages or not CrawlOrchestrator._should_crawl(url, config, page.depth + 1):
+                        continue
+                    if len(pages) >= MAX_EXPORT_PAGES:
+                        raise CrawlResumeError(413, "crawl_resume_too_large", "Continuation frontier exceeds the 10,000 URL limit.")
+                    pages[url] = PersistedPage(url, page.depth + 1, "pending", None, None, None, 0)
+            if not any(page.status in {"failed", "cancelled", "pending"} for page in pages.values()):
+                raise CrawlResumeError(409, "crawl_no_unfinished_pages", "This crawl has no unfinished pages to continue.")
+            try:
+                # A continuation admits new work with the frozen options.
+                # Retired policies refuse it; consumed receipts bypass this.
+                JobCreateRequest(url=config.seed_url, **source.crawl.options)
+            except (TypeError, ValueError) as exc:
+                raise CrawlResumeError(
+                    409, "crawl_request_unavailable", "The saved capture settings are no longer available; create a new crawl with current settings.",
+                ) from exc
+            metadata_bytes = sum(
+                len(page.url.encode("utf-8")) + len((page.job_id or "").encode("utf-8"))
+                + len((page.error or "").encode("utf-8")) for page in pages.values()
+            )
+            if metadata_bytes > MAX_METADATA_BYTES:
+                raise CrawlResumeError(413, "crawl_resume_too_large", "Continuation frontier metadata exceeds its limit.")
+            new_config = {**source.crawl.config, "max_pages": target_limit}
+            config_json = self._admission_json(new_config).decode("utf-8")
+            options_json = self._admission_json(source.crawl.options).decode("utf-8")
+            self._ready()
+            with self.store.session() as session:
+                connection = session.connection()
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                if admission is not None and owner_scope is not None:
+                    receipt = self.store._capture_admission_in_session(
+                        session, owner=owner, owner_scope=owner_scope, admission=admission,
+                    )
+                    if receipt is not None:
+                        original = self.admission_target(connection, crawl_id=receipt.job_id, owner=owner)
+                        if original is None:
+                            raise CaptureAdmissionGone("The continued crawl is no longer available")
+                        return original
+                # This read uses another connection before any inserts. The
+                # reserved writer lock prevents source/grant changes until commit.
+                latest = _snapshot(self.store, source_crawl_id, owner, cancelled)
+                if (latest.crawl, latest.pages, latest.identities) != (source.crawl, source.pages, source.identities):
+                    raise CrawlResumeError(409, "crawl_changed", "The source crawl changed while preparing continuation; retry.")
+                for path, root, bound, digest in checks:
+                    if digest is None:
+                        if os.path.lexists(path):
+                            raise ValueError("Unpublished source appeared")
+                    elif _read_file(path, root, bound, cancelled, digest_only=True) != digest:
+                        raise ValueError("Source changed")
+                active = connection.exec_driver_sql(
+                    "SELECT count(*) FROM crawl_runs WHERE status IN ('pending','running') "
+                    f"AND {_CRAWL_GRANTED}"
+                ).scalar_one()
+                if active >= limit:
+                    raise CrawlCapacityError("Crawl queue unavailable, retry later")
+                connection.exec_driver_sql(
+                    "INSERT INTO crawl_runs(crawl_id,owner_key,config,options,status,started_at,source_crawl_id,reused_pages) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (crawl_id, owner, config_json, options_json, "running", _now(), source_crawl_id, reused),
+                )
+                connection.exec_driver_sql(
+                    "INSERT INTO crawl_pages(crawl_id,url,depth,status,job_id,started_at,error,discovered_links) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    [(
+                        crawl_id, page.url, page.depth,
+                        page.status if page.status in {"success", "skipped"} else "pending",
+                        page.job_id if page.status in {"success", "skipped"} else None,
+                        page.started_at if page.status in {"success", "skipped"} else None,
+                        page.error if page.status in {"success", "skipped"} else None,
+                        page.discovered_links if page.status in {"success", "skipped"} else 0,
+                    ) for page in sorted(pages.values(), key=lambda item: (item.depth, item.url))],
+                )
+                if owner is not None:
+                    session.add(ResourceOwner(resource=f"crawl:{crawl_id}", owner_key=owner))
+                if admission is not None and owner_scope is not None:
+                    payload = self.store._capture_admission_json({
+                        "crawl_id": crawl_id, "source_crawl_id": source_crawl_id, "reused_pages": reused,
+                        "configuration_sha256": self.admission_configuration_digest(new_config, source.crawl.options),
+                    }, job_id=crawl_id)
+                    session.add(CaptureAdmissionRecord(
+                        owner_scope=owner_scope, key_sha256=admission.key_sha256, owner_key=owner,
+                        request_sha256=admission.request_sha256, operation="crawl_resume", job_id=crawl_id,
+                        result_json=payload, result_size=len(payload),
+                        result_sha256=hashlib.sha256(payload).hexdigest(), created_at=datetime.now(timezone.utc),
+                    ))
+                session.flush()
+                result = self._owned(connection, crawl_id, owner)
+                assert result is not None
+                session.commit()
+                return result
+        except (CaptureAdmissionConflict, CaptureAdmissionGone):
+            raise
+        except CrawlExportError as exc:
+            if exc.code == "crawl_not_complete":
+                raise CrawlResumeError(409, "crawl_not_terminal", "Wait for the source crawl to finish or stop it before continuing.") from exc
+            raise CrawlResumeError(exc.status, exc.code, "The source crawl or a successful capture is unavailable, unverified, or changed.") from exc
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+            raise CrawlResumeError(409, "crawl_source_invalid", "The saved crawl or its published source evidence is invalid or changed.") from exc
+
     def list_summaries(
         self,
         *,
@@ -464,8 +716,13 @@ class CrawlStore:
             ).scalar_one()
             if offset >= result["total"]:
                 return result
+            columns = {row[1] for row in connection.exec_driver_sql("PRAGMA table_info(crawl_runs)")}
+            lineage = (
+                "source_crawl_id,reused_pages" if {"source_crawl_id", "reused_pages"} <= columns
+                else "NULL AS source_crawl_id,0 AS reused_pages"
+            )
             rows = list(connection.exec_driver_sql(
-                "SELECT crawl_id,config,status,started_at,finished_at,error,cancel_requested "
+                f"SELECT crawl_id,config,status,started_at,finished_at,error,cancel_requested,{lineage} "
                 f"FROM crawl_runs WHERE {predicate} "
                 "ORDER BY started_at DESC,crawl_id ASC LIMIT ? OFFSET ?",
                 (*parameters, limit, offset),
@@ -496,6 +753,8 @@ class CrawlStore:
                 "finished_at": row["finished_at"],
                 "error": row["error"],
                 "cancel_requested": bool(row["cancel_requested"]),
+                "source_crawl_id": row["source_crawl_id"],
+                "reused_pages": row["reused_pages"],
                 "max_pages": config["max_pages"],
                 "max_depth": config["max_depth"],
                 "max_concurrency": config.get("max_concurrency", 1),
@@ -850,6 +1109,8 @@ class CrawlStore:
             "finished_at": crawl.finished_at,
             "error": crawl.error,
             "cancel_requested": crawl.cancel_requested,
+            "source_crawl_id": crawl.source_crawl_id,
+            "reused_pages": crawl.reused_pages,
             "max_pages": crawl.config["max_pages"],
             "max_depth": crawl.config["max_depth"],
             "max_concurrency": crawl.config.get("max_concurrency", 1),

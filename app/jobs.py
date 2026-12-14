@@ -73,7 +73,7 @@ from app.ocr_client import (
 from app.ocr_policy import resolve_model_policy, settings_for_policy
 from app.profiles import ProfileError, read_profile
 from app.schemas import (
-    BatchJobRequest, CrawlRequest, JobCreateRequest, JobReprocessRequest,
+    BatchJobRequest, CrawlRequest, CrawlResumeRequest, JobCreateRequest, JobReprocessRequest,
     JobSubmissionRequest, ManifestMetadata, uses_pdf_capture,
 )
 from app.settings import Settings, load_config, resolve_semantic_post_settings, settings as global_settings
@@ -258,7 +258,7 @@ def validate_idempotency_key(value: str) -> str:
 
 def _capture_admission(
     key: str, operation: str,
-    request: JobCreateRequest | JobReprocessRequest | BatchJobRequest | CrawlRequest,
+    request: JobCreateRequest | JobReprocessRequest | BatchJobRequest | CrawlRequest | CrawlResumeRequest,
     *, source_job_id: str | None = None, tags: list[str] | None = None,
     webhooks: _AdmissionWebhooks = (),
 ) -> CaptureAdmission:

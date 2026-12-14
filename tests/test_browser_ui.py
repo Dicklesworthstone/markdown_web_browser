@@ -1245,6 +1245,8 @@ def crawl_workspace_api(tmp_path, monkeypatch):
 
     async def capture(*, job_id, url, store, config=None, request=None):
         captured.append({"url": url, "request": request})
+        if url.endswith("/continue/1-retry") and sum(item["url"] == url for item in captured) == 1:
+            raise RuntimeError("Authored transient page failure")
         if url.endswith("/slow"):
             await asyncio.Event().wait()
         if url.endswith("/27"):
@@ -1254,6 +1256,8 @@ def crawl_workspace_api(tmp_path, monkeypatch):
         )
         article = f"# Captured page\n\n🧾 The invoice for {url} is ready."
         links = [f"https://example.org/workspace/{index}" for index in range(1, 28)] if url.endswith("/workspace/") else []
+        if url.endswith("/continue/"):
+            links = ["https://example.org/continue/1-retry", "https://example.org/continue/2-later"]
         article += "\n\n" + "\n".join(f"[Page {index}]({link})" for index, link in enumerate(links))
         store.write_markdown(
             job_id=job_id,
@@ -1466,6 +1470,133 @@ function chooseCrawl(seed) {
   return row.children[0].emit('click');
 }
 """
+
+
+def test_crawl_continuation_modules_recover_receipt_and_reuse_real_capture_sources(crawl_workspace_api):
+    """Run shipped controls against real admission, capture persistence and export."""
+    node = shutil.which("node")
+    assert node, "Node is required for browser protocol checks"
+    script = _BROWSER_MODULE_HARNESS + r"""
+(async () => {
+  await client.link(() => { throw new Error('Unexpected client import'); });
+  await client.evaluate();
+  await browser.link(() => client);
+  await browser.evaluate();
+  await until(() => document.body.children.length && el('profile').options.length === 2, 'initialization');
+  el('profile').value = 'research';
+  await el('profile').emit('change');
+  el('capture-mode').value = 'auto';
+  el('ocr-policy').value = 'tesseract';
+  await click('crawl-btn');
+  el('crawl-url').value = 'https://example.org/continue/';
+  el('crawl-limit').value = '2';
+  el('crawl-depth').value = '1';
+  await submit('crawl-create');
+  await until(() => el('crawl-status').textContent === 'completed', 'partial source');
+  assert.equal(el('crawl-counts').textContent, '1 completed · 1 failed · 0 active · 1 queued');
+  assert.equal(el('crawl-resume').disabled, false);
+  assert.equal(el('crawl-resume-limit').value, '2');
+  await click('crawl-export');
+  assert.equal(downloads.length, 1);
+  const original = await downloads[0].blob.text();
+  const originalRows = original.trimEnd().split('\n').map(line => JSON.parse(line));
+  const sourceId = originalRows[0].crawl_id;
+  const completed = originalRows.find(row => row.status === 'success');
+
+  el('crawl-resume-limit').value = '1';
+  const beforeResume = requests.filter(item => item.path.endsWith('/resume')).length;
+  await submit('crawl-resume-form');
+  assert.match(el('crawl-resume-status').textContent, /total page limit/);
+  assert.equal(requests.filter(item => item.path.endsWith('/resume')).length, beforeResume);
+  el('crawl-resume-limit').value = '3';
+  let loseResume = true;
+  responseObserver = async (record, response) => {
+    if (record.path.endsWith('/resume') && loseResume) {
+      loseResume = false;
+      assert.equal(response.status, 202, await response.clone().text());
+      await response.arrayBuffer();
+      throw new TypeError('Continuation receipt lost after admission');
+    }
+  };
+  await submit('crawl-resume-form');
+  assert.match(el('crawl-resume-status').textContent, /Could not confirm continuation/);
+  assert.equal(el('crawl-resume').textContent, 'Recover continuation');
+  assert.equal(el('crawl-resume-limit').disabled, true);
+  const first = requests.filter(item => item.path.endsWith('/resume'))[0];
+  assert.equal(first.path, `/crawl/${sourceId}/resume`);
+  assert.deepEqual(JSON.parse(first.body), { max_pages: 3 });
+  await click('crawl-close');
+  el('capture-mode').value = 'pdf';
+  el('ocr-policy').value = '';
+  el('profile').value = '';
+  await click('crawl-btn');
+  await submit('crawl-resume-form');
+  const second = requests.filter(item => item.path.endsWith('/resume'))[1];
+  assert.equal(second.body, first.body);
+  assert.equal(second.key, first.key);
+  await until(() => el('crawl-counts').textContent === '3 completed · 0 failed · 0 active · 0 queued' &&
+    el('crawl-status').textContent === 'completed', 'continued corpus');
+  assert.match(el('crawl-identity').textContent, new RegExp(`continued from ${sourceId}.*1 reused pages`));
+  assert.equal(el('crawl-resume').disabled, true);
+  await click('crawl-export');
+  assert.equal(downloads.length, 2);
+  const corpus = (await downloads[1].blob.text()).trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.notEqual(corpus[0].crawl_id, sourceId);
+  assert.equal(corpus[0].source_crawl_id, sourceId);
+  assert.equal(corpus[0].reused_pages, 1);
+  assert.equal(corpus[0].capture_count, 3);
+  const kept = corpus.find(row => row.job_id === completed.job_id);
+  assert.equal(kept.markdown, completed.markdown);
+  assert.equal(kept.markdown_sha256, completed.markdown_sha256);
+  assert.equal(corpus.at(-1).counts.failed, 0);
+  assert.equal(corpus.at(-1).counts.pending, 0);
+  const sourceAgain = await fetchLocal(`/crawl/${sourceId}/export.jsonl`, { headers: { 'X-API-Key': alice } });
+  assert.equal(await sourceAgain.text(), original);
+
+  // A late accepted continuation must not restore the previous owner's view.
+  await click('crawl-list-next');
+  await until(() => el('crawl-list').children.some(item => item.children[0].textContent.startsWith('https://example.org/alice-saved-0')), 'saved cancelled source');
+  await chooseCrawl('https://example.org/alice-saved-0');
+  let release;
+  const pending = { started: false, match: record => record.path.endsWith('/resume'),
+    gate: new Promise(resolve => { release = resolve; }) };
+  delayedResponse = pending;
+  const submitting = submit('crawl-resume-form');
+  await until(() => pending.started, 'late continuation receipt');
+  const accessForm = document.body.children[0];
+  await accessForm.children[2].emit('click');
+  assert.equal(el('crawl-workspace').open, false);
+  assert.equal(el('crawl-resume-status').textContent, '');
+  assert.equal(el('crawl-identity').textContent, '');
+  release();
+  await submitting;
+  assert.equal(el('crawl-resume-status').textContent, '');
+  assert.equal(el('crawl-identity').textContent, '');
+  accessForm.children[0].children[0].value = bob;
+  await accessForm.emit('submit');
+  await click('crawl-btn');
+  await until(() => el('crawl-list').children.length === 1, 'new owner catalog');
+  assert.match(el('crawl-list').textContent, /bob-saved-0/);
+  assert.equal(el('crawl-resume').disabled, true);
+  await click('crawl-close');
+  console.log(JSON.stringify({ reused: true, recovered: true, isolated: true }));
+})().catch(error => { console.error(error.stack); process.exit(1); });
+"""
+    result = subprocess.run(
+        [node, "--experimental-vm-modules", "-e", script, str(WEB_ROOT),
+         crawl_workspace_api["base"], crawl_workspace_api["keys"]["alice"],
+         crawl_workspace_api["keys"]["bob"]],
+        capture_output=True, text=True, timeout=100, check=False,
+    )
+    assert result.returncode == 0, result.stderr[-8000:] + result.stdout[-2000:]
+    assert json.loads(result.stdout.splitlines()[-1])["reused"]
+    captured = [item for item in crawl_workspace_api["captured"] if "/continue/" in item["url"]]
+    assert len(captured) == 4
+    assert len([item for item in captured if item["url"].endswith("/continue/")]) == 1
+    assert all(
+        item["request"].profile_id == "research" and item["request"].capture_mode == "auto"
+        and item["request"].ocr_policy == "tesseract" for item in captured
+    )
 
 
 def test_crawl_workspace_modules_use_real_durable_api(crawl_workspace_api):

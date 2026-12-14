@@ -325,6 +325,8 @@ def _build_export(store: Store, crawl_id: str, owner: str | None, cancelled: Eve
         "started_at": crawl.started_at, "finished_at": crawl.finished_at,
         "page_count": len(snapshot.pages), "capture_count": len(snapshot.records),
         "binary_artifacts_included": False,
+        **({"source_crawl_id": crawl.source_crawl_id, "reused_pages": crawl.reused_pages}
+           if crawl.source_crawl_id is not None else {}),
     })
     for page in snapshot.pages:
         _check_cancelled(cancelled)
@@ -435,6 +437,12 @@ def validate_crawl_export(content: bytes, crawl_id: str, expected_sha256: str | 
             or type(summary.get("partial")) is not bool
         ):
             raise ValueError("The crawl export header or summary is invalid")
+        if ("source_crawl_id" in header or "reused_pages" in header) and (
+            not isinstance(header.get("source_crawl_id"), str) or not header["source_crawl_id"]
+            or header["source_crawl_id"] == crawl_id or type(header.get("reused_pages")) is not int
+            or not 0 <= header["reused_pages"] <= header["capture_count"]
+        ):
+            raise ValueError("The crawl export continuation identity is invalid")
         counts: Counter[str] = Counter()
         markdown_bytes = 0
         urls: set[str] = set()

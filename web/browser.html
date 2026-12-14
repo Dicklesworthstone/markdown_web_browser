@@ -328,6 +328,13 @@
                     <button id="crawl-cancel" type="button" class="export-btn" disabled>Stop crawl</button>
                 </div>
                 <p id="crawl-counts"></p>
+                <form id="crawl-resume-form" class="crawl-actions" autocomplete="off">
+                    <label for="crawl-resume-limit">Total pages after continuing</label>
+                    <input id="crawl-resume-limit" type="number" min="1" max="200" value="10" required disabled>
+                    <button id="crawl-resume" type="submit" class="export-btn" disabled>Continue unfinished pages</button>
+                </form>
+                <p class="crawl-help">Continue a stopped or partial crawl in a new crawl. Completed captures are reused; failed, cancelled, and queued pages are retried with the saved capture settings. The total limit includes reused pages.</p>
+                <p id="crawl-resume-status" role="status" aria-live="polite"></p>
                 <div class="crawl-actions">
                     <button id="crawl-export" type="button" class="export-btn" disabled>Download crawl JSONL</button>
                     <button id="crawl-export-cancel" type="button" class="export-btn" hidden>Cancel download</button>

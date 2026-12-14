@@ -36,7 +36,7 @@ from app.settings import get_settings
 
 if TYPE_CHECKING:
     from app.jobs import JobManager
-    from app.schemas import CaptureMode, CapturePriority, CrawlRequest
+    from app.schemas import CaptureMode, CapturePriority, CrawlRequest, CrawlResumeRequest
     from app.store import CaptureAdmission, RunRecord
 
 LOGGER = logging.getLogger(__name__)
@@ -717,7 +717,8 @@ class CrawlOrchestrator:
             finally:
                 await _await_thread_write(lambda: lease.__exit__(None, None, None))
 
-    def _should_crawl(self, url: str, config: CrawlConfig, current_depth: int) -> bool:
+    @staticmethod
+    def _should_crawl(url: str, config: CrawlConfig, current_depth: int) -> bool:
         """Determine if a URL should be crawled.
 
         Args:
@@ -806,15 +807,6 @@ class CrawlOrchestrator:
                 LOGGER.warning("crawl: failed to parse links.json for %s: %s", job_id, exc)
                 return []
 
-        if isinstance(payload, dict):
-            anchors = payload.get("anchors")
-        elif isinstance(payload, list):
-            anchors = payload
-        else:
-            anchors = None
-        if not isinstance(anchors, list) or not anchors:
-            return []
-
         # Older captures may have retained same-document route fragments without
         # their authority/path. Resolve those against the recorded document even
         # when the original request redirected to another URL.
@@ -828,6 +820,14 @@ class CrawlOrchestrator:
                 recorded = source_identity(base_url or "", manifest).get("document_url")
                 if isinstance(recorded, str) and recorded:
                     base_url = recorded
+        return self._links_from_payload(payload, base_url=base_url)
+
+    @staticmethod
+    def _links_from_payload(payload: Any, *, base_url: str | None) -> list[str]:
+        """Share link normalization between live traversal and verified continuation."""
+        anchors = payload.get("anchors") if isinstance(payload, dict) else payload
+        if not isinstance(anchors, list):
+            return []
         base_document = base_url.partition("#")[0] if base_url else None
         current_page = base_url if base_url and is_hash_route(base_url) else base_document
         urls: list[str] = []
@@ -863,6 +863,54 @@ class CrawlOrchestrator:
                 seen.add(href)
                 urls.append(href)
         return urls
+
+    async def resume_crawl_request(
+        self, source_crawl_id: str, request: CrawlResumeRequest, *,
+        idempotency_key: str | None = None,
+    ) -> str:
+        """Fork terminal work, retaining verified successes and durable operation identity."""
+        from uuid import uuid4
+        from app.jobs import JobCapacityError, _await_admitted_task, _await_thread_write, _capture_admission
+        from app.store import CaptureAdmissionGone
+
+        durable = self._durable
+        if durable is None:
+            raise ValueError("Crawl continuation requires a durable capture manager")
+        owner = current_owner()
+        identity = (
+            _capture_admission(idempotency_key, "crawl_resume", request, source_job_id=source_crawl_id)
+            if idempotency_key is not None else None
+        )
+        if identity is not None:
+            receipt = await _await_thread_write(
+                durable.store.fetch_capture_admission, owner=owner, admission=identity,
+            )
+            if receipt is not None:
+                record = await _await_thread_write(durable.get, crawl_id=receipt.job_id, owner=owner)
+                if record is None:
+                    raise CaptureAdmissionGone("The continued crawl is no longer available")
+                if record.status in {"pending", "running"} and not self._shutting_down:
+                    self._start_recovery()
+                    self._schedule_durable(record)
+                return record.crawl_id
+        if self._shutting_down:
+            raise JobCapacityError("Crawler is shutting down")
+        self._start_recovery()
+        creation = asyncio.create_task(asyncio.to_thread(
+            durable.resume, source_crawl_id=source_crawl_id, crawl_id=f"crawl_{uuid4().hex}",
+            owner=owner, max_pages=request.max_pages, limit=self._max_active_crawls,
+            admission=identity,
+        ))
+        self._admissions.add(creation)
+        try:
+            record = await _await_admitted_task(creation)
+        except CrawlCapacityError as exc:
+            raise JobCapacityError(str(exc)) from exc
+        finally:
+            self._admissions.discard(creation)
+        if record.status in {"pending", "running"}:
+            self._schedule_durable(record)
+        return record.crawl_id
 
     async def start_crawl_request(
         self, request: CrawlRequest, *, idempotency_key: str | None = None,

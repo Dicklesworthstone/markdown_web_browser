@@ -1740,6 +1740,65 @@ fails the capture rather than producing a different result under the same ID.
 
 ---
 
+### Continue a Partial Crawl
+
+```http
+POST /crawl/{crawl_id}/resume
+Idempotency-Key: continue-research-2026-12-14
+Content-Type: application/json
+
+{"max_pages": 30}
+```
+
+Continue a terminal crawl in a **new parent**. The original journal, child
+identities, and exported corpus remain unchanged. The continuation copies its
+verified successful captures under their existing job IDs and retries failed,
+cancelled, and pending URLs with new child IDs. Skipped URLs remain skipped.
+Saved links from successful pages also recover discovery that cancellation may
+have interrupted. The saved profile, OCR policy, capture mode, priority, domain
+scope, depth, pacing, and concurrency remain in effect.
+
+`max_pages` is an optional integer from 1 through 200. It is the new crawl's total
+page budget, **including reused successful pages**. Omission keeps the source
+budget; an explicit value may increase it but cannot reduce it. When the source
+already filled its budget with successes, increase the limit before continuing.
+The operation refuses an active source, an exhausted budget, or a source with
+no unfinished work.
+
+The response is **202 Accepted** with the full crawl status shape plus
+`source_crawl_id` and `reused_pages`. `crawl_id` identifies the new parent. Poll
+that ID through `GET /crawl/{crawl_id}`, scope search to it, and export its corpus
+after completion. Those operations include both reused and newly captured pages.
+
+Use the same `Idempotency-Key`, source ID, and JSON request to recover a lost
+response. A repeated key returns the originally admitted continuation, including
+its terminal state; changing the source or page budget with that key returns
+409. An independently owned admitted target remains recoverable if the original
+source is later retired. A new continuation still requires current access to
+its source and every reused capture. Retain the operation key: a fresh key is
+an intentional new continuation.
+
+Reuse requires the bounded publication checks used by corpus export: terminal
+capture state, current owner grants, matching saved requests, published Markdown
+and artifact hashes, links, tile metadata, and an unchanged source journal at
+admission. Unavailable resources return 404; invalid state, changed evidence, or
+an unusable budget returns 409; oversized sources return 413. Existing admission
+capacity limits still apply. This operation starts no browser or OCR work for
+the reused pages.
+
+```bash
+mdwb crawls resume crawl_xyz789 --max-pages 30 --idempotency-key continue-research --json
+mdwb crawls show <returned-crawl-id> --json
+mdwb crawls export <returned-crawl-id> --out continued.jsonl --json
+```
+
+The browser's **Site crawls** dialog exposes **Continue unfinished pages** and a
+total page limit. An interrupted response retains its original request and key
+behind **Recover continuation**. Changing the current toolbar's capture settings
+does not change the saved crawl's continuation settings.
+
+---
+
 ### Cancel Crawl
 
 ```http

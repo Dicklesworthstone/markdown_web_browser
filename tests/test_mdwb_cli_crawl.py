@@ -31,6 +31,7 @@ def _status(status="completed", **changes):
         "started_at": "2026-12-08T14:00:00+00:00",
         "finished_at": "2026-12-08T14:01:00+00:00" if done else None,
         "error": None, "cancel_requested": False,
+        "source_crawl_id": None, "reused_pages": 0,
         "max_pages": 10, "max_depth": 1, "max_concurrency": 1,
         "visited": 1, "active": 0 if done else 1, "completed": int(done),
         "failed": 0, "pending": 0, "queued_urls": [],
@@ -525,3 +526,107 @@ def test_crawl_export_http_refusal_never_follows_redirects_or_saves_error_bodies
     assert json.loads(result.stdout)["error"]["code"] == f"http_{status_code}"
     assert "private-key" not in result.output and "server internals" not in result.output
     assert not target.exists() and len(requests) == 1 and all(client.is_closed for client in clients)
+
+
+def _resumed_status(**changes):
+    return _status(
+        status="running", crawl_id="continued-crawl", source_crawl_id="crawl-operation",
+        reused_pages=1, completed=1, visited=1, active=0, pending=1,
+        results=[{"url": _SEED, "status": "success", "job_id": "kept-capture", "depth": 0, "discovered_links": 1}],
+        queued_urls=["https://example.org/retry"], **changes,
+    )
+
+
+@pytest.mark.parametrize("max_pages", [None, 20])
+def test_crawl_resume_recovers_lost_receipts_with_identical_options_and_key(install_http, max_pages):
+    requests = []
+
+    def serve(request):
+        requests.append(request)
+        assert request.method == "POST" and request.url.path == "/crawl/crawl-operation/resume"
+        if len(requests) < 3:
+            raise httpx.ReadTimeout("lost continuation receipt", request=request)
+        return httpx.Response(202, json=_resumed_status(max_pages=max_pages or 10))
+
+    clients, options, sleeps = install_http(serve)
+    arguments = ["crawls", "resume", "crawl-operation", "--no-http2", "--json"]
+    if max_pages is not None:
+        arguments += ["--max-pages", str(max_pages)]
+    result = CliRunner().invoke(mdwb_cli.cli, arguments)
+    assert result.exit_code == 0, result.output
+    output = json.loads(result.stdout)
+    assert output["crawl_id"] == "continued-crawl" and output["source_crawl_id"] == "crawl-operation"
+    assert output["reused_pages"] == 1 and "Idempotency key:" in result.stderr
+    assert len({request.content for request in requests}) == 1
+    assert json.loads(requests[0].content) == ({} if max_pages is None else {"max_pages": max_pages})
+    assert {request.headers["Idempotency-Key"] for request in requests} == {output["idempotency_key"]}
+    action = shlex.split(output["next_actions"][0])
+    assert action[:3] == ["mdwb", "crawls", "show"] and action[-2:] == ["--", "continued-crawl"]
+    assert "--no-http2" in action and sleeps == [0.25, 0.5]
+    assert all(client.is_closed for client in clients) and all(option["http2"] is False for option in options)
+
+
+def test_crawl_resume_uncertain_command_preserves_source_budget_and_safe_api_path(install_http):
+    requests = []
+
+    def serve(request):
+        requests.append(request)
+        if len(requests) <= 3:
+            raise httpx.ReadError("private-key secret must not leak", request=request)
+        return httpx.Response(202, json=_resumed_status(max_pages=20))
+
+    install_http(serve, api_base="https://name:secret@api.example/prefix?token=hidden#fragment")
+    result = CliRunner().invoke(mdwb_cli.cli, [
+        "crawls", "resume", "crawl-operation", "--max-pages", "20", "--idempotency-key=--continue", "--json",
+    ])
+    assert result.exit_code == 1, result.output
+    output = json.loads(result.stdout)
+    assert output["error"]["code"] == "admission_uncertain"
+    recovery = shlex.split(output["next_actions"][0])
+    assert recovery[:3] == ["mdwb", "crawls", "resume"]
+    assert recovery[-2:] == ["--", "crawl-operation"]
+    assert recovery[recovery.index("--api-base") + 1] == "https://api.example/prefix"
+    assert "--idempotency-key=--continue" in recovery
+    assert all(secret not in result.output for secret in ("private-key", "secret", "hidden", "fragment"))
+    retried = CliRunner().invoke(mdwb_cli.cli, recovery[1:])
+    assert retried.exit_code == 0, retried.output
+    assert {request.url.path for request in requests} == {"/prefix/crawl/crawl-operation/resume"}
+    assert {request.headers["Idempotency-Key"] for request in requests} == {"--continue"}
+    assert len({request.content for request in requests}) == 1
+
+
+@pytest.mark.parametrize("changes", [
+    {"source_crawl_id": "another-source"}, {"crawl_id": "crawl-operation"},
+    {"reused_pages": -1}, {"reused_pages": 2}, {"max_pages": 11}, {"status": "unknown"},
+])
+def test_crawl_resume_invalid_receipt_preserves_recovery_key(install_http, changes):
+    requests = []
+
+    def serve(request):
+        requests.append(request)
+        return httpx.Response(202, json={**_resumed_status(), **changes})
+
+    install_http(serve)
+    result = CliRunner().invoke(mdwb_cli.cli, [
+        "crawls", "resume", "crawl-operation", "--max-pages", "10", "--idempotency-key", "retained", "--json",
+    ])
+    assert result.exit_code == 1, result.output
+    output = json.loads(result.stdout)
+    assert output["error"]["code"] == "admission_uncertain" and output["idempotency_key"] == "retained"
+    assert len(requests) == 1 and output["next_actions"]
+
+
+@pytest.mark.parametrize("status_code", [404, 409, 413, 429, 503])
+def test_crawl_resume_reports_refusal_without_admitting_again(install_http, status_code):
+    requests = []
+
+    def serve(request):
+        requests.append(request)
+        return httpx.Response(status_code, json={"detail": {"code": "resume_refused", "message": "Review the source crawl"}})
+
+    _, _, sleeps = install_http(serve)
+    result = CliRunner().invoke(mdwb_cli.cli, ["crawls", "resume", "crawl-operation", "--json"])
+    assert result.exit_code == 1, result.output
+    output = json.loads(result.stdout)
+    assert output["error"]["code"] == "resume_refused" and output["error"]["http_status"] == status_code
+    assert len(requests) == 1 and not sleeps

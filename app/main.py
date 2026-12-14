@@ -38,7 +38,7 @@ from app.comparison import ComparisonCapture, compare_captures
 from app.rate_limit import consume_shared
 from app.queue import JobQueue
 from app.crawler import CrawlStatus, get_crawler
-from app.crawl_store import CrawlNotFoundError
+from app.crawl_store import CrawlNotFoundError, CrawlResumeError
 from app.crawl_export import CrawlExportDownload, CrawlExportError, export_crawl
 from app.dom_links import (
     _http_source_url, blend_dom_with_ocr, demo_dom_links, demo_ocr_links, is_hash_route,
@@ -91,6 +91,7 @@ from app.schemas import (
     FindResponse,
     CrawlListResponse,
     CrawlRequest,
+    CrawlResumeRequest,
     CrawlResponse,
     CrawlStatusResponse,
     CrawlUrlResult,
@@ -451,15 +452,18 @@ async def access_control(request: Request, call_next):
                 resource = f"crawl:{path.split('/')[2]}"
             if path.startswith("/batches/"):
                 resource = f"batch:{path.split('/')[2]}"
-            # A keyed reprocess retry authorizes its independently owned target
+            # A keyed continuation retry authorizes its independently owned target
             # receipt even if the original source has since been pruned. New
             # admission checks the source grant before copying and at commit.
-            keyed_reprocess = (
+            keyed_continuation = (
                 request.method == "POST"
-                and re.fullmatch(r"/jobs/[^/]+/reprocess", path) is not None
+                and (
+                    re.fullmatch(r"/jobs/[^/]+/reprocess", path) is not None
+                    or re.fullmatch(r"/crawl/[^/]+/resume", path) is not None
+                )
                 and bool(request.headers.getlist("Idempotency-Key"))
             )
-            if resource is not None and not keyed_reprocess and not await asyncio.to_thread(
+            if resource is not None and not keyed_continuation and not await asyncio.to_thread(
                 owns_resource,
                 store,
                 resource,
@@ -913,6 +917,7 @@ async def schema_discovery() -> dict[str, Any]:
             },
             "artifacts": {
                 "GET /crawl/{id}/export.jsonl": "Download a terminal crawl as a verified JSONL corpus: exact Markdown, source hashes, published evidence, and every page outcome.",
+                "POST /crawl/{id}/resume": "Continue unfinished pages in a new linked crawl, reusing verified completed captures. Optional max_pages is the total budget including reused pages; an Idempotency-Key recovers the same continuation.",
                 "GET /jobs/{id}/links.json": "DOM-harvested anchors/forms/headings.",
                 "GET /jobs/{id}/navigation": "Inspect a completed capture's links with q and source filters. Keep links_sha256 for paging and absolute indices for following.",
                 "GET /jobs/{id}/manifest.json": "Full CfT + timings + OCR telemetry + autotune + warnings.",
@@ -960,6 +965,7 @@ async def schema_discovery() -> dict[str, Any]:
             "mdwb crawls list [--status] [--limit] [--offset] [--json]": "Find owned crawls across service restarts without remembering their IDs.",
             "mdwb crawls show <crawl_id> [--json]": "Inspect persisted traversal progress and every page outcome.",
             "mdwb crawls cancel <crawl_id> [--json]": "Request cancellation; inspect the returned state to see whether active children have drained.",
+            "mdwb crawls resume <crawl_id> [--max-pages] [--idempotency-key] [--json]": "Continue a terminal partial crawl with its saved settings and reuse completed captures. Returns a new parent without changing the original result.",
             "mdwb search <query> [--crawl-id] [--mode lexical|vector|hybrid]": "Search completed captures in an owned crawl or the matching owned corpus.",
             "mdwb agent search <query> [--crawl-id] [--mode lexical|vector|hybrid]": "Grounded search with revision-bound citation commands and scoped continuations.",
             "mdwb agent reindex (--job-id ID | --crawl-id ID | --all) [--lexical] [--limit 1..5] [--cursor TOKEN]": "Rebuild one page of owned search indexes without recapturing pages; --lexical repairs local source indexes without an embedding provider. Report per-capture failures and resumable actions.",
@@ -1290,6 +1296,8 @@ async def get_crawl_status(crawl_id: str, http_request: Request) -> CrawlStatusR
         raise HTTPException(status_code=404, detail="Crawl not found")
     return CrawlStatusResponse(
         crawl_id=snapshot["crawl_id"],
+        source_crawl_id=snapshot.get("source_crawl_id"),
+        reused_pages=snapshot.get("reused_pages", 0),
         seed_url=snapshot["seed_url"],
         status=snapshot["status"],
         started_at=snapshot["started_at"],
@@ -1315,6 +1323,27 @@ async def cancel_crawl(crawl_id: str, http_request: Request) -> CrawlStatusRespo
     await get_crawl_status(crawl_id, http_request)
     await _crawler.cancel_crawl(crawl_id)
     return await get_crawl_status(crawl_id, http_request)
+
+
+@app.post("/crawl/{crawl_id}/resume", response_model=CrawlStatusResponse, status_code=status.HTTP_202_ACCEPTED)
+async def resume_crawl(
+    crawl_id: str, request: CrawlResumeRequest, http_request: Request,
+) -> CrawlStatusResponse:
+    """Continue a terminal crawl in a new parent, reusing its completed captures."""
+    key = _request_idempotency_key(http_request)
+    try:
+        resumed_id = await _crawler.resume_crawl_request(crawl_id, request, idempotency_key=key)
+    except CrawlResumeError as exc:
+        raise HTTPException(
+            status_code=exc.status, detail={"code": exc.code, "message": str(exc)},
+        ) from exc
+    except CaptureAdmissionConflict:
+        raise
+    except CrawlNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Crawl or a captured page is unavailable") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return await get_crawl_status(resumed_id, http_request)
 
 
 @app.exception_handler(CrawlExportError)

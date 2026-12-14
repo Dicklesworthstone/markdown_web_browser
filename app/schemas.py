@@ -1052,6 +1052,16 @@ class CrawlRequest(_PriorityRequest):
         return normalize_crawl_domains(value)
 
 
+class CrawlResumeRequest(BaseModel):
+    """Continue unfinished work in a new crawl without recapturing verified pages."""
+
+    model_config = ConfigDict(extra="forbid")
+    max_pages: int | None = Field(
+        default=None, strict=True, ge=1, le=200,
+        description="Total page budget including reused successes; may increase the source limit",
+    )
+
+
 class CrawlResponse(BaseModel):
     """Accepted or recovered crawl identity and its current queued work."""
 
@@ -1085,6 +1095,8 @@ class CrawlSummary(BaseModel):
     finished_at: str | None
     error: str | None = None
     cancel_requested: bool = False
+    source_crawl_id: str | None = None
+    reused_pages: int = 0
     max_pages: int
     max_depth: int
     max_concurrency: int = 1

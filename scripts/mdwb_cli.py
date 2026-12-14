@@ -2299,6 +2299,90 @@ def crawls_cancel(
         typer.echo(f"Inspect progress with {shlex.join(arguments)}")
 
 
+@crawls_cli.command("resume")
+def crawls_resume(
+    crawl_id: str = typer.Argument(..., help="Terminal crawl whose unfinished pages should be continued."),
+    max_pages: Optional[int] = typer.Option(
+        None, "--max-pages", min=1, max=200,
+        help="Total page budget, including reused successes; defaults to the original limit.",
+    ),
+    idempotency_key: Optional[str] = typer.Option(
+        None, "--idempotency-key", help="Recover the same continuation after an interrupted response.",
+    ),
+    api_base: Optional[str] = typer.Option(None, "--api-base"),
+    json_output: bool = typer.Option(False, "--json"),
+    http2: bool = typer.Option(True, "--http2/--no-http2"),
+) -> None:
+    """Continue a partial crawl in a new parent without recapturing successful pages."""
+    from app.schemas import CrawlResumeRequest, CrawlStatusResponse
+
+    if not crawl_id.strip() or len(crawl_id) > 128:
+        raise typer.BadParameter("Use a nonempty crawl identifier of at most 128 characters.")
+    try:
+        key = _admission_key(idempotency_key)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--idempotency-key") from exc
+    payload = CrawlResumeRequest(max_pages=max_pages).model_dump(mode="json", exclude_none=True)
+    try:
+        settings = _resolve_settings(api_base)
+        api_root = _batch_api_root(settings.base_url)
+        httpx.URL(api_root)
+    except (httpx.InvalidURL, OSError, ValueError, TypeError, typer.BadParameter):
+        _crawl_command_error("configuration_error", "Could not load a valid API configuration.", json_output)
+    arguments = ["mdwb", "crawls", "resume", f"--idempotency-key={key}"]
+    if max_pages is not None:
+        arguments.extend(["--max-pages", str(max_pages)])
+    recovery = _batch_command(
+        arguments, api_root=api_root, http2=http2, json_output=json_output,
+    ) + " -- " + shlex.quote(crawl_id)
+    typer.echo(f"Idempotency key: {key}", err=True)
+    try:
+        with _client_ctx(settings, http2=http2, timeout=60.0) as client:
+            response = _post_job_admission(
+                client, f"{api_root}/crawl/{quote(crawl_id, safe='')}/resume",
+                payload=payload, idempotency_key=key,
+            )
+            response.raise_for_status()
+            result = CrawlStatusResponse.model_validate(response.json(), strict=True).model_dump(mode="json")
+        result = _crawl_receipt(result, seed_url=result["seed_url"])
+        if (
+            result.get("source_crawl_id") != crawl_id or result["crawl_id"] == crawl_id
+            or type(result.get("reused_pages")) is not int
+            or not 0 <= result["reused_pages"] <= result["completed"]
+            or not 1 <= result["max_pages"] <= 200
+            or max_pages is not None and result["max_pages"] != max_pages
+            or any(result[field] < 0 for field in ("visited", "active", "completed", "failed", "pending"))
+        ):
+            raise ValueError("Invalid crawl continuation receipt")
+        result.update(idempotency_key=key, next_actions=[_batch_command(
+            ["mdwb", "crawls", "show"],
+            api_root=api_root, http2=http2, json_output=json_output,
+        ) + " -- " + shlex.quote(result["crawl_id"])])
+        if json_output:
+            typer.echo(json.dumps(result, ensure_ascii=False))
+        else:
+            _print_crawl_summary(result)
+            typer.echo(f"  continued from {crawl_id}; reused {result['reused_pages']} completed pages")
+            typer.echo(f"Inspect progress with {result['next_actions'][0]}")
+    except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError, TypeError, KeyError, KeyboardInterrupt) as exc:
+        if isinstance(exc, httpx.HTTPStatusError):
+            error = _agent_http_error(exc.response)
+        elif isinstance(exc, (httpx.InvalidURL, OSError)):
+            error = {"code": "configuration_error", "message": "Could not load a valid API configuration."}
+        else:
+            error = {
+                "code": "admission_uncertain",
+                "message": "Could not confirm crawl continuation. Recover it with the same source, page limit, and key.",
+            }
+        output = {"source_crawl_id": crawl_id, "idempotency_key": key, "error": error, "next_actions": [recovery]}
+        if json_output:
+            typer.echo(json.dumps(output, ensure_ascii=False))
+        else:
+            typer.echo(error["message"], err=True)
+            typer.echo(f"Recover with: {recovery}", err=True)
+        raise typer.Exit(130 if isinstance(exc, KeyboardInterrupt) else 1) from exc
+
+
 @crawls_cli.command("export")
 def crawls_export(
     crawl_id: str = typer.Argument(..., help="Identifier of a completed, failed, or cancelled crawl."),

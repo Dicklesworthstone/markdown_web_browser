@@ -448,11 +448,12 @@ let crawlListController = null;
 let crawlStatusController = null;
 let crawlSubmitController = null;
 let crawlCancelController = null;
+let crawlResumeController = null;
 let crawlSearchController = null;
 let crawlExportController = null;
 let crawlPollTimer = null;
 const crawlState = {
-    admission: null, selectedId: null, snapshot: null,
+    admission: null, resumeAdmission: null, selectedId: null, snapshot: null,
     listOffset: 0, pageOffset: 0, pageSignature: '', view: 0,
 };
 
@@ -699,6 +700,7 @@ function attachEventListeners() {
     crawlElement('list-refresh').addEventListener('click', () => listCrawls(crawlState.listOffset));
     crawlElement('refresh').addEventListener('click', () => openCrawl(crawlState.selectedId));
     crawlElement('cancel').addEventListener('click', cancelCrawl);
+    crawlElement('resume-form').addEventListener('submit', resumeCrawl);
     crawlElement('export').addEventListener('click', exportCrawl);
     crawlElement('export-cancel').addEventListener('click', () => {
         stopCrawlExport();
@@ -956,6 +958,13 @@ function updateCrawlControls() {
     crawlElement('search-run').disabled = !crawlState.snapshot || crawlSearchController !== null;
     crawlElement('export').disabled = !crawlState.snapshot || crawlActive(crawlState.snapshot) || crawlExportController !== null;
     crawlElement('export-cancel').hidden = crawlExportController === null;
+    const resumePending = crawlState.resumeAdmission !== null;
+    const resumeAvailable = crawlState.snapshot && !crawlActive(crawlState.snapshot) &&
+        (crawlState.snapshot.status !== 'completed' || crawlState.snapshot.pending > 0 || crawlState.snapshot.failed > 0);
+    crawlElement('resume').disabled = crawlResumeController !== null || (!resumePending && !resumeAvailable);
+    crawlElement('resume').textContent = crawlResumeController ? 'Continuing crawl…'
+        : resumePending ? 'Recover continuation' : 'Continue unfinished pages';
+    crawlElement('resume-limit').disabled = resumePending || crawlResumeController !== null || !resumeAvailable;
     const payload = crawlState.admission?.payload;
     const label = (control, value) => Array.from(control.options || []).find(option => option.value === value)?.textContent || value;
     const mode = payload?.capture_mode || (payload ? 'screenshot' : elements.captureMode.value);
@@ -991,6 +1000,11 @@ function closeCrawls() {
     crawlCancelController?.abort();
     crawlCancelController = null;
     clearCrawlSearch();
+    if (crawlResumeController && crawlState.resumeAdmission) {
+        crawlElement('resume-status').textContent = 'Continuation interrupted. Recover continuation to reuse the same request.';
+    }
+    crawlResumeController?.abort();
+    crawlResumeController = null;
     stopCrawlExport();
     crawlState.view++;
     if (elements.crawlDialog.open) elements.crawlDialog.close();
@@ -1000,12 +1014,12 @@ function closeCrawls() {
 function resetCrawls() {
     closeCrawls();
     Object.assign(crawlState, {
-        admission: null, selectedId: null, snapshot: null,
+        admission: null, resumeAdmission: null, selectedId: null, snapshot: null,
         listOffset: 0, pageOffset: 0, pageSignature: '',
     });
     crawlElement('detail').hidden = true;
     for (const name of ['list', 'pages', 'search-results']) crawlElement(name).replaceChildren();
-    for (const name of ['start-status', 'list-status', 'selected', 'identity', 'status', 'counts', 'pages-status', 'search-status', 'export-status']) {
+    for (const name of ['start-status', 'list-status', 'selected', 'identity', 'status', 'counts', 'pages-status', 'search-status', 'export-status', 'resume-status']) {
         crawlElement(name).textContent = '';
     }
     for (const name of ['list-previous', 'list-next', 'pages-previous', 'pages-next']) {
@@ -1219,9 +1233,15 @@ function renderCrawlSnapshot(data) {
     if (!Array.isArray(data.results) || data.results.length > 200 || data.results.some(item =>
         typeof item.url !== 'string' || !['success', 'failed', 'cancelled', 'pending', 'skipped'].includes(item.status)
     )) throw new Error('Invalid crawl page outcomes.');
+    if (!crawlState.resumeAdmission && crawlState.snapshot?.crawl_id !== data.crawl_id) {
+        crawlElement('resume-limit').value = String(data.max_pages);
+    }
     crawlState.snapshot = data;
     crawlElement('selected').textContent = data.seed_url;
     crawlElement('identity').textContent = `${data.crawl_id} · page limit ${data.max_pages} · depth ${data.max_depth} · parallel captures ${data.max_concurrency}`;
+    if (data.source_crawl_id) {
+        crawlElement('identity').textContent += ` · continued from ${data.source_crawl_id} · ${data.reused_pages} reused pages`;
+    }
     crawlElement('status').textContent = [
         data.status, data.cancel_requested && crawlActive(data) && 'Cancellation requested; waiting for active captures to stop', data.error,
     ].filter(Boolean).join(' · ');
@@ -1296,6 +1316,62 @@ async function cancelCrawl() {
     }
 }
 
+async function resumeCrawl(event) {
+    event?.preventDefault();
+    if (crawlResumeController || !elements.crawlDialog.open) return;
+    let operation = crawlState.resumeAdmission;
+    try {
+        if (!operation) {
+            const source = crawlState.snapshot;
+            if (!source || crawlActive(source)) throw new Error('Wait for the crawl to stop before continuing.');
+            const raw = crawlElement('resume-limit').value;
+            const limit = Number(raw);
+            if (!raw.trim() || !Number.isSafeInteger(limit) || limit < source.max_pages || limit > 200 || limit <= source.completed) {
+                throw new Error('Choose a total page limit from the original limit through 200, with room beyond completed pages.');
+            }
+            operation = { ...newOperation({ max_pages: limit }), sourceId: source.crawl_id };
+            crawlState.resumeAdmission = operation;
+        }
+    } catch (error) {
+        crawlElement('resume-status').textContent = error.message;
+        return;
+    }
+    const controller = new AbortController();
+    crawlResumeController = controller;
+    const { signal } = controller;
+    const view = crawlState.view;
+    updateCrawlControls();
+    crawlElement('resume-status').textContent = `Continuing unfinished pages from ${operation.sourceId}…`;
+    try {
+        const data = await crawlRequest(`/crawl/${encodeURIComponent(operation.sourceId)}/resume`, signal, {
+            body: operation.payload, key: operation.key,
+        });
+        validateCrawlSummary(data);
+        if (data.crawl_id === operation.sourceId || data.source_crawl_id !== operation.sourceId ||
+            data.max_pages !== operation.payload.max_pages || !Number.isSafeInteger(data.reused_pages) ||
+            data.reused_pages < 0 || data.reused_pages > data.completed) {
+            throw new Error('The server did not return a valid continuation receipt.');
+        }
+        crawlState.resumeAdmission = null;
+        crawlElement('resume-status').textContent = `Continuation accepted · ${data.crawl_id} · ${data.reused_pages} completed pages reused`;
+        listCrawls(0);
+        if (crawlState.view === view) await openCrawl(data.crawl_id);
+    } catch (error) {
+        if (signal.aborted) return;
+        if ([400, 401, 403, 404, 409, 410, 413, 422].includes(error.status)) {
+            crawlState.resumeAdmission = null;
+            crawlElement('resume-status').textContent = `Continuation refused. ${error.message}`;
+        } else {
+            crawlElement('resume-status').textContent = `Could not confirm continuation. ${error.message} Recover continuation to reuse the same request.`;
+        }
+    } finally {
+        if (crawlResumeController === controller) {
+            crawlResumeController = null;
+            updateCrawlControls();
+        }
+    }
+}
+
 function stopCrawlExport() {
     if (crawlExportController) crawlElement('export-status').textContent = 'Download stopped. Start it again to save the corpus.';
     crawlExportController?.abort();
@@ -1319,6 +1395,12 @@ async function verifyCrawlCorpus(content, id, signal) {
         throw new Error('The export does not identify a complete corpus for this crawl.');
     }
     const counts = { success: 0, failed: 0, cancelled: 0, skipped: 0, pending: 0 };
+    if ((Object.hasOwn(header, 'source_crawl_id') || Object.hasOwn(header, 'reused_pages')) &&
+        (!validCrawlId(header.source_crawl_id) || header.source_crawl_id === id ||
+            !Number.isSafeInteger(header.reused_pages) || header.reused_pages < 0 ||
+            header.reused_pages > header.capture_count)) {
+        throw new Error('The export has an invalid crawl continuation identity.');
+    }
     const urls = new Set();
     const captures = new Set();
     let markdownBytes = 0;
