@@ -47,6 +47,7 @@ class AgentEnvelope(BaseModel):
     verb: Literal[
         "capture", "watch", "search", "reindex", "find", "read", "links", "follow",
         "summarize", "todos", "extract", "cite", "heading", "diff",
+        "import-bundle",
     ]
     ok: bool
     status: Literal["complete", "partial", "error"]
@@ -1390,6 +1391,27 @@ class BatchStatusResponse(BaseModel):
 
     count: int
     statuses: list[BatchStatusItem]
+
+
+class BundleImportResponse(BaseModel):
+    """A verified archive restored as a new, independently owned capture."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    schema_name: Literal["mdwb.bundle-import.v1"] = Field(default="mdwb.bundle-import.v1", alias="schema")
+    job_id: str = Field(min_length=1, max_length=128)
+    url: str = Field(min_length=1, max_length=8192)
+    state: Literal["DONE"] = "DONE"
+    bundle_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    source_manifest_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    markdown_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    source_job_id: str | None = Field(default=None, max_length=128)
+    imported_at: datetime
+    restored_files: int = Field(ge=1, le=8192, strict=True)
+    tiles_verified: int = Field(ge=0, le=4096, strict=True)
+    reused: bool = False
+    partial: bool = False
+    warnings: list[str] = Field(default_factory=list, max_length=200)
 
 
 class JobArtifactsFile(BaseModel):

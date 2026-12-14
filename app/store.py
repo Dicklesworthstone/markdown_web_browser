@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import bisect
-from contextlib import asynccontextmanager, contextmanager
+from concurrent.futures import CancelledError
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -88,6 +89,54 @@ WEBHOOK_DELIVERY_SLOTS = 4
 BUNDLE_SOURCE_FINGERPRINT_HEADER = "mdwb.source-fingerprint.v1"
 BUNDLE_TILE_MODE_HEADER = "mdwb.tile-mode.v1"
 TILE_MANIFEST = "tiles.manifest.jsonl"
+MAX_BUNDLE_IMPORT_BYTES = 128 * 1024 * 1024
+MAX_BUNDLE_EXPANDED_BYTES = 256 * 1024 * 1024
+MAX_BUNDLE_METADATA_BYTES = 4 * 1024 * 1024
+MAX_BUNDLE_TILE_BYTES = 64 * 1024 * 1024
+MAX_BUNDLE_MEMBERS = 8192
+
+
+class BundleLimitError(ValueError):
+    """An archive exceeds the bounded import contract."""
+
+
+class _BundleReadLimit:
+    """Account for archive headers and padding, not just visible file payloads."""
+
+    def __init__(self, stream: Any, *, limit: int, cancelled: threading.Event | None) -> None:
+        self.stream, self.limit, self.cancelled = stream, limit, cancelled
+        self.consumed = 0
+
+    def read(self, size: int = -1) -> bytes:
+        if self.cancelled is not None and self.cancelled.is_set():
+            raise CancelledError("Bundle import cancelled")
+        amount = self.limit - self.consumed + 1
+        payload = self.stream.read(min(size, amount) if size >= 0 else amount)
+        self.consumed += len(payload)
+        if self.consumed > self.limit:
+            raise BundleLimitError("Expanded archive exceeds the 256 MiB import limit")
+        return payload
+
+
+class _BundleTarInfo(tarfile.TarInfo):
+    """Bound extension headers before tarfile materializes their metadata."""
+
+    def _proc_member(self, archive: tarfile.TarFile):
+        count = getattr(archive, "_mdwb_import_headers", 0) + 1
+        if count > MAX_BUNDLE_MEMBERS:
+            raise BundleLimitError("Archive exceeds the 8192-header import limit")
+        setattr(archive, "_mdwb_import_headers", count)
+        return getattr(super(), "_proc_member")(archive)
+
+    def _proc_pax(self, archive: tarfile.TarFile):
+        if self.size > MAX_BUNDLE_METADATA_BYTES:
+            raise BundleLimitError("Archive extension header exceeds the 4 MiB metadata limit")
+        return getattr(super(), "_proc_pax")(archive)
+
+    def _proc_gnulong(self, archive: tarfile.TarFile):
+        if self.size > MAX_BUNDLE_METADATA_BYTES:
+            raise BundleLimitError("Archive extension header exceeds the 4 MiB metadata limit")
+        return getattr(super(), "_proc_gnulong")(archive)
 
 _TIMESTAMP_FORMAT = "%Y-%m-%d_%H%M%S"
 _SLUG_PATTERN = re.compile(r"[^a-z0-9]+")
@@ -1661,7 +1710,7 @@ class Store:
         if (
             not isinstance(admission, CaptureAdmission)
             or not isinstance(admission.operation, str)
-            or admission.operation not in {"capture", "reprocess", "batch", "crawl", "crawl_resume"}
+            or admission.operation not in {"capture", "reprocess", "batch", "crawl", "crawl_resume", "bundle_import"}
             or any(
                 not isinstance(value, str) or re.fullmatch(r"[a-f0-9]{64}", value) is None
                 for value in (admission.key_sha256, admission.request_sha256)
@@ -1679,6 +1728,7 @@ class Store:
     def _capture_admission_json(result: dict[str, Any], *, job_id: str) -> bytes:
         if (
             not isinstance(job_id, str) or not job_id or not isinstance(result, dict)
+            or ("job_id" in result and result["job_id"] != job_id)
             or ("new_job_id" in result and result["new_job_id"] != job_id)
             or ("batch_id" in result and result["batch_id"] != job_id)
             or ("crawl_id" in result and result["crawl_id"] != job_id)
@@ -1769,6 +1819,25 @@ class Store:
                 raise ValueError("Capture admission result is not canonical")
             if operation == "batch" and result != {"batch_id": job_id}:
                 raise ValueError("Batch admission result conflicts with its parent")
+            if operation == "bundle_import":
+                if (
+                    not isinstance(run, RunRecord) or run.status != "DONE"
+                    or result.get("schema") != "mdwb.bundle-import.v1"
+                    or result.get("job_id") != job_id or result.get("url") != run.url
+                    or result.get("bundle_sha256") != request_digest
+                    or not isinstance(run.manifest_sha256, str)
+                ):
+                    raise ValueError("Imported capture receipt conflicts with its run")
+                path = self._paths_for_record(run).manifest_path
+                size = path.stat().st_size
+                if size > CAPTURE_MANIFEST_MAX_BYTES:
+                    raise ValueError("Imported capture publication exceeds its limit")
+                manifest = json.loads(self._read_capture_source_file(
+                    path, size=size, sha256=run.manifest_sha256,
+                ), object_pairs_hook=_unique_fields)
+                provenance = manifest.get("bundle_import") if isinstance(manifest, dict) else None
+                if not isinstance(provenance, dict) or provenance.get("bundle_sha256") != request_digest:
+                    raise ValueError("Imported capture publication is unavailable")
             if operation in {"crawl", "crawl_resume"}:
                 from app.crawl_store import CrawlStore
 
@@ -1785,7 +1854,7 @@ class Store:
                         raise ValueError("Crawl continuation lineage is invalid")
                 if crawl is None or result != expected_crawl:
                     raise ValueError("Crawl admission result conflicts with its parent")
-        except (TypeError, ValueError, UnicodeError, RecursionError):
+        except (TypeError, ValueError, UnicodeError, RecursionError, OSError):
             raise CaptureAdmissionGone("Capture admission result is unavailable") from None
         return CaptureAdmissionReceipt(job_id=job_id, result=result)
 
@@ -4947,35 +5016,169 @@ class Store:
             staged.replace(bundle_path)
         return bundle_path
 
+    def publish_imported_bundle(
+        self, *, staged_root: Path, manifest: dict[str, Any], result: dict[str, Any],
+        owner: str | None, admission: CaptureAdmission | None,
+        cancelled: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Commit an already verified archive as one new terminal publication.
+
+        Files become durable before the single transaction publishes the run,
+        grant, event, and retry receipt. A failed transaction can leave only an
+        unreferenced directory, never a partially visible imported capture.
+        """
+        actor = current_owner()
+        if actor is not None and actor != owner:
+            raise CaptureAdmissionGone("Import is unavailable for this owner")
+        owner_scope = self._capture_admission_scope(owner=owner, admission=admission) if admission else None
+        job_id, url = result["job_id"], result["url"]
+        if not isinstance(job_id, str) or re.fullmatch(r"[a-f0-9]{32}", job_id) is None:
+            raise ValueError("Imported capture requires a fresh local job identity")
+        if manifest.get("url") != url or result.get("state") != "DONE" or result.get("reused") is not False:
+            raise ValueError("Imported capture publication conflicts with its result")
+        payload = self._capture_admission_json(result, job_id=job_id)
+        manifest_bytes = json.dumps(manifest, indent=2, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if len(manifest_bytes) > CAPTURE_MANIFEST_MAX_BYTES:
+            raise BundleLimitError("Imported manifest exceeds the 4 MiB metadata limit")
+        imports_root = self.config.cache_root.resolve() / "imports"
+        imports_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if staged_root.parent.resolve() != imports_root or staged_root.is_symlink():
+            raise ValueError("Import staging must belong to the configured cache")
+        destination = imports_root / job_id
+        paths = RunPaths.from_root(destination, cache_key=None)
+        (staged_root / "manifest.json").write_bytes(manifest_bytes)
+        # No arbitrary archive paths reach this tree. Make the exact retained
+        # bytes durable before making any SQLite row refer to them.
+        directories = []
+        for directory, _, names in os.walk(staged_root):
+            directories.append(Path(directory))
+            for name in names:
+                if cancelled is not None and cancelled.is_set():
+                    raise CancelledError("Bundle import cancelled")
+                with (Path(directory) / name).open("rb") as stream:
+                    os.fsync(stream.fileno())
+        for directory in reversed(directories):
+            self._sync_capture_source_directory(directory)
+        now = datetime.fromisoformat(result["imported_at"])
+        record = RunRecord(
+            id=job_id, url=url, started_at=now, finished_at=now, status="DONE",
+            owner_key=owner, cache_path=str(destination), manifest_path=str(paths.manifest_path),
+            manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
+            tiles_total=result["tiles_verified"], tags=[],
+            purge_at=now + timedelta(hours=self.cache_ttl_hours) if self.cache_ttl_hours > 0 else None,
+        )
+        # Keep recorded capture metadata useful in listings without adopting
+        # archived cache/profile/index claims or fabricating a local backend.
+        for field in ("backend_id", "backend_mode", "hardware_path", "cft_label", "cft_version",
+                      "playwright_version", "browser_transport", "screenshot_style_hash"):
+            value = manifest.get(field)
+            if isinstance(value, str):
+                setattr(record, field, value)
+        model = manifest.get("selected_ocr_model") or manifest.get("ocr_model")
+        if isinstance(model, str):
+            record.ocr_model = model
+        with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            if admission is not None and owner_scope is not None:
+                previous = self._capture_admission_in_session(
+                    session, owner=owner, owner_scope=owner_scope, admission=admission,
+                )
+                if previous is not None:
+                    return {**previous.result, "reused": True}
+            if cancelled is not None and cancelled.is_set():
+                raise CancelledError("Bundle import cancelled")
+            if destination.exists() or session.get(RunRecord, job_id) is not None:
+                raise ValueError("Import target identity already exists")
+            staged_root.rename(destination)
+            self._sync_capture_source_directory(imports_root)
+            session.add(record)
+            if owner is not None:
+                session.add(ResourceOwner(resource=f"job:{job_id}", owner_key=owner))
+            if admission is not None and owner_scope is not None:
+                session.add(CaptureAdmissionRecord(
+                    owner_scope=owner_scope, key_sha256=admission.key_sha256, owner_key=owner,
+                    request_sha256=admission.request_sha256, operation=admission.operation,
+                    job_id=job_id, result_json=payload, result_size=len(payload),
+                    result_sha256=hashlib.sha256(payload).hexdigest(), created_at=now,
+                ))
+            session.flush()
+            self._append_event_in_session(
+                session, job_id=job_id, owner=owner,
+                payload={
+                    "event": "snapshot", "timestamp": now.isoformat(),
+                    "snapshot": {
+                        "id": job_id, "state": "DONE", "url": url,
+                        "progress": {"done": record.tiles_total, "total": record.tiles_total},
+                        "manifest_path": str(paths.manifest_path), "profile_id": None,
+                        "cache_hit": False, "tags": [],
+                    },
+                    "data": {"reason": "bundle-import", "bundle_sha256": result["bundle_sha256"]},
+                },
+            )
+            if cancelled is not None and cancelled.is_set():
+                raise CancelledError("Bundle import cancelled")
+            session.commit()
+        return result
+
     @staticmethod
     def load_bundle(
-        bundle_path: Path, *, require_tiles: bool = False, replay_pixels: bool = False
+        bundle_path: Path, *, require_tiles: bool = False, replay_pixels: bool = False,
+        restore_root: Path | None = None, cancelled: threading.Event | None = None,
     ) -> dict[str, Any]:
-        """Inspect and verify a ``bundle.tar.zst`` archive for independent replay."""
+        """Verify an archive, optionally staging bounded public source evidence.
+
+        ``restore_root`` must be a private empty directory. Its staged files
+        are not published runs. Permissions, owners, links, exports, and
+        database state are never restored from the archive.
+        """
         if not bundle_path.exists():
             raise FileNotFoundError(bundle_path)
+        restoring = restore_root is not None
+        if restoring and bundle_path.stat().st_size > MAX_BUNDLE_IMPORT_BYTES:
+            raise BundleLimitError("Compressed archive exceeds the 128 MiB import limit")
+        if restore_root is not None:
+            if not restore_root.is_dir() or any(restore_root.iterdir()):
+                raise ValueError("Bundle restore requires a private empty staging directory")
         documents: dict[str, bytes] = {}
         inventory: dict[str, dict[str, Any]] = {}
         pixels: dict[str, bytes] = {}
+        restored: set[str] = set()
         member_paths: set[str] = set()
         root: str | None = None
         retained_bytes = 0
-        require_tiles = require_tiles or replay_pixels
+        require_tiles = require_tiles or replay_pixels or restoring
+        evidence_paths = {
+            "out.md", "links.json", "artifact/artifacts.json", TILE_MANIFEST,
+            "artifact/dom.html", "artifact/dom_overlay.json", "artifact/ocr_layout.json",
+        }
         try:
             dctx = zstd.ZstdDecompressor()
             with open(bundle_path, "rb") as fh:
                 with dctx.stream_reader(fh) as reader:
-                    with tarfile.open(mode="r|", fileobj=cast(BinaryIO, reader)) as tar:
+                    bounded = _BundleReadLimit(
+                        reader, limit=MAX_BUNDLE_EXPANDED_BYTES, cancelled=cancelled,
+                    ) if restoring else reader
+                    with tarfile.open(
+                        mode="r|", fileobj=cast(BinaryIO, bounded),
+                        tarinfo=_BundleTarInfo if restoring else tarfile.TarInfo,
+                    ) as tar:
                         # Paths above are sufficient for duplicate detection. Do
                         # not retain TarInfo objects for every screenshot.
                         tar.stream = True
                         mode = tar.pax_headers.get(BUNDLE_TILE_MODE_HEADER)
                         if mode not in {None, "full", "compact"}:
                             raise ValueError("Invalid bundle tile mode")
+                        if restoring and mode == "compact":
+                            raise ValueError("Import requires a full bundle with screenshot tiles; compact bundles cannot be restored")
                         for member in tar:
+                            if cancelled is not None and cancelled.is_set():
+                                raise CancelledError("Bundle import cancelled")
+                            if restoring and len(member_paths) >= MAX_BUNDLE_MEMBERS:
+                                raise BundleLimitError("Archive exceeds the 8192-member import limit")
                             path = PurePosixPath(member.name)
                             if (not path.parts or path.is_absolute() or ".." in path.parts
-                                    or "\\" in member.name or path.as_posix() != member.name):
+                                    or "\\" in member.name or path.as_posix() != member.name
+                                    or (restoring and (len(member.name) > 4096 or any(":" in part for part in path.parts)))):
                                 raise ValueError(f"Invalid bundle path: {member.name}")
                             if root is None:
                                 # Legacy flat bundles may open with manifest.json.
@@ -4988,23 +5191,54 @@ class Store:
                             member_paths.add(rel)
                             if member.isdir():
                                 continue
-                            if not member.isfile() or rel == ".":
+                            if not member.isfile() or rel == "." or (restoring and member.sparse is not None):
                                 raise ValueError(f"Unsupported bundle member: {rel}")
+                            tile_path = re.fullmatch(r"artifact/tiles/tile_[0-9]{4,}\.png", rel)
+                            keep_file = restoring and (rel in evidence_paths or bool(tile_path))
+                            if restoring:
+                                limit = (
+                                    MAX_BUNDLE_TILE_BYTES if tile_path else
+                                    MAX_BUNDLE_METADATA_BYTES if rel in evidence_paths | {"manifest.json"} else
+                                    MAX_BUNDLE_EXPANDED_BYTES
+                                )
+                                if member.size < 0 or member.size > limit:
+                                    raise BundleLimitError(f"Archive member exceeds its import limit: {rel}")
                             extracted = tar.extractfile(member)
                             if extracted is None:
                                 raise ValueError(f"Unreadable bundle member: {rel}")
-                            keep_tile = replay_pixels and re.fullmatch(r"artifact/tiles/tile_[0-9]{4,}\.png", rel)
+                            keep_tile = replay_pixels and tile_path
                             if keep_tile or rel in {"manifest.json", "out.md", "links.json", "artifact/artifacts.json"}:
                                 retained_bytes += member.size
                                 if replay_pixels and retained_bytes > 256 * 1024 * 1024:
                                     raise ValueError("Archived OCR inputs exceed the 256 MiB replay limit")
                                 data = extracted.read()
+                                if len(data) != member.size:
+                                    raise ValueError(f"Truncated bundle member: {rel}")
                                 (pixels if keep_tile else documents)[rel] = data
                                 digest = hashlib.sha256(data).hexdigest()
+                                if keep_file and restore_root is not None:
+                                    destination = restore_root / rel
+                                    destination.parent.mkdir(parents=True, exist_ok=True)
+                                    destination.write_bytes(data)
+                                    restored.add(rel)
                             else:
                                 file_hash = hashlib.sha256()
-                                while block := extracted.read(64 * 1024):
-                                    file_hash.update(block)
+                                destination = restore_root / rel if keep_file and restore_root is not None else None
+                                if destination is not None:
+                                    destination.parent.mkdir(parents=True, exist_ok=True)
+                                with destination.open("xb") if destination is not None else nullcontext() as output:
+                                    seen = 0
+                                    while block := extracted.read(64 * 1024):
+                                        if cancelled is not None and cancelled.is_set():
+                                            raise CancelledError("Bundle import cancelled")
+                                        seen += len(block)
+                                        file_hash.update(block)
+                                        if output is not None:
+                                            output.write(block)
+                                    if seen != member.size:
+                                        raise ValueError(f"Truncated bundle member: {rel}")
+                                if destination is not None:
+                                    restored.add(rel)
                                 digest = file_hash.hexdigest()
                             inventory[rel] = {"path": rel, "size": member.size, "sha256": digest}
                         # A second tar after the end marker can hide a conflicting
@@ -5012,6 +5246,8 @@ class Store:
                         while padding := tar.fileobj.read(64 * 1024):
                             if any(padding):
                                 raise ValueError("Unexpected data after bundle end marker")
+        except (BundleLimitError, CancelledError):
+            raise
         except Exception as exc:
             raise ValueError(f"Corrupt bundle archive {bundle_path}: {exc}") from exc
 
@@ -5023,6 +5259,17 @@ class Store:
             raise ValueError(f"Corrupt manifest.json inside bundle {bundle_path}: {exc}") from exc
         if not isinstance(manifest, Mapping):
             raise ValueError(f"Invalid manifest.json inside bundle {bundle_path}")
+        if restoring:
+            bindings = manifest.get("artifact_sha256")
+            required = (evidence_paths & inventory.keys()) | {"out.md", "artifact/artifacts.json"}
+            if not isinstance(bindings, dict) or not required <= bindings.keys():
+                raise ValueError("Import requires published hashes for Markdown, tile inventory, and every restored evidence file")
+            if any(not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value) for value in bindings.values()):
+                raise ValueError("Invalid published capture file hash")
+            if restore_root is not None:
+                original = restore_root / "artifact/imported_manifest.json"
+                original.parent.mkdir(parents=True, exist_ok=True)
+                original.write_bytes(documents["manifest.json"])
 
         # Compare the bytes actually streamed from the archive with the
         # publisher's capture manifest, including files we never deserialize.
@@ -5083,6 +5330,8 @@ class Store:
             total = manifest.get("tiles_total")
             if total is not None and (type(total) is not int or total != len(declared)):
                 raise ValueError("Bundle tile count does not match manifest.tiles_total")
+        if restoring and not declared:
+            raise ValueError("Import requires a full bundle with at least one screenshot tile")
 
         markdown = documents.get("out.md", b"").decode("utf-8")
         links: list[dict[str, Any]] = []
@@ -5100,7 +5349,9 @@ class Store:
             "links": links,
             "files": [inventory[rel] for rel in sorted(inventory)],
             "tiles_verified": tiles_verified,
-            **({"pixels": pixels, "tiles": artifacts_list} if replay_pixels else {}),
+            **({"pixels": pixels} if replay_pixels else {}),
+            **({"tiles": artifacts_list} if replay_pixels or restoring else {}),
+            **({"restored": sorted(restored)} if restoring else {}),
         }
 
     def upsert_embeddings(

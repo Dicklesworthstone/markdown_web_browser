@@ -107,6 +107,83 @@ array to the hashes in `manifest.json`. Cache reuse, artifact inspection and
 offline bundle verification check that both inventories agree. Older bundles
 remain readable without the JSONL file.
 
+## Restoring a portable capture
+
+`POST /jobs/import` restores a full `.tar.zst` capture bundle as a new owned,
+completed job. It preserves the archived Markdown, links, screenshot tiles,
+and available DOM/OCR evidence without visiting the URL, running OCR, or
+calling an embedding provider. The restored job is available through the
+ordinary capture catalog, reading, citation, search, navigation, artifact,
+and bundle-download endpoints.
+
+Send the archive itself as the request body, with `Content-Type:
+application/zstd` or `application/octet-stream`. Multipart uploads and HTTP
+content compression are not accepted.
+
+```bash
+curl --fail-with-body http://localhost:8000/jobs/import \
+  -H "X-API-Key: $MDWB_API_KEY" \
+  -H "Content-Type: application/zstd" \
+  -H "Idempotency-Key: restore-report-001" \
+  --data-binary @report.tar.zst
+```
+
+The response uses schema `mdwb.bundle-import.v1`. HTTP 201 means a new import;
+HTTP 200 with `reused: true` recovers the original import receipt. It includes
+the new `job_id`, original `url`, state `DONE`, compressed `bundle_sha256`,
+`source_manifest_sha256`, exact `markdown_sha256`, optional `source_job_id`,
+`imported_at`, `restored_files`, `tiles_verified`, `partial`, and `warnings`.
+Clients should compare `bundle_sha256` with their uploaded bytes and retain
+`markdown_sha256` when reading or citing that revision.
+
+Retain the same `Idempotency-Key` and exact archive bytes after a lost response
+or timeout. The key is scoped to the current owner and bound to the SHA-256
+of the compressed archive. Concurrent submissions and restarts recover the
+same published job. Reusing the key with different bytes or another operation
+returns 409; an unavailable original receipt or capture returns 410. Without
+a key, every successful request creates a separate capture. A different
+owner importing the same archive receives their own job and access grant.
+
+Import requires a full bundle with at least one screenshot tile, the published
+Markdown and evidence hashes, `artifact/artifacts.json`, and the matching
+`tiles.manifest.jsonl`. Older archives without those publication hashes and
+compact bundles are refused. Verification checks exact file hashes, contiguous
+tile order, PNG integrity and dimensions, safe archive paths, and complete
+inventories before publishing anything in the catalog. Archive-provided
+ownership, profile, cache, checkpoint, queue, embedding, and export state is
+not adopted.
+
+The new manifest records provenance under `bundle_import`. The exact original
+manifest remains at `artifact/imported_manifest.json`, and SQLite stores an
+independent hash of the new publication. Files are staged privately; the
+completed run, owner grant, event, and optional retry receipt are committed
+together. Imported captures use the normal configured retention policy.
+
+The import limits are 128 MiB compressed, 256 MiB expanded including tar
+headers and padding, 8192 archive members/headers, 4096 screenshot tiles,
+4 MiB per text or metadata file, and 64 MiB per PNG. Each process admits at
+most two imports at once, including upload and verification. The request has
+a 120-second deadline; cancellation signals and drains the active worker
+before releasing capacity.
+
+| HTTP status | Meaning |
+| --- | --- |
+| 400 | Empty, malformed, incomplete, changed, or unverifiable archive. |
+| 408 | Import deadline expired; retry the same bytes and key to recover any completed publication. |
+| 409 | Idempotency key conflicts with an earlier operation or archive. |
+| 410 | The original import receipt or capture is no longer available. |
+| 413 | Compressed, expanded, member, tile, or individual-file limit exceeded. |
+| 415 | Unsupported content type or HTTP content encoding. |
+| 429 | Import capacity is occupied; `Retry-After: 1` is returned. |
+| 503 | Import storage is unavailable; retain the key for a retry. |
+
+An import preserves the original capture's partial status and warnings. It
+does not create a server reprocessing checkpoint: the manifest reports
+`bundle_import.reprocess_available: false`, and the response explains that
+local bundle replay can rerun OCR on the retained pixels. This informational
+warning alone does not make the capture partial. To re-OCR locally, use
+`mdwb jobs replay bundle report.tar.zst --ocr-policy focr --out replayed.md`.
+
 ## Reading by heading
 
 Use `GET /jobs/{job_id}/toc` to discover section names, unique anchors and

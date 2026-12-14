@@ -9,12 +9,14 @@ import html
 import json
 import logging
 import re
+import tempfile
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
+from threading import BoundedSemaphore, Event
 from typing import Annotated, Any, AsyncIterator, Literal, Mapping, cast
 
 from fastapi import FastAPI, HTTPException, Query, Request, status
@@ -27,6 +29,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
+from starlette.requests import ClientDisconnect
 from prometheus_client import start_http_server
 from prometheus_fastapi_instrumentator import Instrumentator
 
@@ -87,6 +90,7 @@ from app.schemas import (
     CapturePriority,
     BatchJobResponse,
     BatchListResponse,
+    BundleImportResponse,
     CitationRequest,
     ArticleReadPage,
     ArticleReadRequest,
@@ -262,6 +266,8 @@ JOB_MANAGER.store = store
 _crawler = get_crawler(store=store, job_manager=JOB_MANAGER)
 _EMBEDDER_SEMAPHORE = asyncio.Semaphore(8)
 _EMBEDDER_TASKS: set[asyncio.Task[tuple[int, list[list[float]], str]]] = set()
+_BUNDLE_IMPORT_SLOTS = BoundedSemaphore(2)
+BUNDLE_IMPORT_TIMEOUT_SECONDS = 120.0
 
 
 async def _embed_texts(model: str, texts: list[str]) -> tuple[int, list[list[float]], str]:
@@ -365,7 +371,7 @@ def _normalize_links_anchors(payload: Any) -> list[dict[str, Any]]:
 
 _SESSION_COOKIE = "mdwb_session"
 _PUBLIC_PATHS = {"/", "/browser", "/health", "/health/live", "/health/ready", "/auth/config"}
-_JOB_COLLECTIONS = {"batch", "crawl", "search", "stream", "demo"}
+_JOB_COLLECTIONS = {"batch", "crawl", "search", "stream", "demo", "import"}
 
 
 @app.exception_handler(JobCapacityError)
@@ -902,6 +908,7 @@ async def schema_discovery() -> dict[str, Any]:
         "endpoints": {
             "capture": {
                 "POST /jobs": "Submit a single URL with optional webhooks [{url, events}]. Callbacks are active from QUEUED. Retain Idempotency-Key to retry the whole submission. Returns 202 + JobSnapshot.",
+                "POST /jobs/import": "Restore a full tar.zst capture as a new owned DONE job without browsing or OCR. Send application/zstd bytes (128 MiB maximum), retain Idempotency-Key, and verify the bundle SHA-256 in the response. Returns 201 for a new import or 200 for its original receipt.",
                 "POST /jobs/batch": "Submit up to 200 ordered URL positions. Include Idempotency-Key for a durable parent that recovers pending work under queue pressure and returns the same child IDs on retry.",
                 "GET /batches": "List this owner's durable batches with bounded limit/offset pagination.",
                 "GET /batches/{id}": "Observe every ordered batch slot, including pending admissions and current child outcomes.",
@@ -1113,6 +1120,100 @@ async def create_job(request: JobSubmissionRequest, http_request: Request) -> Jo
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return _snapshot_to_response(snapshot)
+
+
+@app.post(
+    "/jobs/import", response_model=BundleImportResponse, status_code=status.HTTP_201_CREATED,
+    openapi_extra={"requestBody": {
+        "required": True,
+        "content": {"application/zstd": {"schema": {"type": "string", "format": "binary"}}},
+    }},
+)
+async def import_capture_bundle(request: Request, response: Response) -> BundleImportResponse:
+    """Restore a full capture archive without visiting its URL or running OCR."""
+    from app.bundle_replay import MAX_BUNDLE_IMPORT_BYTES, BundleImportError, import_bundle
+
+    key = _request_idempotency_key(request)
+    media_type = request.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+    encoding = request.headers.get("Content-Encoding", "identity").strip().lower()
+    if media_type not in {"application/zstd", "application/octet-stream"} or encoding != "identity":
+        raise HTTPException(status_code=415, detail={
+            "code": "bundle_media_type", "message": "Send a tar.zst archive as application/zstd or application/octet-stream.",
+        })
+    lengths = request.headers.getlist("Content-Length")
+    if len(lengths) > 1 or (lengths and re.fullmatch(r"[0-9]{1,12}", lengths[0]) is None):
+        raise HTTPException(status_code=400, detail={
+            "code": "bundle_invalid", "message": "Invalid upload length.",
+        })
+    declared = int(lengths[0]) if lengths else None
+    if declared is not None and declared > MAX_BUNDLE_IMPORT_BYTES:
+        raise HTTPException(status_code=413, detail={
+            "code": "bundle_too_large", "message": "Capture archives may contain at most 128 MiB of compressed data.",
+        })
+    slots = _BUNDLE_IMPORT_SLOTS
+    if not slots.acquire(blocking=False):
+        raise HTTPException(status_code=429, headers={"Retry-After": "1"}, detail={
+            "code": "import_capacity", "message": "Capture imports are busy; retry after another import finishes.",
+        })
+    cancelled = Event()
+    try:
+        active_store = _active_store()
+        owner = get_request_owner(request)
+        # The slot covers upload, verification and publication. A cancelled
+        # request drains every admitted write before its staging files close.
+        async with asyncio.timeout(BUNDLE_IMPORT_TIMEOUT_SECONDS):
+            with tempfile.TemporaryDirectory(prefix="mdwb-bundle-import-") as directory:
+                bundle = Path(directory) / "capture.tar.zst"
+                received = 0
+                with bundle.open("xb") as upload:
+                    async for chunk in request.stream():
+                        received += len(chunk)
+                        if received > MAX_BUNDLE_IMPORT_BYTES:
+                            raise BundleImportError(413, "bundle_too_large", "Capture archive exceeds the compressed upload limit.")
+                        if chunk:
+                            await _await_thread_write(partial(upload.write, chunk))
+                if not received or (declared is not None and received != declared):
+                    raise BundleImportError(400, "bundle_invalid", "The capture archive upload is empty or incomplete.")
+                worker = asyncio.create_task(asyncio.to_thread(
+                    import_bundle, active_store, bundle, owner=owner,
+                    idempotency_key=key, cancelled=cancelled,
+                ))
+                try:
+                    result = await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    while not worker.done():
+                        try:
+                            await asyncio.shield(worker)
+                        except asyncio.CancelledError:
+                            continue
+                        except Exception:
+                            break
+                    if not worker.cancelled():
+                        worker.exception()
+                    raise
+        receipt = BundleImportResponse.model_validate(result)
+        response.status_code = status.HTTP_200_OK if receipt.reused else status.HTTP_201_CREATED
+        response.headers["Cache-Control"] = "private, no-store"
+        return receipt
+    except BundleImportError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc
+    except TimeoutError as exc:
+        cancelled.set()
+        raise HTTPException(status_code=408, detail={
+            "code": "import_timeout", "message": "The import timed out. Retry the same archive and Idempotency-Key to recover any committed result.",
+        }) from exc
+    except ClientDisconnect as exc:
+        raise HTTPException(status_code=400, detail={
+            "code": "bundle_invalid", "message": "The archive upload was interrupted.",
+        }) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail={
+            "code": "import_unavailable", "message": "Capture import storage is unavailable; retry the same request.",
+        }) from exc
+    finally:
+        cancelled.set()
+        slots.release()
 
 
 @app.get("/jobs", response_model=JobListResponse)
