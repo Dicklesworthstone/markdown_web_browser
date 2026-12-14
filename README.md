@@ -485,6 +485,8 @@ than switching the accepted request to different credentials.
 - `watch <job-id>` / `events <job-id> --follow --since <ISO>` — tail the `/jobs/{id}/events` NDJSON log (use `--on EVENT=COMMAND` for hooks; add `--no-progress` to suppress the percent/ETA overlay, `--reuse-session` to keep a single HTTP client). DOM-assist events now print counts/reasons so you immediately see when hybrid recovery patched a tile.
 - `diag <job-id>` — print CfT/Playwright metadata, capture/OCR timings, warnings, and blocklist hits for incident triage.
 - `jobs replay manifest <manifest.json>` — resubmit a stored manifest via `/replay` with validation/JSON output support.
+- `jobs import-bundle <capture.tar.zst> --json` — restore a full portable bundle as a new saved capture without visiting its URL or running OCR. Retrying the same archive recovers the same imported job; use a new `--idempotency-key` to request a separate copy.
+- `agent import-bundle <capture.tar.zst>` — restore the same evidence and return the standard agent envelope with its hashes, warnings, and commands to read or extract the saved content.
 - `jobs embeddings search <job-id> --vector-file vector.json [--top-k 5]` — search sqlite-vec section embeddings for a run (supports inline `--vector` strings and `--json` output).
 - `jobs agents bead-summary <plan.md>` — convert a markdown checklist into bead-ready summaries (mirrors the intra-agent tracker described in PLAN §21).
 - `warnings --count 50` — tail `ops/warnings.jsonl` for capture/blocklist incidents.
@@ -664,6 +666,39 @@ uv run python scripts/run_smoke.py --date $(date -u +%Y-%m-%d) --category docs_a
 - Markdown output now includes seam markers (`<!-- seam-marker … -->`) and enriched provenance comments (`viewport_y`, `overlap_px`, highlight links) plus detailed `<!-- table-header-trimmed reason=… -->` breadcrumbs so reviewers can jump straight to stitched regions.
 
 Use `mdwb jobs bundle …` or `mdwb jobs artifacts manifest …` (or `/jobs/{id}/artifact/...`) to reproduce a job locally and fetch its artifacts for debugging.
+
+### Restore a portable capture
+
+A full `.tar.zst` bundle can be restored on another installation and opened as
+a normal saved capture. In the browser, open **Saved captures**, choose the
+archive under **Restore capture bundle**, and click **Import bundle**. The
+browser verifies the returned archive and Markdown hashes before displaying
+the restored article. Its text search, Markdown download, source images, and
+screenshot citations work without fetching the original page again.
+
+```bash
+mdwb jobs import-bundle report.tar.zst --json
+mdwb agent import-bundle report.tar.zst
+```
+
+The CLI freezes the uploaded bytes and derives a recovery key from their
+SHA-256. Retain the same archive and key after a lost response. The browser
+keeps the selected file and key while offering **Retry import**; **Choose
+another file** or closing the dialog ends that recovery attempt. A completed
+import remains in Saved captures even when the client stops waiting.
+
+Imports retain exact Markdown, links, source pixels, geometry, and available
+DOM/OCR evidence, with a new local job ID and access grant. The original
+manifest remains available as an artifact. Partial captures retain their
+warnings; CLI import exits with code 2 for a partial result. Full bundles
+with published file hashes are required, with a 128 MiB upload limit.
+
+Imported archives do not include the internal server OCR checkpoint, so
+**Rerun OCR** is unavailable for these jobs. Local
+`mdwb jobs replay bundle report.tar.zst --ocr-policy focr --out replayed.md`
+can still recognize the retained images again. See the
+[import API contract](docs/api.md#restoring-a-portable-capture) for exact
+verification rules, limits, and retry behavior.
 
 ## Communication & task tracking
 - **Beads** (`bd ...`) track every feature/bug (map bead IDs to Plan sections in Agent Mail threads).

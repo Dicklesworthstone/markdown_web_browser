@@ -217,6 +217,13 @@
             <label>Exact tag<input type="search" name="tag"></label>
             <button type="submit" class="export-btn">Search</button>
         </form>
+        <form id="bundle-import" autocomplete="off">
+            <label>Restore capture bundle<input id="bundle-import-file" type="file" accept=".tar.zst,.zst,application/zstd" aria-describedby="bundle-import-help"></label>
+            <button id="bundle-import-submit" type="submit" class="export-btn">Import bundle</button>
+            <button id="bundle-import-reset" type="button" class="export-btn" hidden>Choose another file</button>
+            <p id="bundle-import-help">Restore a full .tar.zst capture, including its source images, into Saved captures. Maximum 128 MiB.</p>
+            <p id="bundle-import-status" role="status" aria-live="polite"></p>
+        </form>
         <div class="saved-pages">
             <p id="saved-status" role="status"></p>
             <button type="button" class="export-btn" id="saved-previous" disabled>Previous</button>

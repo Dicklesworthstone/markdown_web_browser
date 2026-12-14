@@ -452,6 +452,8 @@ let crawlResumeController = null;
 let crawlSearchController = null;
 let crawlExportController = null;
 let crawlPollTimer = null;
+let bundleImportController = null;
+let bundleImportOperation = null;
 const crawlState = {
     admission: null, resumeAdmission: null, selectedId: null, snapshot: null,
     listOffset: 0, pageOffset: 0, pageSignature: '', view: 0,
@@ -716,6 +718,14 @@ function attachEventListeners() {
     document.getElementById('reprocess-form')?.addEventListener('submit', startReprocess);
     document.getElementById('reprocess-cancel')?.addEventListener('click', closeReprocess);
     document.getElementById('saved-close').addEventListener('click', closeSavedCaptures);
+    document.getElementById('bundle-import').addEventListener('submit', importSavedBundle);
+    document.getElementById('bundle-import-reset').addEventListener('click', () => {
+        const pending = bundleImportOperation !== null;
+        resetBundleImport(true);
+        if (pending) document.getElementById('bundle-import-status').textContent =
+            'Stopped waiting. Any completed import remains in Saved captures.';
+    });
+    document.getElementById('bundle-import-file').addEventListener('change', () => resetBundleImport(false));
     document.getElementById('compare-close').addEventListener('click', closeComparison);
     document.getElementById('source-close').addEventListener('click', closeSource);
     elements.sourceBtn?.addEventListener('click', openSourceGallery);
@@ -818,6 +828,7 @@ function attachEventListeners() {
 
 function closeSavedCaptures() {
     closeComparison();
+    resetBundleImport(true);
     if (elements.savedDialog.open) elements.savedDialog.close();
     savedController?.abort();
     savedController = null;
@@ -825,6 +836,94 @@ function closeSavedCaptures() {
     elements.savedResults.textContent = '';
     elements.savedStatus.textContent = '';
     elements.savedPrevious.onclick = elements.savedNext.onclick = null;
+}
+
+function resetBundleImport(clearFile) {
+    bundleImportController?.abort();
+    bundleImportController = null;
+    bundleImportOperation = null;
+    const file = document.getElementById('bundle-import-file');
+    if (clearFile) file.value = '';
+    file.disabled = false;
+    document.getElementById('bundle-import-submit').disabled = false;
+    document.getElementById('bundle-import-submit').textContent = 'Import bundle';
+    document.getElementById('bundle-import-reset').hidden = true;
+    document.getElementById('bundle-import-status').textContent = '';
+}
+
+async function importSavedBundle(event) {
+    event.preventDefault();
+    if (bundleImportController) return;
+    const fileInput = document.getElementById('bundle-import-file');
+    const button = document.getElementById('bundle-import-submit');
+    const reset = document.getElementById('bundle-import-reset');
+    const status = document.getElementById('bundle-import-status');
+    const file = bundleImportOperation?.file || fileInput.files?.[0];
+    if (!file || !Number.isSafeInteger(file.size) || file.size <= 0 || file.size > 128 * 1024 * 1024) {
+        status.textContent = 'Choose a nonempty full capture bundle of at most 128 MiB.';
+        return;
+    }
+    bundleImportOperation ??= { file, key: newOperation({}).key, digest: null };
+    const operation = bundleImportOperation;
+    const controller = new AbortController();
+    bundleImportController = controller;
+    const { signal } = controller;
+    fileInput.disabled = button.disabled = true;
+    reset.hidden = false;
+    reset.textContent = 'Stop waiting';
+    status.textContent = 'Checking the archive and restoring its saved evidence…';
+    try {
+        operation.digest ??= await exportDigest(await operation.file.arrayBuffer());
+        signal.throwIfAborted();
+        const response = await fetch('/jobs/import', {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': 'application/zstd', 'Idempotency-Key': operation.key }),
+            body: operation.file, credentials: 'same-origin', redirect: 'error', cache: 'no-store', signal,
+        });
+        const receipt = await response.json();
+        signal.throwIfAborted();
+        if (!response.ok) {
+            const message = response.status === 401 ? 'Sign in to import a capture bundle.'
+                : receipt.detail?.message || (typeof receipt.detail === 'string' ? receipt.detail : `HTTP ${response.status}`);
+            const error = new Error(message);
+            error.refused = response.status < 500;
+            throw error;
+        }
+        const hashes = ['bundle_sha256', 'source_manifest_sha256', 'markdown_sha256'];
+        if (receipt.schema !== 'mdwb.bundle-import.v1' || receipt.state !== 'DONE' ||
+            typeof receipt.job_id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(receipt.job_id) ||
+            typeof receipt.url !== 'string' || !hashes.every(key =>
+                typeof receipt[key] === 'string' && /^[a-f0-9]{64}$/.test(receipt[key])) ||
+            receipt.bundle_sha256 !== operation.digest || typeof receipt.reused !== 'boolean' ||
+            ![200, 201].includes(response.status) || receipt.reused !== (response.status === 200) ||
+            !Number.isSafeInteger(receipt.restored_files) || receipt.restored_files < 1 ||
+            !Number.isSafeInteger(receipt.tiles_verified) || receipt.tiles_verified < 0 ||
+            typeof receipt.partial !== 'boolean' || !Array.isArray(receipt.warnings) ||
+            receipt.warnings.some(warning => typeof warning !== 'string') ||
+            typeof receipt.imported_at !== 'string' || !Number.isFinite(Date.parse(receipt.imported_at))) {
+            throw new Error('The API returned an invalid import receipt. Retry to recover the same import.');
+        }
+        crawlUrl(receipt.url);
+        signal.throwIfAborted();
+        closeSavedCaptures();
+        await loadUrl(receipt.url, { savedJobId: receipt.job_id, markdownSha256: receipt.markdown_sha256 });
+        if (state.currentJobId === receipt.job_id && state.currentMarkdown !== null) {
+            const detail = receipt.warnings.length ? ` · ${receipt.warnings.join(' · ')}` : '';
+            setStatus(`${receipt.reused ? 'Recovered' : 'Imported'} saved capture ${receipt.job_id}${detail}`);
+        }
+    } catch (error) {
+        if (!signal.aborted && bundleImportOperation === operation) {
+            status.textContent = error.message + (error.refused ? '' :
+                ' The import may have completed. Retry this same file to recover it.');
+            button.textContent = 'Retry import';
+        }
+    } finally {
+        if (bundleImportController === controller) {
+            bundleImportController = null;
+            button.disabled = false;
+            reset.textContent = 'Choose another file';
+        }
+    }
 }
 
 function savedCaptureRow(job, canCompare = true) {
@@ -2671,7 +2770,7 @@ function closeReprocess() {
 }
 
 function openReprocess() {
-    if (!state.currentJobId || state.captureActive) return;
+    if (!state.currentJobId || state.captureActive || state.history[state.currentIndex]?.reprocessAvailable === false) return;
     const policy = document.getElementById('reprocess-policy');
     policy.replaceChildren(new Option('Use original OCR settings', ''));
     for (const option of elements.ocrPolicy.options) {
@@ -2687,7 +2786,7 @@ function startReprocess(event) {
     const choice = document.getElementById('reprocess-policy').value;
     const source = state.history[state.currentIndex];
     const sourceJobId = state.currentJobId;
-    if (!source) return;
+    if (!source || source.reprocessAvailable === false) return;
     // Back must reopen the parent by ID even after the live cache expires.
     // If OCR failed, keep the parent's failure tied to that job as well.
     source.savedJobId = sourceJobId;
@@ -2830,7 +2929,7 @@ async function loadUrl(url, options = {}) {
     elements.urlInput.value = url;
 
     // Update history
-    const entry = { url, mode, ocrPolicy, savedJobId, hit: options.hit, reprocess };
+    const entry = { url, mode, ocrPolicy, savedJobId, hit: options.hit, reprocess, markdownSha256: options.markdownSha256 };
     if (!skipHistory) {
         state.pushEntry(entry);
     } else if (state.currentIndex >= 0) {
@@ -2865,6 +2964,10 @@ async function loadUrl(url, options = {}) {
                 fetchMarkdown(savedJobId, signal),
                 savedCaptureSettings(savedJobId, signal),
             ]);
+            signal.throwIfAborted();
+            if (entry.markdownSha256 && await exportDigest(new TextEncoder().encode(markdown)) !== entry.markdownSha256) {
+                throw new Error('The restored Markdown does not match the import receipt.');
+            }
             signal.throwIfAborted();
             const offset = entry.hit ? await verifiedExcerptOffset(markdown, entry.hit) : null;
             signal.throwIfAborted();
@@ -2966,6 +3069,7 @@ async function savedCaptureSettings(jobId, signal) {
     return {
         mode: Array.from(elements.captureMode.options).some(o => o.value === mode) ? mode : 'screenshot',
         ocrPolicy: Array.from(elements.ocrPolicy.options).some(o => o.value === ocrPolicy) ? ocrPolicy : '',
+        reprocessAvailable: manifest.bundle_import?.reprocess_available !== false,
     };
 }
 
@@ -3127,7 +3231,9 @@ async function fetchMarkdown(jobId, signal) {
         throw new Error(`Failed to fetch markdown: HTTP ${response.status}`);
     }
 
-    const text = await response.text();
+    // Preserve UTF-8 BOMs and line endings: the imported receipt hashes the
+    // original bytes, and source offsets are measured in this exact text.
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await response.arrayBuffer());
     if (!text || text.trim().length === 0) {
         throw new Error('Markdown content is empty');
     }
@@ -3173,7 +3279,8 @@ function displayMarkdown(markdown) {
 function updateReprocessButton() {
     const failed = ['FAILED', 'CANCELLED'].includes(state.pendingCapture?.state);
     if (elements.reprocessBtn) {
-        elements.reprocessBtn.hidden = !state.currentJobId || (state.currentMarkdown === null && !failed);
+        elements.reprocessBtn.hidden = !state.currentJobId || (state.currentMarkdown === null && !failed) ||
+            state.history[state.currentIndex]?.reprocessAvailable === false;
     }
 }
 

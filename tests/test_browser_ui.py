@@ -1415,6 +1415,8 @@ async function fetchLocal(path, options = {}) {
   assert.equal(url.origin, base, 'no external request or credential forwarding');
   const headers = new Headers(options.headers || {});
   headers.set('User-Agent', 'markdown_web_browser-agent (+https://github.com/Dicklesworthstone/markdown_web_browser)');
+  // Browsers attach Origin to these same-origin mutations; Node fetch does not.
+  if (!['GET', 'HEAD'].includes(options.method || 'GET')) headers.set('Origin', base);
   if (cookie) headers.set('Cookie', cookie);
   const record = { path: url.pathname, query: url.searchParams, method: options.method || 'GET', body: options.body,
     key: headers.get('Idempotency-Key'), auth: headers.get('X-API-Key'), signal: options.signal };
@@ -2952,6 +2954,275 @@ async def test_search_owned_captures_and_verify_revision_bound_source(search_bro
     await expect(page.locator("[data-search-source-status]")).to_contain_text("changed")
     await expect(page.locator("[data-search-source-image]")).to_have_count(0)
     assert fixture.errors == []
+
+
+@pytest.fixture
+def portable_bundle_api(crawl_workspace_api, tmp_path):
+    """Produce a full published capture in an independent store, then restore elsewhere."""
+    source_store = Store(StorageConfig(tmp_path / "portable-source", tmp_path / "portable-source.db"))
+    job_id = "portable-original"
+    url = "https://example.org/portable-invoice"
+    tile = _fixture_tile("Portable invoice $42")
+    article = "# Portable invoice 🧾\n\nThe portable amount is $42.\n\n| Item | Amount |\n| --- | --- |\n| Saved invoice | $42 |\n"
+    markdown = "\ufeff" + stitch_markdown([article], [tile], job_id=job_id).markdown.replace("\n", "\r\n")
+    source_store.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
+    source_store.write_tiles(job_id=job_id, tiles=[tile])
+    source_store.write_markdown(job_id=job_id, content=markdown, index_sections=False)
+    source_store.write_links(job_id=job_id, links=[])
+    source_store.write_manifest(job_id=job_id, manifest={
+        "job_id": job_id, "url": url, "tiles_total": 1,
+        "artifact_sha256": source_store.capture_file_hashes(job_id),
+    })
+    source_store.update_status(job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc))
+    bundle = source_store.build_bundle(job_id=job_id, include_tiles=True)
+    source_store.engine.dispose()
+    return {
+        **crawl_workspace_api, "bundle": str(bundle), "original_id": job_id,
+        "markdown": markdown, "url": url,
+    }
+
+
+def test_bundle_import_modules_restore_verified_capture_and_isolate_late_receipts(portable_bundle_api):
+    """Shipped client modules against actual import, receipts, search and citations."""
+    node = shutil.which("node")
+    assert node, "Node is required for browser protocol checks"
+    script = _BROWSER_MODULE_HARNESS + r"""
+const fixture = JSON.parse(process.argv[5]);
+const archive = new Blob([fs.readFileSync(fixture.bundle)], { type: 'application/zstd' });
+const archiveHash = require('node:crypto').createHash('sha256').update(fs.readFileSync(fixture.bundle)).digest('hex');
+let filters = {};
+context.FormData = class extends Map { constructor() { super(Object.entries(filters)); } };
+function holdImport() {
+  let release;
+  const pending = { started: false, match: record => record.path === '/jobs/import',
+    gate: new Promise(resolve => { release = resolve; }), release: () => release() };
+  delayedResponse = pending;
+  return pending;
+}
+function chooseArchive(file = archive) { el('bundle-import-file').files = [file]; }
+function importCalls() { return requests.filter(record => record.path === '/jobs/import'); }
+(async () => {
+  await client.link(() => { throw new Error('Unexpected client import'); });
+  await client.evaluate();
+  await browser.link(() => client);
+  await browser.evaluate();
+  await until(() => document.body.children.length && el('profile').options.length === 2, 'initialization');
+  await click('saved-btn');
+  await until(() => el('saved-status').textContent.includes('No completed'), 'empty destination library');
+  chooseArchive({ size: 128 * 1024 * 1024 + 1, arrayBuffer() { assert.fail('Oversized input must not be read'); } });
+  await submit('bundle-import');
+  assert.match(el('bundle-import-status').textContent, /at most 128 MiB/);
+  assert.equal(importCalls().length, 0);
+  chooseArchive();
+  let originalReceipt;
+  responseObserver = async (record, response) => {
+    if (record.path !== '/jobs/import') return;
+    assert.equal(response.status, 201, await response.clone().text());
+    originalReceipt = await response.clone().json();
+    responseObserver = null;
+    throw new TypeError('Receipt lost after the durable import committed');
+  };
+  await submit('bundle-import');
+  assert.match(el('bundle-import-status').textContent, /Retry/);
+  assert.equal(el('bundle-import-file').disabled, true);
+  assert.equal(window.mdwbBrowser.state.currentJobId, null);
+  assert.equal(originalReceipt.bundle_sha256, archiveHash);
+  assert.notEqual(originalReceipt.job_id, fixture.original_id);
+  // A replacement in the picker cannot mutate an uncertain operation.
+  chooseArchive(new Blob(['wrong file']));
+  await submit('bundle-import');
+  assert.equal(importCalls().length, 2);
+  assert.equal(importCalls()[0].key, importCalls()[1].key);
+  assert.equal(importCalls()[0].body, importCalls()[1].body);
+  assert.equal(window.mdwbBrowser.state.currentJobId, originalReceipt.job_id);
+  assert.equal(window.mdwbBrowser.state.currentMarkdown, fixture.markdown);
+  assert.equal(el('saved-captures').open, false);
+  assert.equal(el('reprocess-btn').hidden, true, 'Imported archives have no reprocessing checkpoint');
+  assert.match(el('status-text').textContent, /Recovered saved capture/);
+  await click('download-md-btn');
+  assert.deepEqual(Buffer.from(await downloads.at(-1).blob.arrayBuffer()), Buffer.from(fixture.markdown, 'utf8'));
+
+  // The restored library is searchable and the exact hit verifies its PNG.
+  filters = { query: 'portable' };
+  await click('saved-btn');
+  await until(() => el('saved-results').children.length > 0, 'imported capture search');
+  assert.ok(el('saved-results').textContent.includes(fixture.url));
+  await el('saved-results').children[0].children[0].emit('click');
+  await until(() => el('status-text').textContent.includes('Verified match'), 'saved search match');
+  await click('cite-selection');
+  await until(() => el('source-status').textContent.includes('Verified screenshot'), 'restored screenshot citation');
+  assert.ok(requests.some(record => record.path === `/jobs/${originalReceipt.job_id}/cite`));
+  await click('source-close');
+
+  // Closing the dialog isolates a receipt that was already committed remotely.
+  filters = {};
+  await click('saved-btn');
+  chooseArchive();
+  const closed = holdImport();
+  const closing = submit('bundle-import');
+  await until(() => closed.started, 'receipt held before close');
+  await click('saved-close');
+  closed.release();
+  await closing;
+  assert.equal(window.mdwbBrowser.state.currentJobId, originalReceipt.job_id);
+  assert.equal(el('bundle-import-status').textContent, '');
+  assert.equal(el('saved-captures').open, false);
+
+  // Logout discards a pending owner's file/key and ignores its late response.
+  await click('saved-btn');
+  chooseArchive();
+  const loggedOut = holdImport();
+  const submitting = submit('bundle-import');
+  await until(() => loggedOut.started, 'receipt held before logout');
+  const previousKey = importCalls().at(-1).key;
+  const accessForm = document.body.children[0];
+  await accessForm.children[2].emit('click');
+  loggedOut.release();
+  await submitting;
+  assert.equal(window.mdwbBrowser.state.currentJobId, null);
+  assert.equal(el('rendered-content').textContent, '');
+  assert.equal(el('bundle-import-status').textContent, '');
+  assert.equal(el('saved-captures').open, false);
+  accessForm.children[0].children[0].value = bob;
+  await accessForm.emit('submit');
+  await click('saved-btn');
+  await until(() => el('saved-status').textContent.includes('No completed'), 'separate owner library');
+  chooseArchive();
+  await submit('bundle-import');
+  assert.notEqual(importCalls().at(-1).key, previousKey);
+  assert.notEqual(window.mdwbBrowser.state.currentJobId, originalReceipt.job_id);
+  assert.equal(window.mdwbBrowser.state.currentMarkdown, fixture.markdown,
+    `${el('bundle-import-status').textContent}; ${el('error-message').textContent}; ${el('status-text').textContent}`);
+  assert.equal(requests.filter(record => record.method === 'POST' && record.path === '/jobs').length, 0);
+  assert.equal(requests.filter(record => /\/(?:replay|reprocess)$/.test(record.path)).length, 0);
+  console.log(JSON.stringify({ restored: true, recovered: true, cited: true, isolated: true }));
+})().catch(error => { console.error(error.stack); process.exit(1); });
+"""
+    fixture = {key: portable_bundle_api[key] for key in ("bundle", "markdown", "url", "original_id")}
+    result = subprocess.run(
+        [node, "--experimental-vm-modules", "-e", script, str(WEB_ROOT),
+         portable_bundle_api["base"], portable_bundle_api["keys"]["alice"],
+         portable_bundle_api["keys"]["bob"], json.dumps(fixture)],
+        capture_output=True, text=True, timeout=100, check=False,
+    )
+    assert result.returncode == 0, result.stderr[-8000:] + result.stdout[-2000:]
+    assert json.loads(result.stdout.splitlines()[-1]) == {
+        "restored": True, "recovered": True, "cited": True, "isolated": True,
+    }
+    assert portable_bundle_api["captured"] == [], "Import must never visit the archived URL or invoke OCR"
+
+
+def test_bundle_import_modules_refuse_changed_receipt_or_markdown_and_stop_waiting(portable_bundle_api):
+    """Do not display a successful HTTP response unless both archive and article match."""
+    node = shutil.which("node")
+    assert node, "Node is required for browser protocol checks"
+    script = _BROWSER_MODULE_HARNESS + r"""
+const fixture = JSON.parse(process.argv[5]);
+const archive = new Blob([fs.readFileSync(fixture.bundle)], { type: 'application/zstd' });
+context.FormData = class extends Map { constructor() { super(); } };
+(async () => {
+  await client.link(() => { throw new Error('Unexpected client import'); });
+  await client.evaluate();
+  await browser.link(() => client);
+  await browser.evaluate();
+  await until(() => document.body.children.length && el('profile').options.length === 2, 'initialization');
+  await click('saved-btn');
+  el('bundle-import-file').files = [archive];
+  let receipt;
+  responseObserver = async (record, response) => {
+    if (record.path !== '/jobs/import') return;
+    assert.equal(response.status, 201, await response.clone().text());
+    receipt = await response.clone().json();
+    response.json = async () => ({ ...receipt, bundle_sha256: 'f'.repeat(64) });
+    responseObserver = null;
+  };
+  await submit('bundle-import');
+  assert.equal(window.mdwbBrowser.state.currentJobId, null);
+  assert.equal(el('rendered-content').textContent, '');
+  assert.match(el('bundle-import-status').textContent, /invalid import receipt/);
+  const first = requests.find(record => record.path === '/jobs/import');
+  damagedMarkdown = true;
+  await submit('bundle-import');
+  const second = requests.filter(record => record.path === '/jobs/import').at(-1);
+  assert.equal(first.key, second.key);
+  assert.equal(first.body, second.body);
+  assert.equal(window.mdwbBrowser.state.currentJobId, null);
+  assert.equal(window.mdwbBrowser.state.currentMarkdown, null);
+  assert.match(el('error-message').textContent, /does not match the import receipt/);
+  assert.equal(htmlAssignments.length, 0, 'Changed source bytes were never rendered');
+  await click('retry-btn');
+  assert.equal(window.mdwbBrowser.state.currentJobId, receipt.job_id);
+  assert.equal(window.mdwbBrowser.state.currentMarkdown, fixture.markdown);
+
+  // Stop waiting is local; an accepted import remains in the server's library.
+  await click('saved-btn');
+  el('bundle-import-file').files = [archive];
+  let release;
+  const pending = { started: false, match: record => record.path === '/jobs/import',
+    gate: new Promise(resolve => { release = resolve; }) };
+  delayedResponse = pending;
+  const importing = submit('bundle-import');
+  await until(() => pending.started, 'accepted import before stop');
+  await click('bundle-import-reset');
+  assert.equal(el('bundle-import-file').disabled, false);
+  assert.equal(el('bundle-import-file').value, '');
+  assert.equal(el('bundle-import-submit').textContent, 'Import bundle');
+  assert.match(el('bundle-import-status').textContent, /Any completed import remains/);
+  release();
+  await importing;
+  assert.equal(window.mdwbBrowser.state.currentJobId, receipt.job_id);
+  assert.match(el('bundle-import-status').textContent, /Any completed import remains/);
+  await click('saved-close');
+  console.log(JSON.stringify({ receiptChecked: true, markdownChecked: true, stopped: true }));
+})().catch(error => { console.error(error.stack); process.exit(1); });
+"""
+    fixture = {key: portable_bundle_api[key] for key in ("bundle", "markdown")}
+    result = subprocess.run(
+        [node, "--experimental-vm-modules", "-e", script, str(WEB_ROOT),
+         portable_bundle_api["base"], portable_bundle_api["keys"]["alice"],
+         portable_bundle_api["keys"]["bob"], json.dumps(fixture)],
+        capture_output=True, text=True, timeout=100, check=False,
+    )
+    assert result.returncode == 0, result.stderr[-8000:] + result.stdout[-2000:]
+    assert json.loads(result.stdout.splitlines()[-1]) == {
+        "receiptChecked": True, "markdownChecked": True, "stopped": True,
+    }
+    assert portable_bundle_api["captured"] == []
+
+
+def test_bundle_import_cli_restores_actual_api_and_follows_verified_read_action(portable_bundle_api, monkeypatch):
+    import shlex
+
+    from typer.testing import CliRunner
+    from scripts import mdwb_cli
+
+    fixture = portable_bundle_api
+    monkeypatch.setenv("MDWB_API_KEY", fixture["keys"]["alice"])
+    monkeypatch.setenv("NO_PROXY", "*")  # This proof connects only to the fixture's loopback API.
+    monkeypatch.setenv("no_proxy", "*")
+    runner = CliRunner()
+    command = ["agent", "import-bundle", fixture["bundle"], "--api-base", fixture["base"]]
+    restored = runner.invoke(mdwb_cli.cli, command)
+    assert restored.exit_code == 0, restored.output
+    envelope = json.loads(restored.stdout)
+    receipt = envelope["data"]
+    assert receipt["state"] == "DONE" and not receipt["reused"]
+    assert receipt["source_job_id"] == fixture["original_id"]
+    assert receipt["markdown_sha256"] == hashlib.sha256(fixture["markdown"].encode()).hexdigest()
+    read = runner.invoke(mdwb_cli.cli, shlex.split(envelope["next_actions"][0])[1:])
+    assert read.exit_code == 0, read.output
+    page = json.loads(read.stdout)
+    assert page["ok"] and page["verb"] == "read"
+    assert page["data"]["job_id"] == receipt["job_id"]
+    assert page["data"]["markdown_sha256"] == receipt["markdown_sha256"]
+    again = runner.invoke(mdwb_cli.cli, [
+        "jobs", "import-bundle", fixture["bundle"], "--api-base", fixture["base"], "--json",
+    ])
+    assert again.exit_code == 0, again.output
+    repeated = json.loads(again.stdout)
+    assert repeated["job_id"] == receipt["job_id"] and repeated["reused"]
+    assert repeated["idempotency_key"] == receipt["idempotency_key"]
+    assert fixture["captured"] == []
 
 
 async def test_search_explicit_indexing_hybrid_results_and_literal_excerpts(search_browser):

@@ -13,6 +13,7 @@ import os
 import shutil
 import re
 import shlex
+import stat
 import subprocess
 import tempfile
 import time
@@ -5377,6 +5378,152 @@ def _download_bundle(job_id: str, api_base: Optional[str], out: Optional[str]) -
         typer.echo(f"Bundle download failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     console.print(f"[green]Saved bundle to {target}[/]")
+
+
+def _import_bundle(
+    bundle: Path, *, idempotency_key: str | None, api_base: str | None,
+    http2: bool, outcome: dict[str, Any], agent: bool = False,
+) -> dict[str, Any]:
+    """Freeze a bounded upload once, then recover only the same archive admission."""
+    from app.bundle_replay import MAX_BUNDLE_IMPORT_BYTES
+    from app.schemas import BundleImportResponse
+
+    try:
+        explicit_key = _admission_key(idempotency_key) if idempotency_key is not None else None
+    except ValueError as exc:
+        raise _AgentFailure("invalid_request", str(exc)) from exc
+    settings = _resolve_settings(api_base)
+    api_root = _batch_api_root(settings.base_url)
+    try:
+        descriptor = os.open(bundle, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as exc:
+        raise _AgentFailure("invalid_bundle", "Cannot open the capture bundle.") from exc
+    with os.fdopen(descriptor, "rb") as original, tempfile.TemporaryFile() as frozen:
+        metadata = os.fstat(original.fileno())
+        if not stat.S_ISREG(metadata.st_mode):
+            raise _AgentFailure("invalid_bundle", "Choose a regular capture bundle file.")
+        if not 0 < metadata.st_size <= MAX_BUNDLE_IMPORT_BYTES:
+            raise _AgentFailure("bundle_too_large", "Choose a nonempty capture bundle of at most 128 MiB.")
+        digest = hashlib.sha256()
+        size = 0
+        while block := original.read(64 * 1024):
+            size += len(block)
+            if size > MAX_BUNDLE_IMPORT_BYTES:
+                raise _AgentFailure("bundle_too_large", "The capture bundle exceeds 128 MiB.")
+            digest.update(block)
+            frozen.write(block)
+        if not size:
+            raise _AgentFailure("invalid_bundle", "The capture bundle is empty.")
+        archive_sha256 = digest.hexdigest()
+        key = explicit_key or "bundle-import-" + archive_sha256
+        command = ["mdwb", "agent" if agent else "jobs", "import-bundle", "--idempotency-key", key]
+        if not agent:
+            recovery = _batch_command(command, api_root=api_root, http2=http2, json_output=True)
+        else:
+            if not http2:
+                command.append("--no-http2")
+            recovery = shlex.join(command)
+        recovery += " -- " + shlex.quote(str(bundle))
+        outcome["data"] = {"bundle_sha256": archive_sha256, "idempotency_key": key}
+        outcome["next_actions"] = [recovery]
+        with _client_ctx(settings, http2=http2, timeout=120.0) as client:
+            for attempt in range(3):
+                frozen.seek(0)
+                try:
+                    response = client.post(
+                        f"{api_root}/jobs/import", content=frozen, follow_redirects=False,
+                        headers={
+                            "Content-Type": "application/zstd", "Content-Length": str(size),
+                            "Idempotency-Key": key,
+                        },
+                    )
+                    break
+                except httpx.TransportError:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.25 * (attempt + 1))
+            response.raise_for_status()
+            receipt = BundleImportResponse.model_validate_json(response.content, strict=True)
+        if receipt.bundle_sha256 != archive_sha256:
+            raise _AgentFailure("invalid_response", "The import receipt belongs to a different archive.")
+        if response.status_code not in {200, 201} or receipt.reused != (response.status_code == 200):
+            raise _AgentFailure("invalid_response", "The import receipt has an inconsistent admission state.")
+        result = receipt.model_dump(mode="json", by_alias=True)
+        result["idempotency_key"] = key
+        outcome["data"] = result
+        outcome["warnings"] = result["warnings"]
+        outcome["status"] = "partial" if result["partial"] else "complete"
+        outcome["next_actions"] = [
+            _agent_read_command(receipt.job_id, receipt.markdown_sha256, 0),
+            _agent_command("extract", "--", receipt.job_id),
+        ]
+        return result
+
+
+@jobs_cli.command("import-bundle")
+def jobs_import_bundle(
+    bundle: Path = typer.Argument(..., help="Full capture .tar.zst archive to restore."),
+    idempotency_key: Optional[str] = typer.Option(
+        None, "--idempotency-key", help="Defaults to the archive SHA-256. A new key creates a separate copy.",
+    ),
+    api_base: Optional[str] = typer.Option(None, "--api-base"),
+    json_output: bool = typer.Option(False, "--json"),
+    http2: bool = typer.Option(True, "--http2/--no-http2"),
+) -> None:
+    """Restore a portable capture into the saved library without visiting its URL or running OCR."""
+    outcome: dict[str, Any] = {"data": {}, "warnings": [], "next_actions": [], "status": "complete"}
+    try:
+        result = _import_bundle(
+            bundle, idempotency_key=idempotency_key, api_base=api_base, http2=http2, outcome=outcome,
+        )
+    except (_AgentFailure, httpx.HTTPError, OSError, ValueError, TypeError, KeyError, KeyboardInterrupt) as exc:
+        if isinstance(exc, _AgentFailure):
+            error = exc.detail
+        elif isinstance(exc, httpx.HTTPStatusError):
+            error = _agent_http_error(exc.response)
+        elif isinstance(exc, (httpx.RequestError, KeyboardInterrupt)):
+            error = {
+                "code": "import_uncertain", "message": "Could not confirm the import. Retry the same archive and key.",
+            }
+        elif isinstance(exc, OSError):
+            error = {"code": "file_error", "message": "Could not read or stage the capture bundle."}
+        else:
+            error = {"code": "invalid_response", "message": "The API returned an invalid import receipt."}
+        output = {**outcome["data"], "error": error, "next_actions": outcome["next_actions"]}
+        if json_output:
+            typer.echo(json.dumps(output, ensure_ascii=False))
+        else:
+            typer.echo(error["message"], err=True)
+            for action in outcome["next_actions"]:
+                typer.echo(f"Recover with: {action}", err=True)
+        raise typer.Exit(130 if isinstance(exc, KeyboardInterrupt) else 1) from exc
+    if json_output:
+        typer.echo(json.dumps(result, ensure_ascii=False, allow_nan=False))
+    else:
+        typer.echo(f"{'Recovered' if result['reused'] else 'Imported'} saved capture {result['job_id']}: {result['url']}")
+        typer.echo(f"Verified {result['tiles_verified']} source images; Markdown SHA-256 {result['markdown_sha256']}")
+        typer.echo(f"Idempotency key: {result['idempotency_key']}")
+        for warning in result["warnings"]:
+            typer.echo(warning, err=True)
+    if result["partial"]:
+        raise typer.Exit(2)
+
+
+@agent_cli.command("import-bundle")
+def agent_import_bundle(
+    bundle: Path = typer.Argument(..., help="Full capture .tar.zst archive to restore."),
+    idempotency_key: Optional[str] = typer.Option(None, "--idempotency-key"),
+    api_base: Optional[str] = typer.Option(None, "--api-base"),
+    http2: bool = typer.Option(True, "--http2/--no-http2"),
+    json_output: bool = typer.Option(True, "--json/--text"),
+) -> None:
+    """Restore archived evidence and return revision-bound reading and extraction actions."""
+    def operation(outcome: dict[str, Any]) -> None:
+        _import_bundle(
+            bundle, idempotency_key=idempotency_key, api_base=api_base,
+            http2=http2, outcome=outcome, agent=True,
+        )
+    _run_agent("import-bundle", operation, json_output=json_output, api_base=api_base)
 
 
 def _cursor_from_line(line: str, fallback: str | None) -> str | None:

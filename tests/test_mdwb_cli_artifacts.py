@@ -197,3 +197,198 @@ def test_bundle_download_failure_preserves_existing_file(monkeypatch, tmp_path, 
         failure
     ] in result.output
     assert target.read_bytes() == b"previous download"
+
+
+def _import_receipt(data, **overrides):
+    return {
+        "schema": "mdwb.bundle-import.v1", "job_id": "restored-capture",
+        "url": "https://example.org/archived", "state": "DONE",
+        "bundle_sha256": hashlib.sha256(data).hexdigest(),
+        "source_manifest_sha256": "a" * 64, "markdown_sha256": "b" * 64,
+        "source_job_id": "original-job", "imported_at": "2026-12-14T12:00:00Z",
+        "restored_files": 8, "tiles_verified": 1, "reused": False,
+        "partial": False, "warnings": [], **overrides,
+    }
+
+
+def _install_import_client(monkeypatch, handler):
+    clients = []
+    options = []
+
+    def factory(settings, **kwargs):
+        client = httpx.Client(base_url=settings.base_url, transport=httpx.MockTransport(handler))
+        clients.append(client)
+        options.append(kwargs)
+        return client
+
+    monkeypatch.setattr(mdwb_cli, "_client", factory)
+    monkeypatch.setattr(mdwb_cli, "_resolve_settings", lambda base: mdwb_cli.APISettings(
+        base_url=base or "https://api.example/prefix", api_key=None, warning_log_path=Path("warnings"),
+    ))
+    monkeypatch.setattr(mdwb_cli.time, "sleep", lambda _: None)
+    return clients, options
+
+
+@pytest.mark.parametrize("group", ["jobs", "agent"])
+@pytest.mark.parametrize("reused", [False, True])
+def test_import_bundle_uploads_exact_bytes_and_verifies_receipt(monkeypatch, tmp_path, group, reused):
+    data = b"A full archive stream\n\x00\xff"
+    source = tmp_path / "archive bundle.tar.zst"
+    source.write_bytes(data)
+    calls = []
+
+    def serve(request):
+        calls.append(request)
+        assert request.url == "https://api.example/prefix/jobs/import"
+        assert request.method == "POST"
+        assert request.headers["Content-Type"] == "application/zstd"
+        assert request.headers["Content-Length"] == str(len(data))
+        assert request.content == data
+        assert request.headers["Idempotency-Key"] == "bundle-import-" + hashlib.sha256(data).hexdigest()
+        return httpx.Response(200 if reused else 201, json=_import_receipt(data, reused=reused))
+
+    clients, options = _install_import_client(monkeypatch, serve)
+    result = runner.invoke(mdwb_cli.cli, [group, "import-bundle", str(source), "--json", "--no-http2"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    receipt = payload["data"] if group == "agent" else payload
+    assert receipt == {
+        **_import_receipt(data, reused=reused),
+        "idempotency_key": calls[0].headers["Idempotency-Key"],
+    }
+    assert source.read_bytes() == data and len(calls) == 1
+    assert result.stderr == "" and all(client.is_closed for client in clients)
+    assert options == [{"http2": False, "timeout": 120.0}]
+    if group == "agent":
+        assert payload["schema"] == "mdwb.agent.v1" and payload["verb"] == "import-bundle"
+        assert payload["ok"] and payload["status"] == "complete"
+        assert any("--markdown-sha256 " + "b" * 64 in action for action in payload["next_actions"])
+        assert any("extract" in action for action in payload["next_actions"])
+
+
+@pytest.mark.parametrize("group", ["jobs", "agent"])
+def test_import_bundle_retries_frozen_bytes_after_lost_response(monkeypatch, tmp_path, group):
+    original = b"immutable upload"
+    source = tmp_path / "archive.tar.zst"
+    source.write_bytes(original)
+    calls = []
+
+    def serve(request):
+        calls.append(request)
+        assert request.content == original
+        assert request.headers["Idempotency-Key"] == "requested-recovery"
+        if len(calls) == 1:
+            source.write_bytes(b"a different local archive appeared")
+            raise httpx.ReadError("Lost receipt with https://secret:password@api.example", request=request)
+        return httpx.Response(200, json=_import_receipt(original, reused=True))
+
+    clients, _ = _install_import_client(monkeypatch, serve)
+    result = runner.invoke(mdwb_cli.cli, [
+        group, "import-bundle", str(source), "--idempotency-key", "requested-recovery", "--json",
+    ])
+    assert result.exit_code == 0, result.output
+    assert len(calls) == 2 and all(client.is_closed for client in clients)
+    assert "secret" not in result.output
+    data = json.loads(result.stdout)
+    assert (data["data"] if group == "agent" else data)["reused"]
+
+
+@pytest.mark.parametrize("group", ["jobs", "agent"])
+def test_import_bundle_uncertain_receipt_retains_safe_recovery_identity(monkeypatch, tmp_path, group):
+    source = tmp_path / "archive with spaces.tar.zst"
+    source.write_bytes(b"archive")
+    calls = []
+
+    def serve(request):
+        calls.append(request)
+        raise httpx.ReadError("private-token", request=request)
+
+    clients, _ = _install_import_client(monkeypatch, serve)
+    result = runner.invoke(mdwb_cli.cli, [
+        group, "import-bundle", str(source), "--json", "--idempotency-key", "safe-key",
+        "--api-base", "https://user:secret@api.example/prefix?token=private#hidden",
+    ])
+    assert result.exit_code == 1 and len(calls) == 3
+    data = json.loads(result.stdout)
+    assert (data["data"] if group == "agent" else data)["idempotency_key"] == "safe-key"
+    assert "private" not in result.output and "secret" not in result.output
+    assert len(data["next_actions"]) == 1
+    import shlex
+
+    action = shlex.split(data["next_actions"][0])
+    assert action[:3] == ["mdwb", group, "import-bundle"]
+    assert action[action.index("--idempotency-key") + 1] == "safe-key"
+    assert action[action.index("--api-base") + 1] == "https://api.example/prefix"
+    assert action[-2:] == ["--", str(source)]
+    assert all(client.is_closed for client in clients)
+
+
+@pytest.mark.parametrize("group", ["jobs", "agent"])
+@pytest.mark.parametrize("status_code", [400, 401, 409, 410, 413, 429, 503])
+def test_import_bundle_reports_api_refusals_without_retry(monkeypatch, tmp_path, group, status_code):
+    source = tmp_path / "archive.tar.zst"
+    source.write_bytes(b"archive")
+    calls = []
+
+    def serve(request):
+        calls.append(request)
+        return httpx.Response(status_code, json={"detail": {"code": "bundle_refused", "message": "Cannot import this archive"}})
+
+    clients, _ = _install_import_client(monkeypatch, serve)
+    result = runner.invoke(mdwb_cli.cli, [group, "import-bundle", str(source), "--json"])
+    assert result.exit_code == 1 and len(calls) == 1
+    data = json.loads(result.stdout)
+    error = data["diagnostics"]["error"] if group == "agent" else data["error"]
+    assert error == {"code": "bundle_refused", "message": "Cannot import this archive", "http_status": status_code}
+    assert all(client.is_closed for client in clients)
+
+
+@pytest.mark.parametrize("overrides", [
+    {"bundle_sha256": "f" * 64}, {"state": "QUEUED"}, {"reused": True},
+    {"tiles_verified": True}, {"restored_files": -1}, {"markdown_sha256": "missing"},
+    {"partial": "false"}, {"imported_at": "yesterday"}, {"schema": "other"},
+])
+def test_import_bundle_refuses_mismatched_receipts(monkeypatch, tmp_path, overrides):
+    source = tmp_path / "archive.tar.zst"
+    source.write_bytes(b"archive")
+    _install_import_client(monkeypatch, lambda _: httpx.Response(201, json=_import_receipt(b"archive", **overrides)))
+    result = runner.invoke(mdwb_cli.cli, ["jobs", "import-bundle", str(source), "--json"])
+    assert result.exit_code == 1
+    data = json.loads(result.stdout)
+    assert data["error"]["code"] == "invalid_response"
+    assert data["next_actions"] and "job_id" not in data
+
+
+@pytest.mark.parametrize("case", ["missing", "empty", "too_large", "directory", "bad_key"])
+def test_import_bundle_rejects_invalid_local_inputs_before_http(monkeypatch, tmp_path, case):
+    source = tmp_path / "archive.tar.zst"
+    if case == "directory":
+        source.mkdir()
+    elif case != "missing":
+        source.write_bytes(b"" if case == "empty" else b"archive")
+    if case == "too_large":
+        from app import bundle_replay
+
+        monkeypatch.setattr(bundle_replay, "MAX_BUNDLE_IMPORT_BYTES", 3)
+    _install_import_client(monkeypatch, lambda _: pytest.fail("Invalid input must not be uploaded"))
+    result = runner.invoke(mdwb_cli.cli, [
+        "jobs", "import-bundle", str(source), "--json",
+        *(["--idempotency-key", "key with spaces"] if case == "bad_key" else []),
+    ])
+    assert result.exit_code == 1, result.output
+    assert "error" in json.loads(result.stdout)
+
+
+@pytest.mark.parametrize("group", ["jobs", "agent"])
+def test_import_bundle_preserves_partial_capture_warning_and_exit(monkeypatch, tmp_path, group):
+    source = tmp_path / "archive.tar.zst"
+    source.write_bytes(b"archive")
+    _install_import_client(monkeypatch, lambda _: httpx.Response(201, json=_import_receipt(
+        b"archive", partial=True, warnings=["Original capture stopped at the page limit."],
+    )))
+    result = runner.invoke(mdwb_cli.cli, [group, "import-bundle", str(source), "--json"])
+    assert result.exit_code == 2
+    data = json.loads(result.stdout)
+    assert data["warnings"] == ["Original capture stopped at the page limit."]
+    if group == "agent":
+        assert data["ok"] and data["status"] == "partial" and data["data"]["job_id"] == "restored-capture"

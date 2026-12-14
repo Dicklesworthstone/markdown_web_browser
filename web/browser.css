@@ -207,6 +207,19 @@ body {
     border: 1px solid var(--color-border);
     border-radius: var(--radius-md);
 }
+#bundle-import {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    gap: var(--spacing-sm);
+    margin: 0 var(--spacing-lg) var(--spacing-md);
+    padding-top: var(--spacing-md);
+    border-top: 1px solid var(--color-border);
+}
+#bundle-import label { flex: 1 1 16rem; min-width: 0; }
+#bundle-import input { display: block; width: 100%; padding-top: var(--spacing-xs); font: inherit; }
+#bundle-import p { flex-basis: 100%; margin: 0; overflow-wrap: anywhere; color: var(--color-text-secondary); }
+#bundle-import-reset[hidden] { display: none; }
 .saved-pages { align-items: center; }
 #source-controls[hidden] { display: none; }
 #source-position { width: 5.5rem; padding: var(--spacing-xs); font: inherit; }
