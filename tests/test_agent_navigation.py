@@ -63,6 +63,84 @@ def test_completed_capture_offers_a_runnable_link_listing(monkeypatch, arguments
     assert shlex.split(action) == ["mdwb", "agent", "follow", "--links-sha256", DIGEST, "--", "source", "0"]
 
 
+def test_local_ocr_policy_survives_capture_watch_links_and_next_capture(monkeypatch):
+    admissions = []
+
+    def handler(request):
+        if request.url.path == "/jobs":
+            payload = JobCreateRequest.model_validate_json(request.content)
+            admissions.append(payload)
+            assert payload.ocr_policy == "tesseract"
+            if len(admissions) == 1:
+                assert payload.profile_id == "initial-login"
+                return httpx.Response(202, json={"id": "source", "url": TARGET, "state": "QUEUED"})
+            assert payload.profile_id is None
+            return httpx.Response(202, json={"id": "child", "url": TARGET, "state": "DONE"})
+        if request.url.path == "/jobs/source":
+            return httpx.Response(200, json={"id": "source", "url": TARGET, "state": "DONE"})
+        if request.url.path.endswith("/result.md"):
+            return httpx.Response(200, text="Captured with the selected local recognizer")
+        assert request.url.path == "/jobs/source/navigation" and request.method == "GET"
+        assert "ocr_policy" not in request.url.params
+        return httpx.Response(200, json=_page(
+            offset=0, limit=int(request.url.params["limit"]), total=1, links=[_link(0)],
+            profile_id="untrusted-source-login", ocr_policy="luna",
+        ))
+
+    result, pending = _invoke(
+        monkeypatch, handler, "capture", TARGET, "--ocr-policy", "tesseract",
+        "--profile", "initial-login", "--no-wait",
+    )
+    assert result.exit_code == 2
+    watch, = pending.next_actions
+    assert "--profile" not in shlex.split(watch)
+    result, complete = _invoke(monkeypatch, handler, *shlex.split(watch)[2:])
+    assert result.exit_code == 0, result.output
+    links, = [action for action in complete.next_actions if shlex.split(action)[2] == "links"]
+    result, page = _invoke(monkeypatch, handler, *shlex.split(links)[2:])
+    assert result.exit_code == 0
+    follow, = page.next_actions
+    assert "--profile" not in shlex.split(follow)
+    result, child = _invoke(monkeypatch, handler, *shlex.split(follow)[2:])
+    assert result.exit_code == 0, result.output
+    assert len(admissions) == 2 and child.data["job_id"] == "child"
+    next_links, = [action for action in child.next_actions if shlex.split(action)[2] == "links"]
+    assert shlex.split(next_links) == [
+        "mdwb", "agent", "links", "--ocr-policy", "tesseract", "--", "child",
+    ]
+    assert "untrusted-source-login" not in result.stdout
+
+
+def test_link_pagination_and_stale_recovery_retain_explicit_navigation_policy(monkeypatch):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        assert request.method == "GET" and request.url.path == "/jobs/source/navigation"
+        assert "ocr_policy" not in request.url.params
+        if request.url.params["offset"] == "0":
+            return httpx.Response(200, json=_page(
+                offset=0, limit=1, next_offset=1, links=[_link(0)],
+            ))
+        return httpx.Response(409, json={"detail": {"code": "stale_links", "message": "Changed"}})
+
+    result, page = _invoke(
+        monkeypatch, handler, "links", "source", "--limit", "1", "--ocr-policy", "tesseract",
+    )
+    assert result.exit_code == 0
+    continuation, follow = page.next_actions
+    for action in (continuation, follow):
+        arguments = shlex.split(action)
+        assert arguments[arguments.index("--ocr-policy") + 1] == "tesseract"
+    result, stale = _invoke(monkeypatch, handler, *shlex.split(continuation)[2:])
+    assert result.exit_code == 1 and stale.diagnostics.error.code == "stale_links"
+    restart, = stale.next_actions
+    assert shlex.split(restart) == [
+        "mdwb", "agent", "links", "--limit", "1", "--ocr-policy", "tesseract", "--", "source",
+    ]
+    assert len(calls) == 2
+
+
 def test_follow_pdf_annotation_with_page_evidence_and_revision(monkeypatch):
     target = "https://example.org/report%2EPDF?download=1"
     row = {**_link(7, target), "source": "pdf", "pdf_pages": [1, 3]}
@@ -199,6 +277,10 @@ def test_follow_refuses_unverified_or_non_navigable_targets_without_admission(mo
     ["links", "source", "--source", "unknown"],
     ["follow", "source", "0", "--links-sha256", "not-a-digest"],
     ["follow", "source", "7", "--links-sha256", DIGEST, "--idempotency-key", "bad key"],
+    ["follow", "source", "7", "--links-sha256", DIGEST, "--profile", "../private"],
+    ["follow", "source", "7", "--links-sha256", DIGEST, "--ocr-policy", "unknown-engine"],
+    ["links", "source", "--ocr-policy", "unknown-engine"],
+    ["watch", "source", "--ocr-policy", "unknown-engine"],
 ])
 def test_navigation_validates_before_network(monkeypatch, arguments):
     def forbidden(request):
@@ -248,7 +330,11 @@ def test_follow_permanent_refusal_keeps_selection_without_retrying(monkeypatch):
     assert refusal.data["selected_link"] == _link(7) and refusal.data["idempotency_key"] == "prior-admission"
 
 
-def test_follow_recovery_revalidates_link_and_reuses_exact_admission(monkeypatch):
+@pytest.mark.parametrize("options", [[], [
+    "--profile", "chosen-login", "--ocr-policy", "tesseract", "--priority", "high",
+    "--no-cache", "--capture-mode", "auto",
+]])
+def test_follow_recovery_revalidates_link_and_reuses_exact_admission(monkeypatch, options):
     admissions = []
     reads = []
     monkeypatch.setattr(mdwb_cli, "time", SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda seconds: None))
@@ -265,6 +351,7 @@ def test_follow_recovery_revalidates_link_and_reuses_exact_admission(monkeypatch
     result, lost = _invoke(
         monkeypatch, handler, "follow", "source", "7", "--links-sha256", DIGEST,
         "--no-wait", "--read-chars", "30", "--timeout", "8.5", "--poll-interval", "0.25",
+        *options,
     )
     assert result.exit_code == 1 and lost.diagnostics.error.code == "admission_uncertain"
     assert len(admissions) == 3 and "private-token" not in result.stdout
@@ -274,10 +361,19 @@ def test_follow_recovery_revalidates_link_and_reuses_exact_admission(monkeypatch
     assert "--no-wait" in args and args[args.index("--timeout") + 1] == "8.5"
     assert args[args.index("--poll-interval") + 1] == "0.25"
     assert args[args.index("--idempotency-key") + 1] == lost.data["idempotency_key"]
+    submitted = JobCreateRequest.model_validate_json(admissions[0][1])
+    if options:
+        assert submitted.profile_id == "chosen-login" and submitted.ocr_policy == "tesseract"
+        assert submitted.priority == "high" and submitted.reuse_cache is False
+        assert submitted.capture_mode == "auto"
+    else:
+        assert submitted == JobCreateRequest(url=TARGET)
     result, recovered = _invoke(monkeypatch, handler, *args[2:])
     assert result.exit_code == 2 and recovered.data["job_id"] == "retained"
     assert recovered.data["selected_link"] == _link(7) and recovered.data["source_job_id"] == "source"
     assert len(admissions) == 4 and len(set(admissions)) == 1
     assert reads == [{"offset": "7", "limit": "1", "links_sha256": DIGEST}] * 2
     watch, = recovered.next_actions
-    assert shlex.split(watch) == ["mdwb", "agent", "watch", "--read-chars", "30", "retained"]
+    policy_args = ["--ocr-policy", "tesseract"] if options else []
+    assert shlex.split(watch) == ["mdwb", "agent", "watch", "--read-chars", "30", *policy_args, "retained"]
+    assert "--profile" not in shlex.split(watch)

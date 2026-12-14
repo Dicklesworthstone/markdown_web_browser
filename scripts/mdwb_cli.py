@@ -54,8 +54,7 @@ class _DefaultTimeout:
 
 _DEFAULT_TIMEOUT = _DefaultTimeout()
 _CAPTURE_MODE_HELP = (
-    "Use browser screenshots, render PDF pages directly, or use auto for .pdf URL paths. "
-    "PDF capture does not use browser profiles."
+    "Use browser screenshots, render PDF pages directly, or detect PDF responses in auto mode."
 )
 
 _TyperOptionInfo: Any | None
@@ -2806,6 +2805,27 @@ def _agent_validate_wait_options(timeout: float, poll_interval: float) -> None:
         raise _AgentFailure("invalid_request", "Timeout and poll interval must be finite and positive.")
 
 
+def _agent_navigation_policy(value: str | None) -> str | None:
+    """Carry an explicitly chosen OCR policy through read-only continuations."""
+    from app.ocr_policy import validate_ocr_policy
+
+    try:
+        return validate_ocr_policy(value) if value is not None else None
+    except ValueError as exc:
+        raise _AgentFailure("invalid_request", "Invalid OCR policy for link navigation.") from exc
+
+
+def _agent_watch_command(
+    job_id: str, *, read_chars: int | None = None, ocr_policy: str | None = None,
+) -> str:
+    arguments = ["watch"]
+    if read_chars is not None:
+        arguments.extend(["--read-chars", str(read_chars)])
+    if ocr_policy is not None:
+        arguments.extend(["--ocr-policy", ocr_policy])
+    return _agent_command(*arguments, job_id)
+
+
 def _agent_read_command(job_id: str, digest: str, start_char: int, max_chars: int = 4096) -> str:
     return _agent_command(
         "read", "--markdown-sha256", digest, "--start-char", str(start_char),
@@ -2842,12 +2862,13 @@ def _agent_capture_result(
     timeout: float,
     poll_interval: float,
     read_chars: int | None,
+    ocr_policy: str | None = None,
 ) -> None:
     _agent_validate_wait_options(timeout, poll_interval)
     job_id = snapshot["id"]
     path = f"/jobs/{quote(job_id, safe='')}"
     outcome["data"].update(job_id=job_id, snapshot=snapshot)
-    outcome["next_actions"] = [_agent_command("watch", *(["--read-chars", str(read_chars)] if read_chars else []), job_id)]
+    outcome["next_actions"] = [_agent_watch_command(job_id, read_chars=read_chars, ocr_policy=ocr_policy)]
     deadline = time.monotonic() + timeout
     while snapshot["state"] not in {"DONE", "FAILED", "CANCELLED"}:
         remaining = deadline - time.monotonic()
@@ -2901,7 +2922,7 @@ def _agent_capture_result(
         _agent_command("summarize", job_id),
         _agent_command("todos", job_id),
         *read_actions,
-        _agent_command("links", "--", job_id),
+        _agent_links_command(job_id, ocr_policy=ocr_policy),
     ]
     _agent_capture_warnings(outcome, snapshot)
     outcome["warnings"] = list(dict.fromkeys(outcome["warnings"]))
@@ -2927,7 +2948,7 @@ def _agent_submit_capture(
         raise _AgentFailure("admission_uncertain", _uncertain_admission_message(admission_key)) from exc
     _agent_capture_result(
         client, outcome, snapshot, follow=follow, timeout=timeout,
-        poll_interval=poll_interval, read_chars=read_chars,
+        poll_interval=poll_interval, read_chars=read_chars, ocr_policy=payload.get("ocr_policy"),
     )
 
 
@@ -2999,18 +3020,22 @@ def agent_watch(
     read_chars: Optional[int] = typer.Option(
         None, "--read-chars", min=1, max=8192, help="Return a bounded first reading page when the capture completes.",
     ),
+    ocr_policy: Optional[str] = typer.Option(
+        None, "--ocr-policy", help="OCR policy for generated link-follow commands; does not alter this capture.",
+    ),
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
     """Wait for a capture or inspect it once; stdout contains one final envelope."""
     def operation(outcome: dict[str, Any]) -> None:
         _agent_validate_wait_options(timeout, poll_interval)
+        policy = _agent_navigation_policy(ocr_policy)
         outcome["data"] = {"job_id": job_id}
-        outcome["next_actions"] = [_agent_command("watch", *(["--read-chars", str(read_chars)] if read_chars else []), job_id)]
+        outcome["next_actions"] = [_agent_watch_command(job_id, read_chars=read_chars, ocr_policy=policy)]
         with _client_ctx(_resolve_settings(api_base), timeout=timeout) as client:
             snapshot = _agent_snapshot(client.get(f"/jobs/{quote(job_id, safe='')}"), job_id)
             _agent_capture_result(
                 client, outcome, snapshot, follow=follow, timeout=timeout,
-                poll_interval=poll_interval, read_chars=read_chars,
+                poll_interval=poll_interval, read_chars=read_chars, ocr_policy=policy,
             )
     _run_agent("watch", operation, json_output=json_output, api_base=api_base)
 
@@ -3018,6 +3043,7 @@ def agent_watch(
 def _agent_links_command(
     job_id: str, *, query: str | None = None, source: str | None = None,
     offset: int = 0, limit: int = 25, digest: str | None = None,
+    ocr_policy: str | None = None,
 ) -> str:
     arguments = ["links"]
     if query is not None:
@@ -3030,6 +3056,8 @@ def _agent_links_command(
         arguments.extend(["--offset", str(offset)])
     if digest is not None:
         arguments.extend(["--links-sha256", digest])
+    if ocr_policy is not None:
+        arguments.extend(["--ocr-policy", ocr_policy])
     return _agent_command(*arguments, "--", job_id)
 
 
@@ -3091,16 +3119,20 @@ def agent_links(
     limit: int = typer.Option(25, "--limit", help="Page size from 1 to 100"),
     offset: int = typer.Option(0, "--offset", help="Offset within the filtered result"),
     links_sha256: Optional[str] = typer.Option(None, "--links-sha256", help="Required for continuing a page"),
+    ocr_policy: Optional[str] = typer.Option(
+        None, "--ocr-policy", help="Use this policy in generated follow commands without starting a capture.",
+    ),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
     """List links with their absolute indices and ready-to-run navigation commands."""
     def operation(outcome: dict[str, Any]) -> None:
+        policy = _agent_navigation_policy(ocr_policy)
         with _client_ctx(_resolve_settings(api_base)) as client:
             page = _agent_link_page(
                 client, outcome, job_id, query=query, source=source, offset=offset,
                 limit=limit, digest=links_sha256,
-                relist=_agent_links_command(job_id, query=query, source=source, limit=limit),
+                relist=_agent_links_command(job_id, query=query, source=source, limit=limit, ocr_policy=policy),
             )
         outcome["data"] = page
         outcome["warnings"].extend(page["warnings"])
@@ -3110,10 +3142,13 @@ def agent_links(
         if page["next_offset"] is not None:
             outcome["next_actions"].append(_agent_links_command(
                 job_id, query=query, source=source, offset=page["next_offset"], limit=limit, digest=digest,
+                ocr_policy=policy,
             ))
         navigable = [link for link in page["links"] if link["target_url"] is not None]
         for link in navigable[:5]:
             options = ["--capture-mode", "auto"] if uses_pdf_capture(link["target_url"], "auto") else []
+            if policy is not None:
+                options.extend(["--ocr-policy", policy])
             outcome["next_actions"].append(_agent_command(
                 "follow", "--links-sha256", digest, *options, "--", job_id, str(link["index"]),
             ))
@@ -3126,6 +3161,10 @@ def agent_follow(
     index: int = typer.Argument(..., help="Absolute zero-based index from agent links"),
     links_sha256: str = typer.Option(..., "--links-sha256", help="Link snapshot digest from agent links"),
     capture_mode: CaptureMode = typer.Option("screenshot", "--capture-mode", help=_CAPTURE_MODE_HELP),
+    profile: Optional[str] = typer.Option(None, "--profile", help="Explicit saved login for the destination capture."),
+    ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy", help="OCR policy for the destination and subsequent navigation."),
+    priority: CapturePriority = typer.Option("normal", "--priority", help="Redis queue for the destination capture."),
+    reuse_cache: bool = typer.Option(True, "--cache/--no-cache"),
     idempotency_key: Optional[str] = typer.Option(
         None, "--idempotency-key", help="Recover a prior admission; generated when omitted.",
     ),
@@ -3138,40 +3177,57 @@ def agent_follow(
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
-    """Capture a verified link without inheriting the source's browser profile."""
+    """Capture a verified link with explicitly selected login and OCR settings."""
     def operation(outcome: dict[str, Any]) -> None:
-        from app.schemas import JobCreateRequest
+        from app.schemas import JobCreateRequest, validate_profile_id
 
         _agent_validate_wait_options(timeout, poll_interval)
+        policy = _agent_navigation_policy(ocr_policy)
         try:
             key = _admission_key(idempotency_key)
+            if profile is not None:
+                validate_profile_id(profile)
         except ValueError as exc:
-            raise _AgentFailure("invalid_request", "Invalid idempotency key.") from exc
+            raise _AgentFailure("invalid_request", "Invalid profile or idempotency key.") from exc
         with _client_ctx(_resolve_settings(api_base), timeout=timeout) as client:
             page = _agent_link_page(
                 client, outcome, job_id, offset=index, limit=1, digest=links_sha256,
-                relist=_agent_links_command(job_id),
+                relist=_agent_links_command(job_id, ocr_policy=policy),
             )
             if not page["links"] or page["links"][0]["target_url"] is None:
-                outcome["next_actions"] = [_agent_links_command(job_id)]
+                outcome["next_actions"] = [_agent_links_command(job_id, ocr_policy=policy)]
                 if not page["links"]:
                     raise _AgentFailure("link_not_found", "The link index is outside this capture.")
                 raise _AgentFailure("link_not_navigable", "This link has no navigable HTTP or HTTPS target.")
             selected = page["links"][0]
             digest = page["links_sha256"]
-            # Never copy the source capture's profile, cookies, tags or policy.
-            request = JobCreateRequest(url=selected["target_url"], capture_mode=capture_mode)
+            # Only caller-selected options cross the navigation boundary. The
+            # stored source cannot silently nominate credentials or an engine.
+            try:
+                request = JobCreateRequest(
+                    url=selected["target_url"], capture_mode=capture_mode,
+                    profile_id=profile, ocr_policy=policy, priority=priority, reuse_cache=reuse_cache,
+                )
+            except ValueError as exc:
+                raise _AgentFailure("invalid_request", "Invalid destination capture settings.") from exc
             outcome["data"].update(source_job_id=job_id, links_sha256=digest, selected_link=selected)
             outcome["warnings"].extend(page["warnings"])
             arguments = [
                 "follow", "--links-sha256", digest, "--idempotency-key", key,
                 "--wait" if follow else "--no-wait", "--timeout", str(timeout),
                 "--poll-interval", str(poll_interval),
+                "--cache" if reuse_cache else "--no-cache",
             ]
             if capture_mode != "screenshot":
                 arguments.extend(["--capture-mode", capture_mode])
             if read_chars is not None:
                 arguments.extend(["--read-chars", str(read_chars)])
+            if profile is not None:
+                arguments.extend(["--profile", profile])
+            if policy is not None:
+                arguments.extend(["--ocr-policy", policy])
+            if priority != "normal":
+                arguments.extend(["--priority", priority])
             _agent_submit_capture(
                 client, outcome, request.model_dump(mode="json"), admission_key=key,
                 retry=_agent_command(*arguments, "--", job_id, str(index)),

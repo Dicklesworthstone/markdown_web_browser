@@ -41,6 +41,31 @@ An explicit API endpoint is carried into continuation commands. URL userinfo,
 query parameters, and fragments are omitted from those commands; keep
 authentication in `MDWB_API_KEY` when following them.
 
+### Keep a local OCR workflow across linked pages
+
+An explicit `--ocr-policy` on `agent capture` is retained in its generated
+`watch`, `links`, and `follow` continuations. A CPU-only workflow can therefore
+capture another page without accidentally switching to the server's default
+recognizer. You can also select the policy while inspecting an existing capture:
+
+```bash
+mdwb agent links "$JOB_ID" --ocr-policy tesseract --query report
+mdwb agent follow "$JOB_ID" "$LINK_INDEX" --links-sha256 "$LINKS_SHA256" \
+  --ocr-policy tesseract --profile research --priority high --no-cache
+```
+
+`links --ocr-policy` and `watch --ocr-policy` only configure their generated
+navigation commands; they do not submit OCR work or modify the observed job.
+Link pagination and stale-list recovery retain that selection. Without an
+explicit selection, a new capture uses the server's normal policy.
+
+`follow` accepts `--profile`, `--ocr-policy`, `--priority`, `--cache/--no-cache`,
+and `--capture-mode` for the destination. A lost admission response produces a
+retry command retaining the exact settings, link digest, and idempotency key.
+Saved logins are selected explicitly for each destination: source metadata
+cannot nominate a profile, and a successful capture's further navigation
+commands do not automatically attach that login to another site.
+
 ### Envelope and exit codes
 
 The Pydantic contract is `app.schemas.AgentEnvelope`. Its `schema` field is
