@@ -19,12 +19,12 @@ from tests.test_focr import executable as executable
 from tests.test_job_manager import _fake_runner
 
 
-async def test_default_local_ocr_survives_dispatch_and_replay(tmp_path, monkeypatch):
+async def test_default_local_ocr_survives_dispatch_and_replay(executable, tmp_path, monkeypatch):
     settings = get_settings()
     worker = replace(
         settings,
         browser=replace(settings.browser, long_side_px=1024),
-        ocr=replace(settings.ocr, backend="auto", focr_model="unlimited-ocr"),
+        ocr=replace(settings.ocr, backend="auto", focr_model="unlimited-ocr", focr_executable=str(executable)),
     )
     local = replace(worker, ocr=worker.ocr.for_focr())
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
@@ -81,7 +81,7 @@ async def test_default_local_ocr_survives_dispatch_and_replay(tmp_path, monkeypa
         manifest = store.read_manifest(first["job_id"])
         assert manifest["backend_id"] == "focr" and manifest["fallback_chain"] == ["focr"]
         assert "Local invoice 7319" in store.read_markdown(first["job_id"])
-        assert submitted == [("unlimited-ocr", [first["job_id"] + "-tile-0000"])]
+        assert submitted == [(str(tmp_path / "model.focrq"), [first["job_id"] + "-tile-0000"])]
 
         # A capture saved before dispatch normalized server defaults may have a null request policy.
         manifest["request_options"] = origin.model_dump(mode="json")
@@ -153,13 +153,14 @@ async def test_partial_local_decode_cannot_publish_or_finish_capture(
         with pytest.raises(FileNotFoundError):
             store.read_markdown(bad["id"])
         events = manager.get_events(bad["id"])
-        assert all(event.get("event") != "markdown-chunk" for event in events)
+        chunks = [event for event in events if event.get("event") == "markdown-chunk"]
+        assert len(chunks) == 1
         snapshots = [event["snapshot"] for event in events if event.get("event") == "snapshot"]
         assert all(snapshot["state"] not in {"STITCHING", "PERSISTING", "DONE"} for snapshot in snapshots)
-        assert all(snapshot.get("progress", {}).get("done", 0) == 0 for snapshot in snapshots)
+        assert all(snapshot.get("progress", {}).get("done", 0) <= 1 for snapshot in snapshots)
         preview = store.read_markdown_preview(bad["id"])
-        assert preview["state"] == "FAILED" and preview["completed_tiles"] == 0
-        assert preview["chunks"] == [] and preview["markdown"] == "" and preview["final_url"] is None
+        assert preview["state"] == "FAILED" and preview["completed_tiles"] == 1
+        assert len(preview["chunks"]) == 1 and preview["final_url"] is None
 
         # The failed batch releases its slots; a complete retry must run and persist normally.
         monkeypatch.setenv("MDWB_FOCR_TEST_MODE", "success")
@@ -176,4 +177,54 @@ async def test_partial_local_decode_cannot_publish_or_finish_capture(
                    store.read_manifest(good["id"])["ocr_local_service"]["tiles"])
     finally:
         await manager.shutdown()
+        await store.aclose()
+
+
+async def test_focr_recovery_reopens_sqlite_and_reuses_pixels_and_complete_rows(
+    executable, tmp_path, monkeypatch,
+):
+    """A failed process keeps real durable rows; reopening storage retries only the missing image."""
+    settings = get_settings()
+    settings = replace(
+        settings,
+        storage=replace(settings.storage, db_path=tmp_path / "runs.db", cache_root=tmp_path / "cache"),
+        ocr=replace(settings.ocr, focr_model="unlimited-ocr", focr_executable=str(executable)),
+    )
+    monkeypatch.setattr(jobs, "global_settings", settings)
+    storage_config = StorageConfig(settings.storage.cache_root, settings.storage.db_path)
+    store = Store(storage_config)
+    url = "https://example.com/recover-local-batch"
+    job_id = "durable-focr"
+    store.allocate_run(job_id=job_id, url=url, started_at=datetime.now())
+    captured, _ = await _fake_runner(job_id=job_id, url=url, store=store)
+    captured.tiles.append(replace(captured.tiles[0], index=1, source_y_offset=100))
+    captured.manifest.tiles_total = 2
+    captured.manifest.cft_version = settings.browser.cft_version
+    captured_count = 0
+
+    async def capture(config):
+        nonlocal captured_count
+        captured_count += 1
+        assert captured_count == 1, "Recovery must not reopen the changing web page"
+        return deepcopy(captured)
+
+    monkeypatch.setattr(jobs, "capture_tiles", capture)
+    monkeypatch.setenv("MDWB_FOCR_TEST_MODE", "row-failure")
+    request = JobCreateRequest(url=url, ocr_policy="focr", reuse_cache=False)
+    try:
+        with pytest.raises(focr.FocrPartialError):
+            await jobs.execute_capture_job(job_id=job_id, url=url, store=store, request=request)
+    finally:
+        await store.aclose()
+    store = Store(storage_config)
+    monkeypatch.setenv("MDWB_FOCR_TEST_MODE", "success")
+    try:
+        recovered, _ = await jobs.execute_capture_job(job_id=job_id, url=url, store=store, request=request)
+        assert captured_count == 1
+        assert recovered.manifest.capture_reused is True
+        assert recovered.manifest.ocr_reused_tiles == 1
+        assert recovered.manifest.ocr_local_service["reused_tiles"] == 1
+        assert [len(json.loads(line)) for line in (tmp_path / "observed.calls").read_text().splitlines()] == [2, 1]
+        assert hashlib.sha256(captured.tiles[0].png_bytes).hexdigest() in store.read_markdown(job_id)
+    finally:
         await store.aclose()

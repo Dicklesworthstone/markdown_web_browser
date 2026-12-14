@@ -896,13 +896,18 @@ async def test_job_route_runs_explicit_focr_batches_and_never_reuses_unverified_
 
     executable = tmp_path / "fixture-focr"
     calls = tmp_path / "calls.txt"
+    local_model = tmp_path / "fixture.focrq"
+    local_model.write_bytes(b"fixture weights")
     executable.write_text(
         "#!/usr/bin/env python3\n"
         "import json, pathlib, sys\n"
         "if sys.argv[1:] == ['--version']:\n"
         "    print('focr 0.10.0'); sys.exit(0)\n"
+        "if sys.argv[1] == 'ocr' and '--check' in sys.argv:\n"
+        "    print(json.dumps(dict(schema_version=1, command='ocr.check', ok=True, "
+        f"model=dict(id='unlimited-ocr', path={str(local_model)!r})))); sys.exit(0)\n"
         "assert sys.argv[1] == 'ocr-batch' and '--json' in sys.argv\n"
-        "assert sys.argv[sys.argv.index('--model') + 1] == 'unlimited-ocr'\n"
+        f"assert sys.argv[sys.argv.index('--model') + 1] == {str(local_model)!r}\n"
         f"calls = pathlib.Path({str(calls)!r})\n"
         "n = int(calls.read_text()) + 1 if calls.exists() else 1\n"
         "calls.write_text(str(n))\n"

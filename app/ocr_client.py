@@ -1112,12 +1112,12 @@ async def submit_tiles(
     The full returned chunks remain unchanged for canonical stitching. A failed
     or cancelled final attempt leaves its last preview explicitly provisional.
 
-    An optional job-scoped checkpoint store retains full validated HTTP tile
+    An optional job-scoped checkpoint store retains full validated tile
     results before progress is published. A complete saved attempt takes
     precedence over new provider work, even when it came from a fallback.
     Otherwise recovery requests only missing tiles from the same backend
-    and request identity. Local ``focr`` returns one whole
-    batch and does not support tile checkpoints through this interface.
+    and request identity. Local ``focr`` saves fully decoded rows from a
+    validated batch, binding recovery to the installed binary and model files.
     """
 
     cfg = settings or get_settings()
@@ -1233,6 +1233,12 @@ async def submit_tiles(
         if any(request.model not in (None, cfg.ocr.model) for request in requests):
             raise ValueError("A focr batch must use the configured local model")
         reset_preview("focr", 1)
+        if checkpoint_store is not None:
+            return await _submit_focr_checkpoints(
+                requests, settings=cfg, backend=backend, capabilities=capabilities_snapshot,
+                checkpoint_store=checkpoint_store, on_progress=notify_progress,
+                on_chunk=lambda i, request, text: preview_chunk(i, request, text, candidate_id="focr", attempt=1),
+            )
         started = time.perf_counter()
         async with _focr_slot(cfg) as inherited_fds:
             batch = await run_focr_batch(
@@ -1473,6 +1479,110 @@ async def submit_tiles(
     raise RuntimeError(
         "OCR failover exhausted all backend candidates: " + ", ".join(chain)
     ) from last_error
+
+
+async def _submit_focr_checkpoints(
+    requests: Sequence[OCRRequest],
+    *,
+    settings: Settings,
+    backend: OCRBackendRuntime,
+    capabilities: HardwareCapabilitySnapshot,
+    checkpoint_store: OCRCheckpointStore,
+    on_progress: Callable[[int, dict[str, Any]], None],
+    on_chunk: Callable[[int, OCRRequest, str], None],
+) -> SubmitTilesResult:
+    """Persist complete local rows, even when another image fails in the same process."""
+    from app.focr import FOCR_VERSION, FocrError, FocrPartialError, probe_focr_identity, run_focr_batch
+
+    ocr = settings.ocr
+    chunks = [""] * len(requests)
+    telemetry: list[OCRBatchTelemetry] = []
+    row_diagnostics: list[dict[str, Any] | None] = [None] * len(requests)
+    async with _focr_slot(settings) as inherited_fds:
+        installation = await probe_focr_identity(
+            executable=ocr.focr_executable, model=ocr.model, input_bytes=requests[0].tile_bytes,
+            timeout_seconds=ocr.focr_timeout_seconds, inherited_fds=inherited_fds,
+        )
+        checkpoints = await _load_checkpoints(
+            checkpoint_store, requests, settings=settings, backend=backend,
+            local_fingerprint=installation.fingerprint,
+        )
+        assert checkpoints is not None
+        reused = sum(batch is not None for _, batch in checkpoints)
+        diagnostics: dict[str, Any] = {}
+
+        def accept(index: int, batch: _BatchResult) -> None:
+            chunks[index] = batch.markdown[0]
+            row_diagnostics[index] = batch.local_diagnostics
+            telemetry.append(batch.telemetry)
+            on_chunk(index, requests[index], chunks[index])
+            on_progress(len(telemetry), {
+                "tile_ids": list(batch.tile_ids), "backend_id": "focr", "backend_attempt": 1,
+                "attempt_done": len(telemetry), "retrying": False,
+                "reused": batch.telemetry.reused, "reused_tiles": reused,
+            })
+
+        for index, (_, saved) in enumerate(checkpoints):
+            if saved is not None:
+                accept(index, saved)
+        pending = [index for index, (_, saved) in enumerate(checkpoints) if saved is None]
+        if pending:
+            partial_error = None
+            try:
+                result = await run_focr_batch(
+                    requests=[requests[index] for index in pending], executable=installation.executable,
+                    model=installation.model, timeout_seconds=ocr.focr_timeout_seconds,
+                    inherited_fds=inherited_fds, identity=installation,
+                )
+                successes = dict(enumerate(result.markdown_chunks))
+                diagnostics = result.diagnostics
+            except FocrPartialError as exc:
+                successes = exc.successes
+                diagnostics = exc.diagnostics
+                partial_error = exc
+            # The entire report has already passed identity validation. Save all
+            # its complete rows before callbacks, which can fail independently.
+            saved_rows = []
+            native_tiles = diagnostics.get("tiles", [])
+            if not isinstance(native_tiles, list):
+                raise FocrError("Invalid focr batch diagnostics")
+            diagnostic_tiles = {tile["tile_id"]: tile for tile in native_tiles}
+            for pending_index, markdown in sorted(successes.items()):
+                index = pending[pending_index]
+                request = requests[index]
+                batch = _BatchResult(
+                    tile_ids=(request.tile_id,), markdown=[markdown], prompt_template="focr-batch",
+                    local_diagnostics={
+                        "decode_mode": diagnostics.get("decode_mode"),
+                        "tile": diagnostic_tiles.get(request.tile_id, {"tile_id": request.tile_id}),
+                    },
+                    telemetry=OCRBatchTelemetry(
+                        tile_ids=(request.tile_id,), latency_ms=0, status_code=0,
+                        request_id=None, payload_bytes=len(request.tile_bytes), attempts=1,
+                        requested_model=ocr.model,
+                    ),
+                )
+                # Zero timing means unmeasured per-image latency; never divide
+                # the process duration into invented individual timings.
+                await _save_checkpoint(checkpoint_store, checkpoints[index][0], batch)
+                saved_rows.append((index, batch))
+            for index, batch in saved_rows:
+                accept(index, batch)
+            if partial_error is not None:
+                raise partial_error
+        installation.verify()
+    return SubmitTilesResult(
+        markdown_chunks=chunks, batches=telemetry,
+        quota=OCRQuotaStatus(None, None, _QUOTA_WARNING_RATIO, False), backend=backend,
+        host_capabilities=capabilities.to_dict(), reused_tiles=reused,
+        local_service={
+            **diagnostics, "cli_version": FOCR_VERSION, "schema_version": 1, "requested_model": ocr.model,
+            "resolved_model_id": installation.model_id, "recognizer_sha256": installation.fingerprint,
+            "tile_count": len(requests), "reused_tiles": reused,
+            "decode_mode": next((row["decode_mode"] for row in row_diagnostics if row is not None), None),
+            "tiles": [row["tile"] for row in row_diagnostics if row is not None],
+        },
+    )
 
 
 async def _submit_tesseract(
@@ -1797,6 +1907,7 @@ class _BatchResult:
     served_model: str | None = None
     prompt_template: str | None = None
     ocr_layout: dict[str, Any] | None = None
+    local_diagnostics: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1808,6 +1919,7 @@ class _CheckpointIdentity:
     allowed_models: frozenset[tuple[str, str]]
     native_remote: bool
     local_process: bool = False
+    requires_layout: bool = False
 
 
 def compatible_ocr_cache_fingerprints(settings: Settings) -> tuple[str, ...]:
@@ -1857,6 +1969,11 @@ def _checkpoint_identity(
             "protocol": "tesseract-tsv-v2",
         }
         allowed_models = {(model, "tesseract-tsv")}
+    elif backend.backend_id == "focr":
+        if not local_fingerprint:
+            raise ValueError("focr checkpoints require a verified installation")
+        identity["request"] = {"recognizer_sha256": local_fingerprint, "protocol": "focr-batch-json-v1"}
+        allowed_models = {(model, "focr-batch")}
     elif native_remote:
         identity["request"] = remote_request_identity(
             model=model, settings=settings.ocr, backend_mode=backend.backend_mode,
@@ -1887,7 +2004,8 @@ def _checkpoint_identity(
     ).encode("utf-8")).hexdigest()
     return _CheckpointIdentity(
         index, request.tile_id, tile_sha256, fingerprint, frozenset(allowed_models), native_remote,
-        local_process=backend.backend_id == "tesseract",
+        local_process=backend.backend_id in {"tesseract", "focr"},
+        requires_layout=backend.backend_id == "tesseract",
     )
 
 
@@ -1895,16 +2013,25 @@ def _validated_checkpoint(identity: _CheckpointIdentity, result: Any) -> _BatchR
     """Restore only a full, successful receipt belonging to the exact request."""
     invalid = OCRCheckpointError("Stored OCR tile checkpoint is invalid")
     expected_fields = {"markdown", "telemetry", "served_model", "prompt_template"}
-    if identity.local_process:
+    if identity.requires_layout:
         expected_fields.add("ocr_layout")
+    elif identity.local_process:
+        expected_fields.add("local_diagnostics")
     if not isinstance(result, dict) or set(result) != expected_fields or not isinstance(result["markdown"], str):
         raise invalid
-    if identity.local_process:
+    if identity.requires_layout:
         from app.tesseract import TesseractError, validate_layout
 
         try:
             validate_layout(result["ocr_layout"], result["markdown"])
         except TesseractError as exc:
+            raise invalid from exc
+    elif identity.local_process:
+        from app.focr import FocrError, validate_tile_diagnostics
+
+        try:
+            validate_tile_diagnostics(result["local_diagnostics"], identity.tile_id)
+        except FocrError as exc:
             raise invalid from exc
     telemetry = result["telemetry"]
     if not isinstance(telemetry, dict) or set(telemetry) != {
@@ -1935,6 +2062,10 @@ def _validated_checkpoint(identity: _CheckpointIdentity, result: Any) -> _BatchR
     if (telemetry["requested_model"], result["prompt_template"]) not in identity.allowed_models:
         raise invalid
     expected_served = telemetry["served_model"] if identity.native_remote else telemetry["requested_model"]
+    if identity.local_process and not identity.requires_layout:
+        # focr's batch schema does not report a served model. Its attested
+        # installation is in the request fingerprint, not a fabricated field.
+        expected_served = None
     if identity.local_process and telemetry["served_model"] != expected_served:
         raise invalid
     if result["served_model"] != expected_served:
@@ -1955,6 +2086,7 @@ def _validated_checkpoint(identity: _CheckpointIdentity, result: Any) -> _BatchR
         ),
         served_model=result["served_model"], prompt_template=result["prompt_template"],
         ocr_layout=result.get("ocr_layout"),
+        local_diagnostics=result.get("local_diagnostics"),
     )
 
 
@@ -2000,6 +2132,8 @@ async def _save_checkpoint(
         }
         if batch.ocr_layout is not None:
             result["ocr_layout"] = batch.ocr_layout
+        if batch.local_diagnostics is not None:
+            result["local_diagnostics"] = batch.local_diagnostics
         if batch.tile_ids != (identity.tile_id,) or len(batch.markdown) != 1:
             raise OCRCheckpointError("OCR tile checkpoint has an unexpected response identity")
         _validated_checkpoint(identity, result)

@@ -1077,6 +1077,8 @@ class Store:
         expected_fields = {"markdown", "telemetry", "served_model", "prompt_template"}
         if isinstance(result, Mapping) and result.get("prompt_template") == "tesseract-tsv":
             expected_fields.add("ocr_layout")
+        if isinstance(result, Mapping) and result.get("prompt_template") == "focr-batch":
+            expected_fields.add("local_diagnostics")
         if not isinstance(result, Mapping) or set(result) != expected_fields:
             raise ValueError("Invalid OCR checkpoint result fields")
         markdown, telemetry = result["markdown"], result["telemetry"]
@@ -1117,6 +1119,18 @@ class Store:
                 or telemetry["request_id"] is not None or telemetry["usage"]
             ):
                 raise ValueError("OCR checkpoint requires a successful local Tesseract receipt")
+        elif result["prompt_template"] == "focr-batch":
+            from app.focr import FocrError, validate_tile_diagnostics
+
+            try:
+                validate_tile_diagnostics(result["local_diagnostics"], tile_id)
+            except FocrError as exc:
+                raise ValueError("Invalid focr checkpoint diagnostics") from exc
+            if (
+                status != 0 or result["served_model"] is not None or telemetry["served_model"] is not None
+                or telemetry["request_id"] is not None or telemetry["usage"]
+            ):
+                raise ValueError("OCR checkpoint requires a complete local focr receipt")
         elif not 200 <= status < 300:
             raise ValueError("OCR checkpoint requires a successful provider response")
         for value in (
