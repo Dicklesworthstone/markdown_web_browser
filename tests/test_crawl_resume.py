@@ -45,7 +45,7 @@ def _source(store, *, owner=None, max_pages=3, terminal="cancelled", frontier=()
         paths.links_path.write_text(json.dumps([{"href": url} for url in links]), encoding="utf-8")
         manifest = json.loads(paths.manifest_path.read_bytes())
         manifest["artifact_sha256"] = store.capture_file_hashes(page.job_id)
-        paths.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        store.write_manifest(job_id=page.job_id, manifest=manifest)
         journal.complete_page(
             "source", page, owner=owner, status="success",
             frontier=list(frontier), discovered_links=len(frontier),
@@ -116,6 +116,18 @@ def test_recovers_suppressed_verified_links_with_domain_fragment_and_depth_rules
     assert status is not None
     assert status["queued_urls"] == ["https://example.com/#/route", "https://example.com/next"]
     assert journal.snapshot("source", owner=None)["queued_urls"] == []
+
+
+@pytest.mark.parametrize("recorded_url", [None, [], {}, 42, True])
+def test_invalid_optional_document_url_keeps_verified_links_bound_to_requested_url(store, recorded_url):
+    journal, page, paths = _source(store, links=["/next"])
+    manifest = json.loads(paths.manifest_path.read_bytes())
+    manifest["source_metadata"] = {"document_url": recorded_url}
+    assert page.job_id is not None
+    store.write_manifest(job_id=page.job_id, manifest=manifest)
+    _resume(journal)
+    status = journal.snapshot("continued", owner=None)
+    assert status is not None and status["queued_urls"] == ["https://example.com/next"]
 
 
 @pytest.mark.parametrize("terminal", ["completed", "failed", "cancelled"])

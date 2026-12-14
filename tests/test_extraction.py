@@ -387,6 +387,7 @@ def test_grounded_api_enforces_ownership_and_citations_resolve_same_revision(tmp
     from app.stitch import stitch_markdown
     from app.store import StorageConfig, build_store
     from app.tiler import TileSlice
+    from tests.test_agent_surfaces import _publish_source_fixture
 
     store = build_store(StorageConfig(cache_root=tmp_path / "cache", db_path=tmp_path / "runs.db"))
     settings = replace(main.settings, REQUIRE_API_KEY=True, webhook_secret=secrets.token_urlsafe(32))
@@ -424,6 +425,7 @@ def test_grounded_api_enforces_ownership_and_citations_resolve_same_revision(tmp
     store.write_tiles(job_id=job_id, tiles=[tile])
     store.write_markdown(job_id=job_id, content=markdown)
     store.write_manifest(job_id=job_id, manifest={"url": "https://example.org/report"})
+    _publish_source_fixture(store, job_id)
     client = TestClient(main.app)
     for endpoint in ("summary", "todos"):
         path = f"/jobs/{job_id}/{endpoint}"
@@ -433,17 +435,12 @@ def test_grounded_api_enforces_ownership_and_citations_resolve_same_revision(tmp
         assert pending.status_code == 409 and pending.json()["detail"]["code"] == "capture_incomplete"
     client.headers["X-API-Key"] = owner_key
     store.update_status(job_id=job_id, status="DONE")
-    calls = []
-    read_markdown = store.read_markdown
+    def refuse_unbounded_read(requested_id):
+        pytest.fail(f"Grounded article extraction used the raw Markdown reader for {requested_id}")
 
-    def counted_read(requested_id):
-        calls.append(requested_id)
-        return read_markdown(requested_id)
-
-    monkeypatch.setattr(store, "read_markdown", counted_read)
+    monkeypatch.setattr(store, "read_markdown", refuse_unbounded_read)
     summarized = client.get(f"/jobs/{job_id}/summary", params={"sentences": 2})
     assert summarized.status_code == 200
-    assert calls == [job_id]
     summary = summarized.json()
     assert summary["summary"] == "Revenue grew 12%. The report confirms this."
     assert summary["method"] == "extractive-first-sentences" and not summary["partial"]
@@ -492,11 +489,13 @@ def test_grounded_api_enforces_ownership_and_citations_resolve_same_revision(tmp
     assert batch["results"]["summary"]["summary"].startswith(summary["summary"])
     assert batch["results"]["summary"]["markdown_sha256"] == summary["markdown_sha256"]
     store.write_manifest(job_id=job_id, manifest={"sweep_stats": {"truncated_by_max_steps": True}})
+    _publish_source_fixture(store, job_id)
     for endpoint in ("summary", "todos"):
         partial = client.get(f"/jobs/{job_id}/{endpoint}").json()
         assert partial["partial"] and "sweep limit" in partial["warnings"][0]
     first_span = summary["sources"][0]["spans"][0]
     store.write_markdown(job_id=job_id, content=markdown + "\r\nChanged revision.")
+    _publish_source_fixture(store, job_id)
     stale = client.post(f"/jobs/{job_id}/cite", json={
         "span": first_span["quote"], "start_char": first_span["start_char"],
         "markdown_sha256": summary["markdown_sha256"],

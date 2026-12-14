@@ -161,6 +161,7 @@ def _snapshot(store: Store, crawl_id: str, owner: str | None, cancelled: Event) 
             identities[page.job_id] = (
                 record.id, record.url, record.started_at, record.finished_at, record.status,
                 record.owner_key, record.profile_id, record.cache_path, record.manifest_path,
+                record.manifest_sha256,
                 hashlib.sha256(json.dumps(request, sort_keys=True, allow_nan=False).encode()).hexdigest(),
             )
             records[page.job_id] = record
@@ -212,8 +213,14 @@ def _capture_row(
     try:
         paths = store._paths_for_record(record)
         root = paths.root.resolve()
+        if not isinstance(record.manifest_sha256, str) or not _DIGEST.fullmatch(record.manifest_sha256):
+            raise CrawlExportError(
+                409, "source_unverified", "A capture has no independent publication receipt; reprocess or recapture it.",
+            )
         manifest_bytes = _read_file(paths.manifest_path, root, MAX_METADATA_BYTES, cancelled)
         assert isinstance(manifest_bytes, bytes)
+        if hashlib.sha256(manifest_bytes).hexdigest() != record.manifest_sha256:
+            raise ValueError("Manifest disagrees with its publication receipt")
         manifest = _json(manifest_bytes)
         if not isinstance(manifest, dict):
             raise ValueError("Invalid manifest")

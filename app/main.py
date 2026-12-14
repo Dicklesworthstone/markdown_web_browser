@@ -9,6 +9,7 @@ import html
 import json
 import logging
 import re
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -31,7 +32,8 @@ from prometheus_fastapi_instrumentator import Instrumentator
 
 from app import metrics
 from app.citations import (
-    CitationError, SpanCitation, artifact_source_identities, cite_span, strip_markdown_comments,
+    CitationError, PublishedArticleSource, SpanCitation, cite_span, consume_published_article,
+    _source_evidence, strip_markdown_comments,
 )
 from app.auth import AUTH_CONTEXT, authenticate, current_owner, owns_resource
 from app.comparison import ComparisonCapture, compare_captures
@@ -74,6 +76,7 @@ from app.jobs import (
     JobState,
     _await_admitted_task,
     _await_thread_write,
+    _parse_markdown_sections,
     build_signed_webhook_sender,
     request_from_manifest,
     validate_idempotency_key,
@@ -2542,61 +2545,39 @@ async def batch_queries(job_id: str, request: BatchQueryRequest) -> BatchQueryRe
     Each query in ``request.queries`` is one of:
     ``sections``, ``links``, ``headings``, ``summary``, ``toc``.
     """
-    structured: dict[str, Any]
-    results: dict = {}
     qset = {q.lower() for q in request.queries}
-    active_store = _active_store()
-    if "sections" in qset or "headings" in qset or "toc" in qset:
-        try:
-            structured = await _async_get_structured(job_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="Job not found") from exc
-        except Exception:
-            structured = {"sections": [], "url": ""}
-        entries = [_toc_entry(s).model_dump() for s in structured.get("sections") or []]
-        results["markdown_sha256"] = structured.get("markdown_sha256")
-        if "sections" in qset or "headings" in qset:
-            results["sections"] = entries
-        if "toc" in qset:
-            try:
-                links_payload = await _async_read_links(active_store, job_id)
-            except Exception:
-                links_payload = None
-            anchors = _normalize_links_anchors(links_payload)
-            outbound = sorted({str(a.get("href")) for a in anchors if a.get("href")})
-            results["toc"] = {
-                "sections": entries,
-                "markdown_sha256": structured.get("markdown_sha256"),
-                "outbound_links": outbound[:200],
+
+    def query(source: PublishedArticleSource) -> BatchQueryResponse:
+        results: dict[str, Any] = {}
+        sections: list[dict[str, Any]] = []
+        if qset & {"sections", "headings", "toc", "summary"}:
+            evidence = _source_evidence(source.markdown, known_sources=source.known_sources)
+            sections = _parse_markdown_sections(source.markdown, source_evidence=evidence)
+        if qset & {"sections", "headings", "toc"}:
+            entries = [_toc_entry(section).model_dump() for section in sections]
+            results["markdown_sha256"] = source.markdown_sha256
+            if qset & {"sections", "headings"}:
+                results["sections"] = entries
+            if "toc" in qset:
+                anchors = _normalize_links_anchors(source.links)
+                outbound = sorted({str(a.get("href")) for a in anchors if a.get("href")})
+                results["toc"] = {
+                    "sections": entries, "markdown_sha256": source.markdown_sha256,
+                    "outbound_links": outbound[:200],
+                }
+        if "links" in qset:
+            results["links"] = [
+                {"href": a.get("href"), "text": a.get("text"), "source": a.get("source")}
+                for a in _normalize_links_anchors(source.links)[:200]
+            ]
+        if "summary" in qset:
+            results["summary"] = {
+                "headings": [section["heading"] for section in sections if section.get("heading")],
+                **_summarize_article_source(source, sentences=5).model_dump(mode="json"),
             }
-    if "links" in qset:
-        try:
-            links_payload = await _async_read_links(active_store, job_id)
-        except KeyError as exc:
-            if await _async_get_snapshot(job_id) is None:
-                raise HTTPException(status_code=404, detail="Job not found") from exc
-            links_payload = None
-        except Exception:
-            links_payload = None
-        anchors = _normalize_links_anchors(links_payload)
-        results["links"] = [
-            {"href": a.get("href"), "text": a.get("text"), "source": a.get("source")}
-            for a in anchors
-        ][:200]
-    if "summary" in qset:
-        try:
-            structured = await _async_get_structured(job_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="Job not found") from exc
-        except Exception:
-            structured = {"sections": [], "url": ""}
-        sections = structured.get("sections", []) or []
-        headings = [s.get("heading") for s in sections if s.get("heading")]
-        results["summary"] = {
-            "headings": headings,
-            **(await job_summary(job_id, sentences=5)).model_dump(mode="json"),
-        }
-    return BatchQueryResponse(job_id=job_id, results=results)
+        return BatchQueryResponse(job_id=job_id, results=results)
+
+    return await _article_extraction_input(job_id, query)
 
 
 @app.get("/metrics/cache", response_model=CacheMetricsResponse)
@@ -2760,37 +2741,21 @@ async def job_extract(
     job_id: str, table_preview_rows: Annotated[int | None, Query(ge=0, le=200)] = None,
 ) -> ExtractResponse:
     """Extract links, tables, code and literal numeric or date spans from one capture."""
-    active_store = _active_store()
-    record = await _async_fetch_run(active_store, job_id)
-    if record is None:
-        raise HTTPException(status_code=404, detail="Job not found")
-    try:
-        links_payload = await _async_read_links(active_store, job_id)
-    except Exception:
-        links_payload = None
-    anchors = _normalize_links_anchors(links_payload)
-    links = [
-        ExtractedLink(
-            href=a.get("href") or "",
-            text=a.get("text"),
-            title=a.get("title"),
-            source=a.get("source"),
+    def extract(source: PublishedArticleSource) -> ExtractResponse:
+        anchors = _normalize_links_anchors(source.links)
+        links = [
+            ExtractedLink(
+                href=a.get("href") or "", text=a.get("text"),
+                title=a.get("title"), source=a.get("source"),
+            )
+            for a in anchors[:200] if a.get("href")
+        ]
+        return extract_markdown(
+            source.markdown, job_id=job_id, url=source.url, links=links,
+            table_preview_rows=table_preview_rows, known_sources=source.known_sources,
         )
-        for a in anchors
-        if a.get("href")
-    ]
 
-    try:
-        markdown = await _async_read_markdown(active_store, job_id)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail="Job not found") from exc
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail="Markdown not available yet") from exc
-
-    return await asyncio.to_thread(
-        extract_markdown, markdown, job_id=job_id, url=record.url, links=links[:200],
-        table_preview_rows=table_preview_rows,
-    )
+    return await _article_extraction_input(job_id, extract)
 
 
 @app.get("/jobs/{job_id}/tables/{table_index}", response_model=TablePage)
@@ -2802,14 +2767,14 @@ async def job_table_page(
     """Return headers and a page of source-bound cells from a zero-based table index."""
     if table_index < 0:
         raise HTTPException(status_code=422, detail="Table index must be nonnegative")
-    _, url, markdown, _ = await _article_extraction_input(job_id)
-    try:
-        return await asyncio.to_thread(
-            extract_table_page, markdown, job_id=job_id, url=url, table_index=table_index,
+    def extract(source: PublishedArticleSource) -> TablePage:
+        return extract_table_page(
+            source.markdown, job_id=job_id, url=source.url, table_index=table_index,
             offset=offset, limit=limit, markdown_sha256=markdown_sha256,
+            known_sources=source.known_sources,
         )
-    except CitationError as exc:
-        raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": str(exc)}) from exc
+
+    return await _article_extraction_input(job_id, extract)
 
 
 @app.get("/jobs/{job_id}/values", response_model=ValuePage)
@@ -2820,16 +2785,16 @@ async def job_value_page(
     markdown_sha256: str | None = Query(None, pattern=r"^[a-fA-F0-9]{64}$"),
 ) -> ValuePage:
     """Page through visible values with exact offsets and an optional revision pin."""
-    _, url, markdown, manifest = await _article_extraction_input(job_id)
-    try:
-        page = await asyncio.to_thread(
-            extract_value_page, markdown, job_id=job_id, url=url, offset=offset,
+    def extract(source: PublishedArticleSource) -> ValuePage:
+        page = extract_value_page(
+            source.markdown, job_id=job_id, url=source.url, offset=offset,
             limit=limit, kind=kind, markdown_sha256=markdown_sha256,
+            known_sources=source.known_sources,
         )
-    except CitationError as exc:
-        raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": str(exc)}) from exc
-    _article_capture_warnings(page, manifest)
-    return page
+        _article_capture_warnings(page, source.manifest)
+        return page
+
+    return await _article_extraction_input(job_id, extract)
 
 
 def _link_source(raw: object) -> LinkSource:
@@ -3169,29 +3134,14 @@ async def job_toc(job_id: str, max_links: int = 50) -> JobTocResponse:
     )
 
 
-async def _article_extraction_input(job_id: str) -> tuple[Any, str, str, dict[str, Any]]:
-    """Read one completed canonical revision for a source-bound extraction."""
-    active_store = _active_store()
-    record = await _async_fetch_run(active_store, job_id)
-    if record is None:
-        raise HTTPException(status_code=404, detail="Job not found")
-    if record.status != "DONE":
-        raise HTTPException(status_code=409, detail={
-            "code": "capture_incomplete", "message": "Extraction requires a completed capture",
-        })
+async def _article_extraction_input[T](
+    job_id: str, consume: Callable[[PublishedArticleSource], T],
+) -> T:
+    """Process one bounded publication and recheck it before exposing its facts."""
     try:
-        markdown = await _async_read_markdown(active_store, job_id)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail="Job not found") from exc
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail={
-            "code": "markdown_unavailable", "message": "Captured Markdown is not available",
-        }) from exc
-    try:
-        manifest = await _async_read_manifest(active_store, job_id)
-    except (KeyError, FileNotFoundError):
-        manifest = {}
-    return active_store, record.url, markdown, manifest if isinstance(manifest, dict) else {}
+        return await consume_published_article(_active_store(), job_id, consume)
+    except CitationError as exc:
+        raise HTTPException(exc.status, detail={"code": exc.code, "message": str(exc)}) from exc
 
 
 def _article_capture_warnings(
@@ -3210,31 +3160,43 @@ def _article_capture_warnings(
 @app.post("/jobs/{job_id}/read", response_model=ArticleReadPage)
 async def read_in_capture(job_id: str, request: ArticleReadRequest) -> ArticleReadPage:
     """Read one bounded page of visible article text with exact source offsets."""
-    active_store, url, markdown, manifest = await _article_extraction_input(job_id)
-    sources = artifact_source_identities(await active_store.aread_artifacts(job_id))
-    try:
-        page = await asyncio.to_thread(
-            read_article_page, markdown, job_id=job_id, url=url, request=request, known_sources=sources,
+    def read(source: PublishedArticleSource) -> ArticleReadPage:
+        page = read_article_page(
+            source.markdown, job_id=job_id, url=source.url, request=request, known_sources=source.known_sources,
         )
-    except CitationError as exc:
-        raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": str(exc)}) from exc
-    _article_capture_warnings(page, manifest)
-    return page
+        _article_capture_warnings(page, source.manifest)
+        return page
+
+    return await _article_extraction_input(job_id, read)
 
 
 @app.post("/jobs/{job_id}/find", response_model=FindResponse)
 async def find_in_capture(job_id: str, request: FindRequest) -> FindResponse:
     """Find each visible occurrence in capture order and return its exact source offsets."""
-    active_store, url, markdown, manifest = await _article_extraction_input(job_id)
-    sources = artifact_source_identities(await active_store.aread_artifacts(job_id))
-    try:
-        result = await asyncio.to_thread(
-            find_occurrences, markdown, job_id=job_id, url=url, request=request, known_sources=sources,
+    def find(source: PublishedArticleSource) -> FindResponse:
+        result = find_occurrences(
+            source.markdown, job_id=job_id, url=source.url, request=request, known_sources=source.known_sources,
         )
-    except CitationError as exc:
-        raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": str(exc)}) from exc
-    _article_capture_warnings(result, manifest)
-    return result
+        _article_capture_warnings(result, source.manifest)
+        return result
+
+    return await _article_extraction_input(job_id, find)
+
+
+def _summarize_article_source(
+    source: PublishedArticleSource, *, sentences: int,
+) -> JobSummaryResponse:
+    result = summarize_source(source.markdown, sentences=sentences, known_sources=source.known_sources)
+    _article_capture_warnings(result, source.manifest)
+    return JobSummaryResponse(
+        job_id=source.job_id, url=source.url, summary=" ".join(result.texts),
+        section_count=result.section_count, char_count=result.char_count,
+        outbound_link_count=len(_normalize_links_anchors(source.links)),
+        embedding_model=source.manifest.get("embedding_model"),
+        markdown_sha256=result.markdown_sha256, sources=result.sources,
+        partial=result.partial, warnings=result.warnings,
+        generated_at=datetime.now(timezone.utc).isoformat(),
+    )
 
 
 @app.get("/jobs/{job_id}/summary", response_model=JobSummaryResponse)
@@ -3242,21 +3204,8 @@ async def job_summary(
     job_id: str, sentences: int = Query(default=5, ge=1, le=12),
 ) -> JobSummaryResponse:
     """Return first article sentences with exact revision-bound source quotations."""
-    active_store, url, markdown, manifest = await _article_extraction_input(job_id)
-    result = await asyncio.to_thread(summarize_source, markdown, sentences=sentences)
-    _article_capture_warnings(result, manifest)
-    try:
-        links_payload = await _async_read_links(active_store, job_id)
-    except (KeyError, FileNotFoundError):
-        links_payload = None
-    return JobSummaryResponse(
-        job_id=job_id, url=url, summary=" ".join(result.texts),
-        section_count=result.section_count, char_count=result.char_count,
-        outbound_link_count=len(_normalize_links_anchors(links_payload)),
-        embedding_model=manifest.get("embedding_model"),
-        markdown_sha256=result.markdown_sha256, sources=result.sources,
-        partial=result.partial, warnings=result.warnings,
-        generated_at=datetime.now(timezone.utc).isoformat(),
+    return await _article_extraction_input(
+        job_id, lambda source: _summarize_article_source(source, sentences=sentences),
     )
 
 
@@ -3265,15 +3214,17 @@ async def job_todos(
     job_id: str, limit: int = Query(default=8, ge=1, le=200),
 ) -> JobTodosResponse:
     """Extract unfinished tasks already present in the captured source."""
-    _, url, markdown, manifest = await _article_extraction_input(job_id)
-    result = await asyncio.to_thread(extract_source_todos, markdown, max_tasks=limit)
-    _article_capture_warnings(result, manifest)
-    return JobTodosResponse(
-        job_id=job_id, url=url, todos=result.texts,
-        markdown_sha256=result.markdown_sha256, sources=result.sources,
-        partial=result.partial, warnings=result.warnings,
-        generated_at=datetime.now(timezone.utc).isoformat(),
-    )
+    def extract(source: PublishedArticleSource) -> JobTodosResponse:
+        result = extract_source_todos(source.markdown, max_tasks=limit, known_sources=source.known_sources)
+        _article_capture_warnings(result, source.manifest)
+        return JobTodosResponse(
+            job_id=job_id, url=source.url, todos=result.texts,
+            markdown_sha256=result.markdown_sha256, sources=result.sources,
+            partial=result.partial, warnings=result.warnings,
+            generated_at=datetime.now(timezone.utc).isoformat(),
+        )
+
+    return await _article_extraction_input(job_id, extract)
 
 
 @app.post("/jobs/search/text", response_model=JobSearchResponse)
@@ -3690,13 +3641,16 @@ async def job_citation(
     job_id: str, request: CitationRequest
 ) -> SpanCitation:
     """Cite literal evidence, with optional revision and exact occurrence checks."""
-    try:
-        return await asyncio.to_thread(
-            cite_span, _active_store(), job_id, request.span,
+    active_store = _active_store()
+
+    def cite(source: PublishedArticleSource) -> SpanCitation:
+        return cite_span(
+            active_store, job_id, request.span,
             start_char=request.start_char, markdown_sha256=request.markdown_sha256,
+            publication=source,
         )
-    except CitationError as exc:
-        raise HTTPException(exc.status, detail={"code": exc.code, "message": str(exc)}) from exc
+
+    return await _article_extraction_input(job_id, cite)
 
 
 @app.get("/jobs/{job_id}/result.md")

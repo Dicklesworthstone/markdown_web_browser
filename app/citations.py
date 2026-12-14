@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import bisect
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 import hashlib
+import io
 import json
 import math
+import os
+from pathlib import Path
 import re
+import stat
+from threading import BoundedSemaphore, Event
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote, urlencode
 
@@ -44,6 +51,299 @@ class CitationError(ValueError):
         super().__init__(message)
         self.status = status
         self.code = code
+
+
+MAX_ARTICLE_SOURCE_BYTES = 4 * 1024 * 1024
+MAX_ARTICLE_METADATA_BYTES = 4 * 1024 * 1024
+MAX_CITATION_TILE_BYTES = 64 * 1024 * 1024
+_ARTICLE_READ_SLOTS = BoundedSemaphore(2)
+_PUBLISHED_DIGEST = re.compile(r"[a-f0-9]{64}\Z")
+
+
+@dataclass(frozen=True, slots=True)
+class PublishedArticleSource:
+    """One authorized publication, decoded without changing source offsets."""
+
+    job_id: str
+    url: str
+    markdown: str
+    markdown_sha256: str
+    manifest: dict[str, Any]
+    artifacts: list[dict[str, Any]]
+    links: list[dict[str, Any]] | dict[str, Any]
+    known_sources: set[tuple[int, str]]
+    _read_artifact: Callable[[str, int, str | None], bytes] = field(repr=False)
+
+    def read_artifact(
+        self, path: str, *, limit: int = MAX_ARTICLE_METADATA_BYTES, expected_sha256: str | None = None,
+    ) -> bytes:
+        """Read additional citation evidence within this publication's final recheck."""
+        return self._read_artifact(path, limit, expected_sha256)
+
+
+@dataclass(frozen=True, slots=True)
+class _ArticleFile:
+    path: Path
+    resolved: Path
+    identity: tuple[int, ...]
+    limit: int
+    sha256: str
+
+
+class _ArticleCancelled(Exception):
+    pass
+
+
+def _article_cancelled(cancelled: Event) -> None:
+    if cancelled.is_set():
+        raise _ArticleCancelled
+
+
+def _article_file_identity(info: os.stat_result) -> tuple[int, ...]:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _read_article_file(
+    path: Path, root: Path, limit: int, cancelled: Event,
+    *, digest_only: bool = False,
+) -> tuple[bytes | str, _ArticleFile]:
+    """Read a confined regular file with a byte cap and stable file identity."""
+    _article_cancelled(cancelled)
+    resolved = path.resolve(strict=True)
+    if not resolved.is_relative_to(root):
+        raise ValueError("Artifact escapes its capture")
+    descriptor = os.open(resolved, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(descriptor, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("Artifact is not a regular file")
+        if before.st_size > limit:
+            raise CitationError(413, "source_too_large", "A capture artifact exceeds the article reading limit")
+        output = io.BytesIO()
+        digest = hashlib.sha256()
+        size = 0
+        while True:
+            _article_cancelled(cancelled)
+            chunk = stream.read(min(64 * 1024, limit + 1 - size))
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > limit:
+                raise CitationError(413, "source_too_large", "A capture artifact exceeds the article reading limit")
+            digest.update(chunk)
+            if not digest_only:
+                output.write(chunk)
+        identity = _article_file_identity(os.fstat(stream.fileno()))
+        if identity != _article_file_identity(before) or identity != _article_file_identity(resolved.stat()):
+            raise ValueError("Artifact changed while reading")
+        sha256 = digest.hexdigest()
+        return (
+            sha256 if digest_only else output.getvalue(),
+            _ArticleFile(path, resolved, identity, limit, sha256),
+        )
+
+
+def _article_json(data: bytes) -> Any:
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate publication metadata key")
+            result[key] = value
+        return result
+
+    def invalid_constant(value: str) -> None:
+        raise ValueError("Non-finite publication metadata")
+
+    return json.loads(data.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_constant)
+
+
+def _article_record(store: Store, job_id: str, owner: str | None) -> tuple[Any, tuple[Any, ...]]:
+    # Store imports the retrieval parsers; defer this exception import until the
+    # application modules have finished initializing.
+    from app.retrieval import IndexRebuildError
+
+    try:
+        with store.session() as session:
+            session.connection().exec_driver_sql("BEGIN")
+            record = store._owned_index_record(session, job_id=job_id, owner=owner)
+            if record.status != "DONE":
+                raise CitationError(409, "capture_incomplete", "Article reading requires a completed capture")
+            identity = (
+                record.id, record.url, record.started_at, record.finished_at, record.status,
+                record.owner_key, record.profile_id, record.cache_path, record.manifest_path,
+                getattr(record, "manifest_sha256", None), record.cache_key, record.cache_source_job_id,
+            )
+            return record, identity
+    except IndexRebuildError as exc:
+        raise CitationError(404, "capture_not_found", "Capture not found") from exc
+
+
+def _consume_published_article[T](
+    store: Store, job_id: str, owner: str | None, consume: Callable[[PublishedArticleSource], T],
+    cancelled: Event,
+) -> T:
+    _article_cancelled(cancelled)
+    record, identity = _article_record(store, job_id, owner)
+    checks: list[_ArticleFile] = []
+    missing_links: Path | None = None
+    try:
+        paths = store._paths_for_record(record)
+        root = paths.root.resolve()
+        receipt = getattr(record, "manifest_sha256", None)
+        if not isinstance(receipt, str) or not _PUBLISHED_DIGEST.fullmatch(receipt):
+            raise CitationError(
+                409, "source_unverified",
+                "This capture has no publication receipt; reprocess or recapture it before article reading. Raw Markdown remains available.",
+            )
+        raw_manifest, check = _read_article_file(paths.manifest_path, root, MAX_ARTICLE_METADATA_BYTES, cancelled)
+        assert isinstance(raw_manifest, bytes)
+        checks.append(check)
+        if check.sha256 != receipt:
+            raise ValueError("Manifest disagrees with its publication receipt")
+        manifest = _article_json(raw_manifest)
+        if not isinstance(manifest, dict):
+            raise ValueError("Invalid capture manifest")
+        hashes = manifest.get("artifact_sha256", {})
+        if not isinstance(hashes, dict):
+            raise ValueError("Invalid published artifact hashes")
+        for name in ("out.md", "artifact/artifacts.json"):
+            if name not in hashes:
+                raise CitationError(
+                    409, "source_unverified",
+                    "This capture has no complete published source hashes; reprocess or recapture it before article reading. Raw Markdown remains available.",
+                )
+        documents: dict[str, bytes] = {}
+        sources = [
+            ("out.md", paths.markdown_path, MAX_ARTICLE_SOURCE_BYTES),
+            ("artifact/artifacts.json", paths.artifacts_manifest_path, MAX_ARTICLE_METADATA_BYTES),
+        ]
+        if "links.json" in hashes:
+            sources.append(("links.json", paths.links_path, MAX_ARTICLE_METADATA_BYTES))
+        elif os.path.lexists(paths.links_path):
+            raise CitationError(409, "source_unverified", "Capture links have no published hash; reprocess or recapture it")
+        else:
+            missing_links = paths.links_path
+        for name, path, limit in sources:
+            expected = hashes[name]
+            if not isinstance(expected, str) or not _PUBLISHED_DIGEST.fullmatch(expected):
+                raise ValueError("Invalid artifact publication digest")
+            content, check = _read_article_file(path, root, limit, cancelled)
+            assert isinstance(content, bytes)
+            if check.sha256 != expected:
+                raise ValueError("Published source hash mismatch")
+            documents[name] = content
+            checks.append(check)
+        markdown = documents["out.md"].decode("utf-8")
+        artifacts = _article_json(documents["artifact/artifacts.json"])
+        links = _article_json(documents["links.json"]) if "links.json" in documents else []
+        if not isinstance(artifacts, list) or len(artifacts) > 4096:
+            raise ValueError("Invalid published tile inventory")
+        indices: set[int] = set()
+        for row in artifacts:
+            if not isinstance(row, dict):
+                raise ValueError("Invalid published tile inventory")
+            index, digest = row.get("index"), row.get("sha256")
+            if (
+                type(index) is not int or index < 0 or index in indices
+                or row.get("path") != f"artifact/tiles/tile_{index:04d}.png"
+                or not isinstance(digest, str) or not _PUBLISHED_DIGEST.fullmatch(digest)
+                or (row["path"] in hashes and hashes[row["path"]] != digest)
+            ):
+                raise ValueError("Invalid published tile identity")
+            indices.add(index)
+        if not isinstance(links, (list, dict)) or (
+            isinstance(links, list) and any(not isinstance(row, dict) for row in links)
+        ):
+            raise ValueError("Invalid published links")
+
+        def read_evidence(relative: str, limit: int, expected: str | None) -> bytes:
+            try:
+                published = hashes.get(relative)
+                digest = expected if expected is not None else published
+                if (
+                    not isinstance(digest, str) or not _PUBLISHED_DIGEST.fullmatch(digest)
+                    or (published is not None and digest != published)
+                ):
+                    raise ValueError("Citation evidence has no matching publication digest")
+                content, check = _read_article_file(root / relative, root, limit, cancelled)
+                assert isinstance(content, bytes)
+                if check.sha256 != digest:
+                    raise ValueError("Citation evidence disagrees with its published identity")
+                checks.append(check)
+                return content
+            except CitationError:
+                raise
+            except (OSError, ValueError) as exc:
+                raise CitationError(409, "source_mismatch", "Published citation evidence is missing, changed, or invalid") from exc
+
+        source = PublishedArticleSource(
+            job_id=record.id, url=record.url, markdown=markdown, markdown_sha256=hashes["out.md"],
+            manifest=manifest, artifacts=artifacts, links=links,
+            known_sources=artifact_source_identities(artifacts),
+            _read_artifact=read_evidence,
+        )
+    except CitationError:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+        raise CitationError(
+            409, "source_mismatch", "Published capture text or evidence is missing, changed, or invalid",
+        ) from exc
+
+    _article_cancelled(cancelled)
+    result = consume(source)
+    _article_cancelled(cancelled)
+    try:
+        for check in checks:
+            digest, latest = _read_article_file(check.path, root, check.limit, cancelled, digest_only=True)
+            if (
+                latest.resolved != check.resolved or latest.identity != check.identity
+                or digest != check.sha256
+            ):
+                raise ValueError("Capture artifact changed during processing")
+        if missing_links is not None and os.path.lexists(missing_links):
+            raise ValueError("Unpublished links appeared during processing")
+        current, current_identity = _article_record(store, job_id, owner)
+        if current_identity != identity or store._paths_for_record(current).root.resolve() != root:
+            raise ValueError("Capture identity changed during processing")
+    except (OSError, ValueError, KeyError) as exc:
+        if isinstance(exc, CitationError) and exc.status == 404:
+            raise
+        raise CitationError(409, "source_changed", "The capture changed during article reading; retry") from exc
+    _article_cancelled(cancelled)
+    return result
+
+
+async def consume_published_article[T](
+    store: Store, job_id: str, consume: Callable[[PublishedArticleSource], T],
+) -> T:
+    """Bound parsing admission and drain cancelled workers before releasing it."""
+    from app.auth import current_owner
+
+    slots = _ARTICLE_READ_SLOTS
+    if not slots.acquire(blocking=False):
+        raise CitationError(429, "article_capacity", "Article readers are busy; retry after another request finishes")
+    cancelled = Event()
+    try:
+        worker = asyncio.create_task(asyncio.to_thread(
+            _consume_published_article, store, job_id, current_owner(), consume, cancelled,
+        ))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            cancelled.set()
+            while not worker.done():
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not worker.cancelled():
+                worker.exception()
+            raise
+    finally:
+        slots.release()
 
 
 _SOURCE = re.compile(r"<!-- source: tile_(\d{1,10}),")
@@ -696,16 +996,20 @@ def _element_band(
 
 def _published_rows(
     store: Store, job_id: str, path: str, hashes: dict[str, str],
+    *, publication: PublishedArticleSource | None = None,
 ) -> list[dict[str, Any]]:
     """Decode the exact bytes authenticated by the published capture manifest."""
     try:
-        data = store.resolve_artifact(job_id, path).read_bytes()
+        data = (
+            publication.read_artifact(path, limit=MAX_ARTICLE_METADATA_BYTES)
+            if publication is not None else store.resolve_artifact(job_id, path).read_bytes()
+        )
     except OSError as exc:
         raise CitationError(409, "source_mismatch", f"Published citation evidence is missing: {path}") from exc
     if hashlib.sha256(data).hexdigest() != hashes.get(path):
         raise CitationError(409, "source_mismatch", f"Stored citation evidence disagrees with the capture: {path}")
     try:
-        rows = json.loads(data)
+        rows = _article_json(data) if publication is not None else json.loads(data)
     except ValueError as exc:
         raise CitationError(409, "source_mismatch", f"Published citation evidence is unreadable: {path}") from exc
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
@@ -776,6 +1080,7 @@ def cite_span(
     *,
     start_char: int | None = None,
     markdown_sha256: str | None = None,
+    publication: PublishedArticleSource | None = None,
 ) -> SpanCitation:
     if not span.strip():
         raise CitationError(422, "empty_span", "Span must contain text")
@@ -784,8 +1089,10 @@ def cite_span(
         raise CitationError(404, "job_not_found", "Job not found")
     if record.status != "DONE":
         raise CitationError(409, "capture_incomplete", "Citations require a completed capture")
+    if publication is not None and publication.job_id != job_id:
+        raise CitationError(409, "source_mismatch", "Citation publication belongs to another capture")
     try:
-        manifest = store.read_manifest(job_id)
+        manifest = publication.manifest if publication is not None else store.read_manifest(job_id)
     except (OSError, ValueError) as exc:
         raise CitationError(409, "source_unavailable", "Capture manifest unavailable") from exc
     if not isinstance(manifest, dict):
@@ -794,7 +1101,10 @@ def cite_span(
     if hashes is not None and not isinstance(hashes, dict):
         raise CitationError(409, "source_mismatch", "Invalid published artifact hashes")
     try:
-        markdown_bytes = store.resolve_artifact(job_id, "out.md").read_bytes()
+        markdown_bytes = (
+            publication.markdown.encode("utf-8") if publication is not None
+            else store.resolve_artifact(job_id, "out.md").read_bytes()
+        )
     except FileNotFoundError as exc:
         if hashes:
             raise CitationError(409, "source_mismatch", "Published Markdown is missing") from exc
@@ -808,6 +1118,7 @@ def cite_span(
     if hashes and document_digest != hashes.get("out.md"):
         raise CitationError(409, "source_mismatch", "Stored Markdown disagrees with the published capture")
     artifacts = (
+        publication.artifacts if publication is not None else
         _published_rows(store, job_id, "artifact/artifacts.json", hashes)
         if hashes else store.read_artifacts(job_id)
     )
@@ -823,7 +1134,12 @@ def cite_span(
     tile = tiles[0]
     _check_source_geometry(marker, tile)
     try:
-        with store.resolve_artifact(job_id, path).open("rb") as image:
+        image_source = (
+            io.BytesIO(publication.read_artifact(
+                path, limit=MAX_CITATION_TILE_BYTES, expected_sha256=digest,
+            )) if publication is not None else store.resolve_artifact(job_id, path).open("rb")
+        )
+        with image_source as image:
             if hashlib.file_digest(image, "sha256").hexdigest() != digest:
                 raise CitationError(409, "source_mismatch", "Stored tile does not match source marker")
             image.seek(0)
@@ -837,11 +1153,17 @@ def cite_span(
     if hashes:
         # An overlay added after publication cannot upgrade a tile citation.
         overlay_path = "artifact/dom_overlay.json"
-        overlays = _published_rows(store, job_id, overlay_path, hashes) if overlay_path in hashes else []
+        overlays = (
+            _published_rows(store, job_id, overlay_path, hashes, publication=publication)
+            if overlay_path in hashes else []
+        )
     else:
         overlays = store.read_dom_overlay(job_id)
     layout_path = "artifact/ocr_layout.json"
-    layouts = _published_rows(store, job_id, layout_path, hashes) if hashes and layout_path in hashes else []
+    layouts = (
+        _published_rows(store, job_id, layout_path, hashes, publication=publication)
+        if hashes and layout_path in hashes else []
+    )
     literal = _literal_span_bounds(markdown, position, position + len(span))
     band = _ocr_line_band(span, tile, layouts) if literal else None
     support: Literal["tile", "dom_element", "ocr_line"] = "ocr_line" if band else "tile"

@@ -181,10 +181,10 @@ async def test_tampered_published_source_never_produces_a_partial_download(store
 
 
 async def test_conflicting_optional_tile_hash_is_rejected(store):
-    _, _, paths = _crawl(store)
+    _, page, paths = _crawl(store)
     manifest = json.loads(paths.manifest_path.read_bytes())
     manifest["artifact_sha256"]["artifact/tiles/tile_0000.png"] = "a" * 64
-    paths.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    store.write_manifest(job_id=page.job_id, manifest=manifest)
     with pytest.raises(CrawlExportError) as caught:
         await export_crawl(store, "corpus")
     assert caught.value.code == "source_mismatch"
@@ -195,7 +195,7 @@ async def test_capture_without_links_exports_an_explicit_empty_link_list(store):
     paths.links_path.rename(paths.links_path.with_suffix(".held"))
     manifest = json.loads(paths.manifest_path.read_bytes())
     manifest["artifact_sha256"] = store.capture_file_hashes(page.job_id)
-    paths.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    store.write_manifest(job_id=page.job_id, manifest=manifest)
     document = await export_crawl(store, "corpus")
     try:
         capture = json.loads(document.content.splitlines()[1])
@@ -212,13 +212,13 @@ async def test_links_may_be_absent_only_when_publication_and_snapshot_agree(stor
     if change == "unpublished":
         manifest = json.loads(paths.manifest_path.read_bytes())
         manifest["artifact_sha256"].pop("links.json")
-        paths.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        store.write_manifest(job_id=page.job_id, manifest=manifest)
     else:
         paths.links_path.rename(paths.links_path.with_suffix(".held"))
         if change == "appeared":
             manifest = json.loads(paths.manifest_path.read_bytes())
             manifest["artifact_sha256"] = store.capture_file_hashes(page.job_id)
-            paths.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            store.write_manifest(job_id=page.job_id, manifest=manifest)
             original = crawl_export._capture_row
 
             def add_after_read(*args, **kwargs):
@@ -236,22 +236,46 @@ async def test_links_may_be_absent_only_when_publication_and_snapshot_agree(stor
 
 
 async def test_legacy_capture_without_publication_hashes_is_explicitly_refused(store):
-    _, _, paths = _crawl(store)
-    paths.manifest_path.write_text("{}", encoding="utf-8")
+    _, page, _ = _crawl(store)
+    store.write_manifest(job_id=page.job_id, manifest={})
     with pytest.raises(CrawlExportError) as caught:
         await export_crawl(store, "corpus")
     assert (caught.value.status, caught.value.code) == (409, "source_unverified")
 
 
+async def test_export_requires_an_independent_database_publication_receipt(store):
+    _, page, _ = _crawl(store)
+    with store.engine.begin() as connection:
+        connection.exec_driver_sql("UPDATE runs SET manifest_sha256=NULL WHERE id=?", (page.job_id,))
+    with pytest.raises(CrawlExportError) as caught:
+        await export_crawl(store, "corpus")
+    assert (caught.value.status, caught.value.code) == (409, "source_unverified")
+
+
+async def test_coordinated_markdown_and_manifest_edits_cannot_publish_a_forged_corpus(store):
+    _, page, paths = _crawl(store)
+    original = store.fetch_run(page.job_id)
+    assert original is not None
+    paths.markdown_path.write_bytes(b"# Forged replacement\nRevenue is $999999999.\n")
+    manifest = json.loads(paths.manifest_path.read_bytes())
+    manifest["artifact_sha256"] = store.capture_file_hashes(page.job_id)
+    paths.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(CrawlExportError) as caught:
+        await export_crawl(store, "corpus")
+    assert (caught.value.status, caught.value.code) == (409, "source_mismatch")
+    retained = store.fetch_run(page.job_id)
+    assert retained is not None and retained.manifest_sha256 == original.manifest_sha256
+
+
 @pytest.mark.parametrize("warning", ["sweep", "validation"])
 async def test_partial_capture_provenance_is_preserved_in_corpus_summary(store, warning):
-    _, _, paths = _crawl(store)
+    _, page, paths = _crawl(store)
     manifest = json.loads(paths.manifest_path.read_bytes())
     if warning == "sweep":
         manifest["sweep_stats"] = {"truncated_by_max_steps": True}
     else:
         manifest["validation_failures"] = ["OCR validation threshold exceeded"]
-    paths.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    store.write_manifest(job_id=page.job_id, manifest=manifest)
     document = await export_crawl(store, "corpus")
     try:
         rows = [json.loads(line) for line in document.content.splitlines()]
@@ -281,7 +305,7 @@ async def test_cancelled_child_remains_an_explicit_uncaptured_page(store):
         document.release()
 
 
-@pytest.mark.parametrize("change", ["parent_grant", "child_grant", "source", "journal", "identity"])
+@pytest.mark.parametrize("change", ["parent_grant", "child_grant", "source", "journal", "identity", "receipt"])
 async def test_export_rechecks_authorization_and_revision_after_reading_sources(store, monkeypatch, change):
     _, page, paths = _crawl(store, owner="alice")
     original = crawl_export._capture_row
@@ -298,6 +322,10 @@ async def test_export_rechecks_authorization_and_revision_after_reading_sources(
                 elif change == "journal":
                     connection.exec_driver_sql(
                         "UPDATE crawl_pages SET discovered_links=1 WHERE crawl_id='corpus'",
+                    )
+                elif change == "receipt":
+                    connection.exec_driver_sql(
+                        "UPDATE runs SET manifest_sha256=? WHERE id=?", ("a" * 64, page.job_id),
                     )
                 else:
                     connection.exec_driver_sql(

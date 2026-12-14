@@ -78,6 +78,16 @@ def client(monkeypatch, isolated_store) -> TestClient:
     return TestClient(_main.app)
 
 
+def _publish_source_fixture(store, job_id):
+    """Publish controlled fixture revisions through the capture hash contract."""
+    paths = store._paths_for_job(job_id)
+    if not paths.artifacts_manifest_path.exists():
+        store._write_artifacts_manifest(paths, [])
+    manifest = store.read_manifest(job_id)
+    manifest["artifact_sha256"] = store.capture_file_hashes(job_id)
+    store.write_manifest(job_id=job_id, manifest=manifest)
+
+
 # ---------------------------------------------------------------------------
 # Schema contract
 # ---------------------------------------------------------------------------
@@ -122,6 +132,7 @@ def test_value_pages_public_api_and_agent_continuations(
     isolated_store.write_tiles(job_id=job_id, tiles=[tile])
     isolated_store.write_manifest(job_id=job_id, manifest={"url": url})
     isolated_store.write_markdown(job_id=job_id, content=markdown)
+    _publish_source_fixture(isolated_store, job_id)
     endpoint = f"/jobs/{job_id}/values"
     assert client.get(endpoint).status_code == 401
     assert client.get(endpoint, headers={"X-API-Key": bob}).status_code == 404
@@ -185,10 +196,12 @@ def test_value_pages_public_api_and_agent_continuations(
     isolated_store.write_manifest(job_id=job_id, manifest={
         "url": url, "sweep_stats": {"truncated_by_max_steps": True},
     })
+    _publish_source_fixture(isolated_store, job_id)
     partial = agent(arguments, 2)
     assert partial["data"]["partial"] and partial["warnings"]
     assert partial["data"]["next_offset"] == 202
     isolated_store.write_markdown(job_id=job_id, content=markdown + "\nRevised capture.\n")
+    _publish_source_fixture(isolated_store, job_id)
     stale = agent(continuation[2:], 1)
     assert stale["diagnostics"]["error"]["code"] == "stale_capture"
     assert "values" not in stale["data"]
@@ -199,6 +212,7 @@ def test_value_pages_public_api_and_agent_continuations(
     long_markdown = stitch_markdown([f"Exact identifier: {long_value}"], [tile], job_id=job_id).markdown
     isolated_store.write_markdown(job_id=job_id, content=long_markdown)
     isolated_store.write_manifest(job_id=job_id, manifest={"url": url})
+    _publish_source_fixture(isolated_store, job_id)
     long_page = agent(["extract", job_id, "--values"])
     assert long_page["data"]["values"][0]["text"] == long_value
     assert len(long_page["next_actions"]) == 2
@@ -277,6 +291,7 @@ async def test_cite_maps_reader_crop_to_original_viewport(
             "text": quote, "viewport_y_offset": 100,
             "css_box": {"x": x, "y": 140, "width": width, "height": 16},
         }])
+        _publish_source_fixture(isolated_store, job_id)
         response = client.post(f"/jobs/{job_id}/cite", json={"span": quote})
         assert response.status_code == 200, response.text
         citation = response.json()
@@ -294,6 +309,7 @@ async def test_cite_maps_reader_crop_to_original_viewport(
     inventory = json.loads(inventory_path.read_text())
     inventory[0]["source_crop_box"][0] += dpr
     inventory_path.write_text(json.dumps(inventory))
+    _publish_source_fixture(isolated_store, job_id)
     response = client.post(f"/jobs/{job_id}/cite", json={"span": quote})
     assert response.status_code == 409
     assert response.json()["detail"]["code"] == "source_mismatch"
@@ -365,6 +381,7 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
         "css_box": {"x": 20, "y": 120.5, "width": 60, "height": 10},
     }
     isolated_store.write_dom_overlay(job_id=job_id, overlay=[box])
+    _publish_source_fixture(isolated_store, job_id)
     assert client.post(f"/jobs/{job_id}/cite", json={"span": quote}).status_code == 401
     denied = client.post(
         f"/jobs/{job_id}/cite", json={"span": quote}, headers={"X-API-Key": bob}
@@ -406,6 +423,7 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     ):
         source = stitch_markdown([body], [tile], job_id=job_id).markdown
         isolated_store.write_markdown(job_id=job_id, content=source)
+        _publish_source_fixture(isolated_store, job_id)
         refused = client.post(f"/jobs/{job_id}/cite", json={
             "span": "hiddenfact", "start_char": source.index("hiddenfact"),
             "markdown_sha256": hashlib.sha256(source.encode()).hexdigest(),
@@ -425,6 +443,8 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
         )
         isolated_store.write_markdown(job_id="outside-crawl", content=markdown)
         isolated_store.update_status(job_id="outside-crawl", status="DONE")
+
+    _publish_source_fixture(isolated_store, job_id)
 
     # Exercise capture submission and continuation through the real HTTP
     # handlers. Only browser execution is replaced by this persisted fixture.
@@ -518,12 +538,14 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     assert value_citation["data"]["tile_sha256"] == tile.sha256
 
     isolated_store.write_markdown(job_id=job_id, content=markdown + "\nRevised capture.\n")
+    _publish_source_fixture(isolated_store, job_id)
     stale_revision = agent(command[2:], 1)
     assert stale_revision["diagnostics"]["error"]["code"] == "stale_capture"
     assert stale_revision["data"] == {}
     isolated_store.write_markdown(job_id=job_id, content=markdown)
-
-
+    # Publish each controlled geometry revision so these assertions still
+    # exercise the geometry checks, independently of publication mismatches.
+    isolated_store.write_manifest(job_id=job_id, manifest={"url": url})
     for overlay in (
         [], [{**box, "viewport_y_offset": 42}],
         [box, {**box, "css_box": {**box["css_box"], "y": 145}}],
@@ -534,6 +556,7 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
         [{**box, "css_box": {**box["css_box"], "y": True}}],
     ):
         isolated_store.write_dom_overlay(job_id=job_id, overlay=overlay)
+        _publish_source_fixture(isolated_store, job_id)
         partial = runner.invoke(mdwb_cli.cli, args)
         assert partial.exit_code == 2
         payload = json.loads(partial.output)
@@ -545,19 +568,24 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     assert metadata_only.json()["detail"]["code"] == "span_not_found"
     appendix = "\n\n## Links Appendix\n<!-- links-appendix: total=1 -->\n- [Help](/help)"
     isolated_store.write_markdown(job_id=job_id, content=markdown + appendix.replace("\n", "\r\n"))
+    _publish_source_fixture(isolated_store, job_id)
     generated = client.post(f"/jobs/{job_id}/cite", json={"span": "Help"})
     assert generated.status_code == 404
     normalized_link = "\n\n[Read more](https://example.org/earnings/article)"
     isolated_store.write_markdown(job_id=job_id, content=markdown + normalized_link)
+    _publish_source_fixture(isolated_store, job_id)
     target = client.post(f"/jobs/{job_id}/cite", json={"span": "earnings/article"})
     assert target.status_code == 409
     isolated_store.write_manifest(job_id=job_id, manifest={"semantic_post_summary": {"applied": True}})
+    _publish_source_fixture(isolated_store, job_id)
     rewritten = client.post(f"/jobs/{job_id}/cite", json={"span": quote})
     assert rewritten.status_code == 409 and rewritten.json()["detail"]["code"] == "source_unavailable"
     isolated_store.write_dom_overlay(job_id=job_id, overlay=[box])
+    _publish_source_fixture(isolated_store, job_id)
     corroborated = client.post(f"/jobs/{job_id}/cite", json={"span": quote})
     assert corroborated.status_code == 200 and corroborated.json()["support"] == "dom_element"
     isolated_store.write_markdown(job_id=job_id, content=f"{markdown}\n{quote}")
+    _publish_source_fixture(isolated_store, job_id)
     duplicate = runner.invoke(mdwb_cli.cli, args)
     assert duplicate.exit_code == 1
     assert json.loads(duplicate.output)["diagnostics"]["error"]["code"] == "ambiguous_span"
@@ -572,9 +600,11 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
         artifacts = json.loads(inventory)
         artifacts[0][field] = altered
         manifest_path.write_text(json.dumps(artifacts))
+        _publish_source_fixture(isolated_store, job_id)
         mismatch = client.post(f"/jobs/{job_id}/cite", json={"span": quote})
         assert mismatch.status_code == 409 and mismatch.json()["detail"]["code"] == "source_mismatch"
     manifest_path.write_text(inventory)
+    _publish_source_fixture(isolated_store, job_id)
     isolated_store.resolve_artifact(job_id, citation["path"]).write_bytes(b"changed")
     stale = client.post(f"/jobs/{job_id}/cite", json={"span": quote})
     assert stale.status_code == 409 and stale.json()["detail"]["code"] == "source_mismatch"
@@ -694,6 +724,7 @@ def test_cite_repeated_occurrences_are_revision_bound(
         "text": quote, "viewport_y_offset": index * 200,
         "css_box": {"x": 5, "y": index * 200 + 20, "width": 100, "height": 12},
     } for index in range(2)])
+    _publish_source_fixture(isolated_store, job_id)
     isolated_store.update_status(job_id=job_id, status="DONE")
     endpoint = f"/jobs/{job_id}/cite"
 
@@ -771,6 +802,7 @@ def test_cite_repeated_occurrences_are_revision_bound(
     stitched = stitch_markdown(code_chunks("```html", "```"), tiles, job_id=job_id).markdown
     stitched_digest = hashlib.sha256(stitched.encode()).hexdigest()
     isolated_store.write_markdown(job_id=job_id, content=stitched)
+    _publish_source_fixture(isolated_store, job_id)
     for span, index in (
         ("An unfinished code example.", 0), ("Captured on second tile.", 1),
         ("After the example.", 1), ("After another comment.", 1),
@@ -812,6 +844,7 @@ def test_cite_repeated_occurrences_are_revision_bound(
             for left, right in _source_evidence(crossed).code
         )
         isolated_store.write_markdown(job_id=job_id, content=crossed)
+        _publish_source_fixture(isolated_store, job_id)
         for span in ("Captured on second tile.", "After the example.", "After another comment."):
             refused = client.post(endpoint, json={
                 "span": span, "start_char": crossed.index(span),
@@ -832,6 +865,7 @@ def test_cite_repeated_occurrences_are_revision_bound(
         assert earlier.status_code == 200 and earlier.json()["matches"][0]["tile_index"] == 0
 
     isolated_store.write_markdown(job_id=job_id, content="A revised introduction.\r\n" + markdown)
+    _publish_source_fixture(isolated_store, job_id)
     stale = client.post(endpoint, json={
         "span": quote, "start_char": first, "markdown_sha256": digest,
     })

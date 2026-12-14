@@ -570,7 +570,8 @@ class CrawlStore:
                     continue
                 if not isinstance(manifest, dict):
                     raise ValueError("Invalid source manifest")
-                base_url = source_identity(page.url, manifest).get("document_url") or page.url
+                recorded_url = source_identity(page.url, manifest).get("document_url")
+                base_url = recorded_url if isinstance(recorded_url, str) and recorded_url else page.url
                 links = CrawlOrchestrator._links_from_payload(capture["links"], base_url=base_url)
                 for url in links:
                     if url in pages or not CrawlOrchestrator._should_crawl(url, config, page.depth + 1):

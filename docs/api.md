@@ -734,6 +734,38 @@ Use `--text` for a readable result instead of the default JSON envelope.
 
 ### Reading a captured article
 
+The article endpoints `/read`, `/find`, `/cite`, `/extract`, `/tables/{index}`,
+`/values`, `/summary`, `/todos`, and `/queries` consume a common verified source
+from a `DONE` capture. A batch query uses one source revision for all its sections,
+links, contents, and summary results.
+The server checks the exact manifest bytes against a publication receipt recorded
+in the capture's SQLite row, then verifies the Markdown, artifact inventory, and
+published links against that manifest. Updating a Markdown file and its on-disk
+manifest together does not create a valid publication. Source revisions and
+current access are checked again after processing, before returning the result.
+Quotes and hashes preserve the original UTF-8 content and line endings. Citations
+also verify the selected PNG and any published DOM or OCR evidence used to
+locate the quotation, and include those files in the final revision check.
+
+Each Markdown or metadata file is limited to 4 MiB; a cited PNG is limited to
+64 MiB. Two article operations may
+read and process sources concurrently per server process; a cancelled request
+retains its slot until its worker exits. Refusals include:
+
+| Status and code | Meaning |
+| --- | --- |
+| `409 source_unverified` | The capture lacks an independent publication receipt or required published artifact hashes. |
+| `409 source_mismatch` | The saved bytes disagree with the recorded publication or contain invalid source metadata. |
+| `409 source_changed` | The capture or its evidence changed during processing. |
+| `413 source_too_large` | A source exceeds the bounded reader's limit. |
+| `429 article_capacity` | Both article processing slots are occupied; retry later. |
+| `404` | The capture is absent or current access is unavailable. |
+
+The database migration preserves older captures without inventing publication
+receipts from their current files. Raw artifact downloads remain available;
+reprocess or recapture an older source to use these verified operations. New
+cache hits and crawl reuse also require the independent receipt.
+
 `POST /jobs/{id}/read` accepts a JSON body with optional `start_char` (default 0), `max_chars` (default 4096, range 1–8192), and `markdown_sha256`. The response returns up to 64 ordered `spans`. Joining their `quote` fields in order reconstructs the visible Markdown for this page. The character budget covers those quotations. The original Markdown can contain gaps between spans for link destinations, comments, or tile markers. A generated links appendix is excluded. Literal code examples remain readable.
 
 Each span gives inclusive `start_char`, exclusive `end_char`, one-based `source_line`, and an optional `tile_index`. Offsets count Unicode characters in the original Markdown, whose length is `source_chars`. Submit `next_start_char` and the returned SHA-256 to continue. A null cursor means the article is exhausted. The API returns `409 stale_capture` for a changed revision and `409 capture_incomplete` for an unfinished capture. Use a span and revision with `/cite` for screenshot verification.
@@ -1862,12 +1894,14 @@ published artifact metadata; the export does not independently read the PNG
 bytes. Use the existing authorized artifact endpoints to retrieve those files.
 
 Before exposing any response bytes, the server verifies the complete corpus
-against published source hashes and checks current access to both the parent
+against manifests bound to independent database publication receipts and their
+published source hashes, and checks current access to both the parent
 crawl and every successful child. It rechecks the journal, capture identities,
 grants and source revisions after reading the files. Missing or revoked access
 returns 404. Missing publication hashes, corrupted source files, or concurrent
-changes return 409 with a controlled error; legacy captures without published
-hashes need recapture before this export can verify them.
+changes return 409 with a controlled error; legacy captures without publication
+receipts or published hashes need reprocessing or recapture before this export
+can verify them.
 
 Exports are bounded to 32 MiB, 200 successful captures and 10,000 frontier page
 outcomes, with a 4 MiB limit per Markdown or metadata file. Exceeding a limit

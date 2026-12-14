@@ -74,6 +74,7 @@ PREVIEW_TILE_LIMIT = 64
 PREVIEW_TILE_BYTES = 8192
 OCR_TILE_CHECKPOINT_MAX_BYTES = 20 * 1024 * 1024
 CAPTURE_ADMISSION_RESULT_MAX_BYTES = 64 * 1024
+CAPTURE_MANIFEST_MAX_BYTES = 4 * 1024 * 1024
 BATCH_REQUEST_MAX_BYTES = 1024 * 1024
 BATCH_MEMBER_LIMIT = 200
 BATCH_ERROR_MAX_CHARS = 512
@@ -203,6 +204,7 @@ class RunRecord(SQLModel, table=True):
     status: str = Field(default=DEFAULT_JOB_STATE)
     cache_path: str
     manifest_path: str
+    manifest_sha256: str | None = None
     ocr_provider: str | None = None
     ocr_model: str | None = None
     backend_id: str | None = None
@@ -731,6 +733,7 @@ class Store:
         """Add newly introduced run columns when upgrading existing databases."""
 
         expected_types = {
+            "manifest_sha256": "TEXT",
             "backend_id": "TEXT",
             "backend_mode": "TEXT",
             "hardware_path": "TEXT",
@@ -3090,7 +3093,16 @@ class Store:
 
     def _cache_artifacts_intact(self, record: RunRecord) -> bool:
         paths = self._paths_for_record(record)
-        manifest = json.loads(paths.manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(record.manifest_sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", record.manifest_sha256):
+            return False
+        with paths.manifest_path.open("rb") as source:
+            manifest_bytes = source.read(CAPTURE_MANIFEST_MAX_BYTES + 1)
+        if (
+            len(manifest_bytes) > CAPTURE_MANIFEST_MAX_BYTES
+            or hashlib.sha256(manifest_bytes).hexdigest() != record.manifest_sha256
+        ):
+            return False
+        manifest = json.loads(manifest_bytes)
         if not isinstance(manifest, dict) or manifest.get("error") or manifest.get("validation_failures"):
             return False
         sweep = manifest.get("sweep_stats") or {}
@@ -3198,6 +3210,7 @@ class Store:
             status="PERSISTING" if pending else "DONE",
             cache_path=source.cache_path,
             manifest_path=source.manifest_path,
+            manifest_sha256=source.manifest_sha256,
             ocr_provider=source.ocr_provider,
             ocr_model=source.ocr_model,
             backend_id=source.backend_id,
@@ -3797,6 +3810,7 @@ class Store:
 
     def write_manifest(self, *, job_id: str, manifest: Mapping[str, object] | Any) -> Path:
         with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             record = session.get(RunRecord, job_id)
             if not record:
                 raise KeyError(f"Run {job_id} not found")
@@ -3804,7 +3818,9 @@ class Store:
             _normalize_manifest_cache_key(manifest_dict)
             manifest_path = Path(record.manifest_path)
             manifest_path.parent.mkdir(parents=True, exist_ok=True)
-            manifest_path.write_text(json.dumps(manifest_dict, indent=2), encoding="utf-8")
+            manifest_bytes = json.dumps(manifest_dict, indent=2).encode("utf-8")
+            manifest_path.write_bytes(manifest_bytes)
+            record.manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
             _apply_manifest_metadata(record, manifest_dict)
             session.add(record)
             session.commit()

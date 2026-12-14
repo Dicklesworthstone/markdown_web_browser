@@ -89,9 +89,9 @@ def _plain_text(text: str) -> str:
 class _ArticleSource:
     """One canonical revision with the same visibility rules as span citations."""
 
-    def __init__(self, markdown: str) -> None:
+    def __init__(self, markdown: str, *, known_sources: set[tuple[int, str]] | None = None) -> None:
         self.markdown = markdown
-        self.evidence = _source_evidence(markdown)
+        self.evidence = _source_evidence(markdown, known_sources=known_sources)
         self.line_starts = [0, *(match.end() for match in re.finditer(r"\n", markdown))]
         mask = [char if char in "\r\n" else " " for char in markdown]
         for start, end in self.evidence.visible:
@@ -171,13 +171,15 @@ class _ArticleSource:
         )
 
 
-def summarize_source(markdown: str, *, sentences: int = 5) -> TextExtraction:
+def summarize_source(
+    markdown: str, *, sentences: int = 5, known_sources: set[tuple[int, str]] | None = None,
+) -> TextExtraction:
     """Select first article sentences with exact, independently citeable spans.
 
     This is extractive selection, not language-model interpretation. Headings,
     tables, code blocks and generated metadata do not stand in for article prose.
     """
-    source = _ArticleSource(markdown)
+    source = _ArticleSource(markdown, known_sources=known_sources)
     result = source.result()
     if sentences <= 0:
         return result
@@ -247,13 +249,14 @@ def summarize_source(markdown: str, *, sentences: int = 5) -> TextExtraction:
 
 def extract_source_todos(
     markdown: str, *, max_tasks: int = 8, heading_keywords: Sequence[str] | None = None,
+    known_sources: set[tuple[int, str]] | None = None,
 ) -> TextExtraction:
     """Extract explicit unfinished tasks or list items in a task/action section.
 
     Ordinary prose beneath a task heading does not become an invented action.
     Completed checkboxes and literal fenced/indented code are always excluded.
     """
-    source = _ArticleSource(markdown)
+    source = _ArticleSource(markdown, known_sources=known_sources)
     result = source.result()
     if max_tasks <= 0:
         return result
@@ -454,13 +457,14 @@ def _extraction_parts(source: _ArticleSource) -> Iterator[ExtractedCodeBlock | _
 def extract_markdown(
     markdown: str, *, job_id: str, url: str, links: list[ExtractedLink],
     table_preview_rows: int | None = None,
+    known_sources: set[tuple[int, str]] | None = None,
 ) -> ExtractResponse:
     """Read document order once, keeping offsets in the original UTF-8-decoded artifact."""
     result = ExtractResponse(
         job_id=job_id, url=url, links=links, table_preview_rows=table_preview_rows,
         markdown_sha256=hashlib.sha256(markdown.encode()).hexdigest(),
     )
-    source = _ArticleSource(markdown)
+    source = _ArticleSource(markdown, known_sources=known_sources)
     for part in _extraction_parts(source):
         if isinstance(part, ExtractedCodeBlock):
             if len(result.code_blocks) < 50:
@@ -499,6 +503,7 @@ def extract_markdown(
 def extract_value_page(
     markdown: str, *, job_id: str, url: str, offset: int, limit: int,
     kind: Literal["number", "date"] | None = None, markdown_sha256: str | None = None,
+    known_sources: set[tuple[int, str]] | None = None,
 ) -> ValuePage:
     """Page through visible occurrences, building payloads only for the requested slice.
 
@@ -516,7 +521,7 @@ def extract_value_page(
         raise CitationError(409, "stale_capture", "Captured Markdown changed since value extraction")
     values = []
     total_values = 0
-    source = _ArticleSource(markdown)
+    source = _ArticleSource(markdown, known_sources=known_sources)
     for part in _extraction_parts(source):
         if not isinstance(part, tuple):
             continue
@@ -569,12 +574,13 @@ def _ground_table_cells(source: _ArticleSource, row: _TableRow) -> list[TableCel
 def extract_table_page(
     markdown: str, *, job_id: str, url: str, table_index: int, offset: int, limit: int,
     markdown_sha256: str | None,
+    known_sources: set[tuple[int, str]] | None = None,
 ) -> TablePage:
     """Page through captured rows without retaining skipped cell payloads."""
     digest = hashlib.sha256(markdown.encode()).hexdigest()
     if markdown_sha256 is not None and digest != markdown_sha256.lower():
         raise CitationError(409, "stale_capture", "Captured Markdown changed since table extraction")
-    source = _ArticleSource(markdown)
+    source = _ArticleSource(markdown, known_sources=known_sources)
     index = -1
     page = None
     for part in _extraction_parts(source):

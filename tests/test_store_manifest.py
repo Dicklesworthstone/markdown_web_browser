@@ -2395,6 +2395,88 @@ def test_store_read_manifest_roundtrip(tmp_path: Path) -> None:
     assert loaded["timings"]["capture_ms"] == 1000
 
 
+def test_manifest_publication_receipt_survives_reopen_and_cache_aliases(tmp_path: Path) -> None:
+    store = _storage(tmp_path)
+    paths = store.allocate_run(
+        job_id="published", url="https://example.org", started_at=datetime.now(timezone.utc),
+    )
+    paths.markdown_path.write_bytes("# Résumé\r\nOriginal capture\r\n".encode("utf-8"))
+    paths.artifacts_manifest_path.write_text("[]", encoding="utf-8")
+    store.write_manifest(job_id="published", manifest={
+        "tiles_total": 0, "artifact_sha256": store.capture_file_hashes("published"),
+    })
+    store.update_status(job_id="published", status="DONE", finished_at=datetime.now(timezone.utc))
+    source = store.fetch_run("published")
+    assert source is not None
+    digest = hashlib.sha256(paths.manifest_path.read_bytes()).hexdigest()
+    assert source.manifest_sha256 == digest
+    assert store._cache_artifacts_intact(source)
+    store.register_cached_run(job_id="alias", source=source)
+    reopened = Store(store.config)
+    try:
+        alias = reopened.fetch_run("alias")
+        assert alias is not None and alias.manifest_sha256 == digest
+        assert reopened._cache_artifacts_intact(alias)
+        paths.markdown_path.write_bytes(b"Coordinated replacement")
+        manifest = json.loads(paths.manifest_path.read_bytes())
+        manifest["artifact_sha256"] = store.capture_file_hashes("published")
+        paths.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        assert not reopened._cache_artifacts_intact(alias)
+        retained = reopened.fetch_run("published")
+        assert retained is not None and retained.manifest_sha256 == digest
+    finally:
+        reopened.engine.dispose()
+        store.engine.dispose()
+
+
+def test_legacy_manifest_receipt_migration_preserves_unverified_files(tmp_path: Path) -> None:
+    store = _storage(tmp_path)
+    paths = store.allocate_run(
+        job_id="legacy", url="https://example.org", started_at=datetime.now(timezone.utc),
+    )
+    paths.markdown_path.write_bytes(b"Old capture remains available")
+    store.write_manifest(job_id="legacy", manifest={"tiles_total": 0})
+    published = paths.manifest_path.read_bytes()
+    with store.engine.begin() as connection:
+        connection.exec_driver_sql("ALTER TABLE runs DROP COLUMN manifest_sha256")
+    store.engine.dispose()
+    # Repeated upgrades must never invent evidence by trusting mutable files.
+    for _ in range(2):
+        reopened = Store(store.config)
+        try:
+            retained = reopened.fetch_run("legacy")
+            assert retained is not None and retained.manifest_sha256 is None
+            assert not reopened._cache_artifacts_intact(retained)
+            assert paths.manifest_path.read_bytes() == published
+            assert paths.markdown_path.read_bytes() == b"Old capture remains available"
+        finally:
+            reopened.engine.dispose()
+
+
+def test_failed_manifest_commit_keeps_the_previous_publication_receipt(tmp_path: Path, monkeypatch) -> None:
+    store = _storage(tmp_path)
+    paths = store.allocate_run(
+        job_id="interrupted", url="https://example.org", started_at=datetime.now(timezone.utc),
+    )
+    paths.markdown_path.write_bytes(b"Original source")
+    paths.artifacts_manifest_path.write_text("[]", encoding="utf-8")
+    manifest = {"tiles_total": 0, "artifact_sha256": store.capture_file_hashes("interrupted")}
+    store.write_manifest(job_id="interrupted", manifest=manifest)
+    before = hashlib.sha256(paths.manifest_path.read_bytes()).hexdigest()
+
+    def fail_commit(self):
+        raise RuntimeError("Injected interrupted database publication")
+
+    monkeypatch.setattr(Session, "commit", fail_commit)
+    with pytest.raises(RuntimeError, match="Injected interrupted"):
+        store.write_manifest(job_id="interrupted", manifest={**manifest, "url": "https://example.org/new"})
+    retained = store.fetch_run("interrupted")
+    assert retained is not None and retained.manifest_sha256 == before
+    assert hashlib.sha256(paths.manifest_path.read_bytes()).hexdigest() != before
+    assert not store._cache_artifacts_intact(retained)
+    store.engine.dispose()
+
+
 def test_store_infers_backend_fields_for_legacy_manifest(tmp_path: Path) -> None:
     store = _storage(tmp_path)
     job_id = "run-legacy-backend"
@@ -3107,6 +3189,7 @@ def test_all_nine_links_endpoints_and_sqlite_link_records_work_on_list_payloads(
     import app.main as main_mod
     from app.dom_links import LinkRecord as DomLink, blend_dom_with_ocr, serialize_links
     from app.jobs import JobManager
+    from tests.test_agent_surfaces import _publish_source_fixture
 
     store = _storage(tmp_path)
     jm = JobManager(store=store)
@@ -3132,6 +3215,7 @@ def test_all_nine_links_endpoints_and_sqlite_link_records_work_on_list_payloads(
         job_id=job_id, content="# Guide\n\nSee [Docs](https://example.com/docs).\n"
     )
     store.write_manifest(job_id=job_id, manifest={"url": "https://example.com"})
+    _publish_source_fixture(store, job_id)
     store.update_status(job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc))
 
     store.write_links(
@@ -3140,6 +3224,7 @@ def test_all_nine_links_endpoints_and_sqlite_link_records_work_on_list_payloads(
     )
     store.write_markdown(job_id=other_id, content="# Guide\n\nUpdated.\n")
     store.write_manifest(job_id=other_id, manifest={"url": "https://example.com"})
+    _publish_source_fixture(store, other_id)
     store.update_status(job_id=other_id, status="DONE", finished_at=datetime.now(timezone.utc))
 
     # Verify LinkRecord rows persisted in SQLite
@@ -3166,7 +3251,7 @@ def test_all_nine_links_endpoints_and_sqlite_link_records_work_on_list_payloads(
 
     # 4. POST /jobs/{id}/queries
     r4 = client.post(f"/jobs/{job_id}/queries", json={"queries": ["links", "toc", "summary"]})
-    assert r4.status_code == 200
+    assert r4.status_code == 200, r4.text
     assert len(r4.json()["results"]["links"]) == 3
     assert "https://example.com/docs" in r4.json()["results"]["toc"]["outbound_links"]
 
@@ -3979,6 +4064,7 @@ async def test_crawl_catalog_aggregates_only_selected_frontiers_and_preserves_ca
             "crawl_id": "selected", "seed_url": parent.config["seed_url"],
             "status": "running", "started_at": parent.started_at, "finished_at": None,
             "error": None, "cancel_requested": False, "max_pages": 10_000,
+            "source_crawl_id": None, "reused_pages": 0,
             "max_depth": 2, "max_concurrency": 2,
             "visited": 3, "completed": 1, "failed": 1, "active": 1, "pending": 5_000,
         }

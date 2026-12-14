@@ -4028,7 +4028,7 @@ async def test_semantic_cleanup_preserves_published_evidence_and_index(
             else:
                 assert citation.status_code == 409, citation.text
                 assert citation.json()["detail"]["code"] == "source_unavailable"
-                assert "independent DOM support" in citation.json()["detail"]["message"]
+                assert "independent OCR line or DOM support" in citation.json()["detail"]["message"]
     finally:
         await manager.shutdown()
         await store.aclose()
