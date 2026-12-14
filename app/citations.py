@@ -613,8 +613,20 @@ def _check_source_geometry(marker: str, tile: dict[str, Any]) -> None:
         "dpr": "device_scale_factor",
         "viewport_y": "viewport_y_offset",
     }
-    for key, value in re.findall(r", (y|height|scale_x|scale_y|dpr|viewport_y)=([^, ]+)", marker):
-        stored = _coordinate(tile.get(fields[key]))
+    coordinates = [
+        (tile.get(fields[key]), value)
+        for key, value in re.findall(r", (y|height|scale_x|scale_y|dpr|viewport_y)=([^, ]+)", marker)
+    ]
+    crop = re.search(r", crop=([^, ]+),([^, ]+),([^, ]+),([^, ]+)", marker)
+    if ", crop=" in marker and crop is None:
+        raise CitationError(409, "source_mismatch", "Invalid crop in source marker")
+    if crop is not None:
+        stored_crop = tile.get("source_crop_box")
+        if not isinstance(stored_crop, (list, tuple)) or len(stored_crop) != 4:
+            raise CitationError(409, "source_mismatch", "Invalid source tile crop")
+        coordinates.extend(zip(stored_crop, crop.groups(), strict=True))
+    for stored_value, value in coordinates:
+        stored = _coordinate(stored_value)
         try:
             recorded = float(value)
         except ValueError:
@@ -644,9 +656,13 @@ def _element_band(
             "scale_x",
         )
     )
-    if not all(math.isfinite(v) for v in (top, height, scale, dpr, viewport, width, scale_x)):
+    crop = tile.get("source_crop_box")
+    if crop is not None and (not isinstance(crop, (list, tuple)) or len(crop) != 4):
         return None
-    if min(height, scale, dpr, width, scale_x) <= 0:
+    crop_x = _coordinate(crop[0]) if crop is not None else 0
+    if not all(math.isfinite(v) for v in (top, height, scale, dpr, viewport, width, scale_x, crop_x)):
+        return None
+    if min(height, scale, dpr, width, scale_x) <= 0 or crop_x < 0:
         return None
     normalized = " ".join(span.split())
     band = None
@@ -665,7 +681,8 @@ def _element_band(
         x, w = _coordinate(box.get("x")), _coordinate(box.get("width"))
         if not math.isfinite(x) or not math.isfinite(w) or w <= 0:
             return None
-        left, right = x * dpr * scale_x, (x + w) * dpr * scale_x
+        left = (x * dpr - crop_x) * scale_x
+        right = ((x + w) * dpr - crop_x) * scale_x
         if right <= 0 or left >= width:
             continue
         if not (0 <= left < right <= width and 0 <= start < end <= height):

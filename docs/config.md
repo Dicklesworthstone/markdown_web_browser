@@ -87,6 +87,31 @@ reuse only hash-verified files. Downloads refuse a changed
 source or damaged export. Missing/wrong-version binaries return an actionable
 503 response; no alternative renderer is selected silently.
 
+## Independently scrolling readers
+
+Capture automatically follows a dominant article pane inside a stationary page,
+including layouts with a fixed sidebar. A narrower pane must be a `main`,
+`article`, or `[role="main"]` element, or a scrolling ancestor containing one;
+it must occupy at least 60% of the viewport width and half its height. Ordinary
+document scrolling and full-width readers retain their existing behavior.
+
+For a narrower reader, each screenshot is cropped to the same horizontal strip
+before resizing and OCR. Sidebars outside that strip are excluded. Header and
+footer content within the strip is retained at the beginning and end of the
+capture. The manifest records `scroll_policy.capture_scope="reading_pane"` and
+`inner_scrollport_rect=[left, top, right, bottom]` in CSS viewport pixels. The
+older `inner_scrollport=[top, bottom]` remains available. Uncropped captures use
+`capture_scope="document"`.
+
+Tile crop coordinates still refer to the original screenshot. Citation
+highlights account for the horizontal crop and device scale factor; a matching
+DOM label outside the strip, or only partly visible inside it, does not establish
+a precise highlight. The reader must keep its position and dimensions during
+capture. Moving readers and detected ambiguous or unsupported major readers
+fail with an explicit error. Small scrolling widgets are not treated as article
+panes. `MAX_VIEWPORT_SWEEPS` still bounds the work and records truncation when the
+reader has more content than the configured sweep budget permits.
+
 ## Environment Variables
 
 | Name | Default | Purpose / Manifest Echo |

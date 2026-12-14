@@ -1345,7 +1345,8 @@ class JobManager:
                 previous_identities = (
                     (previous, legacy, unbound_ocr)
                     for previous in dict.fromkeys((
-                        CAPTURE_PIPELINE_VERSION, "committed-document-v13", "rendered-autolinks-v12",
+                        CAPTURE_PIPELINE_VERSION, "inner-scroll-capture-v14",
+                        "committed-document-v13", "rendered-autolinks-v12",
                         "viewport-data-readiness-v11", "source-aware-links-v10",
                         "visible-image-readiness-v9", "table-aware-stitch-v8",
                         "observed-viewport-geometry-v7",

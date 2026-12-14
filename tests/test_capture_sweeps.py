@@ -86,7 +86,9 @@ class _FakePage:
     async def evaluate_handle(self, script: str) -> Any:
         from unittest.mock import AsyncMock, Mock
 
-        return Mock(as_element=Mock(return_value=None), dispose=AsyncMock())
+        selected = Mock(as_element=Mock(return_value=None), dispose=AsyncMock())
+        return Mock(evaluate=AsyncMock(return_value=0),
+                    get_property=AsyncMock(return_value=selected), dispose=AsyncMock())
 
     def apply_scroll(self, offset: float) -> None:
         self.scroll_calls.append(offset)
@@ -293,6 +295,85 @@ async def test_multitile_sweeps_only_emit_new_rows_and_the_seam(monkeypatch, max
         image = pyvips.Image.new_from_buffer(final.png_bytes, "")
         for row in range(1, 39):
             assert image.getpoint(20, row)[0] == pytest.approx(208 + row, abs=1)
+
+
+@pytest.mark.parametrize("dpr,max_steps", [(1, 8), (2, 8), (2, 2)])
+async def test_selected_reading_pane_pixels_reach_bottom_without_sidebar_repetition(monkeypatch, dpr, max_steps):
+    """Synthetic browser pixels exercise the sweep/tiler contract; real DOM selection is tested below."""
+    import pyvips
+
+    class PanePage(_FakePage):
+        pane_y = 0.0
+        content_height = 480
+
+        async def screenshot(self, **kwargs: Any) -> bytes:
+            self.screenshot_calls += 1
+            xy = pyvips.Image.xyz(100 * dpr, 240 * dpr)
+            x, y = (xy[0] / dpr).floor(), (xy[1] / dpr).floor()
+            article = ((y - 20 + self.pane_y) % 251).cast("uchar")
+            strip = (y < 20).ifthenelse(252, (y >= 220).ifthenelse(253, article))
+            return (x < 20).ifthenelse(254, strip).cast("uchar").pngsave_buffer()
+
+    page = PanePage([240])
+
+    class PaneElement:
+        async def evaluate(self, script, argument):
+            if isinstance(argument, (int, float)):
+                if argument:
+                    page.content_height = 720  # The scroll loads another article page.
+                page.pane_y = min(float(argument), page.content_height - 200)
+                return None
+            return {"x": 0, "y": page.pane_y, "scroll_height": 240 + page.content_height - 200}
+
+    pane = capture_module._InnerScrollport(cast(Any, PaneElement()), 20, 20, 100, 220)
+
+    async def selected_pane(_page):
+        return pane, 0
+
+    monkeypatch.setattr(capture_module._InnerScrollport, "find", selected_pane)
+    monkeypatch.setattr(capture_module, "apply_blocklist", _stub_apply_blocklist)
+    monkeypatch.setattr(capture_module, "collect_capture_warnings", _stub_collect_warnings)
+    artifacts: dict[str, Any] = {}
+    tiles, stats, _, _, warnings, _, failures, _ = await _perform_viewport_sweeps(
+        context=cast(Any, _FakeContext(page)),
+        config=CaptureConfig(url="https://example.com", viewport_width=100, viewport_height=240,
+                             device_scale_factor=dpr),
+        viewport_overlap_px=60, tile_overlap_px=20 * dpr, target_long_side_px=160 * dpr,
+        settle_ms=1, max_steps=max_steps, mask_selectors=(), shrink_retry_limit=1,
+        blocklist_config=BlocklistConfig("test", (), {}),
+        warning_settings=WarningSettings(3, 2, 1, 0.6, 0.8, 1), _artifacts_out=artifacts,
+    )
+    truncated = max_steps == 2
+    assert stats.total_scroll_height == 760
+    assert stats.truncated_by_max_steps is truncated
+    assert ("max-sweeps-truncated" in {item.code for item in warnings}) is truncated
+    assert stats.overlap_match_ratio == 1 and failures == []
+    assert artifacts["inner_scrollport_rect"] == (20, 20, 100, 220)
+    assert artifacts["capture_scope"] == "reading_pane"
+    pixels: dict[int, float] = {}
+    for tile in tiles:
+        assert tile.source_crop_x == 20 * dpr and tile.source_crop_width == 80 * dpr
+        assert tile.source_width == 100 * dpr and tile.source_height == 240 * dpr
+        image = pyvips.Image.new_from_buffer(tile.png_bytes, "").copy_memory()
+        for row in range(0, tile.height, dpr):
+            y = int(tile.source_y_offset) + row // dpr
+            expected = 252 if y < 20 else 253 if y >= 740 else (y - 20) % 251
+            actual = image.getpoint(0, row)[0]
+            assert actual == expected, (y, actual, expected)
+            pixels[y] = actual
+    assert sorted(pixels) == list(range(360 if truncated else 760))
+
+
+async def test_unsupported_major_reader_cannot_publish_a_completed_first_viewport(monkeypatch):
+    page = _FakePage([240])
+
+    async def ambiguous_readers(_page):
+        return None, 2
+
+    monkeypatch.setattr(capture_module._InnerScrollport, "find", ambiguous_readers)
+    with pytest.raises(RuntimeError, match="refusing to publish an incomplete capture"):
+        await _sweep_geometry_fixture(page, monkeypatch)
+    assert page.screenshot_calls == 0
 
 
 async def _stub_apply_blocklist(page, *, url: str, config: BlocklistConfig) -> dict[str, int]:  # noqa: ARG001
@@ -899,9 +980,12 @@ async def test_capture_follows_only_committed_main_documents(scenario, monkeypat
     assert bool(result.manifest.validation_failures) == (redirected)
 
 
-@pytest.mark.parametrize("max_steps", [12, 2])
-async def test_full_width_reader_scrolls_inner_pane_and_preserves_source_rows(
-    max_steps, capture_fixture_url, operator_network_settings, monkeypatch,
+@pytest.mark.parametrize("sidebar,dpr,max_steps", [
+    (None, 2, 12), (None, 1, 2), ("left", 1, 12), ("left", 2, 12),
+    ("left", 2, 2), ("right", 1, 12),
+])
+async def test_reading_pane_scrolls_and_preserves_source_rows(
+    sidebar, dpr, max_steps, capture_fixture_url, operator_network_settings, monkeypatch,
 ):
     """A fixed-height reading app must expose the same pixels and anchors as scrolling it."""
     from dataclasses import replace
@@ -913,12 +997,18 @@ async def test_full_width_reader_scrolls_inner_pane_and_preserves_source_rows(
         f'<section style="background:rgb{color}"><a href="/row/{i}">Row {i}</a></section>'
         for i, color in enumerate(colors)
     ]
+    left, right = (80, 320) if sidebar == "left" else (0, 240) if sidebar == "right" else (0, 320)
     html = (
         '<!doctype html><style>*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden}'
         'header{height:32px;background:#842830}footer{height:24px;background:#254c8a}'
-        'main{height:calc(100% - 56px);overflow-y:auto}section{height:120px}a{display:block}</style>'
+        'main{height:calc(100% - 56px);overflow-y:auto}section{height:120px}a{display:block}'
+        f'#shell{{height:100%;margin-left:{left}px;width:{right-left}px}}'
+        'nav{position:absolute;top:0;width:80px;height:100%;background:#e53173}</style>'
+        + (f'<nav style="left:{0 if sidebar == "left" else 240}px"><a href="/outside">Outside navigation</a></nav>'
+           if sidebar else '')
+        + '<div id="shell">'
         '<header><a href="/index">Index</a></header><main id="reader">'
-        + ''.join(sections[:4]) + '</main><footer><a href="/help">Help</a></footer>'
+        + ''.join(sections[:4]) + '</main><footer><a href="/help">Help</a></footer></div>'
         + '<template id="nextPage">' + ''.join(sections[4:]) + '</template>'
         + '<script>reader.addEventListener("scroll", () => {'
           'reader.append(nextPage.content);}, {once:true})</script>'
@@ -927,7 +1017,6 @@ async def test_full_width_reader_scrolls_inner_pane_and_preserves_source_rows(
     browser = replace(settings.browser, viewport_overlap_px=40, tile_overlap_px=20,
                       scroll_settle_ms=5, max_viewport_sweeps=max_steps)
     monkeypatch.setattr(capture_module, "get_settings", lambda: replace(settings, browser=browser))
-    dpr = 2 if max_steps == 12 else 1
     result = await capture_module.capture_tiles(CaptureConfig(
         url=capture_fixture_url(html.encode()), viewport_width=320, viewport_height=240,
         device_scale_factor=dpr, long_side_px=320 * dpr,
@@ -937,6 +1026,8 @@ async def test_full_width_reader_scrolls_inner_pane_and_preserves_source_rows(
     assert result.manifest.sweep_stats.truncated_by_max_steps is truncated
     assert result.manifest.scroll_policy.viewport_step_px == 144
     assert result.manifest.scroll_policy.inner_scrollport == (32, 216)
+    assert result.manifest.scroll_policy.inner_scrollport_rect == (left, 32, right, 216)
+    assert result.manifest.scroll_policy.capture_scope == ("reading_pane" if sidebar else "document")
     assert result.manifest.sweep_stats.overlap_match_ratio == 1.0
     assert result.manifest.validation_failures == []
     # Reconstruct every source scanline independently, including each overlap.
@@ -944,6 +1035,10 @@ async def test_full_width_reader_scrolls_inner_pane_and_preserves_source_rows(
     for tile in result.tiles:
         image = pyvips.Image.new_from_buffer(tile.png_bytes, "").copy_memory()
         assert tile.source_height == 240 * dpr and tile.source_width == 320 * dpr
+        assert tile.source_crop_x == left * dpr
+        assert tile.source_crop_width == (right - left) * dpr
+        assert tile.source_rect is not None and tile.source_rect[0] == left * dpr
+        assert tile.tile_to_source_px(0, 0) == (left * dpr, tile.source_crop_y)
         assert tile.source_y_offset == tile.viewport_y_offset + tile.source_crop_y / dpr
         for row in range(0, tile.height, dpr):
             y = int(tile.source_y_offset) + row // dpr
@@ -953,11 +1048,18 @@ async def test_full_width_reader_scrolls_inner_pane_and_preserves_source_rows(
                 wanted = (37, 76, 138)
             else:
                 wanted = colors[(y - 32) // 120]
-            actual = tuple(image.getpoint(225 * dpr, row)[:3])
+            actual = tuple(image.getpoint((right - left - 30) * dpr, row)[:3])
             assert actual == wanted, (y, actual, wanted)
             pixels[y] = actual
     assert sorted(pixels) == list(range(360 if truncated else 776))
-    anchors = [(entry["text"], entry["css_box"]["y"]) for entry in result.dom_overlay if entry["tag"] == "a"]
+    anchors: list[tuple[str, float]] = []
+    for entry in result.dom_overlay:
+        if entry["tag"] != "a":
+            continue
+        text, box = entry["text"], entry["css_box"]
+        assert isinstance(text, str) and isinstance(box, dict)
+        anchors.append((text, box["y"]))
+    assert not any(name == "Outside navigation" for name, _y in anchors)
     assert anchors.count(("Index", 0.0)) == 1
     assert [y for name, y in anchors if name == "Help"] == ([] if truncated else [752.0])
     assert {(name, y) for name, y in anchors if name.startswith("Row")} == {
@@ -965,7 +1067,7 @@ async def test_full_width_reader_scrolls_inner_pane_and_preserves_source_rows(
     }
 
 
-@pytest.mark.parametrize("layout", ["side-widget", "scrolling-page", "moving-pane"])
+@pytest.mark.parametrize("layout", ["side-widget", "scrolling-page", "moving-pane", "moving-main"])
 async def test_inner_scrollport_selection_preserves_the_main_source(
     layout, capture_fixture_url, operator_network_settings, monkeypatch,
 ):
@@ -975,7 +1077,7 @@ async def test_inner_scrollport_selection_preserves_the_main_source(
     settings = operator_network_settings
     browser = replace(settings.browser, viewport_overlap_px=40, scroll_settle_ms=5, max_viewport_sweeps=8)
     monkeypatch.setattr(capture_module, "get_settings", lambda: replace(settings, browser=browser))
-    width = "35%" if layout == "side-widget" else "100%"
+    width = "35%" if layout == "side-widget" else "75%" if layout == "moving-main" else "100%"
     html = (
         '<!doctype html><style>*{box-sizing:border-box}body{margin:0}'
         f'main{{height:200px;width:{width};overflow-y:auto}}a{{display:block}}</style>'
@@ -986,9 +1088,11 @@ async def test_inner_scrollport_selection_preserves_the_main_source(
         html += '<div style="height:480px"></div><a href="/end">Document end</a>'
     if layout == "moving-pane":
         html += '<script>pane.onscroll=()=>{if(pane.scrollTop)pane.style.height="190px"}</script>'
+    if layout == "moving-main":
+        html += '<script>pane.onscroll=()=>{if(pane.scrollTop)pane.style.marginLeft="20px"}</script>'
     config = CaptureConfig(url=capture_fixture_url(html.encode()), viewport_width=320,
                            viewport_height=240, device_scale_factor=1, long_side_px=320)
-    if layout == "moving-pane":
+    if layout in {"moving-pane", "moving-main"}:
         with pytest.raises(PlaywrightError, match="Reading pane geometry changed"):
             await capture_module.capture_tiles(config)
         return
@@ -997,3 +1101,31 @@ async def test_inner_scrollport_selection_preserves_the_main_source(
     assert (result.manifest.sweep_stats.sweep_count == 1) == (layout == "side-widget")
     texts = {box["text"] for box in result.dom_overlay}
     assert ("Document end" in texts) == (layout == "scrolling-page")
+
+
+@pytest.mark.parametrize("layout", ["split-readers", "unmarked-reader"])
+async def test_unsupported_readers_refuse_incomplete_capture(
+    layout, capture_fixture_url, operator_network_settings, monkeypatch,
+):
+    from dataclasses import replace
+
+    settings = operator_network_settings
+    browser = replace(settings.browser, scroll_settle_ms=5, max_viewport_sweeps=8)
+    monkeypatch.setattr(capture_module, "get_settings", lambda: replace(settings, browser=browser))
+    html = (
+        '<!doctype html><style>*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden}'
+        'main{position:absolute;top:0;width:45%;height:100%;overflow-y:auto}</style>'
+        '<main style="left:0">First reader<div style="height:600px"></div>First end</main>'
+        '<main style="right:0">Second reader<div style="height:600px"></div>Second end</main>'
+    )
+    if layout == "unmarked-reader":
+        html = (
+            '<!doctype html><style>*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden}'
+            '#reader{margin-left:25%;width:75%;height:100%;overflow-y:auto}</style>'
+            '<div id="reader">Reader top<div style="height:600px"></div>Reader end</div>'
+        )
+    with pytest.raises(RuntimeError, match="unsupported or ambiguous independently scrolling reading panes"):
+        await capture_module.capture_tiles(CaptureConfig(
+            url=capture_fixture_url(html.encode()), viewport_width=320, viewport_height=240,
+            device_scale_factor=1, long_side_px=320,
+        ))

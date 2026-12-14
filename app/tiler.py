@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import math
 from dataclasses import dataclass
 from typing import Any, Iterable, List, Optional, TYPE_CHECKING
 
@@ -148,6 +149,8 @@ async def slice_into_tiles(
     device_scale_factor: float = 1,
     skip_top_css: float = 0,
     stop_css: float | None = None,
+    start_x_css: float = 0,
+    stop_x_css: float | None = None,
 ) -> List[TileSlice]:
     """Slice a viewport-sized screenshot into <=1288 px-long aspect-preserving tiles.
 
@@ -155,7 +158,9 @@ async def slice_into_tiles(
     while keeping ≈``overlap_px`` pixels of vertical overlap so OCR stitching can
     deduplicate seams deterministically. ``skip_top_css`` skips already captured
     viewport rows while retaining crop coordinates in the original screenshot.
-    A scroll pane can also end above fixed page chrome at `stop_css`.
+    A scroll pane can also end above fixed page chrome at `stop_css`. Horizontal
+    bounds retain a reading pane without repeating its stationary sidebar;
+    source rectangles still refer to the complete original screenshot.
     """
 
     return await asyncio.to_thread(
@@ -168,6 +173,8 @@ async def slice_into_tiles(
         device_scale_factor,
         skip_top_css,
         stop_css,
+        start_x_css,
+        stop_x_css,
     )
 
 
@@ -180,6 +187,8 @@ def _slice_sync(
     device_scale_factor: float,
     skip_top_css: float = 0,
     stop_css: float | None = None,
+    start_x_css: float = 0,
+    stop_x_css: float | None = None,
 ) -> List[TileSlice]:
     if not image_bytes:
         raise ValueError("image_bytes must be non-empty")
@@ -198,6 +207,18 @@ def _slice_sync(
     source_width, source_height = image.width, image.height
     if source_width <= 0 or source_height <= 0:
         raise ValueError(f"Invalid source image dimensions: {source_width}x{source_height}")
+    if not math.isfinite(start_x_css) or (stop_x_css is not None and not math.isfinite(stop_x_css)):
+        raise ValueError("Horizontal viewport crop bounds must be finite")
+    right_css = source_width / device_scale_factor if stop_x_css is None else stop_x_css
+    if not 0 <= start_x_css < right_css <= source_width / device_scale_factor:
+        raise ValueError("The horizontal viewport crop must be inside the screenshot")
+    source_left = round(start_x_css * device_scale_factor)
+    source_right = source_width if stop_x_css is None else round(stop_x_css * device_scale_factor)
+    if not 0 <= source_left < source_right <= source_width:
+        raise ValueError("The horizontal viewport crop must be inside the screenshot")
+    source_crop_width = source_right - source_left
+    if source_left or source_right != source_width:
+        image = image.crop(source_left, 0, source_crop_width, source_height)
     # Resize both axes together. Cropping the uniformly resized image then
     # bounds each tile without stretching the source content.
     scale = 1.0
@@ -208,7 +229,7 @@ def _slice_sync(
     tiles: List[TileSlice] = []
     height = image.height
     width = image.width
-    scale_x, scale_y = width / source_width, height / source_height
+    scale_x, scale_y = width / source_crop_width, height / source_height
 
     step = max(1, target_long_side_px - overlap_px)
     cursor = round(skip_top_css * device_scale_factor * scale_y)
@@ -247,13 +268,13 @@ def _slice_sync(
                 overlap_px=0,
                 top_overlap_sha256=None,
                 bottom_overlap_sha256=None,
-                source_rect=(0.0, src_y, src_w, src_h),
+                source_rect=(float(source_left), src_y, src_w, src_h),
                 scale_x=scale_x,
                 scale_y=scale_y,
                 device_scale_factor=device_scale_factor,
-                source_crop_x=0,
+                source_crop_x=source_left,
                 source_crop_y=src_crop_y,
-                source_crop_width=int(source_width),
+                source_crop_width=source_crop_width,
                 source_crop_height=src_crop_height,
                 source_width=int(source_width),
                 source_height=int(source_height),
@@ -352,6 +373,11 @@ def validate_tiles(tiles: Iterable[TileSlice]) -> None:
             raise ValueError(
                 f"Tile {tile.index} source crop out of bounds: "
                 f"y={tile.source_crop_y}..{tile.source_crop_y + tile.source_crop_height} > {tile.source_height}"
+            )
+        if tile.source_crop_x < 0 or (tile.source_crop_x + tile.source_crop_width) > tile.source_width:
+            raise ValueError(
+                f"Tile {tile.index} source crop out of bounds: "
+                f"x={tile.source_crop_x}..{tile.source_crop_x + tile.source_crop_width} > {tile.source_width}"
             )
 
 

@@ -32,6 +32,7 @@ from app.schemas import (
     ManifestMetadata,
     ManifestOCRBatch,
     ManifestOCRQuota,
+    ManifestScrollPolicy,
     ManifestSweepStats,
     ManifestTimings,
     ViewportSettings,
@@ -2296,6 +2297,11 @@ def _sample_manifest_metadata() -> ManifestMetadata:
             overlap_pairs=4,
             overlap_match_ratio=0.91,
         ),
+        scroll_policy=ManifestScrollPolicy(
+            settle_ms=350, max_steps=200, viewport_overlap_px=40, viewport_step_px=144,
+            inner_scrollport=(32, 216), inner_scrollport_rect=(100, 32, 400, 216),
+            capture_scope="reading_pane",
+        ),
         tiles_total=10,
         long_side_px=1288,
         overlap_match_ratio=0.91,
@@ -2362,6 +2368,10 @@ def test_store_accepts_pydantic_manifest(tmp_path: Path) -> None:
     saved = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert saved["environment"]["viewport"]["device_scale_factor"] == 2
     assert saved["sweep_stats"]["overlap_match_ratio"] == 0.91
+    assert saved["scroll_policy"]["capture_scope"] == "reading_pane"
+    assert saved["scroll_policy"]["inner_scrollport_rect"] == [100, 32, 400, 216]
+    restored = ManifestMetadata.model_validate(saved)
+    assert restored.scroll_policy == metadata.scroll_policy
 
 
 def test_store_read_manifest_roundtrip(tmp_path: Path) -> None:

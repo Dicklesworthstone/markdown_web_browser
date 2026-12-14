@@ -330,6 +330,64 @@ async def test_real_labelled_pixels_cover_source_and_map_back_to_css(width, heig
         assert previous.bottom_overlap_sha256 == current.top_overlap_sha256
 
 
+@pytest.mark.parametrize("dpr", [1, 2, 3])
+async def test_reading_pane_crop_preserves_original_columns_and_inverse_mapping(dpr):
+    """A nonzero horizontal origin must survive resize, tiling and source mapping."""
+    source = _labelled_grid(1000, 1400, dpr)
+    tiles = await slice_into_tiles(
+        source, start_x_css=200, stop_x_css=900, viewport_y_offset=300,
+        device_scale_factor=dpr, target_long_side_px=1000, overlap_px=120,
+    )
+    validate_tiles(tiles)
+    covered_end = 0.0
+    for tile in tiles:
+        assert (tile.source_width, tile.source_height) == (1000 * dpr, 1400 * dpr)
+        assert tile.source_crop_x == 200 * dpr
+        assert tile.source_crop_width == 700 * dpr
+        assert tile.source_rect is not None and tile.scale_x and tile.scale_y
+        x, y, width, height = tile.source_rect
+        assert x == 200 * dpr and width == 700 * dpr
+        assert y <= covered_end + 1e-6
+        covered_end = max(covered_end, y + height)
+        assert tile.scale_x == pytest.approx(tile.width / (700 * dpr))
+        assert tile.scale_y == pytest.approx(tile.scale_x, abs=1 / (1400 * dpr))
+        assert tile.source_y_offset == pytest.approx(300 + y / dpr)
+        assert tile.tile_to_source_px(0, 0) == (200 * dpr, tile.source_crop_y)
+        image = pyvips.Image.new_from_buffer(tile.png_bytes, "").copy_memory()
+        for row in range(math.ceil(y / dpr / 100), math.floor((y + height) / dpr / 100)):
+            css_y = row * 100 + 60
+            for column in range(2, 9):
+                css_x = column * 100 + 60
+                px = int((css_x - 200) * dpr * tile.scale_x)
+                py = int((css_y * dpr - y) * tile.scale_y)
+                assert image.getpoint(px, py)[:3] == pytest.approx(
+                    [row * 37 % 256, column * 53 % 256, 127], abs=1,
+                )
+                source_x, source_y = tile.tile_to_source_px(px, py)
+                assert source_x == pytest.approx(css_x * dpr, abs=1 / tile.scale_x + 1)
+                assert source_y == pytest.approx(css_y * dpr, abs=1 / tile.scale_y + 1)
+    assert covered_end == pytest.approx(1400 * dpr)
+    for previous, current in zip(tiles, tiles[1:]):
+        assert previous.bottom_overlap_sha256 == current.top_overlap_sha256
+        assert current.top_overlap_sha256 is not None
+
+
+@pytest.mark.parametrize("left,right", [
+    (-1, 50), (50, 50), (50, 101), (100, None), (0.1, 0.2),
+    (float("nan"), 50), (0, float("inf")),
+])
+async def test_reading_pane_crop_refuses_invalid_horizontal_bounds(left, right):
+    with pytest.raises(ValueError, match="[Hh]orizontal"):
+        await slice_into_tiles(_png_bytes(100, 200), start_x_css=left, stop_x_css=right)
+
+
+async def test_tile_validation_rejects_horizontal_crop_outside_original_screenshot():
+    tile = (await slice_into_tiles(_png_bytes(100, 200), start_x_css=20, stop_x_css=80))[0]
+    tile.source_crop_x = 50
+    with pytest.raises(ValueError, match="source crop out of bounds: x="):
+        validate_tiles([tile])
+
+
 @pytest.mark.parametrize("size,overlap,dpr", [(0, 0, 1), (100, 100, 1), (100, -1, 1), (100, 0, 0)])
 async def test_invalid_geometry_refused_before_decode(size, overlap, dpr):
     with pytest.raises(ValueError):

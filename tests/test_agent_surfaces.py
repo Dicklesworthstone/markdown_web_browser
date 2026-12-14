@@ -228,6 +228,91 @@ def test_agent_value_page_rejects_incompatible_options(monkeypatch, arguments):
     assert json.loads(result.stdout)["diagnostics"]["error"]["code"] == "invalid_request"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dpr", [1, 2])
+async def test_cite_maps_reader_crop_to_original_viewport(
+    client, isolated_store, secured_settings, dpr,
+):
+    from datetime import datetime, timezone
+    import io
+    import json
+
+    from PIL import Image
+
+    from app.auth import create_api_key
+    from app.stitch import stitch_markdown
+    from app.tiler import slice_into_tiles
+
+    job_id, url = "cropped-reader", "https://example.org/reader"
+    quote = "The last article paragraph is visible."
+    with isolated_store.session() as session:
+        key, _ = create_api_key(session, "reader", owner="reader", rate_limit=1000)
+    with grant_capture(isolated_store, secured_settings, key, job_id):
+        isolated_store.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
+    client.headers["X-API-Key"] = key
+    screenshot = io.BytesIO()
+    Image.new("RGB", (400 * dpr, 240 * dpr), "white").save(screenshot, "PNG")
+    tiles = await slice_into_tiles(
+        screenshot.getvalue(), overlap_px=0, viewport_y_offset=100,
+        target_long_side_px=150, device_scale_factor=dpr,
+        start_x_css=100, stop_x_css=400,
+    )
+    assert len(tiles) == 1
+    tile = tiles[0]
+    assert (tile.width, tile.height, tile.source_crop_x) == (150, 120, 100 * dpr)
+    isolated_store.write_tiles(job_id=job_id, tiles=tiles)
+    isolated_store.write_manifest(job_id=job_id, manifest={"url": url})
+    isolated_store.write_markdown(
+        job_id=job_id, content=stitch_markdown([quote], tiles, job_id=job_id).markdown,
+    )
+    isolated_store.update_status(job_id=job_id, status="DONE")
+
+    for x, width, expected_support in (
+        (300, 80, "dom_element"),  # Inside the cropped reader, beyond the tile's own width.
+        (20, 60, "tile"),          # A matching label in the excluded sidebar.
+        (90, 40, "tile"),          # The whole element does not fit in the captured strip.
+        (380, 40, "tile"),
+    ):
+        isolated_store.write_dom_overlay(job_id=job_id, overlay=[{
+            "text": quote, "viewport_y_offset": 100,
+            "css_box": {"x": x, "y": 140, "width": width, "height": 16},
+        }])
+        response = client.post(f"/jobs/{job_id}/cite", json={"span": quote})
+        assert response.status_code == 200, response.text
+        citation = response.json()
+        assert citation["support"] == expected_support
+        assert citation["tile_sha256"] == tile.sha256
+        if expected_support == "dom_element":
+            assert (citation["y0_px"], citation["y1_px"]) == (20, 28)
+            assert client.get(citation["highlight"]).status_code == 200
+        else:
+            assert citation["highlight"] is None
+
+    # The tile digest alone does not establish its position within the original
+    # viewport. Check the persisted crop against the stitched source marker.
+    inventory_path = isolated_store.resolve_artifact(job_id, "artifact/artifacts.json")
+    inventory = json.loads(inventory_path.read_text())
+    inventory[0]["source_crop_box"][0] += dpr
+    inventory_path.write_text(json.dumps(inventory))
+    response = client.post(f"/jobs/{job_id}/cite", json={"span": quote})
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "source_mismatch"
+
+
+def test_legacy_zero_origin_citation_geometry_remains_readable():
+    from app.citations import _check_source_geometry, _element_band
+
+    tile = {
+        "source_y_offset": 100, "height": 120, "scale_y": 0.5, "device_scale_factor": 1,
+        "viewport_y_offset": 100, "width": 150, "scale_x": 0.5,
+    }
+    _check_source_geometry("<!-- source: tile_0000, y=100, height=120, dpr=1 -->", tile)
+    assert _element_band("Legacy paragraph", tile, [{
+        "text": "Legacy paragraph", "viewport_y_offset": 100,
+        "css_box": {"x": 100, "y": 140, "width": 80, "height": 16},
+    }]) == (20, 28)
+
+
 def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secured_settings):
     from contextlib import nullcontext
     from datetime import datetime, timezone

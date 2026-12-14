@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, field, fields
 from html import escape
 from importlib import metadata
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Sequence
+from typing import Any, Callable, List, Literal, Optional, Sequence
 
 from playwright.async_api import (
     Browser, BrowserContext, CDPSession, ElementHandle, Error as PlaywrightError, Page, Request, async_playwright,
@@ -50,7 +50,7 @@ from app.tiler import (
 from app.worker_capacity import SharedResourceCapacity, async_capacity_slot
 
 LOGGER = logging.getLogger(__name__)
-CAPTURE_PIPELINE_VERSION = "inner-scroll-capture-v14"
+CAPTURE_PIPELINE_VERSION = "dominant-scroll-capture-v15"
 
 # Do not spend one full network timeout per picture or per scroll step.
 _IMAGE_WAIT_PER_VIEWPORT_MS = 2000
@@ -120,6 +120,8 @@ class ScrollPolicy:
     viewport_overlap_px: int
     viewport_step_px: int
     inner_scrollport: tuple[int, int] | None = None  # visible top/bottom in CSS viewport pixels
+    inner_scrollport_rect: tuple[int, int, int, int] | None = None  # left/top/right/bottom, CSS viewport pixels
+    capture_scope: Literal["document", "reading_pane"] = "document"
 
 
 @dataclass(slots=True)
@@ -726,6 +728,8 @@ async def _capture_tiles(config: CaptureConfig, settings: Settings) -> CaptureRe
                 "viewport_step_px", max(1, config.viewport_height - settings.browser.viewport_overlap_px)
             ),
             inner_scrollport=extra_artifacts.get("inner_scrollport"),
+            inner_scrollport_rect=extra_artifacts.get("inner_scrollport_rect"),
+            capture_scope=extra_artifacts.get("capture_scope", "document"),
         ),
         sweep_stats=sweep_stats,
         user_agent=user_agent,
@@ -919,56 +923,82 @@ async def _perform_viewport_sweeps(
 
 @dataclass(slots=True)
 class _InnerScrollport:
-    """A single full-width reading pane inside a stationary page shell."""
+    """A single dominant reading pane inside a stationary page shell."""
 
     element: ElementHandle
+    left: int
     top: int
+    right: int
     bottom: int
 
     @classmethod
-    async def find(cls, page: Page) -> _InnerScrollport | None:
-        # Hit-testing the middle column identifies the foreground reader without
-        # walking the entire DOM or choosing a sidebar, textarea or split pane.
+    async def find(cls, page: Page) -> tuple[_InnerScrollport | None, int]:
+        # Semantic reading surfaces and the middle column identify the foreground
+        # reader without scanning every element or choosing a small side widget.
+        # Multiple independent/nested readers cannot share one vertical source axis.
         handle = await page.evaluate_handle("""() => {
           const root = document.scrollingElement;
-          if (!root || root.scrollHeight > innerHeight) return null;
-          for (let el = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
-               el && el !== root; el = el.parentElement) {
-            if (el.matches('textarea,select,input,pre,code,[role="listbox"],[role="textbox"]')
+          if (!root || root.scrollHeight > innerHeight) return {element: null, unhandled: 0};
+          const semantic = 'main,article,[role="main"]';
+          const candidates = new Set();
+          const readers = new Set();
+          const visited = new Set();
+          const seeds = [document.elementFromPoint(innerWidth / 2, innerHeight / 2),
+                         ...document.querySelectorAll(semantic)];
+          for (const seed of seeds) for (let el = seed; el && el !== root; el = el.parentElement) {
+            if (visited.has(el)) continue;
+            visited.add(el);
+            if (el.matches('textarea,select,input,pre,code,nav,aside,[role="listbox"],[role="textbox"]')
                 || el.isContentEditable || !['auto','scroll','overlay'].includes(getComputedStyle(el).overflowY)
                 || el.scrollHeight <= el.clientHeight || el.clientHeight < innerHeight / 2) continue;
             const rect = el.getBoundingClientRect();
             const top = rect.top + el.clientTop;
-            if (rect.left !== 0 || rect.right !== innerWidth || rect.height !== el.offsetHeight
+            const fullWidth = rect.left === 0 && rect.right === innerWidth;
+            const isReader = fullWidth || el.matches(semantic) || !!el.querySelector(semantic);
+            if ((!isReader && rect.width < innerWidth * 0.6) || rect.width < innerWidth * 0.4
+                || rect.bottom <= 0 || rect.top >= innerHeight
+                || rect.right <= 0 || rect.left >= innerWidth) continue;
+            const centerY = Math.max(0, top) + (Math.min(innerHeight, top + el.clientHeight) - Math.max(0, top)) / 2;
+            if (![0.2, 0.5, 0.8].every(x => el.contains(document.elementFromPoint(
+                rect.left + rect.width * x, centerY)))) continue;
+            readers.add(el);
+            if (!isReader || rect.width < innerWidth * 0.6 || rect.width !== el.offsetWidth
+                || rect.height !== el.offsetHeight || !Number.isInteger(rect.left)
+                || !Number.isInteger(rect.right) || rect.left < 0 || rect.right > innerWidth
                 || !Number.isInteger(top) || top < 0 || top + el.clientHeight > innerHeight) continue;
-            if ([0.2, 0.8].every(x => el.contains(document.elementFromPoint(innerWidth*x, innerHeight/2)))) {
-              return el;
-            }
+            candidates.add(el);
           }
-          return null;
+          const selected = readers.size === 1 && candidates.size === 1 ? [...candidates][0] : null;
+          return {element: selected, unhandled: selected ? 0 : readers.size};
         }""")
-        element = handle.as_element()
-        if element is None:
+        try:
+            unhandled = await handle.evaluate("selection => selection.unhandled")
+            selected = await handle.get_property("element")
+            element = selected.as_element()
+            if element is None:
+                await selected.dispose()
+                return None, int(unhandled)
+            left, top, right, bottom = await element.evaluate("""el => {
+              const rect = el.getBoundingClientRect();
+              const top = rect.top + el.clientTop;
+              return [rect.left, top, rect.right, top + el.clientHeight];
+            }""")
+            return cls(element, left, top, right, bottom), 0
+        finally:
             await handle.dispose()
-            return None
-        top, bottom = await element.evaluate("""el => {
-          const top = el.getBoundingClientRect().top + el.clientTop;
-          return [top, top + el.clientHeight];
-        }""")
-        return cls(element, top, bottom)
 
     async def geometry(self) -> dict[str, float]:
-        return await self.element.evaluate("""(el, [top, bottom]) => {
+        return await self.element.evaluate("""(el, [left, top, right, bottom]) => {
           const rect = el.getBoundingClientRect();
-          if (!el.isConnected || scrollX !== 0 || scrollY !== 0 || rect.left !== 0
-              || rect.right !== innerWidth || rect.top + el.clientTop !== top
+          if (!el.isConnected || scrollX !== 0 || scrollY !== 0 || rect.left !== left
+              || rect.right !== right || rect.width !== el.offsetWidth || rect.top + el.clientTop !== top
               || rect.height !== el.offsetHeight || el.clientHeight !== bottom - top
               || document.scrollingElement.scrollHeight > innerHeight) {
             throw Error("Reading pane geometry changed during capture; refusing mixed coordinates");
           }
           return {x: el.scrollLeft, y: el.scrollTop,
                   scroll_height: innerHeight + el.scrollHeight - el.clientHeight};
-        }""", [self.top, self.bottom])
+        }""", [self.left, self.top, self.right, self.bottom])
 
     async def scroll_to(self, y: float) -> None:
         await self.element.evaluate(
@@ -1035,6 +1065,7 @@ async def _sweep_document(
     viewport_step = max(1, config.viewport_height - viewport_overlap_px)
 
     pane: _InnerScrollport | None = None
+    pane_left, pane_right = 0, config.viewport_width
     pane_top, pane_bottom = 0, config.viewport_height
     scroll_height = await _scroll_height(page)
     y_offset = 0.0
@@ -1112,8 +1143,9 @@ async def _sweep_document(
         # scroll snapping, anchoring and layout shrink can all move the viewport.
         x_offset, y_offset, observed_height = await _viewport_geometry(page, pane)
         if previous_tile is None and pane is None and observed_height <= config.viewport_height:
-            pane = await _InnerScrollport.find(page)
+            pane, unhandled_readers = await _InnerScrollport.find(page)
             if pane:
+                pane_left, pane_right = pane.left, pane.right
                 pane_top, pane_bottom = pane.top, pane.bottom
                 pane_height = pane_bottom - pane_top
                 viewport_overlap_px = min(viewport_overlap_px, pane_height // 2)
@@ -1121,6 +1153,11 @@ async def _sweep_document(
                 await pane.scroll_to(0)
                 await _stabilize_viewport(page, settle_ms=settle_ms)
                 continue
+            if unhandled_readers:
+                raise RuntimeError(
+                    "The page contains unsupported or ambiguous independently scrolling reading panes; "
+                    "refusing to publish an incomplete capture."
+                )
         if observed_height < scroll_height:
             await restart_shrunk_attempt(observed_height)
             continue
@@ -1221,6 +1258,8 @@ async def _sweep_document(
             device_scale_factor=config.device_scale_factor,
             skip_top_css=skip_top_css,
             stop_css=capture_bottom if pane and not at_bottom else None,
+            start_x_css=pane_left,
+            stop_x_css=pane_right,
         )
         if pane:
             for tile in new_tiles:
@@ -1388,6 +1427,10 @@ async def _sweep_document(
     _artifacts_out["viewport_overlap_px"] = viewport_overlap_px
     _artifacts_out["viewport_step_px"] = viewport_step
     _artifacts_out["inner_scrollport"] = (pane_top, pane_bottom) if pane else None
+    _artifacts_out["inner_scrollport_rect"] = (pane_left, pane_top, pane_right, pane_bottom) if pane else None
+    _artifacts_out["capture_scope"] = (
+        "reading_pane" if pane and (pane_left != 0 or pane_right != config.viewport_width) else "document"
+    )
     _artifacts_out["abandoned_tiles"] = abandoned_tiles
     _artifacts_out["dom_overlay"] = dom_overlay_entries
     _artifacts_out["document_url"] = document_url
@@ -1708,7 +1751,7 @@ async def _harvest_viewport_dom_overlay(
     """Harvest viewport-synchronized DOM element bounding boxes and stamp coordinates onto elements."""
     raw = await page.evaluate(
         """
-({ yOffset, sweepIndex, dpr, pane, top, bottom, atBottom }) => {
+({ yOffset, sweepIndex, dpr, pane, left, top, right, bottom, atBottom }) => {
   const selectors = 'h1,h2,h3,h4,h5,h6,p,li,figcaption,caption,pre,code,table,th,td,a,[role="heading"]';
   const nodes = document.querySelectorAll(selectors);
   const vh = window.innerHeight || 2000;
@@ -1725,6 +1768,7 @@ async def _harvest_viewport_dom_overlay(
     if (!rect || rect.width <= 0 || rect.height <= 0) continue;
     if (rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw) continue;
     if (pane) {
+      if (rect.right <= left || rect.left >= right) continue;
       if (pane.contains(el)) {
         if (rect.bottom <= top || rect.top >= bottom) continue;
       } else if (!(yOffset === 0 && rect.top < top) && !(atBottom && rect.bottom > bottom)) {
@@ -1777,7 +1821,8 @@ async def _harvest_viewport_dom_overlay(
 }
         """,
         {"yOffset": y_offset, "sweepIndex": int(sweep_index), "dpr": float(dpr),
-         "pane": pane.element if pane else None, "top": pane.top if pane else 0,
+         "pane": pane.element if pane else None, "left": pane.left if pane else 0,
+         "top": pane.top if pane else 0, "right": pane.right if pane else 0,
          "bottom": pane.bottom if pane else 0, "atBottom": at_bottom},
     )
     if isinstance(raw, list):

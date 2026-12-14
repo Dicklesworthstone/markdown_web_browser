@@ -340,6 +340,25 @@ class ManifestTimings(BaseModel):
     )
 
 
+class ManifestScrollPolicy(BaseModel):
+    """The coordinate scope and sweep policy used for captured screenshots."""
+
+    settle_ms: int = Field(ge=0)
+    max_steps: int = Field(ge=1)
+    viewport_overlap_px: int = Field(ge=0)
+    viewport_step_px: int = Field(ge=1)
+    inner_scrollport: tuple[int, int] | None = Field(
+        default=None, description="Visible top and bottom of an inner reader, in CSS viewport pixels",
+    )
+    inner_scrollport_rect: tuple[int, int, int, int] | None = Field(
+        default=None,
+        description="Captured reader's left, top, right, bottom in CSS viewport pixels; excludes sidebars outside this rectangle",
+    )
+    capture_scope: Literal["document", "reading_pane"] = Field(
+        default="document", description="Whether screenshots cover the document width or an independently scrolling reading pane",
+    )
+
+
 class ManifestSweepStats(BaseModel):
     """Viewport sweep counters recorded for diagnostics."""
 
@@ -525,6 +544,9 @@ class ManifestMetadata(BaseModel):
         default=None,
         ge=0,
         description="Longest side (px) enforced during tiling",
+    )
+    scroll_policy: ManifestScrollPolicy | None = Field(
+        default=None, description="Captured coordinate scope, reader bounds, and viewport sweep policy",
     )
     sweep_stats: ManifestSweepStats | None = Field(
         default=None,
