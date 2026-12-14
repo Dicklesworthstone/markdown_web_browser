@@ -16,6 +16,274 @@ import pytest
 from app.queue import JobPriority, JobQueue, QueueConfig, create_arq_worker
 
 
+async def test_crawl_delivery_recovers_one_owner_scoped_parent_and_rejects_changed_options(
+    tmp_path, monkeypatch,
+):
+    from app import jobs
+    from app.auth import current_owner
+    from app.crawl_store import CrawlStore
+    from app.queue import process_crawl_job
+    from app.schemas import CrawlRequest
+    from app.store import CaptureAdmissionConflict, StorageConfig, Store
+    from tests.test_job_manager import _fake_runner
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    owner = "owner:queued-crawl"
+    job_id = "one-queued-crawl"
+    request = CrawlRequest(
+        url="https://example.com/", max_pages=2, max_depth=1, max_concurrency=2,
+        domain_allowlist=["example.com"], respect_robots_txt=False, crawl_delay_ms=0,
+        reuse_cache=False, priority="high", capture_mode="auto",
+        ocr_policy="olmOCR-2-7B-1025",
+    )
+    options = request.model_dump(mode="json")
+    calls = []
+
+    async def capture(**kwargs):
+        calls.append((kwargs["job_id"], current_owner(), kwargs["request"]))
+        return await _fake_runner(**kwargs)
+
+    def links(job_id):
+        return [{"href": "/article"}] if store.fetch_run(job_id).url == str(request.url) else []
+
+    monkeypatch.setattr(jobs, "execute_capture_job", capture)
+    monkeypatch.setattr(store, "read_links", links)
+
+    async def deliver(*, active_owner=owner, body=options):
+        return await asyncio.wait_for(process_crawl_job(
+            {"job_id": job_id, "job_try": 1, "capture_store": store, "capture_timeout": 30},
+            job_id, str(request.url), request_options=body, owner=active_owner,
+        ), 10)
+
+    try:
+        first = await deliver()
+        repeated = await deliver()
+        assert first == repeated
+        assert first["crawl_id"] == first["result"]["crawl_id"]
+        assert first["result"]["completed"] == 2
+        assert len(calls) == 2
+        assert {actor for _, actor, _ in calls} == {owner}
+        for _, _, child in calls:
+            assert child.priority == "high" and child.capture_mode == "auto"
+            assert child.ocr_policy == "olmOCR-2-7B-1025" and not child.reuse_cache
+        saved = CrawlStore(store).get(first["crawl_id"], owner=owner)
+        assert saved is not None
+        assert saved.config["max_concurrency"] == 2 and saved.config["crawl_delay_ms"] == 0
+        assert saved.config["domain_allowlist"] == ["example.com"]
+        with pytest.raises(CaptureAdmissionConflict):
+            await deliver(body={**options, "max_pages": 3})
+        assert len(calls) == 2
+        foreign = await deliver(active_owner="owner:other-queued-crawl")
+        assert foreign["crawl_id"] != first["crawl_id"]
+        assert len(calls) == 4
+        assert CrawlStore(store).get(first["crawl_id"], owner="owner:other-queued-crawl") is None
+        with store.engine.connect() as connection:
+            assert connection.exec_driver_sql("SELECT count(*) FROM crawl_runs").scalar_one() == 2
+            assert connection.exec_driver_sql("SELECT count(*) FROM runs").scalar_one() == 4
+    finally:
+        await store.aclose()
+
+
+async def test_interrupted_crawl_delivery_resumes_the_same_parent_and_child_ids(tmp_path, monkeypatch):
+    from app import jobs
+    from app.auth import current_owner
+    from app.crawl_store import CrawlStore
+    from app.queue import process_crawl_job
+    from app.store import StorageConfig, Store
+    from tests.test_job_manager import _fake_runner
+
+    config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    store = Store(config)
+    owner = "owner:interrupted-crawl"
+    job_id = "interrupted-queue-crawl"
+    options = {
+        "url": "https://example.com/", "max_pages": 3, "max_depth": 1,
+        "respect_robots_txt": False, "crawl_delay_ms": 0, "reuse_cache": False,
+    }
+    entered = asyncio.Event()
+    calls = []
+    interrupted = False
+
+    async def capture(**kwargs):
+        calls.append((kwargs["url"], kwargs["job_id"], current_owner()))
+        if kwargs["url"].endswith("/a") and not interrupted:
+            entered.set()
+            await asyncio.Future()
+        return await _fake_runner(**kwargs)
+
+    def links(active_store, child_id):
+        return [{"href": "/a"}, {"href": "/b"}] if active_store.fetch_run(child_id).url.endswith("/") else []
+
+    monkeypatch.setattr(jobs, "execute_capture_job", capture)
+    monkeypatch.setattr(Store, "read_links", links)
+
+    def deliver(active_store, attempt):
+        return process_crawl_job(
+            {"job_id": job_id, "job_try": attempt, "capture_store": active_store, "capture_timeout": 30},
+            job_id, options["url"], request_options=options, owner=owner,
+        )
+
+    attempt = asyncio.create_task(deliver(store, 1))
+    reopened = None
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        with store.engine.connect() as connection:
+            crawl_id = connection.exec_driver_sql("SELECT crawl_id FROM crawl_runs").scalar_one()
+        active_id = calls[-1][1]
+        before = CrawlStore(store).snapshot(crawl_id, owner=owner)
+        assert before["completed"] == 1
+        attempt.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(attempt, 10)
+        paused = CrawlStore(store).get(crawl_id, owner=owner)
+        assert paused.status == "running" and not paused.cancel_requested
+        assert store.fetch_run(active_id).status == "CAPTURING"
+        assert store.dispatch_cancel_reason(active_id) is None
+        await store.aclose()
+        reopened = Store(config)
+        interrupted = True
+        result = await asyncio.wait_for(deliver(reopened, 2), 10)
+        assert result["crawl_id"] == crawl_id
+        assert result["result"]["completed"] == 3 and result["result"]["failed"] == 0
+        assert [url for url, _, _ in calls] == [
+            "https://example.com/", "https://example.com/a", "https://example.com/a",
+            "https://example.com/b",
+        ]
+        assert calls[1][1] == calls[2][1] == active_id
+        assert {actor for _, _, actor in calls} == {owner}
+        assert len({child for _, child, _ in calls}) == 3
+        with reopened.engine.connect() as connection:
+            assert connection.exec_driver_sql("SELECT count(*) FROM crawl_runs").scalar_one() == 1
+            assert connection.exec_driver_sql("SELECT count(*) FROM runs").scalar_one() == 3
+    finally:
+        attempt.cancel()
+        await asyncio.gather(attempt, return_exceptions=True)
+        await store.aclose()
+        if reopened is not None:
+            await reopened.aclose()
+
+
+async def test_cancelled_crawl_delivery_cannot_restart_or_be_reported_as_success(tmp_path, monkeypatch):
+    from app import jobs
+    from app.auth import queued_owner
+    from app.crawler import CrawlOrchestrator
+    from app.queue import process_crawl_job
+    from app.store import StorageConfig, Store
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    controller = jobs.JobManager(store=store)
+    crawler = CrawlOrchestrator(job_manager=controller)
+    owner = "owner:cancel-queued-crawl"
+    job_id = "cancel-queued-crawl"
+    entered = asyncio.Event()
+    calls = []
+
+    async def capture(**kwargs):
+        calls.append(kwargs["job_id"])
+        entered.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(jobs, "execute_capture_job", capture)
+
+    def deliver():
+        return process_crawl_job(
+            {"job_id": job_id, "job_try": 1, "capture_store": store, "capture_timeout": 30},
+            job_id, "https://example.com/", owner=owner,
+            request_options={"respect_robots_txt": False, "crawl_delay_ms": 0},
+        )
+
+    attempt = asyncio.create_task(deliver())
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        with store.engine.connect() as connection:
+            crawl_id = connection.exec_driver_sql("SELECT crawl_id FROM crawl_runs").scalar_one()
+        with queued_owner("owner:foreign"):
+            assert not await crawler.cancel_crawl(crawl_id)
+        with queued_owner(owner):
+            assert await crawler.cancel_crawl(crawl_id)
+        with pytest.raises(RuntimeError, match="ended as cancelled"):
+            await asyncio.wait_for(attempt, 10)
+        with pytest.raises(RuntimeError, match="ended as cancelled"):
+            await asyncio.wait_for(deliver(), 10)
+        assert len(calls) == 1
+        assert store.fetch_run(calls[0]).status == "CANCELLED"
+        with store.engine.connect() as connection:
+            assert connection.exec_driver_sql("SELECT count(*) FROM crawl_runs").scalar_one() == 1
+    finally:
+        attempt.cancel()
+        await asyncio.gather(attempt, return_exceptions=True)
+        await crawler.shutdown()
+        await controller.shutdown()
+        await store.aclose()
+
+
+async def test_crawl_worker_abort_persists_intent_and_repeated_cancel_drains_children(
+    tmp_path, monkeypatch,
+):
+    from app import jobs
+    from app.crawl_store import CrawlStore
+    from app.queue import process_crawl_job
+    from app.store import StorageConfig, Store
+
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    worker = create_arq_worker(QueueConfig(), handle_signals=False)
+    owner = "owner:abort-queued-crawl"
+    job_id = "abort-queued-crawl"
+    entered, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def capture(**kwargs):
+        calls.append(kwargs["job_id"])
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            draining.set()
+            await release.wait()
+
+    monkeypatch.setattr(jobs, "execute_capture_job", capture)
+    ctx = {
+        **worker.ctx, "job_id": job_id, "job_try": 1,
+        "capture_store": store, "capture_timeout": 30,
+    }
+    assert ctx["_capture_aborting_jobs"] is worker.aborting_tasks
+
+    def deliver():
+        return process_crawl_job(
+            ctx, job_id, "https://example.com/", owner=owner,
+            request_options={"respect_robots_txt": False, "crawl_delay_ms": 0},
+        )
+
+    attempt = asyncio.create_task(deliver())
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        with store.engine.connect() as connection:
+            crawl_id = connection.exec_driver_sql("SELECT crawl_id FROM crawl_runs").scalar_one()
+        # Arq records an explicit abort before the cancelled job resumes; its
+        # ordinary shutdown leaves this shared set empty (the restart test).
+        worker.aborting_tasks.add(job_id)
+        attempt.cancel()
+        await asyncio.wait_for(draining.wait(), 10)
+        assert CrawlStore(store).get(crawl_id, owner=owner).cancel_requested
+        attempt.cancel()
+        await asyncio.sleep(0)
+        assert not attempt.done()
+        assert store.fetch_run(calls[0]).status not in {"DONE", "FAILED", "CANCELLED"}
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(attempt, 10)
+        assert store.fetch_run(calls[0]).status == "CANCELLED"
+        with pytest.raises(RuntimeError, match="ended as cancelled"):
+            await asyncio.wait_for(deliver(), 10)
+        assert len(calls) == 1
+    finally:
+        release.set()
+        attempt.cancel()
+        await asyncio.gather(attempt, return_exceptions=True)
+        await worker.close()
+        await store.aclose()
+
+
 async def test_redis_worker_refuses_a_capture_reserved_for_local_execution(tmp_path, monkeypatch):
     from app import jobs
     from app.auth import queued_owner

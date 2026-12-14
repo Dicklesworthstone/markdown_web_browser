@@ -7,11 +7,12 @@ import errno
 import hashlib
 import logging
 import os
-from collections.abc import Coroutine, Generator, Sequence
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
+from types import CoroutineType
 from typing import TYPE_CHECKING, Any, BinaryIO, Dict, Optional
 from uuid import uuid4
 
@@ -275,38 +276,88 @@ async def process_crawl_job(
     ctx: Dict[str, Any],
     job_id: str,
     seed_url: str,
-    max_depth: int = 1,
+    max_depth: int | None = None,
     domain_allowlist: Optional[list[str]] = None,
     *,
-    max_pages: int = 100,
+    max_pages: int | None = None,
+    request_options: dict[str, Any] | None = None,
     owner: str | None = None,
 ) -> Dict[str, Any]:
-    """Capture the seed and its allowed descendants inside the worker's slot."""
-    from app.auth import queued_owner
-    from app.crawler import run_crawl
-    from app.jobs import JobManager, build_signed_webhook_sender
+    """Resume one owner-scoped crawl across retries of the same queue delivery."""
+    from urllib.parse import urlsplit
 
-    if ctx["job_id"] != job_id:
+    from app.auth import queued_owner
+    from app.crawler import CrawlOrchestrator
+    from app.jobs import (
+        JobManager, _await_admitted_task, _await_thread_write, _capture_admission,
+        build_signed_webhook_sender,
+    )
+    from app.schemas import CrawlRequest
+
+    if not isinstance(job_id, str) or not job_id or ctx["job_id"] != job_id:
         raise ValueError("Arq identity does not match the crawl job ID")
+    options = dict(request_options or {})
+    if options.setdefault("url", seed_url) != seed_url:
+        raise ValueError("Crawl URL disagrees with request_options")
+    for field, value in (
+        ("max_depth", max_depth), ("max_pages", max_pages),
+        ("domain_allowlist", domain_allowlist),
+    ):
+        if value is not None and options.setdefault(field, value) != value:
+            raise ValueError(f"Crawl {field} disagrees with request_options")
+    options.setdefault("max_depth", 1)
+    options.setdefault("max_pages", 100)
+    # Preserve the simple queue entry point's seed-domain default. A complete
+    # CrawlRequest can still explicitly select an empty expansion allowlist.
+    options.setdefault("domain_allowlist", [urlsplit(seed_url).netloc])
+    request = CrawlRequest.model_validate(options)
+    key = "arq-crawl:" + hashlib.sha256(job_id.encode("utf-8")).hexdigest()
     with queued_owner(owner):
         manager = JobManager(
             store=ctx["capture_store"],
             job_timeout_seconds=ctx["capture_timeout"],
             webhook_sender=build_signed_webhook_sender(get_settings().webhook_secret),
         )
+        crawler = CrawlOrchestrator(job_manager=manager)
         try:
-            result = await run_crawl(
-                seed_url=seed_url,
-                max_depth=max_depth,
-                domain_allowlist=domain_allowlist,
-                max_pages=max_pages,
-                job_manager=manager,
-            )
+            crawl_id = await crawler.start_crawl_request(request, idempotency_key=key)
+            while True:
+                result = await crawler.aget_crawl_status(crawl_id)
+                if result is None:
+                    raise LookupError("The queued crawl is no longer available")
+                if result["status"] not in {"pending", "running"}:
+                    break
+                await asyncio.sleep(0.1)
+        except asyncio.CancelledError:
+            if job_id in ctx.get("_capture_aborting_jobs", ()):
+                async def abort() -> None:
+                    # Admission can have committed before cancellation prevented
+                    # its return. Recover its key instead of losing that parent.
+                    receipt = await _await_thread_write(
+                        manager.store.fetch_capture_admission, owner=owner,
+                        admission=_capture_admission(key, "crawl", request),
+                    )
+                    if receipt is not None:
+                        await crawler.cancel_crawl(receipt.job_id)
+
+                await _await_admitted_task(asyncio.create_task(abort()))
+            raise
         finally:
-            await _finalize_job_manager(manager)
-    if result["status"] == "failed" or (result["failed"] and not result["completed"]):
-        raise RuntimeError(f"Crawl {job_id} failed after {result['failed']} failed captures")
-    return {"status": "success", "job_id": job_id, "seed_url": seed_url, "result": result}
+            try:
+                # A worker interruption pauses durable traversal and children.
+                # wait_for_crawl intentionally cancels the parent when its caller
+                # is interrupted, which would turn a queue retry into user intent.
+                await crawler.shutdown()
+            finally:
+                await _finalize_job_manager(manager)
+    if result["status"] != "completed" or (result["failed"] and not result["completed"]):
+        raise RuntimeError(
+            f"Crawl {job_id} ended as {result['status']} after {result['failed']} failed captures"
+        )
+    return {
+        "status": "success", "job_id": job_id, "crawl_id": crawl_id,
+        "seed_url": seed_url, "result": result,
+    }
 
 
 # Arq worker function registry
@@ -570,6 +621,10 @@ class SharedCaptureWorker(Worker):
         self._priority_rotation = priority_rotation
         self._close_task: asyncio.Task[None] | None = None
         self.ctx["_capture_capacity_worker"] = True
+        # Arq marks explicit aborts before its cancelled job can resume. Keep
+        # that set shared with the job context so shutdown remains a pause,
+        # while a running crawl's queue abort persists cancellation intent.
+        self.ctx["_capture_aborting_jobs"] = self.aborting_tasks
         self._receipt_drains: dict[str, asyncio.Future[None]] = {}
         self._transport_releases: set[asyncio.Task[None]] = set()
 
@@ -659,7 +714,9 @@ class SharedCaptureWorker(Worker):
         finally:
             await asyncio.to_thread(fence.__exit__, None, None, None)
 
-    def _track_receipt(self, job_id: str, operation: Coroutine[Any, Any, None]) -> Coroutine[Any, Any, None]:
+    def _track_receipt(
+        self, job_id: str, operation: CoroutineType[Any, Any, None],
+    ) -> CoroutineType[Any, Any, None]:
         # Arq shields the receipt independently of run_job. Register before
         # returning its coroutine so cancellation cannot miss a pending receipt.
         if not self.ctx.get("handles_capture"):
@@ -675,10 +732,10 @@ class SharedCaptureWorker(Worker):
 
         return finish()
 
-    def finish_job(self, job_id: str, *args: Any, **kwargs: Any) -> Coroutine[Any, Any, None]:
+    def finish_job(self, job_id: str, *args: Any, **kwargs: Any) -> CoroutineType[Any, Any, None]:
         return self._track_receipt(job_id, super().finish_job(job_id, *args, **kwargs))
 
-    def finish_failed_job(self, job_id: str, result_data: bytes | None) -> Coroutine[Any, Any, None]:
+    def finish_failed_job(self, job_id: str, result_data: bytes | None) -> CoroutineType[Any, Any, None]:
         return self._track_receipt(job_id, self._finish_failed_job(job_id, result_data))
 
     async def _finish_failed_job(self, job_id: str, result_data: bytes | None) -> None:
