@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy import event
 
-from app.auth import queued_owner
+from app.auth import ResourceOwner, queued_owner
 from app.crawl_store import CrawlNotFoundError, CrawlStore, PersistedPage
 from app.embedders import get_embedder
 from app.embeddings import EMBEDDING_DIM, EmbeddingSource, SectionEmbedding, embedding_space_id
@@ -63,6 +63,8 @@ def _capture(
         assert record is not None
         record.status = state
         session.add(record)
+        if record.owner_key is not None and session.get(ResourceOwner, f"job:{job_id}") is None:
+            session.add(ResourceOwner(resource=f"job:{job_id}", owner_key=record.owner_key))
         session.commit()
     if index:
         store.index_markdown(job_id=job_id, markdown=markdown)

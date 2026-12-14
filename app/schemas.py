@@ -1265,6 +1265,7 @@ class JobSearchResponse(BaseModel):
     returned: int
     total_matched: int = Field(default=0, ge=0)
     unreadable: int = Field(default=0, ge=0, description="Runs with absent or unreadable Markdown")
+    oversized: int = Field(default=0, ge=0, description="Unreadable runs exceeding the 4 MiB source limit")
     next_cursor: str | None = None
     rank_window_exhausted: bool = False
 

@@ -2987,14 +2987,25 @@ class Store:
             state=state, profile_id=None, owner=owner, enforce_owner=True,
             url_contains=url_contains, cache_hit=None, tag=tag,
         )
+        scoped_owner = current_owner()
+        if scoped_owner is None:
+            scoped_owner = owner
+        grants = select(ResourceOwner.resource).where(
+            col(ResourceOwner.resource) == "job:" + col(RunRecord.id),
+        )
+        if scoped_owner is None:
+            # Direct anonymous allocations have no grant. A later private
+            # grant must remove their text from anonymous search immediately.
+            statement = statement.where(~grants.where(col(ResourceOwner.owner_key).is_not(None)).exists())
+        else:
+            # The run's original owner alone is not an access grant: revoking
+            # or reassigning a job must also exclude its quotes and counts.
+            statement = statement.where(grants.where(col(ResourceOwner.owner_key) == scoped_owner).exists())
         if job_id is not None:
             statement = statement.where(col(RunRecord.id) == job_id)
         if crawl_id is not None:
             from app.crawl_store import CrawlStore
 
-            scoped_owner = current_owner()
-            if scoped_owner is None:
-                scoped_owner = owner
             statement = statement.where(CrawlStore.search_predicate(
                 session.connection(), crawl_id, owner=scoped_owner,
             ))
@@ -4058,6 +4069,10 @@ class Store:
         captures arrive. Disk reads and matching run off the event loop through
         asearch_markdown. Cancellation stops the scan between documents.
         """
+        # Import at call time: retrieval depends on Store for its SQL scope,
+        # while both search modes must share one bounded, confined source read.
+        from app.retrieval import _MarkdownTooLargeError, _read_markdown
+
         raw = query.strip()
         quoted = re.findall(r'"([^"]+)"', raw)
         terms = re.sub(r'"[^"]+"', " ", raw).split() + quoted
@@ -4069,6 +4084,7 @@ class Store:
             "returned": 0,
             "total_matched": 0,
             "unreadable": 0,
+            "oversized": 0,
         }
         if limit < 1 or context_chars < 0:
             raise ValueError("Search limit must be positive and context nonnegative")
@@ -4094,11 +4110,10 @@ class Store:
                         break
                     response["total_scanned"] += 1
                     try:
-                        markdown = RunPaths.from_record(record).markdown_path.read_text(
-                            encoding="utf-8", newline=""
-                        )
-                    except (OSError, UnicodeError):
+                        markdown = _read_markdown(self, record.id, record=record)
+                    except (OSError, UnicodeError, ValueError, KeyError) as exc:
                         response["unreadable"] += 1
+                        response["oversized"] += int(isinstance(exc, _MarkdownTooLargeError))
                         if page is not None:
                             page.observe(record.id, record.url, record.status, None)
                         continue
@@ -4129,6 +4144,7 @@ class Store:
         response["matches"] = [hit for _, _, hit in best.entries[offset:end]]
         response["returned"] = len(response["matches"])
         if page is not None:
+            page.observe(response["unreadable"], response["oversized"])
             response["rank_window_exhausted"] = end == rank_window and len(best.entries) > end
             response["next_cursor"] = page.finish(
                 returned=response["returned"], has_more=end < rank_window and len(best.entries) > end,
