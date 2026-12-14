@@ -104,7 +104,7 @@ export async function verifiedTile(jobId, tile, headers, signal) {
 export function verifiedCitationTile(citation, jobId, hash, span, headers, signal) {
   if (citation.job_id !== jobId || citation.span !== span.quote ||
       citation.start_char !== span.start_char || citation.end_char !== span.end_char ||
-      citation.markdown_sha256 !== hash || !['tile', 'dom_element'].includes(citation.support)) {
+      citation.markdown_sha256 !== hash || !['tile', 'dom_element', 'ocr_line'].includes(citation.support)) {
     throw new Error('The source response does not match the selected excerpt.');
   }
   return verifiedTile(jobId, {
@@ -120,7 +120,7 @@ export function sourceHighlight(citation, height) {
   const band = document.createElement('div');
   band.style.top = `${100 * citation.y0_px / height}%`;
   band.style.height = `${100 * (citation.y1_px - citation.y0_px) / height}%`;
-  band.setAttribute('aria-label', 'Matching DOM element band');
+  band.setAttribute('aria-label', citation.support === 'ocr_line' ? 'Matching OCR line band' : 'Matching DOM element band');
   return band;
 }
 

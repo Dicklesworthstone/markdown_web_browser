@@ -1863,7 +1863,7 @@ function initSearchPanel(openJob) {
       const figure = node('figure', '', 'search-source-figure');
       const frame = node('div', '', 'search-source-frame');
       frame.append(image);
-      if (citation.support === 'dom_element') {
+      if (['dom_element', 'ocr_line'].includes(citation.support)) {
         const band = sourceHighlight(citation, image.naturalHeight);
         band.className = 'search-source-band';
         band.dataset.searchSourceBand = '';
@@ -1871,9 +1871,11 @@ function initSearchPanel(openJob) {
       }
       figure.append(frame, node('figcaption', `Tile ${citation.tile_index} · SHA-256 ${citation.tile_sha256}`));
       sourceContent.append(figure);
-      sourceStatus.textContent = citation.support === 'dom_element'
-        ? 'Verified source tile. The highlighted band is corroborated by a matching DOM element.'
-        : 'Verified source tile. An exact text location is not available; the whole tile is shown.';
+      sourceStatus.textContent = citation.support === 'ocr_line'
+        ? 'Verified source tile. The highlighted band contains the matching OCR line.'
+        : citation.support === 'dom_element'
+          ? 'Verified source tile. The highlighted band is corroborated by a matching DOM element.'
+          : 'Verified source tile. An exact text location is not available; the whole tile is shown.';
     } catch (error) {
       if (controller.signal.aborted || sourceController !== controller) return;
       if (sourceObjectUrl) URL.revokeObjectURL(sourceObjectUrl);

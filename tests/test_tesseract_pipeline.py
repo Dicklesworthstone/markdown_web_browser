@@ -76,7 +76,11 @@ async def test_resume_binds_pixels_and_installed_engine_without_billing(local, m
         calls.append(pixels)
         if len(calls) == 2:
             raise tesseract.TesseractError("interrupted")
-        return pixels.decode()
+        text = pixels.decode()
+        return tesseract.TesseractResult(text, {
+            "schema": "mdwb.ocr-layout.v1", "width": 100, "height": 80,
+            "lines": [{"text": text, "left": 3, "top": 12, "width": 65, "height": 20}] if text else [],
+        })
 
     monkeypatch.setattr(tesseract, "probe_identity", probe)
     monkeypatch.setattr(tesseract, "recognize_tile", recognize)
@@ -98,7 +102,8 @@ async def test_resume_binds_pixels_and_installed_engine_without_billing(local, m
     assert result.reused_tiles == 1 and result.markdown_chunks == ["First", ""]
     assert calls == [b"First", b"", b""]
     assert result.quota.used is None and result.failover_events == []
-    assert result.served_model == "tesseract:eng" and result.prompt_template == "tesseract-text"
+    assert result.served_model == "tesseract:eng" and result.prompt_template == "tesseract-tsv"
+    assert result.ocr_layouts[0]["lines"][0]["top"] == 12
     assert progress == [(1, 2, False), (1, 2, True), (2, 2, False)]
     assert previews[-3:] == [("markdown-reset", None), ("markdown-chunk", "First"), ("markdown-chunk", "")]
     assert (await run()).reused_tiles == 2 and len(calls) == 3
@@ -131,7 +136,11 @@ async def test_pool_is_bounded_and_results_follow_input_order(local, monkeypatch
         else:
             second_done.set()
         active -= 1
-        return pixels.decode()
+        text = pixels.decode()
+        return tesseract.TesseractResult(text, {
+            "schema": "mdwb.ocr-layout.v1", "width": 100, "height": 80,
+            "lines": [{"text": text, "left": 3, "top": 12, "width": 65, "height": 20}],
+        })
 
     monkeypatch.setattr(tesseract, "probe_identity", probe)
     monkeypatch.setattr(tesseract, "recognize_tile", recognize)
@@ -194,11 +203,24 @@ async def test_real_scanned_pdf_citation_and_frozen_reprocess(local, tmp_path, m
             assert first_text.index("7319") < first_text.index("4826")
             cite = await client.post(f"/jobs/{first}/cite", json={"span": "4826"})
             assert cite.is_success and cite.json()["page_number"] == 2, cite.text
+            evidence = cite.json()
+            assert evidence["support"] == "ocr_line"
+            assert 80 <= evidence["y0_px"] < evidence["y1_px"] < 165
+            assert "artifact/ocr_layout.json" in manifest["artifact_sha256"]
+            layout_path = store.resolve_artifact(first, "artifact/ocr_layout.json")
+            saved_layout = layout_path.read_bytes()
+            layout_path.write_bytes(b"[]")
+            changed = await client.post(f"/jobs/{first}/cite", json={"span": "4826"})
+            assert changed.status_code == 409 and changed.json()["detail"]["code"] == "source_mismatch"
+            layout_path.write_bytes(saved_layout)
             child = await client.post(f"/jobs/{first}/reprocess", json={"ocr_policy": "tesseract"})
             assert child.is_success, child.text
             second = child.json()["new_job_id"]
             await _done(client, second)
             assert "4826" in store.read_markdown(second) and len(downloads) == 1
+            repeated = await client.post(f"/jobs/{second}/cite", json={"span": "4826"})
+            assert repeated.is_success and repeated.json()["support"] == "ocr_line", repeated.text
+            assert (repeated.json()["y0_px"], repeated.json()["y1_px"]) == (evidence["y0_px"], evidence["y1_px"])
     finally:
         await manager.shutdown()
         await store.aclose()

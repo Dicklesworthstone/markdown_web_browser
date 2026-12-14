@@ -19,6 +19,8 @@ if TYPE_CHECKING:
 
 USER_AGENT = "markdown_web_browser (+https://github.com/Dicklesworthstone/markdown_web_browser)"
 MAX_REDIRECTS = 5
+AUTO_DETECT_TIMEOUT_SECONDS = 5.0
+AUTO_DETECT_VERSION = "http-pdf-signature-v1"
 
 
 def renderer_version() -> str:
@@ -70,16 +72,28 @@ def _target(url: str, base: httpx.URL | None = None) -> httpx.URL:
     return target.copy_with(fragment=None)
 
 
-async def fetch_pdf(url: str, policy: NetworkPolicy) -> tuple[bytes, str, dict[str, object], int]:
-    """Stream one bounded PDF. Resolve and pin connections even after redirects."""
+async def fetch_pdf(
+    url: str, policy: NetworkPolicy, *, auto_detect: bool = False,
+) -> tuple[bytes, str, dict[str, object], int] | None:
+    """Stream one bounded PDF. Resolve and pin connections even after redirects.
+
+    Automatic detection examines the response signature, including for opaque
+    download URLs and incorrectly labeled PDFs. A non-PDF response closes after
+    its first distinguishing bytes; the caller can then use Chromium. Once a
+    response declares or starts with a PDF signature, download failures must
+    stay failures instead of silently producing a browser's PDF viewer image.
+    """
     from app.pdf_raster import MAX_PDF_BYTES
 
     target = _target(url)
     pinned = PinnedNetworkBackend(policy)
     backend = httpcore.AsyncConnectionPool(network_backend=pinned, http2=True)
     visited: set[str] = set()
+    pdf_response = not auto_detect
+    started = asyncio.get_running_loop().time()
+    timeout = AUTO_DETECT_TIMEOUT_SECONDS if auto_detect else 30
     try:
-        async with asyncio.timeout(30), backend as client:
+        async with asyncio.timeout(timeout) as deadline, backend as client:
             for redirects in range(MAX_REDIRECTS + 1):
                 if str(target) in visited:
                     raise ValueError("PDF redirect loop")
@@ -87,7 +101,10 @@ async def fetch_pdf(url: str, policy: NetworkPolicy) -> tuple[bytes, str, dict[s
                 headers = {
                     "Host": target.netloc.decode("ascii"),
                     "User-Agent": USER_AGENT,
-                    "Accept": "application/pdf",
+                    "Accept": (
+                        "application/pdf, text/html;q=0.9, */*;q=0.8"
+                        if auto_detect else "application/pdf"
+                    ),
                     "Accept-Encoding": "identity",
                 }
                 async with client.stream("GET", str(target), headers=list(headers.items())) as response:
@@ -98,32 +115,60 @@ async def fetch_pdf(url: str, policy: NetworkPolicy) -> tuple[bytes, str, dict[s
                             raise ValueError("Expected a single PDF redirect location")
                         target = _target(locations[0], target)
                         continue
+                    content_type = fields.get("content-type", "").partition(";")[0].strip().lower()
+                    if content_type == "application/pdf":
+                        pdf_response = True
+                        deadline.reschedule(started + 30)
                     if response.status != 200:
+                        if auto_detect and not pdf_response:
+                            return None
                         raise ValueError(f"PDF request returned HTTP {response.status}")
                     if fields.get("content-encoding", "identity").lower() != "identity":
+                        if auto_detect and not pdf_response:
+                            return None
                         raise ValueError("Unsupported PDF content encoding")
                     size = fields.get("content-length")
-                    if size and (not size.isdecimal() or int(size) > MAX_PDF_BYTES):
+                    excessive_size = bool(
+                        size and (not size.isdecimal() or int(size) > MAX_PDF_BYTES)
+                    )
+                    if pdf_response and excessive_size:
                         raise ValueError("Invalid or excessive PDF content length")
                     data = bytearray()
                     async for chunk in response.aiter_stream():
+                        if len(data) < 5:
+                            signature = data + chunk[:5 - len(data)]
+                            if not b"%PDF-".startswith(signature):
+                                if auto_detect and not pdf_response:
+                                    return None
+                                raise ValueError("Response is not a PDF document")
+                            if len(signature) == 5:
+                                pdf_response = True
+                                deadline.reschedule(started + 30)
+                                if excessive_size:
+                                    raise ValueError("Invalid or excessive PDF content length")
                         if len(data) + len(chunk) > MAX_PDF_BYTES:
                             raise ValueError("PDF exceeds the download limit")
                         data.extend(chunk)
-                        if len(data) >= 5 and not data.startswith(b"%PDF-"):
-                            raise ValueError("Response is not a PDF document")
                     if not data.startswith(b"%PDF-"):
+                        if auto_detect and not pdf_response:
+                            return None
                         raise ValueError("Response is not a PDF document")
                     return bytes(data), str(target), pinned.summary(), redirects
     except TimeoutError as exc:
+        if auto_detect and not pdf_response:
+            return None
         raise ValueError("PDF download timed out") from exc
     except (httpcore.NetworkError, httpcore.ProtocolError, httpcore.TimeoutException, OSError) as exc:
+        if auto_detect and not pdf_response:
+            return None
         raise ValueError("PDF download failed") from exc
     raise ValueError("Too many PDF redirects")
 
 
-async def capture_pdf(config: CaptureConfig, settings: Settings) -> CaptureResult:
-    """Render one independent source tile per page without starting Chromium."""
+async def capture_pdf(
+    config: CaptureConfig, settings: Settings, *, auto_detect: bool = False,
+) -> CaptureResult | None:
+    """Render PDF pages without Chromium, or return None for auto-detected HTML."""
     from app.auth import current_owner
     from app.capture import CaptureManifest, CaptureResult, ScrollPolicy, SweepStats
     from app.pdf_raster import render_pdf
@@ -133,9 +178,12 @@ async def capture_pdf(config: CaptureConfig, settings: Settings) -> CaptureResul
     start = time.perf_counter()
     config.report_stage("NAVIGATING")
     owner = config.owner if config.owner is not None else current_owner()
-    data, document_url, policy, redirects = await fetch_pdf(
-        config.url, network_policy(settings, owner=owner),
+    downloaded = await fetch_pdf(
+        config.url, network_policy(settings, owner=owner), auto_detect=auto_detect,
     )
+    if downloaded is None:
+        return None
+    data, document_url, policy, redirects = downloaded
     config.report_stage("CAPTURING")
     long_side_px = config.long_side_px or settings.browser.long_side_px
     links: list[tuple[int, str]] = []
@@ -178,4 +226,6 @@ async def capture_pdf(config: CaptureConfig, settings: Settings) -> CaptureResul
             "renderer": "pdfium", "pypdfium2_version": renderer_version(),
         },
     )
+    if auto_detect:
+        manifest.navigation["pdf_detection"] = AUTO_DETECT_VERSION
     return CaptureResult(tiles=tiles, manifest=manifest, document_url=document_url)

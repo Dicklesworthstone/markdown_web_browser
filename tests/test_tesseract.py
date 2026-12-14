@@ -10,19 +10,22 @@ import re
 import shutil
 import sys
 from textwrap import dedent
+from typing import Any
 
 import mistune
 from PIL import Image, ImageDraw, ImageFont
 import pytest
 
-from app.citations import inline_markdown_links
+from app.citations import CitationError, _literal_span_bounds, _ocr_line_band, inline_markdown_links
 from app.stitch import stitch_markdown
 from app.tesseract import (
     TesseractError,
+    _parse_tsv,
     probe_identity,
     probe_version,
     recognize_tile,
     validate_language,
+    validate_layout,
 )
 
 
@@ -53,6 +56,18 @@ async def test_real_engine_reads_pages_blanks_and_rejects_missing_languages():
     assert "Invoice number 7359" in text
     assert "483 dollars" in text
     assert "\n\nAnother good line" in text
+    recognized = await recognize_tile(
+        png(), executable="tesseract", language="eng", timeout_seconds=10, include_layout=True,
+    )
+    assert "Invoice number 7359" in recognized.markdown
+    assert (recognized.layout["width"], recognized.layout["height"]) == (720, 340)
+    invoice = next(line for line in recognized.layout["lines"] if "7359" in line["text"])
+    assert 19 <= invoice["top"] < 45 and invoice["top"] + invoice["height"] < 75
+    assert invoice["left"] >= 32 and invoice["width"] < 600
+    empty = await recognize_tile(
+        png(blank=True), executable="tesseract", language="eng", timeout_seconds=10, include_layout=True,
+    )
+    assert empty.markdown == "" and empty.layout["lines"] == []
     assert not await recognize_tile(
         png(blank=True), executable="tesseract", language="eng", timeout_seconds=10
     )
@@ -64,6 +79,79 @@ async def test_real_engine_reads_pages_blanks_and_rejects_missing_languages():
         )
     with pytest.raises(TesseractError):
         await recognize_tile(png()[:30], executable="tesseract", language="eng", timeout_seconds=10)
+
+
+def tsv(*rows: str) -> bytes:
+    header = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext"
+    return (header + "\n1\t1\t0\t0\t0\t0\t0\t0\t720\t340\t-1\t\n" + "\n".join(rows) + "\n").encode()
+
+
+def test_tsv_preserves_reading_order_paragraphs_literal_text_and_word_union():
+    result = _parse_tsv(tsv(
+        "5\t1\t1\t1\t1\t1\t32\t19\t180\t30\t95.2\tInvoice",
+        "5\t1\t1\t1\t1\t2\t225\t20\t90\t28\t87\t7359",
+        "5\t1\t1\t1\t2\t1\t32\t70\t180\t30\t90\t**total**",
+        "5\t1\t2\t1\t1\t1\t32\t220\t180\t30\t90\t# Heading",
+    ), 720, 340)
+    assert result.markdown == "Invoice 7359\n\\*\\*total\\*\\*\n\n\\# Heading"
+    assert result.layout["lines"][0] == {
+        "text": "Invoice 7359", "left": 32, "top": 19, "width": 283, "height": 30,
+    }
+    validate_layout(result.layout, result.markdown)
+    with pytest.raises(TesseractError, match="evidence"):
+        validate_layout(result.layout, "An unrelated transcription")
+
+
+@pytest.mark.parametrize("row", [
+    "5\t1\t1\t1\t1\t1\t700\t19\t180\t30\t90\toutside",
+    "5\t1\t1\t1\t1\t1\t32\t330\t180\t30\t90\toutside",
+    "5\t1\t1\t1\t1\t1\t-1\t19\t180\t30\t90\tnegative",
+    "5\t1\t1\t1\t1\t1\t32\t19\t180\t30\tnan\tinvalid",
+    "5\t2\t1\t1\t1\t1\t32\t19\t180\t30\t90\twrong page",
+    "5\t1\t0\t1\t1\t1\t32\t19\t180\t30\t90\tno block",
+    "5\t1\t1\t1\t1\t1\t32\t19\t180\t30\t90\tbad\tcolumn",
+    "unexpected columns",
+])
+def test_tsv_rejects_invalid_or_out_of_bounds_evidence(row):
+    with pytest.raises(TesseractError):
+        _parse_tsv(tsv(row), 720, 340)
+
+
+def test_tsv_refuses_conflicting_pages_and_reused_line_identifiers():
+    with pytest.raises(TesseractError, match="dimensions"):
+        _parse_tsv(tsv(), 721, 340)
+    with pytest.raises(TesseractError, match="order"):
+        _parse_tsv(tsv(
+            "5\t1\t1\t1\t1\t1\t32\t19\t180\t30\t90\tfirst",
+            "5\t1\t1\t1\t2\t1\t32\t70\t180\t30\t90\tsecond",
+            "5\t1\t1\t1\t1\t2\t225\t19\t90\t30\t90\treordered",
+        ), 720, 340)
+
+
+def test_ocr_line_citation_requires_unique_literal_text_and_verified_geometry():
+    result = _parse_tsv(tsv(
+        "5\t1\t1\t1\t1\t1\t32\t19\t360\t30\t95\thttps://example.test",
+        "5\t1\t1\t1\t2\t1\t32\t70\t180\t30\t90\tTotal 58",
+        "5\t1\t2\t1\t1\t1\t32\t220\t180\t30\t90\tTotal 58",
+    ), 720, 340)
+    tile = {"index": 0, "sha256": "a" * 64, "width": 720, "height": 340}
+    layout: dict[str, Any] = {"tile_index": 0, "tile_sha256": tile["sha256"], **result.layout}
+    assert _ocr_line_band("example.test", tile, [layout]) == (19, 49)
+    assert _ocr_line_band("Total 58", tile, [layout]) is None
+    assert _ocr_line_band("https&#58;//example.test", tile, [layout]) == (19, 49)
+    assert _ocr_line_band("#58", tile, [layout]) is None
+    document = "58 https&#58;//example.test"
+    assert _literal_span_bounds(document, 0, 2)
+    start = document.index("58", 2)
+    assert not _literal_span_bounds(document, start, start + 2)
+    assert not _literal_span_bounds("&lt;script&gt;", 1, 3)
+    assert not _literal_span_bounds(r"\# Heading", 0, 1)
+    with pytest.raises(CitationError) as mismatch:
+        _ocr_line_band("example.test", tile, [{**layout, "tile_sha256": "b" * 64}])
+    assert mismatch.value.code == "source_mismatch"
+    malformed = {**layout, "lines": [{**layout["lines"][0], "top": 339}]}
+    with pytest.raises(CitationError):
+        _ocr_line_band("example.test", tile, [malformed])
 
 
 def program(root: Path, body: str) -> str:

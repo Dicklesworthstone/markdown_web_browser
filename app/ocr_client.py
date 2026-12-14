@@ -482,6 +482,7 @@ class SubmitTilesResult:
     served_model: str | None = None
     prompt_template: str | None = None
     reused_tiles: int = 0
+    ocr_layouts: list[dict[str, Any] | None] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -1492,6 +1493,7 @@ async def _submit_tesseract(
         raise ValueError("Tesseract requires the configured local language")
     capacity = SharedResourceCapacity(settings.storage.db_path, ocr.global_max_concurrency, resource="ocr")
     chunks = [""] * len(requests)
+    layouts: list[dict[str, Any] | None] = [None] * len(requests)
     telemetry: list[OCRBatchTelemetry] = []
     try:
         async with async_capacity_slot(capacity) as lease:
@@ -1508,6 +1510,7 @@ async def _submit_tesseract(
 
         def accept(index: int, batch: _BatchResult) -> None:
             chunks[index] = batch.markdown[0]
+            layouts[index] = batch.ocr_layout
             telemetry.append(batch.telemetry)
             on_chunk(index, requests[index], chunks[index])
             on_progress(len(telemetry), {
@@ -1529,15 +1532,15 @@ async def _submit_tesseract(
             for index, request in pending:
                 async with async_capacity_slot(capacity) as slot:
                     started = time.perf_counter()
-                    text = await recognize_tile(
+                    recognized = await recognize_tile(
                         request.tile_bytes, executable=ocr.tesseract_executable,
                         language=ocr.tesseract_language, timeout_seconds=ocr.tesseract_timeout_seconds,
-                        inherited_fds=slot.inherited_fds,
+                        inherited_fds=slot.inherited_fds, include_layout=True,
                     )
                     tile_ids = (request.tile_id,)
                     batch = _BatchResult(
-                        tile_ids=tile_ids, markdown=[text], served_model=ocr.model,
-                        prompt_template="tesseract-text",
+                        tile_ids=tile_ids, markdown=[recognized.markdown], served_model=ocr.model,
+                        prompt_template="tesseract-tsv", ocr_layout=recognized.layout,
                         telemetry=OCRBatchTelemetry(
                             tile_ids=tile_ids, latency_ms=int((time.perf_counter() - started) * 1000),
                             status_code=0, request_id=None, payload_bytes=len(request.tile_bytes),
@@ -1565,7 +1568,8 @@ async def _submit_tesseract(
             "cli_version": version, "recognizer_sha256": digest,
             "language": ocr.tesseract_language, "model_inference_verified": bool(telemetry),
         },
-        served_model=ocr.model, prompt_template="tesseract-text", reused_tiles=reused,
+        served_model=ocr.model, prompt_template="tesseract-tsv", reused_tiles=reused,
+        ocr_layouts=layouts,
     )
 
 
@@ -1792,6 +1796,7 @@ class _BatchResult:
     telemetry: OCRBatchTelemetry
     served_model: str | None = None
     prompt_template: str | None = None
+    ocr_layout: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1849,9 +1854,9 @@ def _checkpoint_identity(
             raise ValueError("Tesseract checkpoints require a verified installation")
         identity["request"] = {
             "recognizer_sha256": local_fingerprint, "language": settings.ocr.tesseract_language,
-            "protocol": "tesseract-text-v1",
+            "protocol": "tesseract-tsv-v2",
         }
-        allowed_models = {(model, "tesseract-text")}
+        allowed_models = {(model, "tesseract-tsv")}
     elif native_remote:
         identity["request"] = remote_request_identity(
             model=model, settings=settings.ocr, backend_mode=backend.backend_mode,
@@ -1889,10 +1894,18 @@ def _checkpoint_identity(
 def _validated_checkpoint(identity: _CheckpointIdentity, result: Any) -> _BatchResult:
     """Restore only a full, successful receipt belonging to the exact request."""
     invalid = OCRCheckpointError("Stored OCR tile checkpoint is invalid")
-    if not isinstance(result, dict) or set(result) != {
-        "markdown", "telemetry", "served_model", "prompt_template",
-    } or not isinstance(result["markdown"], str):
+    expected_fields = {"markdown", "telemetry", "served_model", "prompt_template"}
+    if identity.local_process:
+        expected_fields.add("ocr_layout")
+    if not isinstance(result, dict) or set(result) != expected_fields or not isinstance(result["markdown"], str):
         raise invalid
+    if identity.local_process:
+        from app.tesseract import TesseractError, validate_layout
+
+        try:
+            validate_layout(result["ocr_layout"], result["markdown"])
+        except TesseractError as exc:
+            raise invalid from exc
     telemetry = result["telemetry"]
     if not isinstance(telemetry, dict) or set(telemetry) != {
         "tile_ids", "latency_ms", "status_code", "request_id", "payload_bytes", "attempts",
@@ -1941,6 +1954,7 @@ def _validated_checkpoint(identity: _CheckpointIdentity, result: Any) -> _BatchR
             reused=False,
         ),
         served_model=result["served_model"], prompt_template=result["prompt_template"],
+        ocr_layout=result.get("ocr_layout"),
     )
 
 
@@ -1984,6 +1998,8 @@ async def _save_checkpoint(
             "telemetry": {**asdict(batch.telemetry), "tile_ids": list(batch.telemetry.tile_ids)},
             "served_model": batch.served_model, "prompt_template": batch.prompt_template,
         }
+        if batch.ocr_layout is not None:
+            result["ocr_layout"] = batch.ocr_layout
         if batch.tile_ids != (identity.tile_id,) or len(batch.markdown) != 1:
             raise OCRCheckpointError("OCR tile checkpoint has an unexpected response identity")
         _validated_checkpoint(identity, result)

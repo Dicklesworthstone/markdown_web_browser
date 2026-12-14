@@ -14,8 +14,20 @@ Development: http://localhost:8000
 `POST /jobs` accepts `capture_mode`. The default `screenshot` keeps Chromium
 capture unchanged. Use `pdf` for a direct PDF download, including an opaque
 URL such as `/download?id=7`. With `auto`, a decoded URL path ending in
-`.pdf` (case insensitive) selects PDF input. Query strings and fragments
-do not affect detection. Other paths go straight to Chromium.
+`.pdf` (case insensitive) selects PDF input immediately. Other anonymous
+URLs receive a bounded GET that checks the actual `%PDF-` signature, including
+after redirects and when the server uses `application/octet-stream` or the
+wrong content type. Detected PDFs continue downloading from that same response.
+Other responses close early and proceed to Chromium; an ordinary HTML capture
+therefore makes an additional GET in auto mode. Detection waits at most five
+seconds before falling back to Chromium. After identifying a PDF, the full
+download has a 30-second deadline and failures remain failures. A response
+declaring `application/pdf` must contain a valid PDF signature.
+
+Auto mode with a saved browser profile goes directly to Chromium for other
+paths, without an anonymous detection request. Explicit PDF mode and `.pdf`
+auto requests still reject browser profiles. Use `screenshot` when you want
+browser navigation without document detection.
 
 ```json
 {
@@ -839,7 +851,9 @@ from table preview or `--table` options.
 
 The fields remain optional. Without `start_char`, the span must occur exactly once in eligible captured content; repeated text returns HTTP 409 and `code: ambiguous_span`. With an offset, repeated text can resolve to its particular source tile. Selecting generated provenance comments, crossing a provenance boundary, or selecting a generated link destination still fails with `source_unavailable`. Source-like comments and appendix headings inside fenced code are literal captured examples and do not change provenance. When code contains a marker matching an actual captured tile, the server refuses uncertain attribution with `source_unavailable` rather than assigning text to the preceding tile.
 
-Successful responses include the verified document/tile SHA-256 values, the selected half-open `start_char`/`end_char` range, the tile path, and `support`. `dom_element` support includes a corroborated pixel band and highlight URL; `tile` support verifies the whole source tile without claiming an exact visual text box. Tile bytes and geometry must agree with stored provenance. The CLI preserves the same checks:
+Successful responses include the verified document/tile SHA-256 values, the selected half-open `start_char`/`end_char` range, the tile path, and `support`. `dom_element` support includes a corroborated pixel band and highlight URL. Local Tesseract captures can return `ocr_line`, with `y0_px` and `y1_px` bounding the matching recognized line in the saved PNG. This also works for scanned PDF pages and frozen-source OCR reruns. It identifies the whole line, not individual characters or words.
+
+OCR line evidence is saved in `artifact/ocr_layout.json` and bound to the image and published artifact hashes. Altered evidence returns `409 source_mismatch`. Repeated matching lines, spans across lines, and selections cutting through generated Markdown escapes or entities do not receive an OCR line highlight. `tile` support verifies the whole source tile when a unique visual band is unavailable. Tile bytes and geometry must agree with stored provenance. The CLI preserves the same checks:
 
 ```bash
 mdwb agent cite --start-char 184 --markdown-sha256 <sha256> -- <job-id> 'Revenue grew 12%.'

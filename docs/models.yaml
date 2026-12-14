@@ -64,7 +64,7 @@ tesseract:
   long_side_px: 4096
   fp8_preferred: false
   max_tiles_in_flight: 2
-  prompt_template: "tesseract-text"
+  prompt_template: "tesseract-tsv"
 
 focr:
   provider: "franken_ocr"

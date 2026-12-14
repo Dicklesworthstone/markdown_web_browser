@@ -593,6 +593,10 @@ class RunPaths:
     def dom_overlay_path(self) -> Path:
         return self.artifacts_dir / "dom_overlay.json"
 
+    @property
+    def ocr_layout_path(self) -> Path:
+        return self.artifacts_dir / "ocr_layout.json"
+
     @classmethod
     def from_record(cls, record: RunRecord | Any) -> RunPaths:
         raw_root = getattr(record, "cache_path", None) or getattr(record, "artifact_root", None)
@@ -1066,15 +1070,23 @@ class Store:
     @staticmethod
     def _ocr_checkpoint_json(result: Mapping[str, Any], *, tile_id: str) -> bytes:
         """Validate complete provider output before retaining bounded canonical bytes."""
-        if not isinstance(result, Mapping) or set(result) != {
-            "markdown", "telemetry", "served_model", "prompt_template",
-        }:
+        expected_fields = {"markdown", "telemetry", "served_model", "prompt_template"}
+        if isinstance(result, Mapping) and result.get("prompt_template") == "tesseract-tsv":
+            expected_fields.add("ocr_layout")
+        if not isinstance(result, Mapping) or set(result) != expected_fields:
             raise ValueError("Invalid OCR checkpoint result fields")
         markdown, telemetry = result["markdown"], result["telemetry"]
         if not isinstance(markdown, str):
             raise ValueError("OCR checkpoint Markdown must be a complete string")
         if len(markdown) > OCR_TILE_CHECKPOINT_MAX_BYTES:
             raise ValueError("OCR checkpoint result exceeds the 20 MiB limit")
+        if "ocr_layout" in result:
+            from app.tesseract import TesseractError, validate_layout
+
+            try:
+                validate_layout(result["ocr_layout"], markdown)
+            except TesseractError as exc:
+                raise ValueError("Invalid OCR checkpoint line evidence") from exc
         if not isinstance(telemetry, Mapping) or set(telemetry) != {
             "tile_ids", "latency_ms", "status_code", "request_id", "payload_bytes",
             "attempts", "requested_model", "served_model", "usage", "reused",
@@ -1094,7 +1106,7 @@ class Store:
         status = telemetry["status_code"]
         if type(status) is not int:
             raise ValueError("Invalid OCR checkpoint status")
-        if result["prompt_template"] == "tesseract-text":
+        if result["prompt_template"] in ("tesseract-text", "tesseract-tsv"):
             if (
                 status != 0 or not requested.startswith("tesseract:")
                 or result["served_model"] != requested or telemetry["served_model"] != requested
@@ -3026,7 +3038,7 @@ class Store:
         files = [paths.markdown_path]
         for path in (
             paths.artifacts_manifest_path, paths.tile_manifest_path, paths.links_path,
-            paths.dom_snapshot_path, paths.dom_overlay_path,
+            paths.dom_snapshot_path, paths.dom_overlay_path, paths.ocr_layout_path,
         ):
             if path.is_file():
                 files.append(path)
@@ -3801,6 +3813,18 @@ class Store:
         except Exception:
             return []
         return [dict(item) for item in raw if isinstance(item, Mapping)] if isinstance(raw, list) else []
+
+    def write_ocr_layout(self, *, job_id: str, layout: list[dict[str, Any]]) -> Path | None:
+        """Persist this attempt's derived evidence before publishing its manifest hashes."""
+        paths = self._paths_for_job(job_id)
+        path = paths.ocr_layout_path
+        if path.is_symlink():
+            raise ValueError("OCR evidence must not be a symbolic link")
+        if not layout and not path.exists():
+            return None
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(layout, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+        return path
 
     def write_tiles(
         self,
@@ -4743,6 +4767,7 @@ class Store:
             paths.links_path,
             paths.dom_snapshot_path,
             paths.dom_overlay_path,
+            paths.ocr_layout_path,
             paths.artifacts_manifest_path,
             paths.tile_manifest_path,
             paths.tiles_dir,

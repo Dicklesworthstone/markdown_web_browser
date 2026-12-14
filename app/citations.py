@@ -33,7 +33,7 @@ class SpanCitation(BaseModel):
     tile_sha256: str
     source_y_offset: float | None
     path: str
-    support: Literal["tile", "dom_element"]
+    support: Literal["tile", "dom_element", "ocr_line"]
     y0_px: int | None = None
     y1_px: int | None = None
     highlight: str | None = None
@@ -696,6 +696,62 @@ def _published_rows(
     return rows
 
 
+_ENCODED_CHARACTER = re.compile(r"\\[!\"#$%&'()*+,\-./:;<=>?@\[\]\\^_`{|}~]|&(?:#[0-9]+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);")
+
+
+def _literal_span_bounds(text: str, start: int, end: int) -> bool:
+    """An OCR quote cannot consist of only generated entity/escape bytes."""
+    for match in _ENCODED_CHARACTER.finditer(text):
+        if match.start() >= end:
+            break
+        if match.start() < start < match.end() or match.start() < end < match.end():
+            return False
+    return True
+
+
+def _ocr_line_band(
+    span: str, tile: dict[str, Any], layouts: list[dict[str, Any]],
+) -> tuple[int, int] | None:
+    """Highlight only an exact, unambiguous recognized line on this verified PNG."""
+    rows = [row for row in layouts if row.get("tile_index") == tile["index"]]
+    if not rows:
+        return None
+    invalid = CitationError(409, "source_mismatch", "OCR line evidence disagrees with the source tile")
+    if len(rows) != 1:
+        raise invalid
+    row = rows[0]
+    if (
+        type(row.get("tile_index")) is not int or row.get("tile_sha256") != tile["sha256"]
+        or (row.get("width"), row.get("height")) != (tile["width"], tile["height"])
+        or set(row) != {"tile_index", "tile_sha256", "schema", "width", "height", "lines"}
+    ):
+        raise invalid
+    from app.tesseract import TesseractError, validate_layout
+
+    layout = {key: value for key, value in row.items() if key not in {"tile_index", "tile_sha256"}}
+    try:
+        lines = layout["lines"]
+        if not isinstance(lines, list) or any(not isinstance(line, dict) for line in lines):
+            raise invalid
+        validate_layout(layout, "\n".join(line.get("text", "") for line in lines))
+    except (TesseractError, TypeError) as exc:
+        raise invalid from exc
+    # Do not guess across line breaks or pick the first repeated occurrence.
+    # A line band deliberately makes no claim about individual word boxes.
+    matches = []
+    for line in lines:
+        start = line["text"].find(span)
+        while start >= 0:
+            if _literal_span_bounds(line["text"], start, start + len(span)):
+                matches.append(line)
+                break
+            start = line["text"].find(span, start + 1)
+    if len(matches) != 1:
+        return None
+    line = matches[0]
+    return line["top"], line["top"] + line["height"]
+
+
 def cite_span(
     store: Store,
     job_id: str,
@@ -739,8 +795,9 @@ def cite_span(
         if hashes else store.read_artifacts(job_id)
     )
     known_sources = artifact_source_identities(artifacts)
+    markdown = markdown_bytes.decode("utf-8")
     position, index, digest, marker = _locate_span(
-        markdown_bytes.decode("utf-8"), span, start_char=start_char, known_sources=known_sources,
+        markdown, span, start_char=start_char, known_sources=known_sources,
     )
     path = f"artifact/tiles/tile_{index:04d}.png"
     tiles = [t for t in artifacts if isinstance(t, dict) and t.get("index") == index]
@@ -766,14 +823,22 @@ def cite_span(
         overlays = _published_rows(store, job_id, overlay_path, hashes) if overlay_path in hashes else []
     else:
         overlays = store.read_dom_overlay(job_id)
-    band = _element_band(span, tile, overlays)
+    layout_path = "artifact/ocr_layout.json"
+    layouts = _published_rows(store, job_id, layout_path, hashes) if hashes and layout_path in hashes else []
+    literal = _literal_span_bounds(markdown, position, position + len(span))
+    band = _ocr_line_band(span, tile, layouts) if literal else None
+    support: Literal["tile", "dom_element", "ocr_line"] = "ocr_line" if band else "tile"
+    if band is None and literal:
+        band = _element_band(span, tile, overlays)
+        if band:
+            support = "dom_element"
     if band is None:
         semantic = manifest.get("semantic_post_summary") or {}
         if semantic.get("applied"):
             raise CitationError(
                 409,
                 "source_unavailable",
-                "Post-processed text needs independent DOM support on the cited tile",
+                "Post-processed text needs independent OCR line or DOM support on the cited tile",
             )
     start, end = band or (None, None)
     highlight = None
@@ -793,7 +858,7 @@ def cite_span(
         tile_sha256=digest,
         source_y_offset=source_y if math.isfinite(source_y) else None,
         path=path,
-        support="dom_element" if band else "tile",
+        support=support,
         y0_px=start,
         y1_px=end,
         highlight=highlight,

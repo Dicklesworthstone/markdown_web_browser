@@ -120,7 +120,10 @@ class JobCreateRequest(_PriorityRequest):
     # Omit the original default to preserve durable request and retry identities.
     capture_mode: CaptureMode = Field(
         default="screenshot", exclude_if=lambda value: value == "screenshot",
-        description="Use Chromium, render a PDF directly, or choose PDF for .pdf URL paths in auto mode",
+        description=(
+            "Use Chromium, render a PDF directly, or detect PDFs from URL paths "
+            "and anonymous HTTP responses in auto mode"
+        ),
     )
 
     @model_validator(mode="after")

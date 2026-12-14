@@ -260,6 +260,9 @@ class CaptureResult:
     abandoned_tiles: List[TileSlice] = field(default_factory=list)
     dom_overlay: list[dict[str, object]] = field(default_factory=list)
     document_url: str | None = None
+    # Derived OCR evidence is intentionally absent from the immutable browser
+    # source checkpoint; each OCR attempt publishes its own line geometry.
+    ocr_layout: list[dict[str, Any]] = field(default_factory=list)
 
 
 _SOURCE_MANIFEST_ADAPTER = TypeAdapter(CaptureManifest)
@@ -615,11 +618,21 @@ async def capture_tiles(config: CaptureConfig) -> CaptureResult:
 
 async def _capture_tiles(config: CaptureConfig, settings: Settings) -> CaptureResult:
     """Own the admitted browser and its resources through their final cleanup."""
+    start = time.perf_counter()
     if uses_pdf_capture(config.url, config.capture_mode):
         from app.pdf_capture import capture_pdf
 
-        return await capture_pdf(config, settings)
-    start = time.perf_counter()
+        result = await capture_pdf(config, settings)
+        assert result is not None  # Explicit PDF capture never falls back to Chromium.
+        return result
+    if config.capture_mode == "auto" and not (config.profile_id or config.profile_snapshot):
+        from app.pdf_capture import capture_pdf
+
+        # Probe only anonymous captures. An imported browser profile must never
+        # be replaced by an unauthenticated download with a different identity.
+        result = await capture_pdf(config, settings, auto_detect=True)
+        if result is not None:
+            return result
 
     blocklist_cfg = cached_blocklist(str(settings.browser.blocklist_path))
     warning_cfg = settings.warnings

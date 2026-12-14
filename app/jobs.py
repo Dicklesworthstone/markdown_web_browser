@@ -3988,10 +3988,17 @@ async def execute_capture_job(
             # Recovery independently checks the requested identity above.
             observed_settings = replace(
                 capture_settings,
-                browser=replace(
-                    capture_settings.browser,
-                    cft_version=capture_result.manifest.cft_version,
-                    browser_transport=capture_result.manifest.browser_transport,
+                # Auto capture can discover a PDF behind an extensionless URL.
+                # No browser build was observed in that case; preserve the
+                # request's dual-engine cache identity for subsequent hits.
+                browser=(
+                    capture_settings.browser
+                    if capture_result.manifest.browser_transport == "pdfium"
+                    else replace(
+                        capture_settings.browser,
+                        cft_version=capture_result.manifest.cft_version,
+                        browser_transport=capture_result.manifest.browser_transport,
+                    )
                 ),
             )
             capture_result.manifest.cache_seed = await _await_thread_write(
@@ -4210,6 +4217,8 @@ def _persist_capture_artifacts(
     # canonical artifact. An empty index clears old vectors without loading a
     # model or contacting a provider.
     storage.write_markdown(job_id=job_id, content=markdown, index_sections=False)
+    if isinstance(storage, Store):
+        storage.write_ocr_layout(job_id=job_id, layout=capture_result.ocr_layout)
     try:
         count = storage.index_markdown(
             job_id=job_id, markdown=markdown,
@@ -4504,6 +4513,18 @@ async def _run_ocr_pipeline(
         on_progress=report_progress,
         **submission_options,
     )
+    capture_result.ocr_layout = []
+    if ocr_output.ocr_layouts:
+        if len(ocr_output.ocr_layouts) != len(tiles):
+            raise ValueError("OCR line evidence does not match the captured tiles")
+        for tile, layout in zip(tiles, ocr_output.ocr_layouts, strict=True):
+            if layout is None:
+                continue
+            if (layout["width"], layout["height"]) != (tile.width, tile.height):
+                raise ValueError("OCR line geometry disagrees with the captured tile")
+            capture_result.ocr_layout.append({
+                "tile_index": tile.index, "tile_sha256": tile.sha256, **layout,
+            })
     capture_result.manifest.requested_ocr_policy = request.ocr_policy if request else None
     capture_result.manifest.selected_ocr_model = effective_settings.ocr.model
     capture_result.manifest.selected_ocr_policy = (
@@ -4771,7 +4792,7 @@ def _build_capture_config(request: JobCreateRequest, settings: Settings) -> Capt
     policy = resolve_model_policy(policy_name) if policy_name else None
     limit = policy.long_side_px if policy else settings.browser.long_side_px
     default_size = min(settings.browser.long_side_px, limit) if settings.ocr.local_engine else limit
-    if pdf:
+    if pdf or (request.capture_mode == "auto" and not request.profile_id):
         from app.pdf_raster import MAX_PDF_LONG_SIDE
 
         limit = min(limit, MAX_PDF_LONG_SIDE)
@@ -4870,6 +4891,15 @@ def _build_cache_seed(
     }
     if config.capture_mode != "screenshot":
         payload["capture_mode"] = config.capture_mode
+    if config.capture_mode == "auto" and not pdf and not config.profile_id:
+        from app.pdf_capture import AUTO_DETECT_VERSION, renderer_version
+
+        # Either renderer may be selected by the live response. Retain both
+        # versions even for HTML, so a formerly browser-only auto cache entry
+        # cannot hide an opaque PDF or reuse pages from another PDFium build.
+        payload["pdf_detection"] = {
+            "protocol": AUTO_DETECT_VERSION, "pypdfium2_version": renderer_version(),
+        }
     if pdf:
         from app.pdf_capture import renderer_version
 
@@ -4915,7 +4945,7 @@ def _build_cache_seed(
         payload["tesseract"] = {
             "executable": settings.ocr.tesseract_executable,
             "language": settings.ocr.tesseract_language,
-            "protocol": "tesseract-text-v1",
+            "protocol": "tesseract-tsv-v2",
         }
     elif not settings.ocr.remote_provider and not legacy_unbound_ocr:
         payload["compatible_ocr_routes"] = compatible_ocr_cache_fingerprints(settings)

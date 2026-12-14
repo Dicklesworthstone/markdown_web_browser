@@ -364,8 +364,9 @@ mdwb fetch https://finviz.com --watch
 ### Capture a PDF or a mix of documents and web pages
 
 Choose **PDF document** in the browser or dashboard for a direct PDF download.
-Choose **Auto (.pdf links)** for links ending in `.pdf`. The default **Web page**
-mode keeps using browser screenshots.
+Choose **Auto (web page or PDF)** for a mix of web pages and documents, including
+extensionless download URLs. The default **Web page** mode keeps using browser
+screenshots.
 
 ```bash
 mdwb fetch 'https://example.org/download?id=7' --capture-mode pdf
@@ -375,8 +376,11 @@ mdwb agent cite JOB_ID 'Exact sentence from the report'
 ```
 
 The same `--capture-mode` option works with `batch`, `crawl` and `agent follow`.
-In auto mode, detection uses the decoded URL path and ignores case, query
-parameters and fragments. Use explicit PDF mode for extensionless downloads.
+In auto mode, `.pdf` URL paths select PDF input immediately. Other anonymous
+URLs receive a bounded GET that checks the actual document signature and reuses
+that response for PDF rendering. HTML responses then proceed to Chromium, so
+auto mode makes an extra request for ordinary web pages. Saved browser profiles
+skip anonymous detection and keep using Chromium for extensionless paths.
 PDF inputs require a direct URL accessible without a saved login. Each page
 is rendered independently. Citations include a one-based page number and
 the hash of the page image. See the [API limits](docs/api.md#capturing-pdf-documents).

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+from dataclasses import dataclass
 import hashlib
 import math
 import os
@@ -14,6 +15,7 @@ import signal
 import stat
 import struct
 import threading
+from typing import Any, Literal, overload
 
 _MAX_TEXT_BYTES = 1024 * 1024
 _MAX_DIAGNOSTIC_BYTES = 64 * 1024
@@ -23,6 +25,103 @@ _PNG_PREFIX = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
 
 class TesseractError(RuntimeError):
     """A safe failure message without paths, OCR text, or child diagnostics."""
+
+
+@dataclass(slots=True)
+class TesseractResult:
+    """Literal Markdown and the recognized lines in input-image pixel coordinates."""
+
+    markdown: str
+    layout: dict[str, Any]
+
+
+def validate_layout(layout: Any, markdown: str) -> None:
+    """Refuse malformed or text-detached geometry, including restored checkpoints."""
+    invalid = TesseractError("Invalid Tesseract line evidence")
+    if not isinstance(layout, dict) or set(layout) != {"schema", "width", "height", "lines"}:
+        raise invalid
+    if layout["schema"] != "mdwb.ocr-layout.v1":
+        raise invalid
+    for key in ("width", "height"):
+        if type(layout[key]) is not int or not 1 <= layout[key] <= 4096:
+            raise invalid
+    lines = layout["lines"]
+    if not isinstance(lines, list) or len(lines) > 20000:
+        raise invalid
+    for line in lines:
+        if not isinstance(line, dict) or set(line) != {"text", "left", "top", "width", "height"}:
+            raise invalid
+        if (
+            not isinstance(line["text"], str) or not line["text"].strip()
+            or any(char in line["text"] for char in "\r\n\t\x00")
+            or any(type(line[key]) is not int for key in ("left", "top", "width", "height"))
+            or min(line["left"], line["top"]) < 0 or min(line["width"], line["height"]) <= 0
+            or line["left"] + line["width"] > layout["width"]
+            or line["top"] + line["height"] > layout["height"]
+        ):
+            raise invalid
+    if [line["text"] for line in lines] != [line for line in markdown.splitlines() if line]:
+        raise invalid
+
+
+def _parse_tsv(output: bytes, width: int, height: int) -> TesseractResult:
+    """Group actual word boxes into line bands without guessing text locations."""
+    rows = output.decode("utf-8").splitlines()
+    header = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext"
+    if not rows or rows[0] != header or b"\x00" in output:
+        raise TesseractError("Invalid Tesseract TSV output")
+    groups: dict[tuple[int, int, int], list[tuple[str, int, int, int, int]]] = {}
+    page_seen = False
+    previous = None
+    for row in rows[1:]:
+        values = row.split("\t", 11)
+        if len(values) != 12:
+            raise TesseractError("Invalid Tesseract TSV row")
+        level, page, block, paragraph, line, word, left, top, w, h = map(int, values[:10])
+        confidence = float(values[10])
+        text = values[11].strip()
+        if (
+            not 1 <= level <= 5 or page != 1
+            or min(block, paragraph, line, word, left, top, w, h) < 0
+            or left + w > width or top + h > height
+            or not math.isfinite(confidence) or not -1 <= confidence <= 100
+            or "\t" in text
+        ):
+            raise TesseractError("Tesseract word geometry is outside the source image")
+        if level == 1:
+            if page_seen or (left, top, w, h) != (0, 0, width, height):
+                raise TesseractError("Tesseract page dimensions disagree with the source image")
+            page_seen = True
+        if level != 5 or not text:
+            continue
+        if not page_seen or min(block, paragraph, line, word, w, h) <= 0:
+            raise TesseractError("Invalid Tesseract word evidence")
+        key = (block, paragraph, line)
+        if key in groups and key != previous:
+            raise TesseractError("Tesseract line order is ambiguous")
+        groups.setdefault(key, []).append((text, left, top, w, h))
+        previous = key
+    if not page_seen:
+        raise TesseractError("Tesseract output has no source page")
+    markdown: list[str] = []
+    lines = []
+    previous_paragraph = None
+    for key, words in groups.items():
+        text = _literal_markdown(" ".join(word[0] for word in words).encode("utf-8"))
+        left, top = min(word[1] for word in words), min(word[2] for word in words)
+        right = max(word[1] + word[3] for word in words)
+        bottom = max(word[2] + word[4] for word in words)
+        lines.append({"text": text, "left": left, "top": top, "width": right - left, "height": bottom - top})
+        if markdown and key[:2] != previous_paragraph:
+            markdown.append("")
+        markdown.append(text)
+        previous_paragraph = key[:2]
+    result = TesseractResult(
+        "\n".join(markdown),
+        {"schema": "mdwb.ocr-layout.v1", "width": width, "height": height, "lines": lines},
+    )
+    validate_layout(result.layout, result.markdown)
+    return result
 
 
 def validate_language(language: str) -> str:
@@ -246,6 +345,20 @@ def _literal_markdown(output: bytes) -> str:
     return text.replace("@", "&#64;")
 
 
+@overload
+async def recognize_tile(
+    png: bytes, *, executable: str, language: str, timeout_seconds: float,
+    inherited_fds: tuple[int, ...] = (), include_layout: Literal[False] = False,
+) -> str: ...
+
+
+@overload
+async def recognize_tile(
+    png: bytes, *, executable: str, language: str, timeout_seconds: float,
+    inherited_fds: tuple[int, ...] = (), include_layout: Literal[True],
+) -> TesseractResult: ...
+
+
 async def recognize_tile(
     png: bytes,
     *,
@@ -253,7 +366,8 @@ async def recognize_tile(
     language: str,
     timeout_seconds: float,
     inherited_fds: tuple[int, ...] = (),
-) -> str:
+    include_layout: bool = False,
+) -> str | TesseractResult:
     """Read a single bounded tile through stdin. Blank pages legitimately yield no text."""
     validate_language(language)
     # Tesseract accepts text lists of local filenames as well as image bytes.
@@ -269,9 +383,12 @@ async def recognize_tile(
     binary = _resolve(executable, timeout_seconds)
     try:
         async with asyncio.timeout(timeout_seconds):
-            output = await _command(
-                binary, ("stdin", "stdout", "-l", language, "--dpi", "150"), inherited_fds, png
-            )
+            args = ("stdin", "stdout", "-l", language, "--dpi", "150")
+            if include_layout:
+                args += ("tsv",)
+            output = await _command(binary, args, inherited_fds, png)
+            if include_layout:
+                return await asyncio.to_thread(_parse_tsv, output, width, height)
             return await asyncio.to_thread(_literal_markdown, output)
     except TimeoutError:
         raise TesseractError("Tesseract recognition timed out") from None

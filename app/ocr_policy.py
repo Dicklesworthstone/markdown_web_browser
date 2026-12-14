@@ -61,7 +61,7 @@ def resolve_model_policy(name: str) -> OCRModelPolicy:
             if policy.disabled:
                 raise ValueError(f"OCR policy {policy.key} is disabled")
             native_remote = policy.provider in {"openai", "anthropic", "gemini"}
-            local_templates = {"focr": "focr-native", "tesseract": "tesseract-text"}
+            local_templates = {"focr": "focr-native", "tesseract": "tesseract-tsv"}
             expected_prompt = local_templates.get(policy.key, "olmocr_v4")
             if policy.prompt_template != expected_prompt and not (
                 policy.key not in local_templates and native_remote and policy.prompt_template == "generic_ocr"
@@ -115,7 +115,7 @@ VALID_PROMPT_TEMPLATES = frozenset(
         PROMPT_TEMPLATE_GLM_OCR_DEFAULT,
         PROMPT_TEMPLATE_GENERIC_OCR,
         "focr-native",
-        "tesseract-text",
+        "tesseract-tsv",
     }
 )
 

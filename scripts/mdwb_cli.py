@@ -3805,7 +3805,7 @@ def agent_cite(
     ),
     json_output: bool = typer.Option(True, "--json/--text", help="Select JSON or human output."),
 ) -> None:
-    """Verify a quotation's source tile and optional DOM band against its captured revision."""
+    """Verify a quotation's source tile and available OCR line or DOM band."""
     def operation(outcome: dict[str, Any]) -> None:
         from app.citations import SpanCitation
         from app.schemas import CitationRequest
@@ -3840,7 +3840,7 @@ def agent_cite(
         outcome["data"] = data
         if data["support"] == "tile":
             outcome["status"] = "partial"
-            outcome["warnings"].append("Tile verified. A unique DOM element band is unavailable.")
+            outcome["warnings"].append("Tile verified. A unique OCR line or DOM element band is unavailable.")
     _run_agent("cite", operation, json_output=json_output, api_base=api_base)
 
 
