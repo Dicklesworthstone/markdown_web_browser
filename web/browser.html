@@ -78,7 +78,7 @@
             <label>Capture
                 <select id="capture-mode" name="capture_mode" title="PDF capture uses direct downloads without saved logins">
                     <option value="screenshot">Web page</option>
-                    <option value="auto">Auto (.pdf links)</option>
+                    <option value="auto">Auto (web page or PDF)</option>
                     <option value="pdf">PDF document</option>
                 </select>
             </label>
@@ -102,6 +102,8 @@
         </div>
         <div class="status-bar" id="status-bar">
             <div class="status-text" id="status-text" role="status" aria-live="polite">Ready</div>
+            <button id="reader-find" type="button" class="export-btn" aria-controls="reader-panel" aria-expanded="false" title="Find in this capture (Ctrl+F)" disabled>Find in page</button>
+            <button id="reader-toc" type="button" class="export-btn" aria-controls="reader-panel" aria-expanded="false" disabled>Contents</button>
             <button id="cite-selection" type="button" class="export-btn" aria-haspopup="dialog" hidden>Verify selection</button>
             <button id="source-open" type="button" class="export-btn" aria-haspopup="dialog" hidden>Source images</button>
             <div class="loading-spinner" id="loading-spinner" style="display: none;">
@@ -120,6 +122,25 @@
             <span id="capture-control-status" class="capture-control-status" role="status" aria-live="polite" hidden></span>
         </div>
 
+        <section id="reader-panel" class="reader-panel" aria-labelledby="reader-title" hidden>
+            <div class="reader-heading">
+                <h2 id="reader-title">Find in page</h2>
+                <button id="reader-close" type="button" class="export-btn" title="Close reading tools (Escape)">Close</button>
+            </div>
+            <form id="reader-search" role="search" autocomplete="off">
+                <label for="reader-query">Find captured text</label>
+                <input id="reader-query" type="search" maxlength="512" placeholder="Word or exact phrase" required>
+                <label class="reader-case"><input id="reader-case" type="checkbox"> Match case</label>
+                <button type="submit" class="export-btn">Find</button>
+            </form>
+            <div class="reader-pages">
+                <p id="reader-status" role="status" aria-live="polite"></p>
+                <button id="reader-previous" type="button" class="export-btn" disabled>Previous results</button>
+                <button id="reader-next" type="button" class="export-btn" disabled>Next results</button>
+            </div>
+            <ol id="reader-results" aria-label="Reading navigation"></ol>
+        </section>
+
         <!-- Main content area -->
         <div class="content-container">
             <!-- Rendered markdown view -->
@@ -130,7 +151,7 @@
                         <p>Enter a URL in the address bar above to capture and view any webpage as markdown.</p>
                         <h2>How it works:</h2>
                         <ol>
-                            <li>Choose Web page, PDF document, or Auto for links ending in .pdf</li>
+                            <li>Choose Web page, PDF document, or Auto to detect a linked PDF</li>
                             <li>Enter a URL and press Enter or click Go</li>
                             <li>The selected OCR policy extracts text from the captured pages</li>
                             <li>Use Saved captures to read a previous result without visiting the site again</li>

@@ -8,6 +8,8 @@ import { readSourceBytes, renderSafeHtml, setupAuthentication, setupProfiles, so
 const POLL_INTERVAL_MS = 1000; // Poll job status every second
 const MAX_POLL_ATTEMPTS = 600; // Max 10 minutes (600 seconds)
 const GOOGLE_SEARCH_URL = 'https://www.google.com/search?q=';
+const READER_FIND_LIMIT = 25;
+const READER_TOC_LIMIT = 50;
 const API_KEY_STORAGE_KEY = 'mdwb_api_key';
 let apiKeyOverride = null;
 
@@ -427,6 +429,9 @@ let savedController = null;
 let comparisonController = null;
 let sourceController = null;
 let sourceObjectUrl = null;
+let readerController = null;
+let readerPage = null;
+let readerHit = null;
 
 class CaptureStoppedError extends Error {}
 
@@ -458,6 +463,16 @@ const elements = {
     sourceDialog: null,
     sourceBtn: null,
     citeBtn: null,
+    readerFind: null,
+    readerToc: null,
+    readerPanel: null,
+    readerForm: null,
+    readerQuery: null,
+    readerCase: null,
+    readerStatus: null,
+    readerResults: null,
+    readerPrevious: null,
+    readerNext: null,
 
     // View toggle
     renderedBtn: null,
@@ -541,6 +556,16 @@ function init() {
     elements.sourceDialog = document.getElementById('source-preview');
     elements.sourceBtn = document.getElementById('source-open');
     elements.citeBtn = document.getElementById('cite-selection');
+    elements.readerFind = document.getElementById('reader-find');
+    elements.readerToc = document.getElementById('reader-toc');
+    elements.readerPanel = document.getElementById('reader-panel');
+    elements.readerForm = document.getElementById('reader-search');
+    elements.readerQuery = document.getElementById('reader-query');
+    elements.readerCase = document.getElementById('reader-case');
+    elements.readerStatus = document.getElementById('reader-status');
+    elements.readerResults = document.getElementById('reader-results');
+    elements.readerPrevious = document.getElementById('reader-previous');
+    elements.readerNext = document.getElementById('reader-next');
 
     elements.renderedBtn = document.getElementById('rendered-btn');
     elements.rawBtn = document.getElementById('raw-btn');
@@ -601,6 +626,10 @@ function init() {
 
 function clearCaptureDisplay() {
     navigationController?.abort();
+    closeReader();
+    readerHit = null;
+    elements.readerQuery.value = '';
+    elements.readerCase.checked = false;
     closeReprocess();
     closeSavedCaptures();
     resetCaptureControls();
@@ -640,6 +669,15 @@ function attachEventListeners() {
     elements.sourceBtn?.addEventListener('click', openSourceGallery);
     elements.citeBtn?.addEventListener('mousedown', event => event.preventDefault());
     elements.citeBtn?.addEventListener('click', verifySelectedText);
+    elements.readerFind.addEventListener('click', () => openReader('find'));
+    elements.readerToc.addEventListener('click', () => openReader('toc'));
+    document.getElementById('reader-close').addEventListener('click', () => closeReader(true));
+    elements.readerForm.addEventListener('submit', event => {
+        event.preventDefault();
+        findInPage();
+    });
+    elements.readerQuery.addEventListener('input', invalidateReaderQuery);
+    elements.readerCase.addEventListener('change', invalidateReaderQuery);
     document.addEventListener('selectionchange', updateCitationControl);
     elements.compareDialog.addEventListener('close', () => {
         if (!elements.compareDialog.open) closeComparison();
@@ -833,6 +871,281 @@ function textNode(tag, text) {
     return node;
 }
 
+function closeReader(focus = false) {
+    readerController?.abort();
+    readerController = null;
+    readerPage = null;
+    if (!elements.readerPanel) return;
+    const button = elements.readerPanel.dataset.mode === 'toc' ? elements.readerToc : elements.readerFind;
+    elements.readerPanel.hidden = true;
+    elements.readerFind.setAttribute('aria-expanded', 'false');
+    elements.readerToc.setAttribute('aria-expanded', 'false');
+    elements.readerResults.replaceChildren();
+    elements.readerStatus.textContent = '';
+    elements.readerPrevious.disabled = true;
+    elements.readerNext.disabled = true;
+    elements.readerPrevious.onclick = null;
+    elements.readerNext.onclick = null;
+    if (focus) button.focus();
+}
+
+function openReader(mode) {
+    if (!state.currentJobId || state.currentMarkdown === null) return;
+    closeReader();
+    elements.readerPanel.dataset.mode = mode;
+    elements.readerPanel.hidden = false;
+    elements.readerForm.hidden = mode !== 'find';
+    elements.readerFind.setAttribute('aria-expanded', String(mode === 'find'));
+    elements.readerToc.setAttribute('aria-expanded', String(mode === 'toc'));
+    document.getElementById('reader-title').textContent = mode === 'find' ? 'Find in page' : 'Contents';
+    if (mode === 'find') {
+        elements.readerStatus.textContent = 'Find visible text in this saved capture. Matching passages open at their exact position.';
+        elements.readerQuery.focus();
+        elements.readerQuery.select();
+        if (elements.readerQuery.value.trim()) findInPage();
+    } else {
+        loadReaderContents();
+    }
+}
+
+function invalidateReaderQuery() {
+    readerController?.abort();
+    readerController = null;
+    readerPage = null;
+    elements.readerResults.replaceChildren();
+    elements.readerPrevious.disabled = true;
+    elements.readerNext.disabled = true;
+    elements.readerPrevious.onclick = null;
+    elements.readerNext.onclick = null;
+    elements.readerStatus.textContent = 'Press Enter to find matching passages.';
+}
+
+function readerRequest(message) {
+    readerController?.abort();
+    const controller = new AbortController();
+    readerController = controller;
+    readerPage = null;
+    elements.readerResults.replaceChildren();
+    elements.readerPrevious.disabled = true;
+    elements.readerNext.disabled = true;
+    elements.readerPrevious.onclick = null;
+    elements.readerNext.onclick = null;
+    elements.readerStatus.textContent = message;
+    return { jobId: state.currentJobId, markdown: state.currentMarkdown, signal: controller.signal };
+}
+
+function readerStillCurrent(context) {
+    return !context.signal.aborted && context.jobId === state.currentJobId &&
+        context.markdown === state.currentMarkdown && !elements.readerPanel.hidden;
+}
+
+function markdownOffset(markdown, position) {
+    if (!Number.isSafeInteger(position) || position < 0) throw new Error('Invalid source position.');
+    let count = 0, units = 0;
+    for (const character of markdown) {
+        if (count === position) break;
+        units += character.length;
+        count++;
+    }
+    if (count !== position) throw new Error('The source position is outside this capture.');
+    return units;
+}
+
+function readerSpanOffset(markdown, span) {
+    const offset = markdownOffset(markdown, span.start_char);
+    if (typeof span.quote !== 'string' || !span.quote || !markdown.startsWith(span.quote, offset) ||
+        span.end_char !== span.start_char + Array.from(span.quote).length) {
+        throw new Error('The passage does not match the open capture. Reopen the saved capture.');
+    }
+    return offset;
+}
+
+function highlightReaderSpan(context, span) {
+    if (!readerStillCurrent(context)) return;
+    const offset = readerSpanOffset(context.markdown, span);
+    const mark = textNode('mark', span.quote);
+    mark.tabIndex = -1;
+    elements.rawContent.replaceChildren(
+        context.markdown.slice(0, offset), mark, context.markdown.slice(offset + span.quote.length),
+    );
+    readerHit = {
+        jobId: context.jobId, markdown: context.markdown,
+        hit: { markdown_sha256: context.digest, quote: span.quote, match_start: span.start_char, match_end: span.end_char },
+    };
+    window.getSelection()?.removeAllRanges();
+    switchView('raw');
+    mark.focus({ preventScroll: true });
+    mark.scrollIntoView({ block: 'center' });
+    setStatus(`Verified passage · Line ${span.source_line} · ${context.jobId}`);
+}
+
+async function findInPage(start = 0, previous = []) {
+    if (!state.currentJobId || state.currentMarkdown === null || elements.readerPanel.hidden) return;
+    const query = elements.readerQuery.value;
+    if (!query.trim()) {
+        invalidateReaderQuery();
+        return;
+    }
+    const caseSensitive = elements.readerCase.checked;
+    const context = readerRequest('Finding matching passages…');
+    try {
+        context.digest = await exportDigest(new TextEncoder().encode(context.markdown));
+        context.signal.throwIfAborted();
+        const data = await postCaptureQuery(context.jobId, 'find', {
+            query, case_sensitive: caseSensitive, start_char: start, limit: READER_FIND_LIMIT,
+            context_chars: 80, markdown_sha256: context.digest,
+        }, context.signal);
+        if (!readerStillCurrent(context)) return;
+        if (data.job_id !== context.jobId || data.markdown_sha256 !== context.digest ||
+            data.query !== query || data.case_sensitive !== caseSensitive || data.start_char !== start ||
+            !Array.isArray(data.matches) || data.matches.length > READER_FIND_LIMIT) {
+            throw new Error('The find response does not match this capture. Reopen it and search again.');
+        }
+        let end = start;
+        for (const match of data.matches) {
+            readerSpanOffset(context.markdown, match);
+            if (match.start_char < end) throw new Error('The find results are out of source order.');
+            end = match.end_char;
+        }
+        const next = data.next_start_char;
+        if (next != null && (!data.matches.length || !Number.isSafeInteger(next) || next < end || next <= start)) {
+            throw new Error('The next result position is invalid.');
+        }
+        readerPage = { ...context, mode: 'find', start, previous, data };
+        const first = previous.length * READER_FIND_LIMIT + 1;
+        elements.readerStatus.textContent = (data.matches.length
+            ? `Matches ${first}–${first + data.matches.length - 1}${next != null ? ' · More results available' : ' · End of results'}`
+            : 'No matching visible text in this capture.') +
+            (data.partial ? ' · The original capture may be incomplete.' : '') +
+            (data.warnings?.length ? ` ${data.warnings.join(' ')}` : '');
+        for (const match of data.matches) {
+            const item = document.createElement('li');
+            const button = textNode('button', match.context);
+            button.type = 'button';
+            button.className = 'reader-match';
+            button.append(textNode('small', `Line ${match.source_line} · Open exact occurrence`));
+            button.addEventListener('click', () => highlightReaderSpan(context, match));
+            item.append(button);
+            elements.readerResults.append(item);
+        }
+        elements.readerPrevious.disabled = !previous.length;
+        elements.readerPrevious.onclick = () => findInPage(previous.at(-1), previous.slice(0, -1));
+        elements.readerNext.disabled = next == null;
+        elements.readerNext.onclick = () => findInPage(next, [...previous, start]);
+    } catch (error) {
+        if (readerStillCurrent(context)) elements.readerStatus.textContent = `Could not find text. ${error.message}`;
+    }
+}
+
+async function loadReaderContents() {
+    const context = readerRequest('Reading the captured headings…');
+    try {
+        context.digest = await exportDigest(new TextEncoder().encode(context.markdown));
+        context.signal.throwIfAborted();
+        const response = await fetch(`/jobs/${encodeURIComponent(context.jobId)}/sections`, {
+            headers: authHeaders(), signal: context.signal, cache: 'no-store', redirect: 'error',
+        });
+        if (!response.ok) throw new Error(`Could not read headings (HTTP ${response.status}).`);
+        const data = await response.json();
+        if (!readerStillCurrent(context)) return;
+        if (data.job_id !== context.jobId || data.markdown_sha256 !== context.digest || !Array.isArray(data.sections)) {
+            throw new Error('This capture changed. Reopen it before using the contents.');
+        }
+        let sourceChars = 0;
+        for (const _character of context.markdown) sourceChars++;
+        let end = -1;
+        for (const section of data.sections) {
+            if (!Number.isSafeInteger(section.start_char) || section.start_char <= end ||
+                !Number.isSafeInteger(section.body_start_char) || section.body_start_char <= section.start_char ||
+                section.body_start_char > sourceChars ||
+                !Number.isSafeInteger(section.occurrence) || section.occurrence < 0 ||
+                !Number.isInteger(section.level) || section.level < 1 || section.level > 6 ||
+                typeof section.heading !== 'string' || !section.heading) {
+                throw new Error('A heading has no valid source position.');
+            }
+            end = section.start_char;
+        }
+        readerPage = { ...context, mode: 'toc', sections: data.sections };
+        renderReaderContents(0);
+    } catch (error) {
+        if (readerStillCurrent(context)) elements.readerStatus.textContent = `Could not read contents. ${error.message}`;
+    }
+}
+
+function renderReaderContents(offset) {
+    const context = readerPage;
+    if (!context || context.mode !== 'toc' || !readerStillCurrent(context)) return;
+    context.navigation = (context.navigation || 0) + 1;
+    const sections = context.sections.slice(offset, offset + READER_TOC_LIMIT);
+    elements.readerResults.replaceChildren();
+    elements.readerStatus.textContent = sections.length
+        ? `Headings ${offset + 1}–${offset + sections.length} of ${context.sections.length}`
+        : 'This capture has no article headings.';
+    sections.forEach((section, index) => {
+        const item = document.createElement('li');
+        const button = textNode('button', section.heading);
+        button.type = 'button';
+        button.className = 'reader-section';
+        button.style.setProperty('--reader-level', section.level);
+        button.append(textNode('small', `Level ${section.level}${section.occurrence ? ` · Occurrence ${section.occurrence + 1}` : ''}`));
+        button.addEventListener('click', () => jumpReaderHeading(context, section, offset + index));
+        item.append(button);
+        elements.readerResults.append(item);
+    });
+    elements.readerPrevious.disabled = offset === 0;
+    elements.readerPrevious.onclick = () => renderReaderContents(offset - READER_TOC_LIMIT);
+    elements.readerNext.disabled = offset + sections.length >= context.sections.length;
+    elements.readerNext.onclick = () => renderReaderContents(offset + READER_TOC_LIMIT);
+}
+
+async function jumpReaderHeading(context, section, index) {
+    if (!readerStillCurrent(context)) return;
+    const navigation = context.navigation = (context.navigation || 0) + 1;
+    try {
+        const params = new URLSearchParams({ occurrence: section.occurrence, markdown_sha256: context.digest });
+        const response = await fetch(`/jobs/${encodeURIComponent(context.jobId)}/headings/${encodeURIComponent(section.heading)}?${params}`, {
+            headers: authHeaders(), signal: context.signal, cache: 'no-store', redirect: 'error',
+        });
+        if (!response.ok) throw new Error(response.status === 409
+            ? 'This capture changed. Reopen it before following a heading.' : `Heading unavailable (HTTP ${response.status}).`);
+        const data = await response.json();
+        if (!readerStillCurrent(context) || context.navigation !== navigation) return;
+        if (data.job_id !== context.jobId || data.markdown_sha256 !== context.digest ||
+            data.start_char !== section.start_char || data.body_start_char !== section.body_start_char ||
+            data.heading !== section.heading || data.occurrence !== section.occurrence) {
+            throw new Error('The heading no longer matches this capture.');
+        }
+        const headings = Array.from(elements.renderedContent.children).filter(node => /^H[1-6]$/.test(node.tagName));
+        const normalize = text => text.replace(/\s+/g, ' ').trim();
+        const mapped = context.sections.slice(0, index + 1).every((item, position) =>
+            headings[position]?.tagName === `H${item.level}` &&
+            normalize(headings[position].textContent) === normalize(item.heading));
+        if (state.currentView === 'rendered' && mapped) {
+            readerHit = { jobId: context.jobId, markdown: context.markdown, hit: null };
+            window.getSelection()?.removeAllRanges();
+            updateCitationControl();
+            elements.renderedContent.querySelectorAll('.reader-target').forEach(node => node.classList.remove('reader-target'));
+            const heading = headings[index];
+            heading.classList.add('reader-target');
+            heading.tabIndex = -1;
+            heading.focus({ preventScroll: true });
+            heading.scrollIntoView({ block: 'start' });
+            setStatus(`Heading: ${section.heading} · Occurrence ${section.occurrence + 1}`);
+        } else {
+            const start = markdownOffset(context.markdown, section.start_char);
+            const end = markdownOffset(context.markdown, section.body_start_char);
+            highlightReaderSpan(context, {
+                quote: context.markdown.slice(start, end), start_char: section.start_char,
+                end_char: section.body_start_char, source_line: context.markdown.slice(0, start).split('\n').length,
+            });
+        }
+    } catch (error) {
+        if (readerStillCurrent(context) && context.navigation === navigation) {
+            elements.readerStatus.textContent = `Could not open heading. ${error.message}`;
+        }
+    }
+}
+
 async function postCaptureQuery(jobId, action, body, signal) {
     const response = await fetch(`/jobs/${encodeURIComponent(jobId)}/${action}`, {
         method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
@@ -890,7 +1203,7 @@ async function displaySourceImage(blob, citation, signal) {
     signal.throwIfAborted();
     const frame = document.createElement('figure');
     frame.append(image);
-    if (citation.support === 'dom_element') frame.append(sourceHighlight(citation, image.naturalHeight));
+    if (['dom_element', 'ocr_line'].includes(citation.support)) frame.append(sourceHighlight(citation, image.naturalHeight));
     document.getElementById('source-content').append(frame);
 }
 
@@ -990,6 +1303,7 @@ function selectedTextRange() {
 }
 
 function currentSearchHit() {
+    if (readerHit?.jobId === state.currentJobId && readerHit.markdown === state.currentMarkdown) return readerHit.hit;
     const entry = state.history[state.currentIndex];
     return entry?.savedJobId === state.currentJobId ? entry.hit : null;
 }
@@ -1072,7 +1386,7 @@ async function inspectExcerpt(jobId, hash, span) {
             new Blob([JSON.stringify(citation, null, 2) + '\n'], { type: 'application/json' }),
             `${jobId}-citation-${citation.start_char}`, 'json',
         );
-        status.textContent = `${jobId} · ${tile} · ` + (citation.support === 'dom_element'
+        status.textContent = `${jobId} · ${tile} · ` + (['dom_element', 'ocr_line'].includes(citation.support)
             ? 'The highlighted band matches the excerpt.'
             : 'Verified screenshot. The exact position of the text is unknown.');
     } catch (error) {
@@ -1348,6 +1662,8 @@ async function verifiedExcerptOffset(markdown, hit) {
 }
 
 async function loadUrl(url, options = {}) {
+    closeReader();
+    readerHit = null;
     const { skipHistory = false, reuseCache = true, resumeCapture = null, savedJobId = null } = options;
     const reprocess = options.reprocess || null;
     if (elements.reprocessDialog?.open) closeReprocess();
@@ -1728,6 +2044,8 @@ function updateExportButtons() {
     updateReprocessButton();
     updateCitationControl();
     const disabled = !state.currentJobId || state.currentMarkdown === null || exportController !== null;
+    if (elements.readerFind) elements.readerFind.disabled = !state.currentJobId || state.currentMarkdown === null;
+    if (elements.readerToc) elements.readerToc.disabled = !state.currentJobId || state.currentMarkdown === null;
     if (elements.sourceBtn) elements.sourceBtn.hidden = disabled;
     elements.downloadMdBtn.disabled = disabled;
     if (elements.previewHtmlBtn) elements.previewHtmlBtn.disabled = disabled;
@@ -1961,6 +2279,14 @@ function updateProgress(percentage, text = '') {
 function handleKeyboardShortcuts(e) {
     if (elements.reprocessDialog?.open) return;
     if (elements.savedDialog.open || elements.exportPreview?.open || elements.sourceDialog?.open) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && state.currentMarkdown !== null) {
+        e.preventDefault();
+        openReader('find');
+    }
+    if (e.key === 'Escape' && !elements.readerPanel.hidden) {
+        e.preventDefault();
+        closeReader(true);
+    }
     // Alt + Left Arrow = Back
     if (e.altKey && e.key === 'ArrowLeft') {
         e.preventDefault();

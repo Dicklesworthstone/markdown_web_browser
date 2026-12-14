@@ -248,6 +248,62 @@ body {
     scroll-margin: 5rem;
 }
 
+.reader-panel {
+    padding: var(--spacing-md) var(--spacing-lg);
+    border-bottom: 1px solid var(--color-border);
+    background: var(--color-bg-secondary);
+    font-size: 14px;
+}
+.reader-panel[hidden], #reader-search[hidden] { display: none; }
+.reader-heading, #reader-search, .reader-pages {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--spacing-sm);
+}
+.reader-heading h2 { flex: 1; font-size: 16px; }
+#reader-search { margin-top: var(--spacing-sm); }
+#reader-query {
+    flex: 1;
+    min-width: 8rem;
+    padding: var(--spacing-sm);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-md);
+    background: var(--color-bg-primary);
+    color: inherit;
+    font: inherit;
+}
+.reader-case { display: flex; align-items: center; gap: var(--spacing-xs); }
+.reader-pages { margin-block: var(--spacing-sm); }
+#reader-status { flex: 1 1 12rem; color: var(--color-text-secondary); }
+#reader-results {
+    max-height: min(25dvh, 15rem);
+    overflow-y: auto;
+    list-style: none;
+}
+#reader-results button {
+    display: block;
+    width: 100%;
+    border: none;
+    border-top: 1px solid var(--color-border);
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    padding: var(--spacing-sm);
+    cursor: pointer;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+#reader-results button:hover { background: var(--color-bg-primary); }
+#reader-results button:focus-visible, .reader-target:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: -2px;
+}
+#reader-results small { display: block; color: var(--color-text-secondary); }
+#reader-results .reader-section { padding-left: calc(var(--reader-level, 1) * 0.75rem); }
+.reader-target { outline: 2px solid var(--color-primary); scroll-margin-block: 2rem; }
+
 #compare-content, #source-content {
     overflow: auto;
     overflow-wrap: anywhere;
@@ -502,6 +558,8 @@ body {
     color: var(--color-text-secondary);
     min-height: 36px;
     font-weight: 500;
+    flex-wrap: wrap;
+    gap: var(--spacing-xs);
 }
 
 #cite-selection { margin-right: var(--spacing-xs); }

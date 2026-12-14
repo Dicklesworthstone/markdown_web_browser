@@ -49,6 +49,8 @@ The address bar intelligently handles different input types:
 | `Ctrl+R` | Refresh current page |
 | `Ctrl+U` | Toggle raw/rendered view |
 | `Ctrl+L` | Focus address bar |
+| `Ctrl+F` / `Cmd+F` | Find visible text in the open, completed capture |
+| `Escape` | Close Find or Contents and return focus to its toolbar button |
 | `Enter` | Navigate to URL (when address bar focused) |
 
 ### 💾 Smart Caching
@@ -106,12 +108,37 @@ Choose **Verify source** on a result to inspect its captured source tile. The
 request includes the exact excerpt, character offset, and Markdown SHA-256 from
 the search result. If the saved Markdown has changed, verification asks you to
 search again. The dashboard checks the returned tile's SHA-256 before displaying
-it. A source band is highlighted only when the server provides DOM element
-evidence; tile-level evidence is labeled without claiming an exact text location.
+it. A source band is highlighted only when the server provides DOM element or
+OCR line evidence; tile-level evidence is labeled without claiming an exact text location.
 
 Changing the query, filters, current job, or account clears obsolete results and
 source previews. Search results are displayed as literal text, including any
 HTML examples contained in a captured page.
+
+### Find and Navigate Within a Capture
+
+In `/browser`, **Find in page** searches the completed capture that is already
+open. Enter a literal word or phrase and optionally enable **Match case**.
+Results follow source order, with line numbers and surrounding text. **Next
+results** and **Previous results** page through 25 occurrences at a time; an
+explicit end-of-results message distinguishes the last page. Generated source
+comments and hidden link destinations are excluded, while literal code examples
+remain searchable.
+
+Choose a result to highlight its exact occurrence in Raw view, including
+repeated passages and text following emoji. **Verify match** checks that
+occurrence against the retained source image and can save its citation receipt.
+Finding or opening a passage does not submit a new capture, alter the downloaded
+Markdown, or change the selected login or recognition engine.
+
+**Contents** lists the captured article's headings in source order, 50 per page,
+with heading levels and occurrence numbers for repeated titles. Selecting a
+heading jumps to and highlights it in Rendered view. If a rendered heading
+cannot be matched reliably, the exact heading is highlighted in Raw view.
+Fenced examples and headings inside quoted content do not become article
+sections. Both Find and Contents are bound to the open Markdown revision;
+changed source is refused with a message to reopen the saved capture. Navigation,
+login changes and account changes cancel obsolete requests and clear the panel.
 
 ### ⚠️ Error Handling
 
@@ -261,12 +288,12 @@ instead of submitting a web search through the address bar.
 
 Planned features:
 - [ ] Bookmarks/favorites
-- [ ] Download markdown as .md file
+- [x] Download markdown as .md file
 - [ ] Print-friendly view
 - [ ] Dark mode theme
 - [ ] Reading time estimate
-- [ ] Table of contents auto-generation
-- [ ] Full-text search within cached pages
+- [x] Table of contents with duplicate-safe heading navigation
+- [x] Search saved captures and find exact occurrences in the open capture
 - [ ] Export history as JSON
 - [ ] Configurable cache TTL
 - [ ] Offline mode with IndexedDB

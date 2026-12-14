@@ -1403,6 +1403,173 @@ async def test_reader_cites_verified_search_match_and_selected_occurrence(search
     assert not search_browser.errors
 
 
+async def test_reader_find_pages_unicode_occurrences_and_verifies_selected_match(search_browser):
+    page, store = search_browser.page, search_browser.store
+    job_id = "alice-guide"
+    body = "# Guide 🧭\n\n" + "\n\n".join(
+        f"Needle invoice {index:02d}." for index in range(28)
+    ) + (
+        '\n\n```html\n<img src=x onerror="window.findMarker=1"> Needle\n```\n\n'
+        "[visible label](https://example.org/hidden-find-token)\n\n"
+        "<!-- hidden-find-token -->\n"
+    )
+    markdown = stitch_markdown([body], [search_browser.tile], job_id=job_id).markdown
+    store.resolve_artifact(job_id, "out.md").write_text(markdown, encoding="utf-8")
+    digest = hashlib.sha256(markdown.encode()).hexdigest()
+    await page.goto(urljoin(page.url, "/browser"))
+    await expect(page.locator("#reader-find")).to_be_disabled()
+    await page.locator("#saved-btn").click()
+    await page.locator(".saved-open").filter(has_text=job_id).click()
+    await expect(page.locator("#reader-find")).to_be_enabled()
+    await page.keyboard.press("Control+f")
+    field = page.get_by_label("Find captured text", exact=True)
+    await expect(field).to_be_focused()
+    await field.fill("needle")
+    async with page.expect_response(lambda response: response.url.endswith(f"/{job_id}/find")) as found:
+        await field.press("Enter")
+    first = await (await found.value).json()
+    assert first["markdown_sha256"] == digest
+    assert len(first["matches"]) == 25
+    await expect(page.locator(".reader-match")).to_have_count(25)
+    await expect(page.locator("#reader-status")).to_contain_text("More results available")
+    await expect(page.locator("#reader-previous")).to_be_disabled()
+    async with page.expect_response(lambda response: response.url.endswith(f"/{job_id}/find")) as found:
+        await page.locator("#reader-next").click()
+    last = await (await found.value).json()
+    assert last["start_char"] == first["next_start_char"] and last["next_start_char"] is None
+    await expect(page.locator(".reader-match")).to_have_count(4)
+    await expect(page.locator("#reader-status")).to_contain_text("Matches 26–29")
+    await expect(page.locator("#reader-next")).to_be_disabled()
+    assert await page.locator("#reader-results img, #reader-results script").count() == 0
+    assert await page.evaluate("window.findMarker || 0") == 0
+    await page.locator(".reader-match").first.click()
+    await expect(page.locator("#raw-content mark")).to_have_text("Needle")
+    assert await page.locator("#raw-content").text_content() == markdown
+    match = last["matches"][0]
+    assert await page.locator("#raw-content mark").evaluate("node => node.previousSibling.textContent") == markdown[:match["start_char"]]
+    await page.get_by_role("button", name="Verify match", exact=True).click()
+    await expect(page.locator("#source-content img")).to_be_visible()
+    assert ("POST", f"/jobs/{job_id}/cite", {
+        "span": "Needle", "start_char": match["start_char"], "markdown_sha256": digest,
+    }) in search_browser.requests
+    await page.locator("#source-close").click()
+    await page.locator("#reader-previous").click()
+    await expect(page.locator(".reader-match")).to_have_count(25)
+    await expect(page.locator("#reader-status")).to_contain_text("Matches 1–25")
+    await page.get_by_label("Match case", exact=True).check()
+    await field.fill("NEEDLE")
+    await field.press("Enter")
+    await expect(page.locator("#reader-status")).to_contain_text("No matching visible text")
+    await page.get_by_label("Match case", exact=True).uncheck()
+    await field.fill("hidden-find-token")
+    await field.press("Enter")
+    await expect(page.locator("#reader-status")).to_contain_text("No matching visible text")
+    await expect(page.locator(".reader-match")).to_have_count(0)
+    await page.keyboard.press("Escape")
+    await expect(page.locator("#reader-panel")).to_be_hidden()
+    await expect(page.locator("#reader-find")).to_be_focused()
+    assert not any(method == "POST" and path == "/jobs" for method, path, _ in search_browser.requests)
+    assert search_browser.errors == []
+
+
+async def test_reader_contents_pages_duplicate_headings_and_refuses_changed_source(search_browser):
+    page, store = search_browser.page, search_browser.store
+    job_id = "alice-guide"
+    body = (
+        "# Guide 🧭\n\n## Repeat\n\nFirst section.\n\n## Repeat\n\nSecond section.\n\n"
+        "```markdown\n# Code heading\n```\n\n> # Quoted heading\n\n"
+    ) + "\n\n".join(f"## Part {index:02d}\n\nBody {index}." for index in range(51)) + (
+        "\n\nSetext **title**\n---\n\nFinal body.\n"
+    )
+    markdown = stitch_markdown([body], [search_browser.tile], job_id=job_id).markdown
+    path = store.resolve_artifact(job_id, "out.md")
+    path.write_text(markdown, encoding="utf-8")
+    digest = hashlib.sha256(markdown.encode()).hexdigest()
+    await page.goto(urljoin(page.url, "/browser"))
+    await page.locator("#saved-btn").click()
+    await page.locator(".saved-open").filter(has_text=job_id).click()
+    await page.locator("#reader-toc").click()
+    await expect(page.locator(".reader-section")).to_have_count(50)
+    await expect(page.locator("#reader-status")).to_contain_text("Headings 1–50 of 55")
+    assert "Code heading" not in await page.locator("#reader-results").inner_text()
+    assert "Quoted heading" not in await page.locator("#reader-results").inner_text()
+    async with page.expect_response(lambda response: "/headings/Repeat?" in response.url) as heading:
+        await page.locator(".reader-section").filter(has_text="Occurrence 2").click()
+    response = await heading.value
+    assert parse_qs(urlparse(response.url).query) == {"occurrence": ["1"], "markdown_sha256": [digest]}
+    await expect(page.locator("#rendered-content .reader-target")).to_have_text("Repeat")
+    assert await page.locator("#rendered-content .reader-target").evaluate(
+        "node => [...node.parentElement.children].filter(el => el.tagName === 'H2').indexOf(node)"
+    ) == 1
+    await expect(page.locator("#rendered-view")).to_be_visible()
+    await page.locator("#reader-next").click()
+    await expect(page.locator(".reader-section")).to_have_count(5)
+    await expect(page.locator("#reader-status")).to_contain_text("Headings 51–55 of 55")
+    await expect(page.locator("#reader-next")).to_be_disabled()
+    await page.locator(".reader-section").filter(has_text="Setext title").click()
+    await expect(page.locator("#rendered-content .reader-target")).to_have_text("Setext title")
+    await page.locator("#raw-btn").click()
+    await page.locator("#reader-previous").click()
+    await page.locator(".reader-section").first.click()
+    await expect(page.locator("#raw-content mark")).to_contain_text("# Guide 🧭")
+    assert await page.locator("#raw-content").text_content() == markdown
+    path.write_text(markdown + "\nChanged after the contents were read.\n", encoding="utf-8")
+    await page.locator(".reader-section").filter(has_text="Occurrence 2").click()
+    await expect(page.locator("#reader-status")).to_contain_text("capture changed")
+    await page.locator("#reader-toc").click()
+    await expect(page.locator("#reader-status")).to_contain_text("capture changed")
+    await expect(page.locator(".reader-section")).to_have_count(0)
+    assert not any(method == "POST" and path == "/jobs" for method, path, _ in search_browser.requests)
+    assert search_browser.errors == []
+
+
+async def test_reader_discards_find_results_after_query_navigation_and_account_changes(search_browser):
+    page = search_browser.page
+    await page.goto(urljoin(page.url, "/browser"))
+    await page.locator("#saved-btn").click()
+    await page.locator(".saved-open").filter(has_text="alice-pricing").click()
+    for change in ("query", "navigation", "account"):
+        ready, release, delivered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def delay_find(route):
+            response = await route.fetch()
+            assert response.status == 200
+            ready.set()
+            await release.wait()
+            try:
+                await route.fulfill(response=response)
+            finally:
+                delivered.set()
+
+        await page.route("**/jobs/*/find", delay_find)
+        try:
+            await page.locator("#reader-find").click()
+            field = page.get_by_label("Find captured text", exact=True)
+            await field.fill("invoice")
+            await field.press("Enter")
+            await asyncio.wait_for(ready.wait(), 5)
+            if change == "query":
+                await field.fill("replacement")
+            elif change == "navigation":
+                await page.locator("#saved-btn").click()
+                await page.locator(".saved-open").filter(has_text="alice-guide").click()
+            else:
+                await page.get_by_role("textbox", name="API key").fill(search_browser.keys["bob"])
+                await page.get_by_role("button", name="Sign in", exact=True).click()
+                await expect(page.locator("#reader-query")).to_have_value("")
+                await expect(page.locator("#reader-find")).to_be_disabled()
+            release.set()
+            await asyncio.wait_for(delivered.wait(), 5)
+            await page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+            await expect(page.locator(".reader-match")).to_have_count(0)
+            if change != "query":
+                await expect(page.locator("#reader-panel")).to_be_hidden()
+        finally:
+            release.set()
+            await page.unroute("**/jobs/*/find", delay_find)
+    assert search_browser.errors == []
+
+
 async def test_source_gallery_verifies_one_private_page_at_a_time(search_browser):
     page, store = search_browser.page, search_browser.store
     job_id = "alice-pricing"
