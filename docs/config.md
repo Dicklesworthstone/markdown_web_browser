@@ -159,9 +159,9 @@ reader has more content than the configured sweep budget permits.
 | `OCR_GLOBAL_MAX_CONCURRENCY` | `8` | Positive shared OCR request/batch limit across all captures and API/worker processes using the same run database. Independent of the per-capture policy window; recorded as `environment.ocr_global_max_concurrency`. |
 | `CACHE_ROOT` | `.cache` | Root directory for content-addressed artifacts (tiles, manifests, tar bundles) and persistent Chromium profiles (`CACHE_ROOT/profiles/<id>/storage_state.json`). |
 | `RUNS_DB_PATH` | `runs.db` | SQLite file storing `runs`, `links`, and sqlite-vec embeddings. |
-| `CFT_VERSION` | `chrome-130.0.6723.69` | Chrome for Testing label/build pinned for Playwright; log in every manifest. |
+| `CFT_VERSION` | `chrome-159.0.8154.112` | Chrome for Testing label/build pinned for Playwright; log in every manifest. |
 | `CFT_LABEL` | `Stable-1` | CfT channel label surfaced in `environment.cft_label`. |
-| `CFT_EXECUTABLE` | unset | Exact installed CfT executable. The Linux default is `~/.cache/mdwb/cft/<four-part-build>/chrome-linux64/chrome`. A missing executable or observed build mismatch fails before OCR; this never silently selects the installed stock Chrome. |
+| `CFT_EXECUTABLE` | unset | Exact installed CfT executable. The Linux default is `~/.cache/mdwb/cft/<four-part-build>/chrome-linux64/chrome` (`chrome-linux-arm64/chrome` on ARM). A missing executable or observed build mismatch fails before OCR; this never silently selects the installed stock Chrome. |
 | `PLAYWRIGHT_FONTCONFIG_FILE` | unset | Linux fontconfig override for captures. By default the browser uses an isolated configuration scanning system font directories, without user aliases. The configuration digest enters the manifest/cache identity; a zero-width glyph probe fails before OCR. Host font configuration is untouched. |
 | `PLAYWRIGHT_CHANNEL` | `cft` | Browser channel launched by Playwright. Accepts a comma-separated preference list (e.g., `cft,chromium`) so operators can note the fallback order when CfT isn’t available locally. |
 | `PLAYWRIGHT_TRANSPORT` | `cdp` | The installed Python Chromium adapter exercises CDP. A `bidi,cdp` preference selects and reports CDP; BiDi-only and unknown transports fail before OCR. |
