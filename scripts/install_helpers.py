@@ -17,11 +17,13 @@ import zipfile
 from collections.abc import Callable
 from pathlib import Path
 
+from app import cft_executable_path, cft_platform
+
 USER_AGENT = "mdwb-installer (+https://github.com/Dicklesworthstone/markdown_web_browser)"
 CFT_URL = (
-    "https://storage.googleapis.com/chrome-for-testing-public/{build}/linux64/chrome-linux64.zip"
+    "https://storage.googleapis.com/chrome-for-testing-public/"
+    "{build}/{platform}/chrome-{platform}.zip"
 )
-DEFAULT_CFT_ROOT = Path.home() / ".cache/mdwb/cft"
 ESC = "\x1b["
 BARE_BUILD = re.compile(r"chrome-\d+\.\d+\.\d+\.\d+")
 
@@ -72,25 +74,27 @@ def download(url: str) -> bytes:
 def install_cft(
     build: str,
     sha256: str,
-    root: Path = DEFAULT_CFT_ROOT,
+    root: Path | None = None,
     fetch: Callable[[str], bytes] = download,
 ) -> Path:
-    """Place the verified linux64 archive at ``root/<build>/chrome-linux64/chrome``.
+    """Place this processor's verified archive where ``cft_executable_path`` looks for it.
 
     The archive is hashed in memory and nothing is extracted unless it matches ``sha256``.
     Extraction goes to ``root/.<build>.partial`` and is renamed into place, so an interrupted
     run never looks installed; a leftover staging dir is reported rather than reused.
     """
-    final = root / build
-    executable = final / "chrome-linux64" / "chrome"
+    executable = cft_executable_path(build, root)
+    final = executable.parent.parent
+    root = final.parent
+    inside = executable.relative_to(final)
     if executable.is_file():
         return executable
     if final.exists():
-        raise RuntimeError(f"{final} exists without chrome-linux64/chrome; move it aside")
+        raise RuntimeError(f"{final} exists without {inside}; move it aside")
     staging = root / f".{build}.partial"
     if staging.exists():
         raise RuntimeError(f"{staging} is left from an interrupted install; move it aside")
-    archive = fetch(CFT_URL.format(build=build))
+    archive = fetch(CFT_URL.format(build=build, platform=cft_platform()))
     observed = hashlib.sha256(archive).hexdigest()
     if observed != sha256:
         raise RuntimeError(
@@ -105,8 +109,8 @@ def install_cft(
             mode = (member.external_attr >> 16) & 0o777
             if mode and not member.is_dir():
                 extracted.chmod(mode)
-    if not (staging / "chrome-linux64" / "chrome").is_file():
-        raise RuntimeError(f"archive has no chrome-linux64/chrome; extracted to {staging}")
+    if not (staging / inside).is_file():
+        raise RuntimeError(f"archive has no {inside}; extracted to {staging}")
     staging.rename(final)
     return executable
 
@@ -117,10 +121,10 @@ def main(argv: list[str] | None = None) -> int:
     repair = commands.add_parser("repair-legacy-env", help="remove pre-a4585d6 installer residue")
     repair.add_argument("--env", type=Path, default=Path(".env"))
     repair.add_argument("--build", required=True)
-    fetch = commands.add_parser("install-cft", help="fetch the pinned linux64 CfT archive")
+    fetch = commands.add_parser("install-cft", help="fetch the pinned Linux CfT archive")
     fetch.add_argument("--build", required=True)
     fetch.add_argument("--sha256", required=True)
-    fetch.add_argument("--root", type=Path, default=DEFAULT_CFT_ROOT)
+    fetch.add_argument("--root", type=Path)
     args = parser.parse_args(argv)
     try:
         if args.command == "repair-legacy-env":
