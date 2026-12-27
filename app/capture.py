@@ -23,6 +23,7 @@ from playwright.async_api import (
 )
 from pydantic import TypeAdapter
 
+from app import cft_executable_path
 from app.auth import current_owner
 from app.blocklist import BlocklistConfig, apply_blocklist, cached_blocklist
 from app.capture_warnings import (
@@ -1919,9 +1920,7 @@ async def _launch_browser(
                 build = (expected_build or "").removeprefix("chrome-")
                 if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", build):
                     raise ValueError("CFT_VERSION must name an exact four-part Chrome build")
-                path = (
-                    executable or Path.home() / ".cache/mdwb/cft" / build / "chrome-linux64/chrome"
-                )
+                path = executable or cft_executable_path(build)
                 if not path.is_file():
                     raise ValueError(
                         f"Pinned CfT executable is missing: {path}. Install that build or set CFT_EXECUTABLE."

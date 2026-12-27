@@ -474,7 +474,7 @@ def get_settings(env_path: str = ".env") -> Settings:
     max_concurrent_browsers = max(1, _int(cfg, "MAX_CONCURRENT_BROWSERS", default=4))
 
     browser = BrowserSettings(
-        cft_version=cfg("CFT_VERSION", default="chrome-130.0.6723.69"),
+        cft_version=cfg("CFT_VERSION", default="chrome-159.0.8154.112"),
         cft_label=cfg("CFT_LABEL", default="Stable-1"),
         playwright_channel=cfg("PLAYWRIGHT_CHANNEL", default="cft"),
         browser_transport=cfg("PLAYWRIGHT_TRANSPORT", default="cdp"),
