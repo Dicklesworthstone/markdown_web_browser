@@ -73,7 +73,7 @@ jobs:
           CAPTURE_VIEWPORT_HEIGHT=2000
           CAPTURE_DEVICE_SCALE_FACTOR=2
           CAPTURE_COLOR_SCHEME=light
-          CFT_VERSION=chrome-130.0.6723.69
+          CFT_VERSION=chrome-159.0.8154.112
           CFT_LABEL=Stable-1
           PLAYWRIGHT_CHANNEL=cft
           PLAYWRIGHT_TRANSPORT=cdp

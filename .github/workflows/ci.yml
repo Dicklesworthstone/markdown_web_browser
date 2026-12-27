@@ -16,7 +16,7 @@ env:
   PYTHON_VERSION: "3.13"
   UV_CACHE_DIR: /tmp/.uv-cache
   UV_FROZEN: "true"
-  CFT_VERSION: chrome-130.0.6723.69
+  CFT_VERSION: chrome-159.0.8154.112
   CFT_LABEL: Stable-1
   PLAYWRIGHT_CHANNEL: cft
   PLAYWRIGHT_TRANSPORT: cdp
@@ -60,14 +60,14 @@ jobs:
             "https://storage.googleapis.com/chrome-for-testing-public/$cft_build/linux64/chrome-linux64.zip" \
             --output "$cft_archive"
           printf '%s  %s\n' \
-            'f789d53911a50cfa4a2bc1f09cde57567247f52515436d92b1aa9de93c2787d0' \
+            '6b10f4a9d82f26bff4c2ad4884f3ff955245de7cd8c9ec0745eee485fdd2f4eb' \
             "$cft_archive" | sha256sum --check --strict
           mkdir -p "$cft_dir"
           unzip -q "$cft_archive" -d "$cft_dir"
           cft_executable="$cft_dir/chrome-linux64/chrome"
           observed="$("$cft_executable" --version)"
           printf 'Observed CfT executable: %s\n' "$observed"
-          [[ "$observed" =~ (^|[[:space:]])130\.0\.6723\.69[[:space:]]*$ ]]
+          [[ "$observed" =~ (^|[[:space:]])159\.0\.8154\.112[[:space:]]*$ ]]
           printf 'CFT_EXECUTABLE=%s\n' "$cft_executable" >> "$GITHUB_ENV"
 
       - name: Run the same strict gate used locally
