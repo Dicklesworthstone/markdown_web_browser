@@ -7,8 +7,6 @@ RUN apt-get update && apt-get install -y \
     gcc \
     g++ \
     make \
-    libvips-dev \
-    pkg-config \
     git \
     curl \
     && rm -rf /var/lib/apt/lists/*
@@ -40,9 +38,9 @@ FROM python:3.13-slim-bookworm
 
 # Install runtime dependencies
 RUN apt-get update && apt-get install -y \
-    libvips42 \
     tesseract-ocr \
     tesseract-ocr-eng \
+    libatomic1 \
     libglib2.0-0 \
     libnss3 \
     libnspr4 \

@@ -4,6 +4,13 @@ All notable changes to [Markdown Web Browser](https://github.com/Dicklesworthsto
 
 ---
 
+## [Unreleased]
+
+### Installation
+- **Ready-made libvips**: `pyvips[binary]` brings libvips with the Python packages, so `install.sh` on Ubuntu and Debian and the `Dockerfile` no longer install `libvips-dev` (277 packages on a new Ubuntu 26.04 server) or compile `pyvips`.
+
+---
+
 ## [0.1.1] - 2026-11-22
 
 ### Bug Fixes

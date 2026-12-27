@@ -232,7 +232,7 @@ curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/markdown_web_brow
 
 1. **Checks your system** - Detects your OS (Ubuntu/Debian, macOS, RHEL, Arch)
 2. **Installs uv package manager** - The modern Python package manager from Astral
-3. **Installs system dependencies** - Automatically installs libvips (image processing library)
+3. **Installs system dependencies** - Git and `libatomic1` on Ubuntu and Debian, where libvips (image processing library) comes ready-made with the Python packages; on macOS, RHEL and Arch it installs libvips itself
 4. **Clones the repository** - Downloads the latest Markdown Web Browser code
 5. **Sets up Python 3.13 environment** - Creates isolated virtual environment with all dependencies
 6. **Installs Playwright browsers** - Downloads Chrome for Testing with bot detection evasion built-in
@@ -393,7 +393,6 @@ and the hash of the page image. See the [API limits](docs/api.md#capturing-pdf-d
 ## Manual Installation
 1. **Install prerequisites**
    - Python 3.13, uv ≥0.8, and the system deps Playwright requires.
-   - Install system dependencies: `sudo apt-get install libvips-dev` (Ubuntu/Debian) or `brew install vips` (macOS).
    - Sync the Python 3.13 environment: `uv sync --locked --python 3.13`. Use `uv run --frozen mdwb` to invoke the installed CLI from the checkout.
    - Install bundled Chromium/system dependencies with `uv run playwright install chromium --with-deps`. Separately install the exact [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) build selected by `CFT_VERSION` and set `CFT_EXECUTABLE`; the capture adapter verifies the observed build. On Linux x86_64, `install.sh` does this for the default `chrome-130.0.6723.69` pin (`python -m scripts.install_helpers install-cft`), checking the archive against the same SHA-256 as CI.
    - Optional (GPU/olmOCR power users): run `scripts/setup_olmocr_cuda12.sh` to provision CUDA 12.6 + the local vLLM toolchain described in `docs/olmocr_cli_tool_documentation.md`.
@@ -547,7 +546,7 @@ rotates among ready queues, and existing captures are not interrupted.
 - **Transport + viewport:** Defaults (`PLAYWRIGHT_TRANSPORT=cdp`, viewport 1280×2000, DPR 2) live in `app/settings.py` and must align with PLAN §§3, 19.
 - **OCR credentials:** `OLMOCR_SERVER`, `OLMOCR_API_KEY`, and `OLMOCR_MODEL` are required unless you point at `OCR_LOCAL_URL`.
 - **Warning log + blocklist:** Keep `WARNING_LOG_PATH` and `BLOCKLIST_PATH` writable so scroll/overlay incidents are persisted (`docs/config.md` documents every field).
-- **System packages:** Install libvips 8.15+ so the pyvips-based tiler works (`sudo apt-get install libvips` on Debian/Ubuntu, `brew install vips` on macOS). `scripts/run_checks.sh` requires working pyvips and browser installations; its preflight cannot be skipped.
+- **Image library:** The pyvips-based tiler uses the libvips that `uv sync` installs with `pyvips[binary]`; you don't need a system package. `scripts/run_checks.sh` requires working pyvips and browser installations; its preflight cannot be skipped.
 
 ## Testing & quality gates
 Run these before pushing or shipping capture-facing changes:

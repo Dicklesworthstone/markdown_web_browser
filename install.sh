@@ -308,8 +308,10 @@ install_system_deps() {
 
     case $os_type in
         debian)
+            # libvips comes with the Python environment (pyvips[binary]). Playwright's
+            # own Node.js needs libatomic.so.1, which a minimal system doesn't have.
             if [ "$SKIP_CONFIRM" = false ]; then
-                read -p "Install system dependencies (libvips-dev, git)? [Y/n] " -n 1 -r
+                read -p "Install system dependencies (git, libatomic1)? [Y/n] " -n 1 -r
                 echo
                 if [[ ! $REPLY =~ ^[Yy]$ ]] && [ -n "$REPLY" ]; then
                     print_color "$YELLOW" "Skipping system dependencies"
@@ -317,9 +319,9 @@ install_system_deps() {
                 fi
             fi
 
-            print_color "$BLUE" "Installing libvips and other dependencies..."
+            print_color "$BLUE" "Installing git and libatomic1..."
             run_apt_get update
-            run_apt_get install -y libvips-dev git
+            run_apt_get install -y git libatomic1
             ;;
 
         macos)
@@ -345,7 +347,6 @@ install_system_deps() {
 
         *)
             print_color "$YELLOW" "Unknown OS. Please install libvips manually:"
-            print_color "$YELLOW" "  Ubuntu/Debian: sudo apt-get install libvips-dev"
             print_color "$YELLOW" "  macOS: brew install vips"
             print_color "$YELLOW" "  RedHat/CentOS: sudo yum install vips-devel"
             print_color "$YELLOW" "  Arch Linux: sudo pacman -S libvips"

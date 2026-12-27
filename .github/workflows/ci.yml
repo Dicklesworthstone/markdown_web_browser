@@ -42,7 +42,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libvips-dev fontconfig fonts-dejavu-core unzip
+          sudo apt-get install -y fontconfig fonts-dejavu-core unzip
 
       - name: Install dependencies
         run: uv sync --frozen --dev --python "$PYTHON_VERSION"
