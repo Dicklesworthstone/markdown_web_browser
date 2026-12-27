@@ -10,6 +10,7 @@ import pyvips
 import pytest
 
 import app.capture as capture_module
+from app import cft_executable_path
 from app.capture import CaptureConfig, capture_tiles
 from app.settings import get_settings
 
@@ -124,10 +125,7 @@ async def test_pinned_browser_exercises_real_cdp_and_refuses_mismatch():
 
     settings = get_settings()
     build = settings.browser.cft_version.removeprefix("chrome-")
-    executable = (
-        settings.browser.cft_executable
-        or Path.home() / ".cache/mdwb/cft" / build / "chrome-linux64/chrome"
-    )
+    executable = settings.browser.cft_executable or cft_executable_path(build)
     async with async_playwright() as playwright:
         browser, channel, transport = await capture_module._launch_browser(
             playwright,
@@ -225,10 +223,7 @@ async def test_launch_browser_succeeds_with_long_tmpdir(
 
     settings = get_settings().browser
     build = settings.cft_version.removeprefix("chrome-")
-    cft_executable = (
-        settings.cft_executable
-        or Path.home() / ".cache/mdwb/cft" / build / "chrome-linux64/chrome"
-    )
+    cft_executable = settings.cft_executable or cft_executable_path(build)
     use_cft = cft_executable.is_file()
     channel = "cft" if use_cft else "chromium"
 

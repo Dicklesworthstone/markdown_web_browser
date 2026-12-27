@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts import install_helpers
+from app import cft_executable_path
 from scripts.install_helpers import install_cft, repair_legacy_env
 
 BUILD = "130.0.6723.69"
@@ -77,12 +77,12 @@ def test_repair_legacy_env_refuses_symlinked_env(tmp_path: Path):
     assert target.read_text(encoding="utf-8") == _legacy_env()
 
 
-def _cft_archive() -> bytes:
+def _cft_archive(folder: str = "chrome-linux64") -> bytes:
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, "w") as bundle:
         for name, mode, body in (
-            ("chrome-linux64/chrome", 0o755, b"#!/bin/sh\necho 'Google Chrome for Testing'\n"),
-            ("chrome-linux64/resources.pak", 0o644, b"data"),
+            (f"{folder}/chrome", 0o755, b"#!/bin/sh\necho 'Google Chrome for Testing'\n"),
+            (f"{folder}/resources.pak", 0o644, b"data"),
         ):
             info = zipfile.ZipInfo(name)
             info.external_attr = (stat.S_IFREG | mode) << 16
@@ -90,8 +90,14 @@ def _cft_archive() -> bytes:
     return stream.getvalue()
 
 
-def test_install_cft_extracts_verified_archive_with_modes(tmp_path: Path):
-    archive = _cft_archive()
+@pytest.mark.parametrize(
+    ("machine", "build_platform"), [("x86_64", "linux64"), ("aarch64", "linux-arm64")]
+)
+def test_install_cft_extracts_verified_archive_with_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, machine: str, build_platform: str
+):
+    monkeypatch.setattr("platform.machine", lambda: machine)
+    archive = _cft_archive(f"chrome-{build_platform}")
     urls: list[str] = []
 
     def fetch(url: str) -> bytes:
@@ -100,8 +106,11 @@ def test_install_cft_extracts_verified_archive_with_modes(tmp_path: Path):
 
     executable = install_cft(BUILD, hashlib.sha256(archive).hexdigest(), tmp_path, fetch)
 
-    assert executable == tmp_path / BUILD / "chrome-linux64" / "chrome"
-    assert urls == [install_helpers.CFT_URL.format(build=BUILD)]
+    assert executable == tmp_path / BUILD / f"chrome-{build_platform}" / "chrome"
+    assert urls == [
+        f"https://storage.googleapis.com/chrome-for-testing-public/{BUILD}/{build_platform}/"
+        f"chrome-{build_platform}.zip"
+    ]
     assert stat.S_IMODE(executable.stat().st_mode) == 0o755
     assert stat.S_IMODE((executable.parent / "resources.pak").stat().st_mode) == 0o644
     assert sorted(path.name for path in tmp_path.iterdir()) == [BUILD]
@@ -114,7 +123,7 @@ def test_install_cft_refuses_digest_mismatch_before_extracting(tmp_path: Path):
 
 
 def test_install_cft_reuses_present_build_without_fetching(tmp_path: Path):
-    executable = tmp_path / BUILD / "chrome-linux64" / "chrome"
+    executable = cft_executable_path(BUILD, tmp_path)
     executable.parent.mkdir(parents=True)
     executable.write_text("present")
 
