@@ -14,7 +14,7 @@ x-app: &app
     CACHE_ROOT: /app/.cache
     RUNS_DB_PATH: /app/data/runs.db
     WARNING_LOG_PATH: /app/ops/warnings.jsonl
-    CFT_EXECUTABLE: /opt/cft/130.0.6723.69/chrome-linux64/chrome
+    CFT_EXECUTABLE: /opt/cft/chrome
   volumes:
     - runs:/app/data
     - artifacts:/app/.cache

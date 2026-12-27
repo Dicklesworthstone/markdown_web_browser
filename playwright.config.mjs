@@ -1,8 +1,7 @@
 import { defineConfig } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { createRequire } from 'node:module';
 
 const playwrightVersion = createRequire(import.meta.url)('@playwright/test/package.json').version;
@@ -15,6 +14,7 @@ if (versionParts[0] < 1 || (versionParts[0] === 1 && versionParts[1] < 50)) {
 const browserSettings = JSON.parse(execFileSync('uv', [
   'run', '--no-sync', '--python', '3.13', 'python', '-c',
   `import json
+from app import cft_executable_path
 from app.capture import _browser_font_environment
 from app.settings import get_settings
 s = get_settings().browser
@@ -24,7 +24,7 @@ print(json.dumps({
     "transport": s.browser_transport,
     "cft_version": s.cft_version,
     "cft_label": s.cft_label,
-    "executable": str(s.cft_executable) if s.cft_executable else None,
+    "executable": str(s.cft_executable or cft_executable_path(s.cft_version.removeprefix("chrome-"))),
     "fontconfig_file": font_environment.get("FONTCONFIG_FILE") if font_environment else None,
     "viewport_width": s.viewport_width,
     "viewport_height": s.viewport_height,
@@ -72,8 +72,7 @@ const build = browserSettings.cft_version.replace(/^chrome-/, '');
 if (channel === 'cft' && !/^\d+\.\d+\.\d+\.\d+$/.test(build)) {
   throw new Error('CFT_VERSION must name an exact four-part Chrome build.');
 }
-const cftExecutable = resolve(browserSettings.executable ??
-  join(homedir(), '.cache/mdwb/cft', build, 'chrome-linux64/chrome'));
+const cftExecutable = resolve(browserSettings.executable);
 if (channel === 'cft' && !existsSync(cftExecutable)) {
   throw new Error(`Pinned CfT executable is missing: ${cftExecutable}. Install that build or set CFT_EXECUTABLE.`);
 }

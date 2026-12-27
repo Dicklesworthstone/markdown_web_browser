@@ -27,11 +27,15 @@ COPY docs/models.yaml ./docs/models.yaml
 COPY config ./config
 RUN uv sync --locked --no-dev --no-editable
 
-# Match the verified linux64 build used by the source installer.
-RUN test "$(dpkg --print-architecture)" = amd64 && \
+# Match the verified builds used by the source installer.
+RUN case "$(dpkg --print-architecture)" in \
+      amd64) sha256=6b10f4a9d82f26bff4c2ad4884f3ff955245de7cd8c9ec0745eee485fdd2f4eb ;; \
+      arm64) sha256=e843c235a8544e90d5db31d8113d49b3cffc40e57e3701280791a455c2994b5d ;; \
+      *) echo "Chrome for Testing has no build for this processor." >&2; exit 1 ;; \
+    esac && \
     python -m scripts.install_helpers install-cft --root /opt/cft \
-      --build 130.0.6723.69 \
-      --sha256 f789d53911a50cfa4a2bc1f09cde57567247f52515436d92b1aa9de93c2787d0
+      --build 159.0.8154.112 --sha256 "$sha256" && \
+    cd /opt/cft && ln -s 159.0.8154.112/chrome-linux*/chrome chrome
 
 # Stage 2: Runtime
 FROM python:3.13-slim-bookworm
@@ -87,7 +91,7 @@ USER appuser
 # Set environment variables
 ENV PATH="/app/.venv/bin:$PATH"
 ENV PYTHONUNBUFFERED=1
-ENV CFT_EXECUTABLE=/opt/cft/130.0.6723.69/chrome-linux64/chrome \
+ENV CFT_EXECUTABLE=/opt/cft/chrome \
     RUNS_DB_PATH=/app/data/runs.db \
     CACHE_ROOT=/app/.cache \
     WARNING_LOG_PATH=/app/ops/warnings.jsonl

@@ -24,9 +24,11 @@ APT_LOCK_WAIT_SECONDS="${MDWB_APT_LOCK_WAIT_SECONDS:-300}"
 # Verified official versioned installer bytes; changes require a fresh hash review.
 readonly UV_INSTALLER_VERSION="0.13.0"
 readonly UV_INSTALLER_SHA256="283cbef4bdaca819bd896b0dacb8a085c4c05dbc880642aa5001d97bc4db74ba"
-# Chrome for Testing build the installer fetches on Linux x86_64; same archive digest as CI.
-readonly CFT_PINNED_BUILD="130.0.6723.69"
-readonly CFT_PINNED_LINUX64_SHA256="f789d53911a50cfa4a2bc1f09cde57567247f52515436d92b1aa9de93c2787d0"
+# Chrome for Testing build the installer fetches on Linux; same archive digests as the Dockerfile.
+# Google publishes Linux ARM builds from version 153.0.8001.0 on.
+readonly CFT_PINNED_BUILD="159.0.8154.112"
+readonly CFT_PINNED_LINUX64_SHA256="6b10f4a9d82f26bff4c2ad4884f3ff955245de7cd8c9ec0745eee485fdd2f4eb"
+readonly CFT_PINNED_LINUX_ARM64_SHA256="e843c235a8544e90d5db31d8113d49b3cffc40e57e3701280791a455c2994b5d"
 
 # Colors for output
 RED='\033[0;31m'
@@ -466,7 +468,8 @@ print_browser_dep_notice() {
     print_color "$YELLOW" "  The default capture channel requires the exact Chrome for Testing build"
     print_color "$YELLOW" "  named by CFT_VERSION. Install that build from https://googlechromelabs.github.io/chrome-for-testing/"
     print_color "$YELLOW" "  and set CFT_EXECUTABLE to its Chrome executable, or use the documented"
-    print_color "$YELLOW" "  ~/.cache/mdwb/cft/<build>/chrome-linux64/chrome location on Linux."
+    print_color "$YELLOW" "  ~/.cache/mdwb/cft/<build>/chrome-linux64/chrome location on Linux"
+    print_color "$YELLOW" "  (chrome-linux-arm64 on ARM)."
     print_color "$YELLOW" "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 }
 
@@ -522,8 +525,13 @@ install_pinned_cft() {
     if [ "$INSTALL_BROWSERS" = false ]; then
         return 0
     fi
-    if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
-        print_color "$YELLOW" "  Chrome for Testing is fetched automatically only on Linux x86_64."
+    local cft_sha256=""
+    case "$(uname -s)-$(uname -m)" in
+        Linux-x86_64) cft_sha256="$CFT_PINNED_LINUX64_SHA256" ;;
+        Linux-aarch64) cft_sha256="$CFT_PINNED_LINUX_ARM64_SHA256" ;;
+    esac
+    if [ -z "$cft_sha256" ]; then
+        print_color "$YELLOW" "  Chrome for Testing is fetched automatically only on Linux x86_64 and aarch64."
         print_color "$YELLOW" "  Install the CFT_VERSION build from https://googlechromelabs.github.io/chrome-for-testing/"
         print_color "$YELLOW" "  and set CFT_EXECUTABLE to it; capture verifies the observed build."
         return 0
@@ -545,13 +553,14 @@ PY
     fi
     if [ "$selected" != "$CFT_PINNED_BUILD" ]; then
         print_color "$YELLOW" "  CFT_VERSION names $selected; the installer only fetches the verified $CFT_PINNED_BUILD."
-        print_color "$YELLOW" "  Install that build from https://googlechromelabs.github.io/chrome-for-testing/"
+        print_color "$YELLOW" "  To use it, set CFT_VERSION=chrome-$CFT_PINNED_BUILD in .env and rerun. To keep $selected,"
+        print_color "$YELLOW" "  install it from https://googlechromelabs.github.io/chrome-for-testing/ if it is missing."
         return 0
     fi
 
     print_color "$BLUE" "Installing Chrome for Testing $CFT_PINNED_BUILD..."
     if uv run --frozen --python 3.13 python -m scripts.install_helpers install-cft \
-        --build "$CFT_PINNED_BUILD" --sha256 "$CFT_PINNED_LINUX64_SHA256"; then
+        --build "$CFT_PINNED_BUILD" --sha256 "$cft_sha256"; then
         print_color "$GREEN" "✓ Chrome for Testing $CFT_PINNED_BUILD verified and in place"
     else
         print_color "$YELLOW" "⚠ Chrome for Testing was not installed; see the error above."
