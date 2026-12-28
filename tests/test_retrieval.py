@@ -31,6 +31,7 @@ from app.store import (
     Store,
     _extract_sections_for_embedding,
 )
+from tests.test_agent_surfaces import _publish_source_fixture
 
 
 @pytest.fixture
@@ -618,6 +619,7 @@ def test_large_article_tail_remains_searchable_and_citable(
                 "SELECT COUNT(*) FROM section_embedding_sources WHERE run_id = ?", ("long-article",),
             ).scalar_one()
     assert count > 1
+    _publish_source_fixture(store, "long-article")
 
     for mode in ("vector", "hybrid"):
         response = client.post("/jobs/search", json={

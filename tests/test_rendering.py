@@ -157,11 +157,14 @@ async def test_unfinished_missing_and_oversized_captures_fail_before_render(stor
     with pytest.raises(ExportError) as missing:
         await export_job(store, "absent", ExportRequest(), fake_fmd())
     assert missing.value.status == 404
-    store.update_status(job_id="capture", status="OCR")
+    # DONE is final, so an unfinished capture has to be one of its own.
+    store.allocate_run(
+        job_id="running", url="https://example.com/running", started_at=datetime.now(timezone.utc)
+    )
+    store.update_status(job_id="running", status="OCR")
     with pytest.raises(ExportError) as running:
-        await export_job(store, "capture", ExportRequest(), fake_fmd())
+        await export_job(store, "running", ExportRequest(), fake_fmd())
     assert running.value.code == "capture_not_complete"
-    store.update_status(job_id="capture", status="DONE")
     monkeypatch.setattr(rendering, "MAX_INPUT_BYTES", 8)
     with pytest.raises(ExportError) as oversized:
         await export_job(store, "capture", ExportRequest(), fake_fmd())

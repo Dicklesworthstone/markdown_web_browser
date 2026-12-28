@@ -17,6 +17,7 @@ from app.jobs import JobManager
 from app.schemas import AgentEnvelope
 from app.store import StorageConfig, Store
 from scripts import mdwb_cli
+from tests.test_agent_surfaces import _publish_source_fixture
 
 
 TITLE = "--Straße / Café? #1 '$(literal)'"
@@ -45,6 +46,7 @@ def test_jobs_and_agent_navigate_a_real_duplicate_heading(tmp_path, monkeypatch)
     store.write_manifest(job_id="guide", manifest={"url": url})
     store.write_markdown(job_id="guide", content=ARTICLE)
     store.update_status(job_id="guide", status="DONE")
+    _publish_source_fixture(store, "guide")
     client = TestClient(main.app)
     monkeypatch.setattr(mdwb_cli, "_client", lambda *a, **kw: nullcontext(client))
     monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *a, **kw: nullcontext(client))
@@ -74,6 +76,7 @@ def test_jobs_and_agent_navigate_a_real_duplicate_heading(tmp_path, monkeypatch)
         last_read, = second["next_actions"]
         assert _invoke(shlex.split(last_read)[1:])["data"]["start_char"] == ARTICLE.index("# " + TITLE.upper())
         store.write_markdown(job_id="guide", content="# Changed")
+        _publish_source_fixture(store, "guide")
         for action in (read, more):
             stale = _invoke(action[1:], 1)
             assert stale["diagnostics"]["error"]["code"] == "stale_capture"

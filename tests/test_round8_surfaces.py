@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import pathlib
+from datetime import datetime, timezone
 
 import pytest
 from fastapi.testclient import TestClient
 
 import app.main as main_mod
 from app.main import app
+from app.store import StorageConfig, Store
+from tests.test_agent_surfaces import _publish_source_fixture
 
 
 @pytest.fixture
@@ -134,29 +137,26 @@ def test_clean_markdown_preserves_literal_examples_and_line_boundaries(
 
 
 def test_queries_returns_sections_and_links(
-    monkeypatch: pytest.MonkeyPatch, client: TestClient
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, client: TestClient
 ) -> None:
-    def _structured(job_id):
-        return {
-            "url": "https://x.com",
-            "sections": [
-                {"level": 1, "heading": "Top", "body": "x" * 100, "anchor": "top"},
-            ],
-        }
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    monkeypatch.setattr(main_mod, "store", store)
+    link = {"href": "https://a.com", "text": "A", "source": "dom"}
+    store.allocate_run(job_id="abc", url="https://x.com", started_at=datetime.now(timezone.utc))
+    store.write_manifest(job_id="abc", manifest={"url": "https://x.com"})
+    store.write_markdown(job_id="abc", content="# Top\n\nIntro.\n")
+    store.write_links(job_id="abc", links={"anchors": [link]})
+    store.update_status(job_id="abc", status="DONE")
+    _publish_source_fixture(store, "abc")
 
-    def _read_links(self, jid):
-        return {"anchors": [{"href": "https://a.com", "text": "A", "source": "dom"}]}
-
-    fake_jm = main_mod.JobManager.__new__(main_mod.JobManager)
-    monkeypatch.setattr(fake_jm, "get_structured_result", _structured)
-    monkeypatch.setattr(main_mod, "JOB_MANAGER", fake_jm)
-    monkeypatch.setattr(type(main_mod.store), "read_links", _read_links)
-
-    response = client.post("/jobs/abc/queries", json={"queries": ["sections", "links"]})
-    assert response.status_code == 200
-    body = response.json()
-    assert "sections" in body["results"]
-    assert "links" in body["results"]
+    try:
+        response = client.post("/jobs/abc/queries", json={"queries": ["sections", "links"]})
+    finally:
+        store.engine.dispose()
+    assert response.status_code == 200, response.text
+    results = response.json()["results"]
+    assert [section["heading"] for section in results["sections"]] == ["Top"]
+    assert results["links"] == [link]
 
 
 def test_metrics_cache_returns_shape(monkeypatch: pytest.MonkeyPatch, client: TestClient) -> None:

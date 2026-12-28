@@ -12,6 +12,7 @@ from app import main
 from app.auth import claim_resource, create_api_key, queued_owner
 from app.jobs import _parse_markdown_sections
 from app.store import StorageConfig, Store
+from tests.test_agent_surfaces import _publish_source_fixture
 
 
 ARTICLE = """🎵 [Preamble](https://example.org/outside)
@@ -68,6 +69,7 @@ def guide(tmp_path, monkeypatch):
         store.write_markdown(job_id="guide", content=ARTICLE)
         store.write_links(job_id="guide", links=[{"href": "https://example.org/unplaced"}])
         store.update_status(job_id="guide", status="DONE")
+        _publish_source_fixture(store, "guide")
     client = TestClient(main.app, headers={"X-API-Key": alice})
     try:
         yield store, client, bob

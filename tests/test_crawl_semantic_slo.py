@@ -227,6 +227,7 @@ def test_crawl_cli_stops_at_terminal_state_and_keeps_json_clean(
         "max_concurrency": 3, "active": 0,
         "visited": 1, "completed": int(terminal == "completed"),
         "failed": int(terminal == "failed"), "pending": 0, "queued_urls": [],
+        "source_crawl_id": None, "reused_pages": 0,
         "results": [{
             "url": url, "status": result_status, "job_id": "capture-fixture",
             "depth": 0, "discovered_links": 0, "error": None,
@@ -367,6 +368,7 @@ def _crawl_snapshot(status="running", *, cancel_requested=False):
         "max_concurrency": 2, "visited": 2, "completed": 1, "failed": int(status == "failed"),
         "active": 0 if terminal else 1, "pending": 0 if terminal else 1,
         "queued_urls": [] if terminal else ["https://example.org/next"],
+        "source_crawl_id": None, "reused_pages": 0,
         "results": [{
             "url": "https://example.org/start", "status": "success", "job_id": "saved-capture",
             "depth": 0, "discovered_links": 1, "error": None,

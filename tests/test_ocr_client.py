@@ -236,6 +236,8 @@ async def test_native_incomplete_output_cancels_and_drains_sibling_requests():
 # Load environment variables using decouple
 decouple_config = load_config()
 OLMOCR_API_KEY = decouple_config("OLMOCR_API_KEY", default="")
+if OLMOCR_API_KEY == "sk-***":  # The placeholder that install.sh copies from .env.example
+    OLMOCR_API_KEY = ""
 
 
 @pytest.fixture(autouse=True)

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import pathlib
+from datetime import datetime, timezone
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.store import StorageConfig, Store
 
 
 @pytest.fixture
@@ -258,23 +260,38 @@ def test_diff_requires_both_requested_capture_artifacts(
 # ---------------------------------------------------------------------------
 
 
-def test_search_returns_empty_for_whitespace_query(client: TestClient) -> None:
-    response = client.post("/jobs/search", json={"query": "   "})
-    assert response.status_code == 200
-    body = response.json()
-    assert body["matches"] == []
-
-
-def test_search_quoted_phrase_match(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    rows = [
-        {"id": "job1", "url": "https://x.com", "state": "DONE", "tags": []},
-    ]
-    monkeypatch.setattr("app.main.JOB_MANAGER.list_jobs", lambda **_kwargs: (rows, 1))
+@pytest.fixture
+def capture(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
+    """Save captures in a real store that the API searches."""
     import app.main
 
-    monkeypatch.setattr(
-        type(app.main.store), "read_markdown", lambda self, jid: "Hello world hello again"
-    )
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    monkeypatch.setattr(app.main, "store", store)
+
+    def save(job_id: str, markdown: str, *, state: str = "DONE", tags: list[str] | None = None):
+        paths = store.allocate_run(
+            job_id=job_id, url=f"https://example.com/{job_id}",
+            started_at=datetime.now(timezone.utc), tags=tags,
+        )
+        store.write_markdown(job_id=job_id, content=markdown)
+        store.update_status(job_id=job_id, status=state)
+        return paths
+
+    try:
+        yield save
+    finally:
+        store.engine.dispose()
+
+
+def test_search_rejects_whitespace_query(client: TestClient) -> None:
+    response = client.post("/jobs/search", json={"query": "   "})
+    assert response.status_code == 422
+    assert "Search query must contain text" in response.text
+
+
+def test_search_quoted_phrase_match(client: TestClient, capture) -> None:
+    capture("job1", "Hello world hello again")
+    capture("job2", "Hello again, wide world")
 
     response = client.post("/jobs/search", json={"query": '"hello world"'})
     assert response.status_code == 200
@@ -283,41 +300,28 @@ def test_search_quoted_phrase_match(client: TestClient, monkeypatch: pytest.Monk
     assert body["matches"][0]["job_id"] == "job1"
 
 
-def test_search_filters_by_state_and_tag(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    captured: dict = {}
+def test_search_filters_by_state_and_tag(client: TestClient, capture) -> None:
+    capture("wanted", "alpha", tags=["x"])
+    capture("failed", "alpha", state="FAILED", tags=["x"])
+    capture("untagged", "alpha")
 
-    def _fake_list(**kwargs):
-        captured.update(kwargs)
-        return [], 0
-
-    monkeypatch.setattr("app.main.JOB_MANAGER.list_jobs", _fake_list)
     response = client.post("/jobs/search", json={"query": "alpha", "state": "DONE", "tag": "x"})
     assert response.status_code == 200
-    assert captured.get("state") == "DONE"
-    assert captured.get("tag") == "x"
+    body = response.json()
+    assert [match["job_id"] for match in body["matches"]] == ["wanted"]
+    assert body["total_scanned"] == 1
 
 
-def test_search_skips_runs_with_unreadable_markdown(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(
-        "app.main.JOB_MANAGER.list_jobs",
-        lambda **_kw: ([{"id": "broken", "url": "", "state": "DONE", "tags": []}], 1),
-    )
+def test_search_skips_runs_with_unreadable_markdown(client: TestClient, capture) -> None:
+    capture("broken", "anything").markdown_path.unlink()
+    capture("readable", "anything")
 
-    import app.main
-
-    def _raise(self, jid):
-        raise RuntimeError("disk gone")
-
-    monkeypatch.setattr(type(app.main.store), "read_markdown", _raise)
     response = client.post("/jobs/search", json={"query": "anything"})
     assert response.status_code == 200
     body = response.json()
-    assert body["matches"] == []
-    assert body["total_scanned"] == 1
+    assert [match["job_id"] for match in body["matches"]] == ["readable"]
+    assert body["total_scanned"] == 2
+    assert body["unreadable"] == 1
 
 
 # ---------------------------------------------------------------------------

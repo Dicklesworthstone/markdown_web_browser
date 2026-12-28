@@ -1738,6 +1738,7 @@ const browserSandbox = {
   URL,
   URLSearchParams,
   AbortController,
+  TextDecoder,
   console: sandboxConsole,
   setTimeout,
   clearTimeout,
@@ -1771,11 +1772,9 @@ const browserSandbox = {
         failResultOnce = false;
         throw new TypeError('Result connection was lost');
       }
-      return {
-        ok: true,
-        status: 200,
-        text: async () => '# Heading\\n\\n[bad](javascript:alert(1)) [good](https://example.com/next)\\n\\n<script>alert(1)</script>',
-      };
+      return new Response(
+        '# Heading\\n\\n[bad](javascript:alert(1)) [good](https://example.com/next)\\n\\n<script>alert(1)</script>',
+      );
     }
     throw new Error('Unexpected fetch: ' + url);
   },
@@ -2097,7 +2096,7 @@ async function mount(kind, blockedCleanup = false) {
       if (/^\/jobs\/job-\d+$/.test(url)) return {
         ok: true, json: async () => ({ state: 'DONE', progress: { done: 1, total: 1 } }),
       };
-      if (url.endsWith('/result.md')) return { ok: true, text: async () => markdown };
+      if (url.endsWith('/result.md')) return new Response(markdown);
       const rendering = url.match(/^\/jobs\/(job-\d+)\/exports$/);
       if (rendering && method === 'POST') {
         const request = JSON.parse(options.body);

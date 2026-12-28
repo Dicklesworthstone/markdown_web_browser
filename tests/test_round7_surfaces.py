@@ -24,6 +24,7 @@ from app.jobs import JobManager
 from app.main import app
 from app.store import StorageConfig, Store
 from scripts import mdwb_cli
+from tests.test_agent_surfaces import _publish_source_fixture
 
 
 @pytest.fixture
@@ -69,6 +70,7 @@ def test_extract_picks_up_tables_and_code(
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     monkeypatch.setattr(main_mod, "store", store)
     store.allocate_run(job_id="abc", url="https://example.com", started_at=datetime.now(timezone.utc))
+    store.write_manifest(job_id="abc", manifest={"url": "https://example.com"})
     store.write_links(job_id="abc", links={"anchors": [
         {"href": "https://a.com", "text": "A", "source": "dom"},
     ]})
@@ -81,6 +83,7 @@ def test_extract_picks_up_tables_and_code(
 
     store.write_markdown(job_id="abc", content=md, index_sections=False)
     store.update_status(job_id="abc", status="DONE")
+    _publish_source_fixture(store, "abc")
     try:
         response = client.get("/jobs/abc/extract")
     finally:
@@ -377,10 +380,14 @@ def secured_cli_api(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
             url="https://example.com/cli-fixture",
             started_at=datetime.now(timezone.utc),
         )
+        store.write_manifest(
+            job_id="cli-fixture", manifest={"url": "https://example.com/cli-fixture"}
+        )
         store.write_markdown(
             job_id="cli-fixture", content="# CLI Document\n\nProvider-free persisted content.\n"
         )
         store.update_status(job_id="cli-fixture", status="DONE")
+        _publish_source_fixture(store, "cli-fixture")
     finally:
         AUTH_CONTEXT.reset(token)
     listener = socket.socket()
@@ -569,8 +576,8 @@ def test_agent_table_pages_cite_repeated_cells_through_real_api(secured_cli_api)
     markdown = stitch_markdown([body], [tile], job_id=job_id).markdown
     store.write_tiles(job_id=job_id, tiles=[tile])
     store.write_markdown(job_id=job_id, content=markdown)
-    store.write_manifest(job_id=job_id, manifest={"url": "https://example.com/cli-fixture"})
     store.write_dom_overlay(job_id=job_id, overlay=[])
+    _publish_source_fixture(store, job_id)
     runner = CliRunner()
 
     def invoke(arguments, expected=0):
@@ -580,9 +587,9 @@ def test_agent_table_pages_cite_repeated_cells_through_real_api(secured_cli_api)
 
     overview = invoke(["agent", "extract", job_id, "--api-base", base])
     assert overview["data"]["total_tables"] == 1
-    assert len(overview["next_actions"]) == 1
-    page_one = invoke([*shlex.split(overview["next_actions"][0])[1:3], "--limit", "1",
-                       *shlex.split(overview["next_actions"][0])[3:]])
+    read_table, read_values = [shlex.split(action) for action in overview["next_actions"]]
+    assert [value["text"] for value in invoke(read_values[1:])["data"]["values"]] == ["€20", "€20"]
+    page_one = invoke([*read_table[1:3], "--limit", "1", *read_table[3:]])
     assert page_one["data"]["next_offset"] == 1
     advance = shlex.split(page_one["next_actions"][0])[1:]
     page_two = invoke(advance)
@@ -597,6 +604,7 @@ def test_agent_table_pages_cite_repeated_cells_through_real_api(secured_cli_api)
     forbidden = httpx.get(base + f"/jobs/{job_id}/tables/0", headers={"X-CLI-Test-Key": peer})
     assert forbidden.status_code == 404
     store.write_markdown(job_id=job_id, content=markdown + "\nChanged revision.")
+    _publish_source_fixture(store, job_id)
     stale = invoke(advance, expected=1)
     assert stale["diagnostics"]["error"]["code"] == "stale_capture"
     assert key not in json.dumps(stale)
@@ -614,6 +622,7 @@ def test_agent_overview_bounds_large_tables_and_continues_at_first_omitted_row(s
         f"| {label} | Reviewed |\n" for label in labels
     ) + "\n| Single |\n|---|\n| End |\n"
     store.write_markdown(job_id=job, content=markdown, index_sections=False)
+    _publish_source_fixture(store, job)
     runner = CliRunner()
 
     def agent(*args):
@@ -683,8 +692,8 @@ def test_find_pages_distinguish_captured_occurrences_and_verify_their_tiles(secu
     markdown = stitch_markdown(bodies, tiles, job_id=job).markdown
     store.write_tiles(job_id=job, tiles=tiles)
     store.write_markdown(job_id=job, content=markdown, index_sections=False)
-    store.write_manifest(job_id=job, manifest={"url": "https://example.com/cli-fixture"})
     store.write_dom_overlay(job_id=job, overlay=[])
+    _publish_source_fixture(store, job)
     runner = CliRunner()
 
     def invoke(args, code=0):
@@ -733,6 +742,7 @@ def test_find_pages_distinguish_captured_occurrences_and_verify_their_tiles(secu
         denied = client.post(f"/jobs/{job}/find", json={"query": "rate"}, headers={"X-CLI-Test-Key": other})
         assert denied.status_code == 404
     store.write_markdown(job_id=job, content=markdown + "\nNew revision.", index_sections=False)
+    _publish_source_fixture(store, job)
     assert invoke(more, code=1)["diagnostics"]["error"]["code"] == "stale_capture"
 
 
@@ -797,6 +807,7 @@ def test_agent_reads_complete_revision_in_bounded_pages_over_http(secured_cli_ap
     visible = prefix + "".join(label + " " for label in labels) + paragraphs + literal
     digest = hashlib.sha256(markdown.encode()).hexdigest()
     store.write_markdown(job_id=job, content=markdown, index_sections=False)
+    _publish_source_fixture(store, job)
 
     runner = CliRunner()
     def invoke(args, exit_code=0):
@@ -840,9 +851,11 @@ def test_agent_reads_complete_revision_in_bounded_pages_over_http(secured_cli_ap
         assert client.post(endpoint, json={"max_chars": 8193}).status_code == 422
         assert client.post(endpoint, json={}, headers={"X-CLI-Test-Key": peer_key}).status_code == 404
         store.write_manifest(job_id=job, manifest={"sweep_stats": {"truncated_by_max_steps": True}})
+        _publish_source_fixture(store, job)
         incomplete = invoke(["agent", "read", job, "--api-base", base], exit_code=2)
         assert incomplete["data"]["partial"] and incomplete["warnings"]
         store.write_markdown(job_id=job, content=markdown + "\nRevision two.", index_sections=False)
+        _publish_source_fixture(store, job)
         stale = invoke(["agent", "read", job, "--markdown-sha256", digest, "--api-base", base], exit_code=1)
         assert stale["diagnostics"]["error"]["code"] == "stale_capture"
         pending = "reader-pending"

@@ -15,6 +15,7 @@ import app.main as main_mod
 from app.main import app
 from app.jobs import JobManager
 from app.store import RunPaths, RunRecord, StorageConfig, Store
+from tests.test_agent_surfaces import _publish_source_fixture
 
 
 @pytest.fixture
@@ -45,12 +46,12 @@ def purge_calls(monkeypatch: pytest.MonkeyPatch):
     return calls
 
 
-def _seed_delete_run(store: Store, job_id: str = "abc") -> RunPaths:
+def _seed_delete_run(store: Store, job_id: str = "abc", *, status: str = "DONE") -> RunPaths:
     now = datetime.now(timezone.utc)
     paths = store.allocate_run(job_id=job_id, url=f"https://example.com/{job_id}", started_at=now)
     paths.manifest_path.write_text("{}", encoding="utf-8")
     paths.markdown_path.write_text("# hi", encoding="utf-8")
-    store.update_status(job_id=job_id, status="DONE", finished_at=now)
+    store.update_status(job_id=job_id, status=status, finished_at=now if status == "DONE" else None)
     return paths
 
 
@@ -90,62 +91,51 @@ def test_toc_returns_sections_and_links(
     assert "https://a.com" in body["outbound_links"]
 
 
-def test_summary_composes_natural_language(
-    monkeypatch: pytest.MonkeyPatch, client: TestClient
-) -> None:
-    def _structured(job_id):
-        return {
-            "url": "https://example.com",
-            "sections": [
-                {"level": 1, "heading": "Alpha", "body": "x" * 100, "anchor": "alpha"},
-                {"level": 2, "heading": "Beta", "body": "y" * 50, "anchor": "beta"},
-            ],
-        }
+SUMMARY_ARTICLE = "# Alpha\n\nRevenue grew 12%.\n\n## Beta\n\nCosts stayed flat.\n"
 
-    def _manifest(self, jid):
-        return {"url": "https://example.com", "embedding_model": "hash-bucket-v1"}
 
-    def _links(self, jid):
-        return {
-            "anchors": [
-                {"href": "https://a.com"},
-                {"href": "https://b.com"},
-                {"href": "https://c.com"},
-            ]
-        }
+def _seed_summary_run(store: Store) -> None:
+    store.allocate_run(
+        job_id="abc", url="https://example.com", started_at=datetime.now(timezone.utc)
+    )
+    store.write_manifest(
+        job_id="abc", manifest={"url": "https://example.com", "embedding_model": "hash-bucket-v1"}
+    )
+    store.write_markdown(job_id="abc", content=SUMMARY_ARTICLE)
 
-    monkeypatch.setattr(main_mod.JOB_MANAGER, "get_structured_result", _structured)
-    monkeypatch.setattr(type(main_mod.store), "read_manifest", _manifest)
-    monkeypatch.setattr(type(main_mod.store), "read_links", _links)
+
+def test_summary_quotes_the_published_article(client: TestClient, delete_store: Store) -> None:
+    _seed_summary_run(delete_store)
+    delete_store.write_links(
+        job_id="abc",
+        links=[{"href": "https://a.com"}, {"href": "https://b.com"}, {"href": "https://c.com"}],
+    )
+    delete_store.update_status(job_id="abc", status="DONE")
+    _publish_source_fixture(delete_store, "abc")
 
     response = client.get("/jobs/abc/summary")
-    assert response.status_code == 200
+    assert response.status_code == 200, response.text
     body = response.json()
-    assert "Captured page at" in body["summary"]
-    assert "Alpha" in body["summary"]
+    assert body["summary"] == "Revenue grew 12%. Costs stayed flat."
+    assert body["section_count"] == 2
     assert body["outbound_link_count"] == 3
     assert body["embedding_model"] == "hash-bucket-v1"
 
 
-def test_summary_handles_missing_artifacts(
-    monkeypatch: pytest.MonkeyPatch, client: TestClient
+def test_summary_without_links_or_published_source(
+    client: TestClient, delete_store: Store
 ) -> None:
-    """No manifest, no links -> summary still composes from URL alone."""
+    """Missing links are no obstacle; a missing publication receipt is."""
+    _seed_summary_run(delete_store)
+    delete_store.update_status(job_id="abc", status="DONE")
+    unpublished = client.get("/jobs/abc/summary")
+    assert unpublished.status_code == 409
+    assert unpublished.json()["detail"]["code"] == "source_unverified"
 
-    def _structured(job_id):
-        return {"url": "https://x.com", "sections": []}
-
-    def _raise(self, jid):
-        raise RuntimeError("no manifest")
-
-    monkeypatch.setattr(main_mod.JOB_MANAGER, "get_structured_result", _structured)
-    monkeypatch.setattr(type(main_mod.store), "read_manifest", _raise)
-    monkeypatch.setattr(type(main_mod.store), "read_links", _raise)
-
+    _publish_source_fixture(delete_store, "abc")
     response = client.get("/jobs/abc/summary")
-    assert response.status_code == 200
-    body = response.json()
-    assert "Captured page at https://x.com" in body["summary"]
+    assert response.status_code == 200, response.text
+    assert response.json()["outbound_link_count"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -153,23 +143,20 @@ def test_summary_handles_missing_artifacts(
 # ---------------------------------------------------------------------------
 
 
-def test_search_text_alias_matches_search(
-    monkeypatch: pytest.MonkeyPatch, client: TestClient
-) -> None:
+def test_search_text_alias_matches_search(client: TestClient, delete_store: Store) -> None:
     """Two routes, same payload."""
+    delete_store.allocate_run(
+        job_id="abc", url="https://x.com", started_at=datetime.now(timezone.utc)
+    )
+    delete_store.write_markdown(job_id="abc", content="hello world")
+    delete_store.update_status(job_id="abc", status="DONE")
 
-    def _list(**kwargs):
-        return [{"id": "abc", "url": "https://x.com", "state": "DONE", "tags": []}], 1
-
-    def _read(self, jid):
-        return "hello world"
-
-    monkeypatch.setattr(main_mod.JOB_MANAGER, "list_jobs", _list)
-    monkeypatch.setattr(type(main_mod.store), "read_markdown", _read)
-    response = client.post("/jobs/search/text", json={"query": "hello", "limit": 5})
+    query = {"query": "hello", "limit": 5}
+    response = client.post("/jobs/search/text", json=query)
     assert response.status_code == 200
     body = response.json()
     assert body["returned"] == 1
+    assert body == client.post("/jobs/search", json=query).json()
 
 
 # ---------------------------------------------------------------------------
@@ -439,8 +426,7 @@ def test_delete_purges_artifacts(
 def test_delete_refuses_capture_owned_by_another_process(
     client: TestClient, delete_store: Store, purge_calls
 ) -> None:
-    paths = _seed_delete_run(delete_store)
-    delete_store.update_status(job_id="abc", status="CAPTURING")
+    paths = _seed_delete_run(delete_store, status="CAPTURING")
     assert "abc" not in main_mod.JOB_MANAGER._tasks
     for params in ({}, {"purge_artifacts": "true"}):
         assert client.delete("/jobs/abc", params=params).status_code == 409

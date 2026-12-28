@@ -40,6 +40,7 @@ from app.settings import get_settings
 from app.stitch import stitch_markdown
 from app.store import StorageConfig, Store
 from app.tiler import TileSlice
+from tests.test_agent_surfaces import _publish_source_fixture
 
 WEB_ROOT = Path(__file__).resolve().parents[1] / "web"
 PAYLOAD = """# Safe content
@@ -1938,6 +1939,7 @@ def data_inspector_api(crawl_workspace_api):
             )
             store.write_links(job_id=job_id, links=[])
             store.update_status(job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc))
+            _publish_source_fixture(store, job_id)
             paths[job_id] = str(run_paths.markdown_path)
         finally:
             AUTH_CONTEXT.reset(token)
@@ -2321,6 +2323,7 @@ def _persist_search_captures(store: Store, settings):
                 "css_box": {"x": 8, "y": 40, "width": 250, "height": 20},
             }] if job_id == "alice-pricing" else [])
             store.update_status(job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc))
+            _publish_source_fixture(store, job_id)
         finally:
             AUTH_CONTEXT.reset(token)
     return keys, markdown, tile
@@ -2467,6 +2470,7 @@ async def test_reader_cites_verified_search_match_and_selected_occurrence(search
     ).markdown
     store.write_manifest(job_id=job_id, manifest={"url": "https://example.org/alice-guide", "tiles_total": 2})
     store.resolve_artifact(job_id, "out.md").write_text(text, encoding="utf-8")
+    _publish_source_fixture(store, job_id)
     await page.locator("#saved-btn").click()
     await page.locator(".saved-open").filter(has_text=job_id).click()
     await expect(page.locator("#rendered-content")).to_contain_text("Shared line")
@@ -2504,6 +2508,7 @@ async def test_reader_find_pages_unicode_occurrences_and_verifies_selected_match
     )
     markdown = stitch_markdown([body], [search_browser.tile], job_id=job_id).markdown
     store.resolve_artifact(job_id, "out.md").write_text(markdown, encoding="utf-8")
+    _publish_source_fixture(store, job_id)
     digest = hashlib.sha256(markdown.encode()).hexdigest()
     await page.goto(urljoin(page.url, "/browser"))
     await expect(page.locator("#reader-find")).to_be_disabled()
@@ -2573,6 +2578,7 @@ async def test_reader_contents_pages_duplicate_headings_and_refuses_changed_sour
     markdown = stitch_markdown([body], [search_browser.tile], job_id=job_id).markdown
     path = store.resolve_artifact(job_id, "out.md")
     path.write_text(markdown, encoding="utf-8")
+    _publish_source_fixture(store, job_id)
     digest = hashlib.sha256(markdown.encode()).hexdigest()
     await page.goto(urljoin(page.url, "/browser"))
     await page.locator("#saved-btn").click()
@@ -2727,6 +2733,7 @@ async def test_saved_comparison_pins_both_revisions_and_verifies_the_source(sear
         old_text = stitch_markdown([body], [old_tile], job_id="alice-old").markdown
         paths.markdown_path.write_text(old_text, encoding="utf-8")
         store.update_status(job_id="alice-old", status="DONE", finished_at=datetime.now(timezone.utc))
+        _publish_source_fixture(store, "alice-old")
     finally:
         AUTH_CONTEXT.reset(token)
 
@@ -2946,6 +2953,7 @@ async def test_search_owned_captures_and_verify_revision_bound_source(search_bro
     fixture.store.resolve_artifact("alice-pricing", "out.md").write_text(
         fixture.markdown["alice-pricing"] + "\nChanged after the search.\n", encoding="utf-8"
     )
+    _publish_source_fixture(fixture.store, "alice-pricing")
     async with page.expect_response(lambda response: response.url.endswith("/alice-pricing/cite")) as received:
         await page.locator("[data-search-cite]").click()
     stale = await received.value
