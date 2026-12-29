@@ -6,7 +6,7 @@ import hashlib
 import sys
 import types
 from collections.abc import AsyncGenerator
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, cast
 from pathlib import Path
 from threading import Event, Lock
@@ -167,7 +167,7 @@ async def _fake_runner(
 
 async def _checkpoint_fixture(tmp_path: Path, url: str) -> CaptureResult:
     fixture = Store(StorageConfig(tmp_path / "fixture-cache", tmp_path / "fixture.db"))
-    fixture.allocate_run(job_id="fixture", url=url, started_at=datetime.now())
+    fixture.allocate_run(job_id="fixture", url=url, started_at=datetime.now(timezone.utc))
     try:
         result, _ = await _fake_runner(job_id="fixture", url=url, store=fixture)
         result.dom_snapshot = b"<!doctype html><title>Invoice</title><p>Invoice 7319.</p>"
@@ -315,7 +315,7 @@ async def test_capture_source_corruption_and_identity_changes_never_recapture(tm
     source = await _checkpoint_fixture(tmp_path, url)
     storage = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     request = JobCreateRequest(url=url, reuse_cache=False)
-    storage.allocate_run(job_id="refused", url=url, started_at=datetime.now())
+    storage.allocate_run(job_id="refused", url=url, started_at=datetime.now(timezone.utc))
     config = jobs_module._build_capture_config(request, jobs_module.global_settings)
 
     async def capture(bound):
@@ -464,7 +464,7 @@ async def test_capture_indexing_uses_configured_backend_and_default_semantic_sea
     storage = Store(config)
     job_id = "configured-index"
     url = "https://example.com/guide"
-    storage.allocate_run(job_id=job_id, url=url, started_at=datetime.now())
+    storage.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
     reopened = None
     try:
         result, _ = await _fake_runner(job_id=job_id, url=url, store=storage)
@@ -473,7 +473,7 @@ async def test_capture_indexing_uses_configured_backend_and_default_semantic_sea
             storage=storage, job_id=job_id, url=url, capture_result=result,
             markdown=markdown, ocr_links=[],
         )
-        storage.update_status(job_id=job_id, status="DONE", finished_at=datetime.now())
+        storage.update_status(job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc))
         if backend != "hash-bucket-v1":
             assert batches == [[
                 "Authentication\nAPI keys protect requests.", "Billing\nPlans include invoices.",
@@ -594,7 +594,7 @@ async def test_failed_capture_indexing_preserves_markdown_and_reports_committed_
 
     storage = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     job_id, url = "failed-index", "https://example.com/article"
-    storage.allocate_run(job_id=job_id, url=url, started_at=datetime.now())
+    storage.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
     manager = JobManager(store=storage)
     warnings_logged: list[list[str]] = []
     observed: list[tuple[str | None, list[str], str]] = []
@@ -610,7 +610,7 @@ async def test_failed_capture_indexing_preserves_markdown_and_reports_committed_
         previous = storage.fetch_run(job_id)
         assert previous is not None
         assert manager._cache_record_reusable(previous.model_copy(update={
-            "status": "DONE", "finished_at": datetime.now(),
+            "status": "DONE", "finished_at": datetime.now(timezone.utc),
         }))
         monkeypatch.setattr(jobs_module, "global_settings", replace(
             jobs_module.global_settings,
@@ -635,7 +635,7 @@ async def test_failed_capture_indexing_preserves_markdown_and_reports_committed_
             storage.read_markdown(job_id),
         )))
         completed, artifacts = await jobs_module.execute_capture_job(job_id=job_id, url=url, store=storage)
-        storage.update_status(job_id=job_id, status="DONE", finished_at=datetime.now())
+        storage.update_status(job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc))
         assert completed is result and artifacts
         assert storage.read_markdown(job_id) == markdown
         manifest = storage.read_manifest(job_id)
@@ -676,7 +676,7 @@ async def test_empty_capture_indexing_clears_old_vectors_without_loading_a_provi
 
     storage = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     job_id, url = "empty-index", "https://example.com/empty"
-    storage.allocate_run(job_id=job_id, url=url, started_at=datetime.now())
+    storage.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
     monkeypatch.setattr(jobs_module, "append_warning_log", lambda **kwargs: None)
     monkeypatch.setattr(jobs_module, "global_settings", replace(
         jobs_module.global_settings,
@@ -769,7 +769,7 @@ async def test_persisted_sweep_links_survive_virtualized_dom_and_expand_crawl(
     document_url = "https://site.example/docs/index.html"
     job_id = "virtualized-links"
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
-    store.allocate_run(job_id=job_id, url=requested_url, started_at=datetime.now())
+    store.allocate_run(job_id=job_id, url=requested_url, started_at=datetime.now(timezone.utc))
     monkeypatch.setattr(jobs_module, "append_warning_log", lambda **kwargs: None)
     try:
         result, _ = await _fake_runner(job_id=job_id, url=requested_url, store=store)
@@ -863,7 +863,7 @@ async def test_markdown_capture_persists_anchors_and_crawls_only_web_targets(
     target = "https://site.example/manual/installation"
     job_id = "markdown-only-article"
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
-    store.allocate_run(job_id=job_id, url=url, started_at=datetime.now())
+    store.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
     monkeypatch.setattr(jobs_module, "append_warning_log", lambda **kwargs: None)
     try:
         result, _ = await _fake_runner(job_id=job_id, url=url, store=store)
@@ -933,7 +933,7 @@ async def test_job_route_runs_explicit_focr_batches_and_never_reuses_unverified_
     monkeypatch.setattr(main, "store", store)
     monkeypatch.setattr(main, "JOB_MANAGER", manager)
     url = "https://example.com/local-batch"
-    store.allocate_run(job_id="fixture", url=url, started_at=datetime.now())
+    store.allocate_run(job_id="fixture", url=url, started_at=datetime.now(timezone.utc))
     source, _ = await _fake_runner(job_id="fixture", url=url, store=store)
 
     async def capture(config):
@@ -995,7 +995,7 @@ async def test_manifest_preserves_provider_model_identity_and_substitution_warni
     from app.schemas import ManifestOCRBatch
 
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
-    store.allocate_run(job_id="identity", url="https://example.com", started_at=datetime.now())
+    store.allocate_run(job_id="identity", url="https://example.com", started_at=datetime.now(timezone.utc))
     capture_result, _ = await _fake_runner(
         job_id="identity", url="https://example.com", store=store
     )
@@ -1574,7 +1574,7 @@ async def test_capture_cache_preserves_browser_url_identity(
         for key, url in zip(keys, (first_url, second_url)):
             path = filesystem.get_cache_path(key) / "manifest.json"
             path.parent.mkdir(parents=True)
-            path.write_text(json.dumps({"url": url, "finished_at": datetime.now().isoformat()}))
+            path.write_text(json.dumps({"url": url, "finished_at": datetime.now(timezone.utc).isoformat()}))
             manifests.append(path)
             assert filesystem.is_cache_valid(key)
         assert filesystem.invalidate_url(first_url) == 1
@@ -1626,10 +1626,10 @@ async def test_webhook_outbox_recovers_committed_event_without_live_manager(
     config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
     original = Store(config)
     job_id = "callback-after-crash"
-    original.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    original.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
     if not late_registration:
         original.register_webhook(job_id=job_id, url="https://example.com/hook", events=["DONE"])
-    original.update_status(job_id=job_id, status=JobState.DONE, finished_at=datetime.now())
+    original.update_status(job_id=job_id, status=JobState.DONE, finished_at=datetime.now(timezone.utc))
     event = original.append_job_event(
         job_id=job_id, owner=None, entry={
             "event": "snapshot", "timestamp": "2026-12-02T00:00:00+00:00",
@@ -1677,7 +1677,7 @@ async def test_webhook_outbox_is_atomic_with_event_and_reports_overflow(tmp_path
 
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     job_id = "atomic-callback"
-    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
     for index in range(3):
         store.register_webhook(job_id=job_id, url=f"https://example.com/hook/{index}", events=["DONE"])
     entry = {"event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"}}
@@ -1709,7 +1709,7 @@ async def test_webhook_outbox_is_atomic_with_event_and_reports_overflow(tmp_path
 async def test_webhook_outbox_retries_transient_failure_with_stable_identity(tmp_path, failure_kind):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     job_id = "retry-callback"
-    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
     received = []
 
     async def sender(url, payload):
@@ -1737,7 +1737,7 @@ async def test_webhook_outbox_retries_transient_failure_with_stable_identity(tmp
 async def test_webhook_outbox_permanent_failures_and_unsubscribe_do_not_retry(tmp_path):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     job_id = "refused-callback"
-    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
     calls = []
 
     async def sender(url, payload):
@@ -1771,7 +1771,7 @@ async def test_webhook_outbox_shared_slots_bound_concurrent_managers(tmp_path):
     config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
     stores = [Store(config), Store(config)]
     job_id = "shared-callback-capacity"
-    stores[0].allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    stores[0].allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
     for index in range(16):
         stores[0].register_webhook(job_id=job_id, url=f"https://example.com/hook/{index}", events=["DONE"])
     stores[0].append_job_event(job_id=job_id, owner=None, entry={
@@ -1821,7 +1821,7 @@ async def test_webhook_outbox_recovers_interrupted_attempt_only_after_slot_relea
 
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     job_id = "interrupted-callback"
-    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
     store.register_webhook(job_id=job_id, url="https://example.com/hook", events=["DONE"])
     store.append_job_event(job_id=job_id, owner=None, entry={
         "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"},
@@ -1857,7 +1857,7 @@ async def test_webhook_outbox_retries_stop_at_limit_and_ignore_stale_acknowledge
 
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     job_id = "exhausted-callback"
-    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
     store.register_webhook(job_id=job_id, url="https://example.com/hook", events=["DONE"])
     store.append_job_event(job_id=job_id, owner=None, entry={
         "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"},
@@ -1902,7 +1902,7 @@ async def test_webhook_outbox_recovers_claim_after_real_process_death(tmp_path):
     config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
     store = Store(config)
     job_id = "process-death-callback"
-    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
     store.register_webhook(job_id=job_id, url="https://example.com/hook", events=["DONE"])
     store.append_job_event(job_id=job_id, owner=None, entry={
         "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"},
@@ -1953,7 +1953,7 @@ async def test_webhook_outbox_new_subscription_identity_preserves_other_jobs_eve
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     try:
         for job_id in ("old-subscription", "new-subscription"):
-            store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+            store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
         old_hook = store.register_webhook(
             job_id="old-subscription", url="https://example.com/hook", events=["DONE"]
         )
@@ -1985,7 +1985,7 @@ async def test_transient_webhook_drain_ignores_unrelated_due_and_delayed_work(tm
 
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     for job_id in ("unrelated-retry", "unhooked-capture"):
-        store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+        store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
     store.register_webhook(job_id="unrelated-retry", url="https://example.com/hook", events=["DONE"])
     store.append_job_event(job_id="unrelated-retry", owner=None, entry={
         "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"},
@@ -2049,7 +2049,7 @@ async def test_webhook_subscription_limit_applies_before_run_allocation(tmp_path
         with pytest.raises(ValueError, match="subscription limit"):
             manager.register_webhook(job_id, url="https://example.com/overflow")
         assert len(manager._pending_webhooks[job_id]) == 32
-        store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+        store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
         await manager._persist_pending_webhooks(job_id)
         assert len(store.list_webhooks(job_id)) == 32
         manager.register_webhook(job_id, url="https://example.com/hook/0")
@@ -2066,7 +2066,7 @@ async def test_cold_manager_webhooks_follow_persisted_subscriptions(tmp_path: Pa
     api_store = Store(config)
     worker_store = Store(config)
     job_id = "persisted-hook-job"
-    api_store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    api_store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
     api = JobManager(store=api_store)
     sent = []
 
@@ -2109,7 +2109,7 @@ async def test_cold_manager_webhooks_follow_persisted_subscriptions(tmp_path: Pa
 async def test_webhook_drain_waits_for_delivery_and_cancels_on_deadline(tmp_path: Path):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     job_id = "bounded-hook-job"
-    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
     started, released, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def sender(url, payload):
@@ -2158,7 +2158,7 @@ async def test_webhook_drain_cancellation_reaps_delivery(tmp_path, during_flush)
 
     store = GatedStore(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     job_id = "cancel-hook-job"
-    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
     started, closed = asyncio.Event(), asyncio.Event()
 
     async def sender(url, payload):
@@ -2263,7 +2263,7 @@ def test_delete_webhook_removes_records(tmp_path: Path):
     config = StorageConfig(cache_root=tmp_path / "cache", db_path=tmp_path / "runs.db")
     store = Store(config)
     job_id = "job-cleanup"
-    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now())
+    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
     store.register_webhook(job_id=job_id, url="https://example.com/webhook", events=["DONE"])
 
     deleted = store.delete_webhook(job_id, url="https://example.com/webhook")
@@ -2904,7 +2904,7 @@ async def test_native_ocr_pipeline_persists_selected_policy_under_legacy_default
             assert (await front.create_job(request))["cache_hit"] is True
             native_dispatch_queue.enqueue.assert_awaited_once()
         else:
-            store.allocate_run(job_id=job_id, url=request.url, started_at=datetime.now())
+            store.allocate_run(job_id=job_id, url=request.url, started_at=datetime.now(timezone.utc))
             markdown, ocr_ms, stitch_ms, _ = await jobs_module._run_ocr_pipeline(
                 job_id=job_id, capture_result=result, request=request, config=config,
                 capacity_db_path=store.db_path,
@@ -4053,7 +4053,7 @@ async def test_ocr_postprocessing_keeps_health_and_stream_live_and_drains_capaci
 
     fixture_store = Store(StorageConfig(tmp_path / "fixture-cache", tmp_path / "fixture.db"))
     fixture_store.allocate_run(
-        job_id="fixture", url="https://example.com/article", started_at=datetime.now()
+        job_id="fixture", url="https://example.com/article", started_at=datetime.now(timezone.utc)
     )
     source, _ = await _fake_runner(
         job_id="fixture", url="https://example.com/article", store=fixture_store
@@ -4304,7 +4304,7 @@ async def test_capture_artifact_write_keeps_api_responsive_and_drains_before_can
 
     fixture_store = Store(StorageConfig(tmp_path / "fixture-cache", tmp_path / "fixture.db"))
     fixture_store.allocate_run(
-        job_id="fixture", url="https://example.com/artifacts", started_at=datetime.now()
+        job_id="fixture", url="https://example.com/artifacts", started_at=datetime.now(timezone.utc)
     )
     fixture_result, _ = await _fake_runner(
         job_id="fixture", url="https://example.com/artifacts", store=fixture_store
@@ -4618,7 +4618,7 @@ async def test_restore_cancellation_cannot_resurrect_as_capturing_and_purged_run
 ):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     store.allocate_run(
-        job_id="cancelled", url="https://example.com/cancelled", started_at=datetime.now()
+        job_id="cancelled", url="https://example.com/cancelled", started_at=datetime.now(timezone.utc)
     )
     store.update_status(job_id="cancelled", status="CAPTURING")
     store.append_job_event(
@@ -5615,7 +5615,7 @@ async def test_source_identity_survives_redirect_persistence_restart_and_agent_w
     ).encode()
     cfg = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
     storage = Store(cfg)
-    storage.allocate_run(job_id=job_id, url=requested, started_at=datetime.now())
+    storage.allocate_run(job_id=job_id, url=requested, started_at=datetime.now(timezone.utc))
     monkeypatch.setattr(jobs_module, "append_warning_log", lambda **kwargs: None)
     result, _ = await _fake_runner(job_id=job_id, url=requested, store=storage)
     result.dom_snapshot, result.document_url = dom, document
@@ -5624,7 +5624,7 @@ async def test_source_identity_survives_redirect_persistence_restart_and_agent_w
         storage=storage, job_id=job_id, url=requested, capture_result=result,
         markdown="Retained text", ocr_links=[],
     )
-    storage.update_status(job_id=job_id, status="DONE", finished_at=datetime.now())
+    storage.update_status(job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc))
     await storage.aclose()
     reopened = Store(cfg)
     manager = JobManager(store=reopened)

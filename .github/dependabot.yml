@@ -1,7 +1,8 @@
 version: 2
 updates:
-  # Python dependencies via uv/pip
-  - package-ecosystem: "pip"
+  # Python dependencies. Not "pip": that leaves uv.lock behind, and then
+  # `uv sync --locked` in install.sh and the Dockerfile refuses to install.
+  - package-ecosystem: "uv"
     directory: "/"
     schedule:
       interval: "weekly"

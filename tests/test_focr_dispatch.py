@@ -3,7 +3,7 @@
 import asyncio
 from copy import deepcopy
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import json
 from typing import Any, cast
@@ -47,7 +47,7 @@ async def test_default_local_ocr_survives_dispatch_and_replay(executable, tmp_pa
         return focr.FocrBatchResult(["Local invoice 7319"], {"requested_model": model})
 
     url = "https://example.com/worker-model-policy"
-    store.allocate_run(job_id="fixture", url=url, started_at=datetime.now())
+    store.allocate_run(job_id="fixture", url=url, started_at=datetime.now(timezone.utc))
 
     async def capture(config):
         result, _ = await _fake_runner(job_id="fixture", url=url, store=store)
@@ -125,7 +125,7 @@ async def test_partial_local_decode_cannot_publish_or_finish_capture(
     store = Store(StorageConfig(settings.storage.cache_root, settings.storage.db_path))
     manager = JobManager(store=store)
     url = "https://example.com/complete-local-invoice"
-    store.allocate_run(job_id="source-fixture", url=url, started_at=datetime.now())
+    store.allocate_run(job_id="source-fixture", url=url, started_at=datetime.now(timezone.utc))
     captured, _ = await _fake_runner(job_id="source-fixture", url=url, store=store)
     captured.tiles.append(replace(
         captured.tiles[0], index=1, source_y_offset=100,
@@ -195,7 +195,7 @@ async def test_focr_recovery_reopens_sqlite_and_reuses_pixels_and_complete_rows(
     store = Store(storage_config)
     url = "https://example.com/recover-local-batch"
     job_id = "durable-focr"
-    store.allocate_run(job_id=job_id, url=url, started_at=datetime.now())
+    store.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
     captured, _ = await _fake_runner(job_id=job_id, url=url, store=store)
     captured.tiles.append(replace(captured.tiles[0], index=1, source_y_offset=100))
     captured.manifest.tiles_total = 2

@@ -3032,8 +3032,8 @@ class Store:
         ):
             raise ValueError("Rebuild cursor must contain a timestamp and capture ID")
 
-        def sqlite_timestamp(value: datetime) -> datetime:
-            return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo is not None else value
+        def in_utc(value: datetime) -> datetime:
+            return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
         scoped_owner = current_owner()
         if scoped_owner is None:
@@ -3049,7 +3049,7 @@ class Store:
                 session, owner=scoped_owner, job_id=job_id, crawl_id=crawl_id,
                 state="DONE", url_contains=None, tag=None,
             ).where(
-                func.coalesce(col(RunRecord.finished_at), col(RunRecord.started_at)) <= sqlite_timestamp(cutoff),
+                func.coalesce(col(RunRecord.finished_at), col(RunRecord.started_at)) <= in_utc(cutoff),
             )
             grants = select(ResourceOwner.resource).where(
                 col(ResourceOwner.resource) == "job:" + col(RunRecord.id),
@@ -3059,7 +3059,7 @@ class Store:
             else:
                 statement = statement.where(grants.where(col(ResourceOwner.owner_key) == scoped_owner).exists())
             if after is not None:
-                stamp, last_id = sqlite_timestamp(after[0]), after[1]
+                stamp, last_id = in_utc(after[0]), after[1]
                 statement = statement.where(or_(
                     col(RunRecord.started_at) > stamp,
                     (col(RunRecord.started_at) == stamp) & (col(RunRecord.id) > last_id),
@@ -3213,9 +3213,8 @@ class Store:
         if not cache_key or self.cache_ttl_hours <= 0:
             return None
 
-        # Calculate TTL cutoff time (make naive for SQLite comparison since SQLite strips timezone)
-        cutoff_time = datetime.now(timezone.utc) - timedelta(hours=self.cache_ttl_hours)
-        cutoff_time = cutoff_time.replace(tzinfo=None)
+        now = datetime.now(timezone.utc)
+        cutoff_time = now - timedelta(hours=self.cache_ttl_hours)
 
         with self.session() as session:
             statement = (
@@ -3228,7 +3227,7 @@ class Store:
                     col(RunRecord.finished_at) >= cutoff_time,
                     or_(
                         col(RunRecord.purge_at).is_(None),
-                        col(RunRecord.purge_at) > datetime.now(timezone.utc).replace(tzinfo=None),
+                        col(RunRecord.purge_at) > now,
                     ),
                 )
                 .order_by(col(RunRecord.finished_at).desc())
@@ -3462,9 +3461,7 @@ class Store:
         """Compute live cache statistics across persisted runs."""
         enabled = bool(self.cache_ttl_hours > 0)
         ttl_seconds = max(0, int(self.cache_ttl_hours * 3600))
-        cutoff_time = (
-            datetime.now(timezone.utc) - timedelta(hours=max(0, self.cache_ttl_hours))
-        ).replace(tzinfo=None)
+        cutoff_time = datetime.now(timezone.utc) - timedelta(hours=max(0, self.cache_ttl_hours))
         active_keys: set[str] = set()
         with self.session() as session:
             hits, misses, invalidated = session.exec(

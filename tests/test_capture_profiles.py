@@ -384,7 +384,7 @@ async def test_final_cache_seed_keeps_input_revision_and_observed_browser_build(
     storage = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     storage.allocate_run(
         job_id="capture", url="https://example.com", profile_id="work",
-        started_at=jobs.datetime.now(),
+        started_at=jobs.datetime.now(jobs.timezone.utc),
     )
     first = import_profile(root, "work", _state("input-secret"), expected_revision=None)
     config = CaptureConfig(url="https://example.com", profile_id="work")
