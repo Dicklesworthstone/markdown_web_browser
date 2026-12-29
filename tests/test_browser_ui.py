@@ -50,6 +50,7 @@ PAYLOAD = """# Safe content
 
 [safe](https://example.org/guide) [script](javascript:window.auditMarker=1)
 [vb](vbscript:window.auditMarker=2) [data](data:text/html;base64,PHNjcmlwdD4=)
+[text message](sms:+15550100) ![inline](data:image/gif;base64,R0lGODlhAQABAAAAACw=)
 
 <img src="bad" onerror="window.auditMarker=3">
 <svg><a xlink:href="javascript:window.auditMarker=4">svg link</a></svg>
@@ -71,6 +72,7 @@ class UIState(TypedDict):
     admissions: dict[tuple[str | None, str], tuple[dict, str]]
     jobs: dict[str, str]
     markdown: str
+    demo_event: str
     fail_next: bool
     slow_started: threading.Event
     release_slow: threading.Event
@@ -90,6 +92,7 @@ def ui_server():
         "admissions": {},
         "jobs": {},
         "markdown": PAYLOAD,
+        "demo_event": "raw",
         "fail_next": False,
         "slow_started": threading.Event(),
         "release_slow": threading.Event(),
@@ -193,8 +196,8 @@ def ui_server():
                 kind = "text/javascript" if file.suffix == ".js" else "text/css"
                 self.send(file.read_text(), kind)
             elif path == "/jobs/demo/stream":
-                lines = "\n".join(f"data: {line}" for line in PAYLOAD.split("\n"))
-                self.send(f"event: raw\n{lines}\n\n", "text/event-stream")
+                lines = "\n".join(f"data: {line}" for line in state["markdown"].split("\n"))
+                self.send(f"event: {state['demo_event']}\n{lines}\n\n", "text/event-stream")
             elif path.endswith("/links.json") or path.endswith("/manifest.json"):
                 self.send("[]" if path.endswith("/links.json") else "{}")
             elif path == "/jobs/events-reconnect/events":
@@ -313,6 +316,46 @@ async def test_rendered_and_raw_views_reject_xss(browser_page, ui_server):
     raw = page.locator("#raw-content")
     assert "<script>window.auditMarker=8</script>" in await raw.inner_text()
     assert await raw.locator("span.token").count() > 0
+    assert await page.evaluate("window.auditMarker || 0") == 0
+    assert errors == []
+
+
+@pytest.mark.parametrize("view", ["/", "/browser"])
+async def test_api_key_in_the_address_reaches_no_cookie_or_other_url(browser_page, ui_server, view):
+    page, errors = browser_page
+    base, state = ui_server
+    key = "mdwb_" + "a" * 32
+    sent = []
+    page.on("request", lambda request: sent.append((request.url, request.headers)))
+    await page.goto(f"{base}{view}?api_key={key}")
+    if view == "/":
+        await assert_safe_render(page, '[data-sse-field="rendered"]')
+        assert any(url == f"{base}/jobs/demo/stream" for url, _ in sent)
+    else:
+        await page.evaluate("window.mdwbBrowser.loadUrl('https://example.com/first')")
+        await assert_safe_render(page, "#rendered-content")
+        assert state["requests"][-1]["url"] == "https://example.com/first"
+    assert any(headers.get("x-api-key") == key for _, headers in sent)
+    assert [url for url, _ in sent if key in url] == [f"{base}{view}?api_key={key}"]
+    assert key not in await page.evaluate("document.cookie")
+    assert errors == []
+
+
+@pytest.mark.parametrize("view", ["/", "/browser"])
+async def test_offline_markdown_parser_output_is_sanitized(browser_page, ui_server, view):
+    """The dashboard shows results with it; the browser page does when marked is missing."""
+    page, errors = browser_page
+    base, state = ui_server
+    # The inner link ends the image's alt text early and turns its URL into attributes.
+    state["markdown"] = "![foo [bar](bad-image)zzz](http://b/onerror=window.auditMarker=9//)"
+    state["demo_event"] = "rendered"
+    await page.route("**/marked.min.js*", lambda route: route.abort())
+    await page.goto(base + view)
+    if view == "/browser":
+        await page.evaluate("window.mdwbBrowser.loadUrl('https://example.com/first')")
+    image = page.locator('[data-sse-field="rendered"] img, #rendered-content img')
+    await image.wait_for(state="attached")
+    assert set(await image.evaluate("image => image.getAttributeNames()")) <= {"src", "alt", "rel"}
     assert await page.evaluate("window.auditMarker || 0") == 0
     assert errors == []
 
@@ -1335,18 +1378,8 @@ function make(tag = 'div') {
     style: { setProperty() {} }, classList: { add() {}, remove() {}, toggle() {} },
     get textContent() { return ownText + this.children.map(child => child.textContent ?? String(child)).join(''); },
     set textContent(value) { ownText = String(value); this.children = []; },
-    set innerHTML(value) {
-      // The actual offline Markdown parser assigns its escaped HTML before
-      // sanitizeRenderedDom. This DOM model records that boundary; native
-      // tests separately qualify parsing/rendering and the full sanitizer.
-      assert.equal(this.id, 'rendered-content', 'extracted data, crawl rows and errors must use textContent');
-      const html = String(value);
-      assert.doesNotMatch(html, /<(?:script|iframe|object|embed|svg|math|style|link|meta|base|form|input|button|textarea|select)\b/i);
-      assert.doesNotMatch(html, /\son[a-z]+\s*=/i);
-      assert.doesNotMatch(html, /(?:href|src)\s*=\s*["']\s*(?:javascript|data|vbscript):/i);
-      htmlAssignments.push(html);
-      ownText = html;
-      this.children = [];
+    set innerHTML(_value) {
+      assert.fail('Captured text reaches the page as text or through the sanitizer');
     },
     get options() { return this.children; },
     append(...children) { this.children.push(...children); },
@@ -1405,7 +1438,11 @@ const window = {
   location: new URL(`${base}/browser?api_key=${encodeURIComponent(alice)}`), crypto: webcrypto,
   addEventListener() {}, getSelection: () => null,
   history: { state: null, replaceState(_state, _title, url) { window.location = new URL(url); } },
-  DOMPurify: { isSupported: true, sanitize: value => ({ textContent: value, querySelectorAll: () => [] }) },
+  // Records what the sanitizer is given; native tests qualify the sanitizer itself.
+  DOMPurify: { isSupported: true, sanitize: html => {
+    htmlAssignments.push(html);
+    return { textContent: html, querySelectorAll: () => [] };
+  } },
 };
 const requests = [];
 let cookie = '', loseAdmission = false, delayedSearch = null, damagedMarkdown = false;

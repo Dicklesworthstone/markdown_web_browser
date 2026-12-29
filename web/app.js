@@ -48,15 +48,8 @@ function setApiKey(apiKey) {
         localStorage.removeItem(API_KEY_STORAGE_KEY);
       }
     }
-    if (typeof document !== 'undefined') {
-      if (normalized) {
-        document.cookie = `mdwb_api_key=${encodeURIComponent(normalized)}; path=/; SameSite=Lax`;
-      } else {
-        document.cookie = 'mdwb_api_key=; Max-Age=0; path=/; SameSite=Lax';
-      }
-    }
   } catch {
-    // Ignore storage/cookie errors
+    // Ignore storage errors
   }
 }
 
@@ -67,16 +60,6 @@ function authHeaders(extra = {}) {
     headers['X-API-Key'] = apiKey;
   }
   return headers;
-}
-
-function eventSourceUrl(url) {
-  const apiKey = getApiKey();
-  if (!apiKey) {
-    return url;
-  }
-  const parsed = new URL(url, window.location.href);
-  parsed.searchParams.set('api_key', apiKey);
-  return `${parsed.pathname}${parsed.search}${parsed.hash}`;
 }
 
 function sanitizeUrl(rawUrl, baseUrl = null) {
@@ -273,36 +256,6 @@ function parseMarkdownSafe(markdown, baseUrl = null) {
   return out.join('\n');
 }
 
-function sanitizeRenderedDom(container, baseUrl = null) {
-  if (!container || typeof container.querySelectorAll !== 'function') {
-    return;
-  }
-  const blockedTags = 'script, iframe, object, embed, style, link, meta, base, form, input, button, textarea, select';
-  container.querySelectorAll(blockedTags).forEach((node) => node.remove());
-
-  container.querySelectorAll('*').forEach((el) => {
-    const attrs = Array.from(el.attributes || []);
-    for (const attr of attrs) {
-      const name = attr.name.toLowerCase();
-      if (name.startsWith('on') || name === 'style' || name === 'srcdoc') {
-        el.removeAttribute(attr.name);
-        continue;
-      }
-      if (name === 'href' || name === 'src' || name === 'xlink:href' || name === 'action') {
-        const safe = sanitizeUrl(attr.value, baseUrl);
-        if (!safe) {
-          el.removeAttribute(attr.name);
-        } else {
-          el.setAttribute(attr.name, safe);
-        }
-      }
-    }
-    if (el.tagName === 'A') {
-      el.setAttribute('rel', 'noopener noreferrer');
-    }
-  });
-}
-
 function setupTabs() {
   const tabButtons = Array.from(document.querySelectorAll('[data-tab-target]'));
   const panels = new Map(
@@ -417,8 +370,7 @@ function initSseHandlers() {
         break;
       case 'rendered': {
         const html = parseMarkdownSafe(String(payload ?? ''));
-        el.innerHTML = html || '<p class="placeholder">Rendered Markdown is empty.</p>';
-        sanitizeRenderedDom(el);
+        renderSafeHtml(el, html || '<p class="placeholder">Rendered Markdown is empty.</p>');
         break;
       }
       case 'links':
@@ -571,7 +523,8 @@ function initSseHandlers() {
     previewController = new AbortController();
     previewRequest = null;
     previewDirty = false;
-    const url = eventSourceUrl(buildTemplateUrl(state.streamTemplate, jobId));
+    // EventSource sends the session cookie, never a key: URLs end up in logs.
+    const url = buildTemplateUrl(state.streamTemplate, jobId);
     source?.close();
     source = new EventSource(url);
     const activeSource = source;

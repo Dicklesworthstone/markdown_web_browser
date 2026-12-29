@@ -1717,6 +1717,9 @@ const browserSandbox = {
     origin: 'http://localhost:8007',
     href: 'http://localhost:8007/browser?api_key=test-ui-key',
     search: '?api_key=test-ui-key',
+  }, DOMPurify: {
+    // Records what the sanitizer is given. Native browser tests run the real one.
+    isSupported: true, sanitize: html => ({ html, querySelectorAll: () => [] }),
   } },
   document: {
     readyState: 'complete',
@@ -1805,9 +1808,10 @@ assert(!rendered.includes('<!-- source:'), 'Provenance comment must be stripped 
   assert.strictEqual(postedPayloads[0].body.reuse_cache, true);
   assert.strictEqual(postedPayloads[0].headers['X-API-Key'], 'test-ui-key');
   assert(browserElements['status-text'].textContent.startsWith('Successfully loaded:'));
-  assert(browserElements['rendered-content'].innerHTML.includes('<h1>Heading</h1>'));
-  assert(!browserElements['rendered-content'].innerHTML.includes('javascript:'));
-  assert(!browserElements['rendered-content'].innerHTML.includes('<script>'));
+  const [shown] = browserElements['rendered-content'].children;
+  assert(shown.html.includes('<h1>Heading</h1>'));
+  assert(!shown.html.includes('javascript:'));
+  assert(!shown.html.includes('<script>'));
   assert(browserElements['raw-content'].innerHTML.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
   assert.strictEqual(loggedErrors.length, 0, 'Browser startup and DONE rendering must succeed');
 

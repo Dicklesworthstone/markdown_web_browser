@@ -10,6 +10,7 @@ import hashlib
 import base64
 import socket
 import secrets
+import time
 from contextlib import asynccontextmanager, suppress
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -720,8 +721,18 @@ def test_cli_exports_owned_history_of_active_job_without_waiting(secured_api, mo
     client.headers[settings.API_KEY_HEADER] = alice
     job = client.post("/jobs", json={"url": "https://example.com/active", "reuse_cache": False}).json()
     job_id = job["id"]
-    history = client.get(f"/jobs/{job_id}/events.json").json()["events"]
-    assert history and history[-1]["snapshot"]["state"] in {"QUEUED", "BROWSER_STARTING"}
+
+    def history_until(state):
+        """Starting and cancelling finish in the background; the history stands still after."""
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            events = client.get(f"/jobs/{job_id}/events.json").json()["events"]
+            if events and events[-1].get("snapshot", {}).get("state") == state:
+                return events
+            time.sleep(0.02)
+        pytest.fail(f"the job never became {state}")
+
+    history = history_until("BROWSER_STARTING")
     monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *args, **kwargs: nullcontext(client))
 
     def unexpected_subscription(*args):
@@ -737,8 +748,7 @@ def test_cli_exports_owned_history_of_active_job_without_waiting(secured_api, mo
         assert resumed.exit_code == 0 and resumed.stdout == ""
 
     assert client.post(f"/jobs/{job_id}/cancel").status_code == 200
-    final = client.get(f"/jobs/{job_id}/events.json").json()["events"]
-    assert final[-1]["snapshot"]["state"] == "CANCELLED"
+    final = history_until("CANCELLED")
     resumed = runner.invoke(mdwb_cli.cli, [
         "watch", job_id, "--raw", "--after", str(final[-1]["sequence"]),
     ])
@@ -812,6 +822,22 @@ def test_share_is_redacted_and_binary_signature_is_unambiguous(secured_api):
         assert client.get(f"/jobs/share/{tampered_token}").status_code == 404
         break
     assert found_binary_dot, "No binary-delimiter regression control was generated"
+
+
+def test_share_link_stops_working_when_it_expires(secured_api, monkeypatch):
+    client, _, _, settings, alice, *_ = secured_api
+    headers = {settings.API_KEY_HEADER: alice}
+    created = client.post("/jobs", headers=headers, json={"url": "https://example.com"})
+    shared = client.post(
+        f"/jobs/{created.json()['id']}/share", headers=headers, params={"ttl_seconds": 60}
+    ).json()
+    expires = datetime.fromisoformat(shared["expires_at"]).timestamp()
+    monkeypatch.setattr(time, "time", lambda: expires - 1)
+    assert client.get(shared["share_url"]).status_code == 200
+    monkeypatch.setattr(time, "time", lambda: expires + 1)
+    response = client.get(shared["share_url"])
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Share token expired"
 
 
 @asynccontextmanager

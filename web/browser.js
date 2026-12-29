@@ -59,15 +59,8 @@ function setApiKey(apiKey) {
                 localStorage.removeItem(API_KEY_STORAGE_KEY);
             }
         }
-        if (typeof document !== 'undefined') {
-            if (normalized) {
-                document.cookie = `mdwb_api_key=${encodeURIComponent(normalized)}; path=/; SameSite=Lax`;
-            } else {
-                document.cookie = 'mdwb_api_key=; Max-Age=0; path=/; SameSite=Lax';
-            }
-        }
     } catch {
-        // Ignore storage/cookie errors
+        // Ignore storage errors
     }
 }
 
@@ -300,36 +293,6 @@ function parseMarkdownSafe(markdown, baseUrl = null) {
     return out.join('\n');
 }
 
-function sanitizeRenderedDom(container, baseUrl = null) {
-    if (!container || typeof container.querySelectorAll !== 'function') {
-        return;
-    }
-    const blockedTags = 'script, iframe, object, embed, style, link, meta, base, form, input, button, textarea, select';
-    container.querySelectorAll(blockedTags).forEach((node) => node.remove());
-
-    container.querySelectorAll('*').forEach((el) => {
-        const attrs = Array.from(el.attributes || []);
-        for (const attr of attrs) {
-            const name = attr.name.toLowerCase();
-            if (name.startsWith('on') || name === 'style' || name === 'srcdoc') {
-                el.removeAttribute(attr.name);
-                continue;
-            }
-            if (name === 'href' || name === 'src' || name === 'xlink:href' || name === 'action') {
-                const safe = sanitizeUrl(attr.value, baseUrl);
-                if (!safe) {
-                    el.removeAttribute(attr.name);
-                } else {
-                    el.setAttribute(attr.name, safe);
-                }
-            }
-        }
-        if (el.tagName === 'A') {
-            el.setAttribute('rel', 'noopener noreferrer');
-        }
-    });
-}
-
 function highlightMarkdownSafe(markdown) {
     const lines = String(markdown ?? '').replace(/\r\n/g, '\n').split('\n');
     return lines
@@ -539,7 +502,7 @@ const elements = {
 // ============================================================================
 
 function init() {
-    // Sync any API key from query string / localStorage to cookie on startup.
+    // Pick up an API key from the query string or localStorage on startup.
     getApiKey();
 
     // Parse Markdown, then sanitize the final HTML at the rendering boundary.
@@ -556,7 +519,8 @@ function init() {
                 }
                 if ((token.type === 'link' || token.type === 'image') && token.href) {
                     const safeHref = sanitizeUrl(token.href, state.currentUrl);
-                    token.href = safeHref || '#';
+                    // As an image, "#" would load this page once more.
+                    token.href = safeHref || (token.type === 'image' ? '' : '#');
                 }
             }
         });
@@ -3398,14 +3362,11 @@ async function exportCapture(format) {
 }
 
 function renderMarkdown(markdown) {
-    // Prefer vendored marked + DOMPurify; fall back to the offline parser.
-    if (typeof marked !== 'undefined' && typeof marked.parse === 'function') {
-        renderSafeHtml(elements.renderedContent, marked.parse(markdown));
-    } else {
-        const html = parseMarkdownSafe(markdown, state.currentUrl);
-        elements.renderedContent.innerHTML = html;
-        sanitizeRenderedDom(elements.renderedContent, state.currentUrl);
-    }
+    // Prefer vendored marked; fall back to the offline parser. Its output needs
+    // the sanitizer too: a link inside an image's alt text breaks its quoting.
+    const html = typeof marked !== 'undefined' && typeof marked.parse === 'function'
+        ? marked.parse(markdown) : parseMarkdownSafe(markdown, state.currentUrl);
+    renderSafeHtml(elements.renderedContent, html);
     elements.renderedContent.classList.add('markdown-body');
 }
 
@@ -3603,7 +3564,6 @@ window.mdwbBrowser = {
     elements,
     sanitizeUrl,
     parseMarkdownSafe,
-    sanitizeRenderedDom,
     setApiKey,
     getApiKey,
     exportCapture
