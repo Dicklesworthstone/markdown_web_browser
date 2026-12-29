@@ -1426,7 +1426,7 @@ X-API-Key: mdwb_your_api_key
 {"format": "pdf"}
 ```
 
-This opt-in endpoint renders a `DONE` capture with the configured **fmd 0.9.0**
+This opt-in endpoint renders a `DONE` capture with the configured **fmd 0.11.1**
 binary. `format` is `html` (the default) or `pdf`. Add `markdown_sha256` to require
 an exact captured revision; a mismatch returns 409. The same job ownership and
 authentication rules apply to rendering, downloading, and the receipt.
@@ -1439,7 +1439,7 @@ The 200 response contains `job_id`, `format`, `source_sha256`, `source_bytes`,
 `remote_images: false`, warning codes, and `reused`. `artifact_url` downloads the
 document, `receipt_url` downloads its JSON receipt, and `preview_url` is provided
 for HTML. `artifact_path` locates the derived document inside the capture:
-`exports/<source_sha256>/fmd-0.9.0-v1/<format>/out.<format>`.
+`exports/<source_sha256>/fmd-0.11.1-v1/<format>/out.<format>`.
 
 ```http
 GET /jobs/{job_id}/exports/html?markdown_sha256=<source_sha256>

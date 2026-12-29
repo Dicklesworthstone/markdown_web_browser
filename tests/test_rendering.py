@@ -54,8 +54,9 @@ def fake_fmd(tmp_path):
             + "import html, json, os, signal, sys, time\n"
             + "from pathlib import Path\n"
             + f"mode = {mode!r}\nmarker = {str(marker) if marker else None!r}\n"
+            + f"version = {'0.9.0' if mode == 'version' else rendering.FMD_VERSION!r}\n"
             + '''if sys.argv[1:] == ["--version"]:
-    print("fmd 0.8.0" if mode == "version" else "fmd 0.9.0")
+    print("fmd " + version)
     sys.exit(0)
 assert sys.argv[1:4] == ["--no-config", "render", "-"]
 assert "--no-remote-images" in sys.argv and "--max-input-bytes" in sys.argv
@@ -477,7 +478,7 @@ async def test_real_fmd_does_not_fetch_images_or_read_local_includes(stored_job,
 async def test_real_fmd_html_pdf_content_and_determinism(stored_job, tmp_path):
     binary = config("MDWB_TEST_FMD_BINARY", default="") or shutil.which("fmd")
     if not binary:
-        pytest.skip("Set MDWB_TEST_FMD_BINARY to the verified fmd 0.9.0 executable for native export qualification")
+        pytest.skip(f"Set MDWB_TEST_FMD_BINARY to the fmd {rendering.FMD_VERSION} executable for native export qualification")
     store, paths = stored_job
     markdown = (
         "# Native export\n\nRevenue grew 12%.\n\n"

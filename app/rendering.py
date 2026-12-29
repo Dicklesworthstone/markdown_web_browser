@@ -1,4 +1,4 @@
-"""Opt-in, source-bound HTML/PDF exports using the verified fmd 0.9.0 CLI.
+"""Opt-in, source-bound HTML/PDF exports using one verified fmd CLI release.
 
 Markdown is passed on stdin, never as a file input: untrusted captures cannot
 include local files or discover local image assets. The renderer receives no
@@ -29,7 +29,8 @@ if TYPE_CHECKING:
     from app.settings import RenderingSettings
     from app.store import Store
 
-FMD_VERSION = "0.9.0"
+FMD_VERSION: Literal["0.11.1"] = "0.11.1"
+EXPORT_DIRECTORY = f"fmd-{FMD_VERSION}-v1"
 EXPORT_POLICY = "mdwb.export.v1"
 MAX_INPUT_BYTES = 4 * 1024 * 1024
 MAX_OUTPUT_BYTES = 32 * 1024 * 1024
@@ -67,7 +68,7 @@ class ExportReceipt(BaseModel):
     sha256: str = Field(pattern=_DIGEST)
     size_bytes: int = Field(gt=0, le=MAX_OUTPUT_BYTES)
     renderer: Literal["fmd"] = "fmd"
-    renderer_version: Literal["0.9.0"] = FMD_VERSION
+    renderer_version: Literal["0.11.1"] = FMD_VERSION
     source_date_epoch: Literal[0] = 0
     remote_images: Literal[False] = False
     warnings: list[str] = Field(default_factory=list)
@@ -140,7 +141,7 @@ def _source(store: Store, job_id: str, expected: str | None) -> _Source:
 
 
 def _directory(source: _Source, format: ExportFormat) -> Path:
-    path = source.root / "exports" / source.sha256 / "fmd-0.9.0-v1" / format
+    path = source.root / "exports" / source.sha256 / EXPORT_DIRECTORY / format
     # Refuse filesystem aliases before opening or writing any derived artifact.
     current = source.root
     for component in path.relative_to(source.root).parts:
@@ -347,7 +348,7 @@ def _publish(
 
 def _response(job_id: str, receipt: ExportReceipt, reused: bool) -> ExportResponse:
     base = f"/jobs/{quote(job_id, safe='')}"
-    path = f"exports/{receipt.source_sha256}/fmd-0.9.0-v1/{receipt.format}"
+    path = f"exports/{receipt.source_sha256}/{EXPORT_DIRECTORY}/{receipt.format}"
     route = f"{base}/exports/{receipt.format}?markdown_sha256={receipt.source_sha256}"
     return ExportResponse(
         **receipt.model_dump(), job_id=job_id, artifact_path=f"{path}/out.{receipt.format}",
@@ -371,11 +372,11 @@ async def export_job(
                 return _response(job_id, existing[1], True)
             executable = shutil.which(settings.executable)
             if executable is None:
-                raise ExportError(503, "renderer_unavailable", "Install fmd 0.9.0 and configure MDWB_FMD_EXECUTABLE to enable exports.")
+                raise ExportError(503, "renderer_unavailable", f"Install fmd {FMD_VERSION} and configure MDWB_FMD_EXECUTABLE to enable exports.")
             executable = str(Path(executable).resolve())
             version, _ = await _command(executable, ["--version"], b"", 1024)
-            if version.strip() != b"fmd 0.9.0":
-                raise ExportError(503, "renderer_version", "Exports require the verified fmd 0.9.0 renderer.")
+            if version.strip() != f"fmd {FMD_VERSION}".encode():
+                raise ExportError(503, "renderer_version", f"Exports require the verified fmd {FMD_VERSION} renderer.")
             content, diagnostics = await _command(executable, [
                 "--no-config", "render", "-", "--to", request.format, "--out", "-",
                 "--no-remote-images", "--max-input-bytes", str(MAX_INPUT_BYTES), "--json",
