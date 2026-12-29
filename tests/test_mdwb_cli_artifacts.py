@@ -172,11 +172,11 @@ def test_jobs_bundle_alias_defaults_output_path(monkeypatch, tmp_path: Path):
     data = _capture_bundle()
     _bundle_client(monkeypatch, "job000", lambda: iter([data]))
 
-    with runner.isolated_filesystem(temp_dir=tmp_path):
-        result = runner.invoke(mdwb_cli.cli, ["jobs", "bundle", "job000"])
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(mdwb_cli.cli, ["jobs", "bundle", "job000"])
 
-        assert result.exit_code == 0
-        assert Path("job000-bundle.tar.zst").read_bytes() == data
+    assert result.exit_code == 0
+    assert (tmp_path / "job000-bundle.tar.zst").read_bytes() == data
 
 
 @pytest.mark.parametrize("failure", ["missing", "corrupt", "disconnect"])

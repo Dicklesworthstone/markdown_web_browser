@@ -6382,7 +6382,7 @@ def _extract_sections_for_embedding(
         next_suffix[base_anchor] = suffix + 1
 
         if len(combined.encode("utf-8")) > EMBEDDING_PASSAGE_MAX_BYTES:
-            for number, (text, start, end, tile_start, tile_end) in enumerate(
+            for number, (passage, start, end, tile_start, tile_end) in enumerate(
                 _embedding_passages(
                     markdown, start=sec["start_char"], end=sec["end_char"],
                     evidence=evidence, max_tile_default=max_tile_default,
@@ -6394,7 +6394,7 @@ def _extract_sections_for_embedding(
                     # cannot collide with headings or their duplicate suffixes.
                     "section_id": f"{section_id}::p{number}",
                     "heading": heading,
-                    "text": text,
+                    "text": passage,
                     "start_char": start,
                     "end_char": end,
                     "tile_start": tile_start,

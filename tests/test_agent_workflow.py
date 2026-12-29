@@ -334,17 +334,21 @@ def test_agent_capture_invalid_receipt_keeps_recovery_action_and_key(monkeypatch
     assert arguments[2] == "capture" and arguments[arguments.index("--idempotency-key") + 1] == "retained-key"
 
 
-@pytest.mark.parametrize("option", [["--timeout", "nan"], ["--timeout", "inf"], ["--poll-interval", "nan"]])
-def test_agent_rejects_nonfinite_wait_options_before_submitting(monkeypatch, option):
+def test_agent_rejects_nonfinite_wait_options_before_submitting(monkeypatch):
     calls = []
 
     def handler(request):
         calls.append(request)
         return httpx.Response(500)
 
-    result, payload = invoke_agent(monkeypatch, handler, ["capture", "https://example.org", *option])
+    command = ["capture", "https://example.org"]
+    result, payload = invoke_agent(monkeypatch, handler, [*command, "--timeout", "inf"])
     assert result.exit_code == 1
     assert payload["diagnostics"]["error"]["code"] == "invalid_request"
+    # Typer refuses NaN itself, as it does any other number outside the range.
+    for option in ("--timeout", "--poll-interval"):
+        refused = CliRunner().invoke(mdwb_cli.cli, ["agent", *command, option, "nan"])
+        assert refused.exit_code == 2 and not refused.stdout
     assert calls == []
 
 
