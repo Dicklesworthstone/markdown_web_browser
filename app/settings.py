@@ -773,43 +773,5 @@ def resolve_openai_embedder_settings(
     )
 
 
-def effective_require_api_key(active_settings: Settings | None = None) -> bool:
-    """Resolve REQUIRE_API_KEY honoring both the Settings object and python-decouple overrides."""
-    s = active_settings or settings
-    if s.REQUIRE_API_KEY:
-        return True
-    try:
-        cfg = load_config(s.env_path)
-        return _bool(cfg, "REQUIRE_API_KEY", default=s.REQUIRE_API_KEY)
-    except Exception:
-        return bool(s.REQUIRE_API_KEY)
-
-
-def effective_api_key_header(active_settings: Settings | None = None) -> str:
-    """Resolve API_KEY_HEADER honoring both the Settings object and python-decouple overrides."""
-    s = active_settings or settings
-    if s.API_KEY_HEADER and s.API_KEY_HEADER != "X-API-Key":
-        return s.API_KEY_HEADER
-    try:
-        cfg = load_config(s.env_path)
-        header = str(cfg("API_KEY_HEADER", default=s.API_KEY_HEADER or "X-API-Key")).strip()
-        return header or "X-API-Key"
-    except Exception:
-        return s.API_KEY_HEADER or "X-API-Key"
-
-
-def effective_rate_limit_per_minute(active_settings: Settings | None = None) -> int:
-    """Resolve RATE_LIMIT_PER_MINUTE honoring both the Settings object and python-decouple overrides."""
-    s = active_settings or settings
-    default_rpm = getattr(s, "RATE_LIMIT_PER_MINUTE", 60)
-    if default_rpm != 60:
-        return max(1, int(default_rpm))
-    try:
-        cfg = load_config(s.env_path)
-        return max(1, _int(cfg, "RATE_LIMIT_PER_MINUTE", default=int(default_rpm)))
-    except Exception:
-        return max(1, int(default_rpm))
-
-
 # Statically importable settings singleton for modules that prefer constants over DI.
 settings: Final[Settings] = get_settings()

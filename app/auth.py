@@ -1,30 +1,23 @@
-"""API authentication and authorization middleware."""
+"""API keys, and the owner each request or background job acts for."""
 
 from __future__ import annotations
 
 import hashlib
 import re
 import secrets
-import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Iterator, Optional
+from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from app.store import Store
 
-import sys
-from fastapi import HTTPException, Request, status
+from fastapi import HTTPException
 from sqlmodel import Field, Session, SQLModel, select
 
-from app.settings import (
-    Settings,
-    effective_api_key_header,
-    effective_require_api_key,
-    settings as global_settings,
-)
+from app.settings import Settings, settings as global_settings
 
 
 class APIKey(SQLModel, table=True):
@@ -257,319 +250,6 @@ def revoke_api_key(session: Session, key_id: int) -> bool:
     return True
 
 
-# Global store instance for database connection pooling
-# Creating the engine is expensive, so we create it once and reuse it
-_global_store: Optional["Store"] = None
-_explicit_store: Optional["Store"] = None
-_store_lock = threading.Lock()
-
-
-def set_store(store: Optional["Store"]) -> None:
-    """Explicitly bind a Store instance for authentication lookups."""
-    global _explicit_store, _global_store
-    with _store_lock:
-        _explicit_store = store
-        if store is not None:
-            _global_store = store
-
-
-def get_store() -> "Store":
-    """Get or create the active Store instance.
-
-    Prefers an explicitly bound store or ``app.main.store`` when running inside
-    the FastAPI application (so TestClient fixtures that swap ``app.main.store``
-    are honored), falling back to a singleton ``Store``.
-    """
-    global _global_store
-
-    if _explicit_store is not None:
-        return _explicit_store
-
-    main_mod = sys.modules.get("app.main")
-    if main_mod is not None:
-        main_store = getattr(main_mod, "store", None)
-        if main_store is not None and hasattr(main_store, "session"):
-            return main_store
-
-    # Fast path - if already initialized, return immediately without locking
-    if _global_store is not None:
-        return _global_store
-
-    # Slow path - need to initialize, acquire lock
-    with _store_lock:
-        if _global_store is None:
-            from app.store import Store
-
-            _global_store = Store()
-
-    return _global_store
-
-
-def get_db_session() -> Iterator[Session]:
-    """FastAPI dependency to get database session."""
-    store = get_store()
-    with store.session() as session:
-        yield session
-
-
-_AUTH_EXEMPT_EXACT_PATHS = {
-    "/",
-    "/browser",
-    "/health",
-    "/healthz",
-    "/health/beads",
-    "/health/live",
-    "/health/ready",
-    "/docs",
-    "/redoc",
-    "/openapi.json",
-}
-
-
-def is_auth_exempt_path(path: str) -> bool:
-    """Return True if a request path is exempt from mandatory API key auth."""
-    if path in _AUTH_EXEMPT_EXACT_PATHS:
-        return True
-    if path.startswith("/static/") or path.startswith("/web/"):
-        return True
-    if path.startswith("/jobs/share/"):
-        return True
-    return False
-
-
-def extract_api_key_from_request(
-    request: Request | None,
-    active_settings: Settings | None = None,
-    *,
-    explicit_key: str | None = None,
-) -> tuple[str | None, str]:
-    """Extract an API key candidate and configured header name from a request.
-
-    Checks:
-    1. ``explicit_key`` argument (if passed directly to ``get_auth_context``)
-    2. Configured ``API_KEY_HEADER`` (default ``X-API-Key``)
-    3. ``X-API-Key`` header (when a custom header name is configured)
-    4. ``Authorization: Bearer <key>`` or ``Authorization: ApiKey <key>``
-    5. ``mdwb_api_key`` cookie or ``?api_key=`` query param (for browser SSE / img requests)
-    """
-    header_name = effective_api_key_header(active_settings)
-    if explicit_key:
-        return explicit_key.strip(), header_name
-    if request is None:
-        return None, header_name
-
-    # 1. Configured header
-    val = request.headers.get(header_name)
-    if val and val.strip():
-        return val.strip(), header_name
-
-    # 2. Standard X-API-Key fallback
-    if header_name.lower() != "x-api-key":
-        val = request.headers.get("X-API-Key")
-        if val and val.strip():
-            return val.strip(), header_name
-
-    # 3. Authorization header (used by mdwb_cli.py and olmocr_cli.py)
-    auth_header = request.headers.get("Authorization")
-    if auth_header and auth_header.strip():
-        parts = auth_header.strip().split(None, 1)
-        if len(parts) == 2 and parts[0].lower() in {"bearer", "apikey", "token"}:
-            candidate = parts[1].strip()
-            if candidate:
-                return candidate, header_name
-
-    # 4. Cookie / query param for browser UI (EventSource / tile image tags)
-    cookie_key = request.cookies.get("mdwb_api_key")
-    if cookie_key and cookie_key.strip():
-        return cookie_key.strip(), header_name
-
-    query_key = request.query_params.get("api_key")
-    if query_key and query_key.strip():
-        return query_key.strip(), header_name
-
-    return None, header_name
-
-
-def resolve_request_auth(
-    request: Request,
-    *,
-    session: Session | None = None,
-    x_api_key: str | None = None,
-    settings: Settings | None = None,
-) -> AuthContext:
-    """Validate request authentication and populate ``request.state.auth_context``."""
-    if hasattr(request.state, "auth_context") and isinstance(
-        request.state.auth_context, AuthContext
-    ) and x_api_key is None and settings is None:
-        return request.state.auth_context
-
-    active_settings = settings or global_settings
-    require_key = effective_require_api_key(active_settings)
-    candidate_key, header_name = extract_api_key_from_request(
-        request,
-        active_settings,
-        explicit_key=x_api_key,
-    )
-
-    if not require_key and not candidate_key:
-        ctx = AuthContext(
-            api_key_id=0,
-            api_key_name="anonymous",
-            api_key_prefix="none",
-            rate_limit=None,
-            owner=None,
-        )
-        request.state.auth_context = ctx
-        return ctx
-
-    if not candidate_key:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Missing API key. Provide {header_name} header.",
-            headers={"WWW-Authenticate": "ApiKey"},
-        )
-
-    if not candidate_key.startswith("mdwb_") or len(candidate_key) != 37:
-        if not require_key:
-            ctx = AuthContext(
-                api_key_id=0,
-                api_key_name="anonymous",
-                api_key_prefix="none",
-                rate_limit=None,
-                owner=None,
-            )
-            request.state.auth_context = ctx
-            return ctx
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid API key format",
-            headers={"WWW-Authenticate": "ApiKey"},
-        )
-
-    def _lookup_ctx(db_session: Session) -> Optional[AuthContext]:
-        rec = verify_api_key(db_session, candidate_key)
-        if not rec:
-            return None
-        if rec.id is None:
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Database error: API key missing ID",
-            )
-        return AuthContext(
-            api_key_id=rec.id,
-            api_key_name=rec.name,
-            api_key_prefix=rec.key_prefix,
-            rate_limit=rec.rate_limit,
-            owner=rec.owner,
-        )
-
-    if session is not None:
-        ctx_found = _lookup_ctx(session)
-    else:
-        store = get_store()
-        with store.session() as db_session:
-            ctx_found = _lookup_ctx(db_session)
-
-    if ctx_found is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or revoked API key",
-            headers={"WWW-Authenticate": "ApiKey"},
-        )
-
-    request.state.auth_context = ctx_found
-    return ctx_found
-
-
-async def get_auth_context(
-    request: Request,
-) -> AuthContext:
-    """FastAPI dependency to get authentication context from request.
-
-    Validates API key and returns authentication context.
-    Raises HTTPException if authentication fails.
-
-    Usage:
-        @app.get("/protected")
-        async def protected_endpoint(auth: AuthContext = Depends(get_auth_context)):
-            return {"message": f"Authenticated as {auth.api_key_name}"}
-    """
-    context = getattr(request.state, "auth_context", None)
-    if context is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required"
-        )
-    return context
-
-
-def get_request_owner(request: Request) -> str | None:
-    """Return the authenticated owner bound to ``request.state.auth_context``, if any."""
-    ctx = getattr(request.state, "auth_context", None)
-    if isinstance(ctx, AuthContext):
-        return ctx.owner
-    return None
-
-
-def can_access_owner(request_owner: str | None, resource_owner: str | None) -> bool:
-    """Return True iff ``request_owner`` is permitted to access ``resource_owner``."""
-    return request_owner == resource_owner
-
-
-def ensure_owner_access(request: Request, resource_owner: str | None) -> None:
-    """Raise 403 Forbidden if the request's owner does not match ``resource_owner``."""
-    req_owner = get_request_owner(request)
-    if not can_access_owner(req_owner, resource_owner):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied: resource belongs to a different owner",
-        )
-
-
-_RESERVED_JOB_PATH_SEGMENTS = {"batch", "crawl", "search", "stream", "demo", "share"}
-
-
-def resolve_job_owner(job_id: str) -> tuple[bool, str | None]:
-    """Return (exists, owner) for ``job_id`` across ``app.main.JOB_MANAGER`` and ``Store``."""
-    main_mod = sys.modules.get("app.main")
-    if main_mod is not None:
-        jm = getattr(main_mod, "JOB_MANAGER", None)
-        if jm is not None:
-            get_owner_fn = getattr(jm, "get_owner", None)
-            if callable(get_owner_fn):
-                try:
-                    exists, owner = get_owner_fn(job_id)
-                    if exists:
-                        return True, owner
-                except Exception:
-                    pass
-            snapshots = getattr(jm, "_snapshots", None)
-            if isinstance(snapshots, dict) and job_id in snapshots:
-                snap = snapshots[job_id]
-                if isinstance(snap, dict):
-                    return True, snap.get("owner")
-    try:
-        store = get_store()
-        record = store.fetch_run(job_id)
-        if record is not None:
-            return True, getattr(record, "owner", None)
-    except Exception:
-        pass
-    return False, None
-
-
-def check_job_owner_access(request: Request, job_id: str) -> None:
-    """Raise 403 Forbidden if ``job_id`` exists and belongs to a different owner."""
-    if not job_id or job_id in _RESERVED_JOB_PATH_SEGMENTS:
-        return
-    req_owner = get_request_owner(request)
-    exists, job_owner = resolve_job_owner(job_id)
-    if exists and not can_access_owner(req_owner, job_owner):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied: resource belongs to a different owner",
-        )
-
-
 # CLI helper function for generating keys
 def cli_generate_key(
     name: str,
@@ -583,9 +263,9 @@ def cli_generate_key(
     Usage:
         python -c "from app.auth import cli_generate_key; cli_generate_key('my-app')"
     """
-    store = get_store()  # Use global store instance
+    from app.store import Store  # app.store imports this module
 
-    with store.session() as session:
+    with Store().session() as session:
         plain_key, api_key = create_api_key(session, name, rate_limit, owner, is_admin=is_admin)
 
         print("\n✅ API Key created successfully!")

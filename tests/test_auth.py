@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import base64
+import re
 import socket
 import secrets
 import time
@@ -28,6 +29,7 @@ from app.auth import (
     AuthContext,
     authenticate,
     claim_resource,
+    cli_generate_key,
     create_api_key,
     owns_resource,
     revoke_api_key,
@@ -127,6 +129,17 @@ def test_key_roundtrip_revocation_and_admin_boundary(secured_api):
     )
     assert response.status_code == 401
     assert alice not in response.text
+
+
+def test_documented_key_command_creates_a_usable_key(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("RUNS_DB_PATH", str(tmp_path / "runs.db"))
+    monkeypatch.setenv("CACHE_ROOT", str(tmp_path / "cache"))
+    cli_generate_key("research", owner="research-team")
+    keys = re.findall(r"^  (mdwb_[0-9a-f]{32})$", capsys.readouterr().out, re.M)
+    assert len(keys) == 1
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    context = authenticate(keys[0], store, replace(main.settings, REQUIRE_API_KEY=True))
+    assert context.owner_key == "owner:research-team" and not context.is_admin
 
 
 def _login_state(secret="private-session-cookie"):
@@ -647,6 +660,17 @@ def test_unknown_event_routes_are_404_in_anonymous_operator_mode(secured_api, mo
         assert response.status_code == 404
 
 
+def _history_until(client, job_id, state, headers=None):
+    """Starting and cancelling finish in the background; the history stands still after."""
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        events = client.get(f"/jobs/{job_id}/events.json", headers=headers).json()["events"]
+        if events and events[-1].get("snapshot", {}).get("state") == state:
+            return events
+        time.sleep(0.02)
+    pytest.fail(f"the job never became {state}")
+
+
 def test_authenticated_event_cursors_preserve_first_entry_and_refuse_gaps(secured_api):
     client, _, manager, settings, alice, bob, _ = secured_api
     headers = {settings.API_KEY_HEADER: alice}
@@ -655,10 +679,8 @@ def test_authenticated_event_cursors_preserve_first_entry_and_refuse_gaps(secure
     )
     assert result.status_code == 202
     job_id = result.json()["id"]
-    all_events = client.get(f"/jobs/{job_id}/events.json", headers=headers)
-    assert all_events.status_code == 200
-    original = all_events.json()["events"]
-    assert original and original[0]["sequence"] == 0
+    original = _history_until(client, job_id, "BROWSER_STARTING", headers)
+    assert original[0]["sequence"] == 0
     cursor = original[-1]["sequence"]
 
     async def emit(count):
@@ -722,17 +744,7 @@ def test_cli_exports_owned_history_of_active_job_without_waiting(secured_api, mo
     job = client.post("/jobs", json={"url": "https://example.com/active", "reuse_cache": False}).json()
     job_id = job["id"]
 
-    def history_until(state):
-        """Starting and cancelling finish in the background; the history stands still after."""
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            events = client.get(f"/jobs/{job_id}/events.json").json()["events"]
-            if events and events[-1].get("snapshot", {}).get("state") == state:
-                return events
-            time.sleep(0.02)
-        pytest.fail(f"the job never became {state}")
-
-    history = history_until("BROWSER_STARTING")
+    history = _history_until(client, job_id, "BROWSER_STARTING")
     monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *args, **kwargs: nullcontext(client))
 
     def unexpected_subscription(*args):
@@ -748,7 +760,7 @@ def test_cli_exports_owned_history_of_active_job_without_waiting(secured_api, mo
         assert resumed.exit_code == 0 and resumed.stdout == ""
 
     assert client.post(f"/jobs/{job_id}/cancel").status_code == 200
-    final = history_until("CANCELLED")
+    final = _history_until(client, job_id, "CANCELLED")
     resumed = runner.invoke(mdwb_cli.cli, [
         "watch", job_id, "--raw", "--after", str(final[-1]["sequence"]),
     ])

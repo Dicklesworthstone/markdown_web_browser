@@ -13,15 +13,6 @@ if str(ROOT) not in sys.path:
     sys.path.append(str(ROOT))
 
 
-@pytest.fixture(autouse=True)
-def _reset_rate_limiter_between_tests():
-    from app.rate_limit import reset_rate_limiter
-
-    reset_rate_limiter()
-    yield
-    reset_rate_limiter()
-
-
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
     """Retain each run's artifacts; pytest's default prunes older run folders."""

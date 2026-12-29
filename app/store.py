@@ -766,17 +766,6 @@ class Store:
             )
             """
         )
-        conn.exec_driver_sql(
-            """
-            CREATE TABLE IF NOT EXISTS rate_limit_buckets (
-                key TEXT PRIMARY KEY,
-                capacity INTEGER NOT NULL,
-                tokens REAL NOT NULL,
-                refill_rate REAL NOT NULL,
-                last_refill REAL NOT NULL
-            )
-            """
-        )
 
     def _ensure_run_columns(self, conn: Connection) -> None:
         """Add newly introduced run columns when upgrading existing databases."""
