@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import bisect
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 import hashlib
 import io
-from itertools import accumulate
+from itertools import accumulate, islice
 import json
 import math
 import os
@@ -1003,6 +1003,50 @@ def _visible_source_regions(markdown: str) -> list[tuple[int, int]]:
     return _source_evidence(markdown).visible
 
 
+_SIGN = re.compile(r"[!-/:-@\[-`{-~]|\s+")
+_BLANK_LINE = re.compile(r"\n[^\S\n]*\n")
+_ONE_BREAK = r"(?:[^\S\r\n]+|[^\S\r\n]*\r?\n[^\S\r\n]*(?![\r\n]))"
+_SIGN_ENTITIES = {'"': "quot", "&": "amp", "<": "lt", ">": "gt"}
+_QUOTED_LINK = re.compile(r"\[((?:\\.|[^\[\]\\\n])+)\]\((?:<[^<>\n]*>|(?:[^\s<>()]|\([^\s<>()]*\))+)\)")
+_QUOTED_CODE = re.compile(r"(?<!`)(`+)(?!`)( ?)(.+?)\2(?<!`)\1(?!`)")
+
+
+def shown_pattern(text: str, *, ignore_case: bool = False) -> re.Pattern[str]:
+    """Match a text in stored Markdown, where its signs can be escaped: ``open_gate()`` is ``open\\_gate()``.
+
+    A single line break looks like a space. A quotation from the Markdown for readers can also
+    have links and code in it, which ``write_inline`` put there.
+    """
+    def part(match: re.Match[str]) -> str:
+        char = match[0]
+        if char.isspace():
+            return re.escape(char) if _BLANK_LINE.search(char) else _ONE_BREAK
+        name = _SIGN_ENTITIES.get(char)
+        return rf"(?:\\?{re.escape(char)}|&#{ord(char)};{f'|&{name};' if name else ''})"
+
+    plain = _QUOTED_CODE.sub(lambda match: match[3], _QUOTED_LINK.sub(lambda match: match[1], text))
+    return re.compile(
+        "|".join(_SIGN.sub(part, form) for form in dict.fromkeys((text, plain)) if form.strip()),
+        re.IGNORECASE if ignore_case else 0,
+    )
+
+
+def shown_places(
+    markdown: str, text: str, evidence: _SourceEvidence, *, start: int = 0, ignore_case: bool = False,
+) -> Iterator[tuple[re.Match[str], int, int]]:
+    """Each place that readers see this text at, with the start and end of the visible part around it."""
+    pattern = shown_pattern(text, ignore_case=ignore_case)
+    wanted = text.casefold() if ignore_case else text
+    for left, right in evidence.visible[bisect.bisect_right(evidence.visible, start, key=lambda part: part[1]):]:
+        for match in pattern.finditer(markdown, max(left, start), right):
+            if (match[0].casefold() if ignore_case else match[0]) != wanted:
+                # Code has no escapes, so there a backslash is one of its signs.
+                index = bisect.bisect_right(evidence.code, match.start(), key=lambda part: part[1])
+                if index < len(evidence.code) and evidence.code[index][0] < match.end():
+                    continue
+            yield match, left, right
+
+
 def _locate_span(
     markdown: str,
     span: str,
@@ -1329,6 +1373,14 @@ def cite_span(
     )
     known_sources = artifact_source_identities(artifacts)
     markdown = markdown_bytes.decode("utf-8")
+    if start_char is None and span not in markdown:
+        shown = [match for match, _, _ in islice(
+            shown_places(markdown, span, _source_evidence(markdown, known_sources=known_sources)), 2,
+        )]
+        if len(shown) == 2:
+            raise CitationError(409, "ambiguous_span", "Span appears more than once")
+        if shown:
+            span, start_char = shown[0][0], shown[0].start()
     position, index, digest, marker = _locate_span(
         markdown, span, start_char=start_char, known_sources=known_sources,
     )

@@ -285,6 +285,54 @@ async def test_no_line_stays_hidden_behind_a_bar(browser_context: BrowserContext
     assert len({box["viewport_y_offset"] for box in bars}) == (kind not in {"holder", "changing"})
 
 
+STICKY = f'<div id="bar" style="position:sticky;{HEADER}">Harbour</div>'
+SMALLER = "bar.style.height = scrollY > 0 ? '40px' : '110px'"
+CHANGING_BARS = {
+    "smaller": (STICKY + f"<script>onscroll = () => {{ {SMALLER} }}</script>", 110),
+    "margins": (STICKY + '<h2 style="height:40px;margin:30px 0">Timetable</h2>'
+                + f"<script>onscroll = () => {{ {SMALLER} }}</script>", 210),
+    "animated": (STICKY.replace("height:", "transition:all .2s;height:")
+                 + f"<script>onscroll = () => {{ {SMALLER} }}</script>", 110),
+    "fixed": (STICKY.replace("position:sticky;", "")
+              + "<script>onscroll = () => { bar.style.position = scrollY > 0 ? 'fixed' : 'static' }</script>", 110),
+    "gone": (STICKY + "<script>onscroll = () => { bar.hidden = scrollY > 0 }</script>", 110),
+    "removed": (STICKY + "<script>const bar1 = bar; onscroll = () => { scrollY > 0 ? bar1.remove() : document.body.prepend(bar1) }</script>", 110),
+    "last": ("<script>onload = () => { document.body.insertAdjacentHTML('beforeend', "
+             "'<button id=\"up\" style=\"position:sticky;bottom:0;display:block;height:60px\">Up</button>');"
+             "onscroll = () => { up.style.display = scrollY > 1000 ? 'none' : 'block' } }</script>", 0),
+}
+
+
+def _row_places(result, columns, count: int) -> dict[int, set[int]]:
+    """Where each row begins on the page, according to the screenshots that show it whole."""
+    places: dict[int, set[int]] = {}
+    for tile, column in zip(result[0], columns, strict=True):
+        for n in range(count):
+            line = [(250 - 5 * n, 5 * n, 90)] * 40
+            places.setdefault(n, set()).update(
+                round(tile.source_y_offset + y) for y in range(len(column)) if column[y:y + 40] == line
+            )
+    return places
+
+
+@pytest.mark.parametrize("kind", CHANGING_BARS)
+async def test_a_bar_that_shrinks_while_scrolling_moves_nothing(browser_context: BrowserContext, tmp_path: Path, kind: str) -> None:
+    bar, start = CHANGING_BARS[kind]
+    result, columns, _artifacts = await _capture_rows(browser_context, tmp_path / "shrinks.html", bar, 40)
+    assert _row_places(result, columns, 40) == {n: {start + 40 * n} for n in range(40)}
+    assert result[1].shrink_events == 0
+    markup = result[5]
+    assert markup and not any(name in markup for name in (b"margin-bottom", b"padding-top", b"transition: none"))
+
+
+async def test_a_page_that_loses_text_starts_again_even_if_its_header_shrinks(browser_context: BrowserContext, tmp_path: Path) -> None:
+    bar = STICKY + f"<script>let lost; onscroll = () => {{ {SMALLER}; (lost ??= document.querySelectorAll('p')[30]).remove() }}</script>"
+    result, columns, _artifacts = await _capture_rows(browser_context, tmp_path / "loses.html", bar, 40)
+    assert result[1].shrink_events == 1
+    places = {n: 110 + 40 * (n - (n > 30)) for n in range(40) if n != 30}
+    assert _row_places(result, columns, 40) == {n: {places[n]} if n in places else set() for n in range(40)}
+
+
 async def test_what_is_behind_a_dialog_stays_hidden_and_is_reported(browser_context: BrowserContext, tmp_path: Path) -> None:
     dialog = '<div style="position:fixed;inset:0 0 100px 0;background:rgb(0,0,255)">Sign in</div>'
     result, columns, _artifacts = await _capture_rows(browser_context, tmp_path / "dialog.html", dialog, 20)

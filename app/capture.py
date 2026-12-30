@@ -1148,12 +1148,26 @@ async def _sweep_document(
     again = False  # the last screenshot is taken once more, without the bar that hid its end
     went_back = 0  # how often this screenshot was moved up, to show what a new bar hides
     covered_sweeps = 0
+    space_changes = 0  # how often bars changed their size before this screenshot
+
+    async def kept_space() -> bool:
+        """Whether only bars made the page shorter or longer, and their space is as it was."""
+        nonlocal scroll_height, space_changes
+        if space_changes >= 5:
+            return False
+        space_changes += 1
+        height = await _keep_space(page, pane, scroll_height)
+        if height is None:
+            return False
+        scroll_height = height
+        await _stabilize_viewport(page, settle_ms=settle_ms)
+        return True
 
     async def restart_shrunk_attempt(new_height: int) -> None:
         nonlocal shrink_events, retry_attempts, attempt_count, tile_index, sweep_count
         nonlocal overlap_pairs, overlap_matches, previous_tile, y_offset, scroll_height
-        nonlocal busy_timeout_count, again, went_back, covered_sweeps
-        again, went_back, covered_sweeps = False, 0, 0
+        nonlocal busy_timeout_count, again, went_back, covered_sweeps, space_changes
+        again, went_back, covered_sweeps, space_changes = False, 0, 0, 0
         nonlocal unsettled_sweeps
         shrink_events += 1
         if retry_attempts >= shrink_retry_limit:
@@ -1186,6 +1200,7 @@ async def _sweep_document(
         y_offset = 0.0
         scroll_height = new_height
         attempt_count += 1
+        await _free_space(page)
         if pane:
             await pane.scroll_to(0)
         else:
@@ -1236,6 +1251,8 @@ async def _sweep_document(
                     "The page contains unsupported or ambiguous independently scrolling reading panes; "
                     "refusing to publish an incomplete capture."
                 )
+        if previous_tile is not None and observed_height != scroll_height and await kept_space():
+            continue
         if observed_height < scroll_height:
             await restart_shrunk_attempt(observed_height)
             continue
@@ -1296,7 +1313,8 @@ async def _sweep_document(
         screenshot_x, screenshot_y, screenshot_height = await _viewport_geometry(page, pane)
         if (screenshot_x, screenshot_y) != (x_offset, y_offset):
             if screenshot_height < scroll_height:
-                await restart_shrunk_attempt(screenshot_height)
+                if not await kept_space():
+                    await restart_shrunk_attempt(screenshot_height)
                 continue
             raise RuntimeError(
                 "Viewport moved while taking the screenshot; "
@@ -1413,13 +1431,15 @@ async def _sweep_document(
         # checks establish the instant the bottom and its footer were observed.
         new_height = screenshot_height if pane and at_bottom else await _scroll_height(page, pane)
         if new_height < scroll_height:
-            await restart_shrunk_attempt(new_height)
-            continue
+            if not await kept_space():
+                await restart_shrunk_attempt(new_height)
+                continue
+            new_height = scroll_height
         scroll_height = new_height
 
         await _remember_bars(page)
         covered_sweeps += covered.behind > 0
-        was_again, again, went_back = again, False, 0
+        was_again, again, went_back, space_changes = again, False, 0, 0
         end_covered = covered.below is not None
         free_end = pane_bottom if covered.below is None else covered.below
         shown_until = y_offset + free_end
@@ -1521,6 +1541,7 @@ async def _sweep_document(
 
     user_agent = await page.evaluate("navigator.userAgent")
     await _show_bars(page)
+    await _free_space(page)
     dom_html = await page.content()
     document_url = page.url
 
@@ -2158,6 +2179,23 @@ async def _harvest_viewport_dom_overlay(
   // belong to it. Text that only a screen reader finds isn't one of them.
   const inlineLines = (el, box) => {
     if (el.closest('pre')) return {};
+    // Small raised marks like [9] are seldom read right. What stands before one tells where it begins.
+    let before = null;
+    if (el.localName === 'a' && el.textContent.trim().length <= 12 && (el.closest('sup') || el.querySelector('sup'))) {
+      const earlier = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      earlier.currentNode = el;
+      before = '';
+      const extent = document.createRange();
+      for (let count = 0; count < 100 && !/\\s/.test(before) && before.length < 100 && earlier.previousNode(); count++) {
+        const node = earlier.currentNode;
+        extent.selectNodeContents(node);
+        const last = [...extent.getClientRects()].at(-1);
+        if (!last || cutOff(node.parentElement, last, 1)) continue; // hidden
+        if (last.top > box.bottom || last.bottom < box.top || last.left > box.left) break; // another line
+        before = node.data + before;
+      }
+      before = /\\S*$/.exec(before)[0].slice(-100);
+    }
     const texts = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
     const range = document.createRange();
     const found = [];
@@ -2188,7 +2226,7 @@ async def _harvest_viewport_dom_overlay(
           if (width <= 0 || height <= 0 || cutOff(inside, { left, top, right, bottom }, 1)) continue;
           const line = found.at(-1);
           if (line && left >= line.right - 2 && Math.abs(top + bottom - line.top - line.bottom) < Math.min(height, line.bottom - line.top)) {
-            line.text += blank + letters;
+            line.text += (blank || (left - line.right > height / 4 ? ' ' : '')) + letters;
             [line.right, line.top, line.bottom] = [right, Math.min(line.top, top), Math.max(line.bottom, bottom)];
           } else {
             found.push({ left, top, right, bottom, text: letters });
@@ -2203,7 +2241,7 @@ async def _harvest_viewport_dom_overlay(
       .concat(text.replace(/[\\u00ad\\u200b\\u2060\\ufeff]/g, '').replace(/\\s+/g, ' ')))
       .filter((line) => line[4].trim() && line[4].length <= 1000);
     const ticks = el.localName !== 'a' && window.getComputedStyle(el, '::before').content.includes('`');
-    return lines.length ? { lines, ...(ticks && { ticks }) } : {};
+    return lines.length ? { lines, ...(ticks && { ticks }), ...(before !== null && { before }) } : {};
   };
   // Lines that end where the page says so, measured from the top of the box: all others
   // only end because the box is full. Without an answer, no lines may be joined.
@@ -2420,7 +2458,7 @@ async def _uncover_viewport(
       [data-mdwb-shown=""], [data-mdwb-shown=""] * { visibility: hidden !important }
     `);
     document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
-    window[memory] = { sheet, hidden: [] };
+    window[memory] = { sheet, hidden: [], space: new Map(), styles: [] };
   }
   const { sheet, hidden } = window[memory];
   // Look at the page with everything that was hidden before: a bar can have new text. It keeps
@@ -2486,8 +2524,26 @@ async def _uncover_viewport(
   };
   const bars = [];
   const half = (bottom - top) / 2;
+  const { space } = window[memory];
+  const flow = window[memory].flow = new Map();
+  const moving = new Set();
   for (const el of elements) {
     const { position } = window.getComputedStyle(el);
+    // Where everything in the page's flow is, for _keep_space.
+    const parent = parentOf(el);
+    const out = /^(fixed|absolute)$/.test(position);
+    if (moving.has(parent)) {
+      moving.add(el);
+    } else {
+      const area = el.getBoundingClientRect();
+      if (out || position === 'sticky') moving.add(el);
+      if (space.has(el) || (!out && area.height > 0)) {
+        flow.set(el, {
+          top: area.top + yOffset, bottom: area.bottom + yOffset, height: out ? 0 : area.height,
+          small: area.height < half, sticky: position === 'sticky', before: el.previousElementSibling, parent,
+        });
+      }
+    }
     if (!/^(fixed|sticky)$/.test(position) || !visible(el)) continue;
     const boxes = drawn(el, []);
     if (!boxes.some((box) => box.bottom > box.top)) continue;
@@ -2572,10 +2628,113 @@ async def _remember_bars(page: Page) -> None:
     }""")
 
 
+async def _keep_space(page: Page, pane: _InnerScrollport | None, height: int) -> int | None:
+    """Give the page back the space of a bar that shrank or vanished since the last screenshot.
+
+    Many headers get smaller as soon as the page scrolls. Everything below moves up with them and
+    the page gets shorter, although none of its text is gone. Returns the page's new height if
+    such bars explain the whole difference from ``height``; otherwise the page stays as it is.
+    """
+    result = await page.evaluate(
+        """
+({ pane, height }) => {
+  const memory = window[Symbol.for('mdwb.bars')];
+  if (!memory?.flow) return null;
+  const { flow, space, styles } = memory;
+  const total = () => (pane || document.scrollingElement).scrollHeight;
+  if (total() > height && !space.size) return null;
+  const flows = (el) => el.isConnected && el.getClientRects().length > 0
+    && !/^(fixed|absolute)$/.test(window.getComputedStyle(el).position);
+  const undo = [], earlier = new Map(space), changed = styles.length;
+  const set = (el, name, value) => {
+    const old = [el, name, el.style.getPropertyValue(name), el.style.getPropertyPriority(name)];
+    undo.push(old);
+    if (!styles.some(([other, property]) => other === el && property === name)) styles.push(old);
+    el.style.setProperty(name, value, 'important');
+  };
+  const add = ({ target, side }, pixels) => {
+    set(target, 'transition', 'none');
+    set(target, side, `${(parseFloat(window.getComputedStyle(target).getPropertyValue(side)) || 0) + pixels}px`);
+  };
+  const order = [...flow.keys()];
+  // A bar that left the page is still where it was.
+  const within = (el, outer) => {
+    while (el && el !== outer) el = el.parentElement || el.getRootNode().host || flow.get(el)?.parent;
+    return Boolean(el);
+  };
+  const bars = [];
+  for (const [index, el] of order.entries()) {
+    const { height: size, small, sticky, before, parent } = flow.get(el);
+    if (!small || (!sticky && !/^(fixed|sticky)$/.test(window.getComputedStyle(el).position))) continue;
+    if (bars.some((bar) => within(el, bar))) continue;
+    bars.push(el);
+    const now = flows(el) ? el.getBoundingClientRect().height : 0;
+    if (Math.abs(now - size) < 0.1) continue;
+    // The text above and below the bar gets the distance back that it had. Adding up sizes
+    // would be wrong where margins collapse.
+    const usable = (other) => !flow.get(other).sticky && flows(other) && !within(el, other) && !within(other, el);
+    const above = order.slice(0, index).findLast(usable);
+    const below = order.slice(index + 1).find(usable);
+    const distance = () => {
+      const scrolled = (pane || document.scrollingElement).scrollTop;
+      return (below ? below.getBoundingClientRect().top + scrolled : total())
+        - (above ? above.getBoundingClientRect().bottom + scrolled : 0);
+    };
+    const wanted = (below ? flow.get(below).top : height) - (above ? flow.get(above).bottom : 0);
+    // The space goes below the bar, or to where it was.
+    let place = { target: el, side: 'margin-bottom' };
+    if (!now) {
+      let neighbor = before;
+      while (neighbor && !flows(neighbor)) neighbor = neighbor.isConnected ? neighbor.previousElementSibling : flow.get(neighbor)?.before;
+      place = neighbor ? { target: neighbor, side: 'margin-bottom' } : { target: parent, side: 'padding-top' };
+    }
+    if (!place.target?.isConnected) continue;
+    const kept = space.get(el);
+    let added = kept?.added ?? 0;
+    if (kept && kept.target !== place.target) {
+      add(kept, -added);
+      added = 0;
+    }
+    for (let turn = 0; turn < 3; turn++) {
+      const next = Math.max(0, added + wanted - distance());
+      if (Math.abs(next - added) < 0.1) break;
+      add(place, next - added);
+      added = next;
+    }
+    if (added) space.set(el, { ...place, added });
+    else space.delete(el);
+  }
+  if (undo.length && Math.abs(total() - height) <= 1) return total();
+  for (const [el, name, value, priority] of undo.reverse()) el.style.setProperty(name, value, priority);
+  styles.length = changed;
+  space.clear();
+  for (const [el, kept] of earlier) space.set(el, kept);
+  return null;
+}
+        """,
+        {"pane": pane.element if pane else None, "height": height},
+    )
+    return result if isinstance(result, int) else None
+
+
 async def _show_bars(page: Page) -> None:
     """Take the marks of hidden bars out of the page before its markup is saved."""
     await page.evaluate("""() => {
       for (const el of window[Symbol.for('mdwb.bars')]?.hidden.splice(0) ?? []) el.removeAttribute('data-mdwb-shown');
+    }""")
+
+
+async def _free_space(page: Page) -> None:
+    """Undo _keep_space, before a new attempt from the top and before the markup is saved."""
+    await page.evaluate("""() => {
+      const memory = window[Symbol.for('mdwb.bars')];
+      if (!memory) return;
+      for (const [el, name, value, priority] of memory.styles.splice(0)) {
+        el.style.setProperty(name, value, priority);
+        if (!el.getAttribute('style')) el.removeAttribute('style');
+      }
+      memory.space.clear();
+      memory.flow = null;
     }""")
 
 

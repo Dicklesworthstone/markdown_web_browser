@@ -291,7 +291,11 @@ class _Mark:
     end: int
     box: DomTextOverlay
     read: str = ""
-    text: str = ""  # of code, what the page has if it was misread
+    text: str = ""  # of code or a raised link like [9], what the page has if it was misread
+
+    @property
+    def reason(self) -> str:
+        return "inline-code" if self.box.source == "code" else "note-mark"
 
     def moved(self, by: int) -> _Mark:
         return replace(self, start=self.start + by, end=self.end + by)
@@ -1003,7 +1007,14 @@ class _TesseractLayout:
             found: dict[int, tuple[list[str], list[tuple[float, float]]]] = {}
             everything = True
             inline = self._inline_places(source) if lines else []
-            for line in lines:
+            # Tesseract can return the lower line of a cell first, and a line in two parts.
+            ordered: list[list[_Piece]] = []
+            for line in sorted(lines, key=lambda line: line.middle):
+                if ordered and 2 * (line.middle - ordered[-1][0].middle) < line.bottom - line.top:
+                    ordered[-1].append(line)
+                else:
+                    ordered.append([line])
+            for line in (line for row in ordered for line in sorted(row, key=lambda line: line.spans[:1])):
                 edge = (line.bottom - line.top) / 2
                 here: dict[int, tuple[list[str], list[tuple[float, float]]]] = {}
                 for word, (left, right) in zip(line.words, line.spans, strict=True):
@@ -1182,7 +1193,7 @@ class _TesseractLayout:
         def is_written_here(mark: _Mark) -> bool:
             if mark.box.source != "a":
                 return True
-            if piece.level and (mark.box.href or "").startswith("#"):
+            if piece.level and mark.box.before is None and (mark.box.href or "").startswith("#"):
                 return False  # Headings often lead to themselves.
             here = id(piece.block) if piece.block else None
             return self._linked.setdefault(id(mark.box), titles.get(id(mark.box), here)) == here
@@ -1219,7 +1230,7 @@ class _TesseractLayout:
                         (first + row, start, end, mark) for row, start, end, mark in piece.marked if is_written_here(mark)
                     ]
                     assists += [
-                        DomAssistEntry(tile.index, first + row, "inline-code", mark.text, mark.read)
+                        DomAssistEntry(tile.index, first + row, mark.reason, mark.text, mark.read)
                         for row, _, _, mark in piece.marked if mark.text
                     ]
                 elif piece.level:
@@ -1267,7 +1278,7 @@ class _TesseractLayout:
                 )
                 marked += [(len(output) - 1, *place) for place in places]
                 assists += [
-                    DomAssistEntry(tile.index, len(output) - 1, "inline-code", mark.text, mark.read)
+                    DomAssistEntry(tile.index, len(output) - 1, mark.reason, mark.text, mark.read)
                     for _, _, mark in places if mark.text
                 ]
             previous = piece
@@ -1295,17 +1306,24 @@ def _find_marks(
     """
     from app.tesseract import recognized_text
 
-    marks: list[_Mark] = []
+    marks = _find_notes(words, spans, middle, [entry for entry in places if entry[1].before is not None])
     for (left, top, right, bottom), box, text in places:
         # A line can be read together with something taller, but its neighbors are farther away.
-        hits = [
-            n for n, (start, end) in enumerate(spans)
-            if 2 * (min(end, right) - max(start, left)) >= min(end - start, right - left) > 0
-        ] if abs(2 * middle - top - bottom) <= 1.5 * (bottom - top) else []
-        if not hits:
+        if abs(2 * middle - top - bottom) > 1.5 * (bottom - top) or box.before is not None:
             continue
+        whole, page = " ".join(text.split()), "".join(text.split())
+        shared = [min(end, right) - max(start, left) for start, end in spans]
+        hits = [
+            n for n, (start, end) in enumerate(spans) if 2 * shared[n] >= min(end - start, right - left) > 0
+        ]
+        if not hits or box.source == "a" and not any(map(str.isalnum, page)):
+            continue
+        # The end of it can be in the same word as what follows.
+        around = [n for n, width in enumerate(shared) if width > 5 or n in hits]
+        if around != hits and page in recognized_text("".join(words[around[0]:around[-1] + 1])):
+            hits = around
         letters = _LETTER_RE.findall("".join(words[hits[0]:hits[-1] + 1]))
-        read, page = "".join(map(recognized_text, letters)), "".join(text.split())
+        read = "".join(map(recognized_text, letters))
         found = [match.start() for match in re.finditer(f"(?={re.escape(page)})", read)]
         if found:
             # A short name can also be part of the word before it.
@@ -1323,20 +1341,86 @@ def _find_marks(
         # Other scripts and signs have no plain letters.
         a, b = (_plain(read[first:last]), plain) if plain else (read[first:last].casefold(), page.casefold())
         agreeing = sum(block.size for block in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
-        if agreeing < 0.6 * max(len(a), len(b)) or not code and not any(map(str.isalnum, page)):
+        # A wide space can divide the line into two.
+        here = recognized_text(" ".join(words[hits[0]:hits[-1] + 1]))
+        part = here != whole and f" {here} " in f" {whole} "
+        if part:
+            first, last = 0, len(read)
+        elif agreeing < 0.6 * max(len(a), len(b)):
             continue
         other = ""
-        if code and plain and read[first:last] != page and (
+        nearby = recognized_text("".join(words[max(0, hits[0] - 1):hits[-1] + 2]))
+        if code and plain and not part and hits == around and page not in nearby and (
             agreeing >= 0.7 * len(a) and len(b) <= len(a) + 2 and not _is_other(a, b)
         ):
-            other = " ".join(text.split())
+            other = whole
         if box.ticks and first and last < len(read) and {read[first - 1], read[last]} <= _TICKS:
-            inside = " ".join(text.split()) if read[first:last] == page else read[first:last] if len(hits) == 1 else ""
+            inside = whole if read[first:last] == page else read[first:last] if len(hits) == 1 else ""
             if other := other or inside:
                 first, last = first - 1, last + 1
         before = sum(map(_letters, words[:hits[0]]))
         start, end = (before + sum(map(len, letters[:n])) for n in (first, last))
         marks.append(_Mark(start, end, box, read[first:last], other))
+    return marks
+
+
+def _find_notes(
+    words: list[str], spans: list[tuple[float, float]], middle: float,
+    places: list[tuple[_Rect, DomTextOverlay, str]],
+) -> list[_Mark]:
+    """Small raised links like [9] in a line. Tesseract returns some signs for them, mostly in one word with the text.
+
+    The word before tells which signs these are. They are replaced by the marks of the page.
+    """
+    from app.tesseract import recognized_text
+
+    marks: list[_Mark] = []
+    runs: list[list[tuple[_Rect, DomTextOverlay, str]]] = []
+    for entry in sorted(places, key=lambda entry: entry[0][0]):
+        (left, top, right, bottom), _, _ = entry
+        if abs(2 * middle - top - bottom) > 2 * (bottom - top):
+            continue
+        if runs and abs(left - runs[-1][-1][0][2]) <= 5:
+            runs[-1].append(entry)
+        else:
+            runs.append([entry])
+    for run in runs:
+        (left, top, _, bottom), box, _ = run[0]
+        right = run[-1][0][2]
+        hits = [n for n, (start, end) in enumerate(spans) if min(end, right) - max(start, left) > 5]
+        if not hits:
+            continue
+        letters = _LETTER_RE.findall("".join(words[hits[0]:hits[-1] + 1]))
+        read = "".join(map(recognized_text, letters))
+        # A word that begins a few pixels before the mark is still the mark alone.
+        lead = (box.before or "") if spans[hits[0]][0] < left - (bottom - top) / 3 else ""
+        first, last = 0, len(read)
+        if lead:
+            begin = [letter.lower() for letter in read[:len(lead) + 2]], [letter.lower() for letter in lead]
+            same = [
+                block for block in difflib.SequenceMatcher(None, *begin, autojunk=False).get_matching_blocks() if block.size
+            ]
+            if sum(block.size for block in same) < 0.7 * len(lead):
+                continue
+            first = same[-1].a + len(lead) - same[-1].b
+        texts = ["".join(text.split()) for *_, text in run]
+        exact = read.startswith("".join(texts), first)
+        if not exact and (beyond := spans[hits[-1]][1] - right) > 5:
+            if beyond > bottom - top or read[-1] not in ".,;:)":
+                continue
+            last -= 1
+        if exact:
+            edges = list(accumulate(map(len, texts), initial=first))
+        elif len(run) <= last - first <= 2 * sum(map(len, texts)) + 2:
+            edges = [first + (last - first) * n // len(run) for n in range(len(run) + 1)]
+        else:
+            continue
+        before = sum(map(_letters, words[:hits[0]]))
+        for (_, box, text), begin, end in zip(run, edges, edges[1:]):
+            marks.append(_Mark(
+                before + sum(map(len, letters[:begin])), before + sum(map(len, letters[:end])), box,
+                read[begin:end], "" if exact else " ".join(text.split()),
+            ))
     return marks
 
 

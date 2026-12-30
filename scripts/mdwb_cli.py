@@ -3694,10 +3694,13 @@ def agent_search(
         if data.get("unreadable", 0):
             outcome["warnings"].append("Some captures have absent or unreadable Markdown; see data.unreadable.")
         outcome["warnings"].extend(data.get("warnings") or [])
+        from app.citations import shown_pattern
+
         find_actions = []
         read_actions = []
         phrase = re.fullmatch(r'"([^"]+)"', request.query)
         literal = phrase[1] if phrase else request.query
+        shown = shown_pattern(literal, ignore_case=True)
         for match in data["matches"][:5]:
             span, digest = match.get("quote"), match.get("markdown_sha256")
             if isinstance(span, str) and span and isinstance(digest, str) and digest:
@@ -3712,7 +3715,7 @@ def agent_search(
                 )
                 if match.get("state") == "DONE":
                     read_actions.append(_agent_read_command(match["job_id"], digest, position))
-                if match.get("state") == "DONE" and re.search(re.escape(literal), span, re.IGNORECASE):
+                if match.get("state") == "DONE" and shown.search(span):
                     command = _agent_command(
                         "find", "--markdown-sha256", digest, "--context-chars", str(request.context_chars),
                         "--limit", str(min(100, request.limit)), "--", match["job_id"], literal,
@@ -4036,7 +4039,7 @@ def agent_diff(
 @agent_cli.command("find")
 def agent_find(
     job_id: str = typer.Argument(..., help="Completed capture to search"),
-    query: str = typer.Argument(..., help="Literal text to find in capture order"),
+    query: str = typer.Argument(..., help="Text to find in capture order, as the page shows it"),
     case_sensitive: bool = typer.Option(False, "--case-sensitive"),
     start_char: int = typer.Option(0, "--start-char", min=0),
     limit: int = typer.Option(25, "--limit", min=1, max=100),
@@ -4296,7 +4299,7 @@ def agent_extract(
 @agent_cli.command("cite")
 def agent_cite(
     job_id: str = typer.Argument(..., help="Job containing the quotation"),
-    span: str = typer.Argument(..., help="Exact text in the stitched Markdown"),
+    span: str = typer.Argument(..., help="Text as the page or its Markdown has it; exact with --start-char"),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     markdown_sha256: Optional[str] = typer.Option(
         None, "--markdown-sha256", help="Require the captured revision returned by agent search."
@@ -4309,7 +4312,7 @@ def agent_cite(
 ) -> None:
     """Verify a quotation's source tile and available OCR line or DOM band."""
     def operation(outcome: dict[str, Any]) -> None:
-        from app.citations import SpanCitation
+        from app.citations import SpanCitation, shown_pattern
         from app.schemas import CitationRequest
 
         if markdown_sha256 is not None and (
@@ -4330,7 +4333,9 @@ def agent_cite(
                 ),
                 SpanCitation,
             )
-        if data["job_id"] != job_id or data["span"] != span:
+        if data["job_id"] != job_id or data["span"] != span and (
+            start_char is not None or not shown_pattern(span).fullmatch(data["span"])
+        ):
             raise ValueError("Citation identity changed")
         if start_char is not None and data["start_char"] != start_char:
             raise ValueError("Citation occurrence changed")

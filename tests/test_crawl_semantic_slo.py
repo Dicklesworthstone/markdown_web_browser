@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from app import semantic_post
+from app.citations import write_inline
 from app.main import _compute_live_slo_summary, app
 from app.schemas import JobCreateRequest
 from scripts import mdwb_cli
@@ -758,6 +759,34 @@ async def test_semantic_post_accepts_rewrite_with_all_producer_markers_unchanged
     assert result.markdown == replacement
     assert result.summary is not None and result.summary["status"] == "success"
     assert all(result.markdown.count(marker) == 1 for marker in _SEMANTIC_MARKERS)
+
+
+async def test_semantic_post_works_on_the_text_with_its_links_and_code():
+    """Positions of links are only right for the text they were made for, so the model gets the links instead."""
+    source = _SEMANTIC_MARKERS[0]
+    original = f"{source}\n<!-- inline: 10+4=https://a.example/crew 20+6=code -->\nThe boat crew runs wait() todav."
+    sent = write_inline(original)
+    assert sent.endswith("The boat [crew](https://a.example/crew) runs `wait()` todav.") and "inline:" not in sent
+    asked = []
+
+    async def answer(markdown):
+        async def reply(endpoint, payload, headers, timeout):
+            asked.append(json.dumps(payload))
+            return {"markdown": markdown}
+
+        return await semantic_post.apply_semantic_post(
+            markdown=original, manifest=None, job_id="semantic-fixture", settings=_semantic_settings(), requester=reply,
+        )
+
+    corrected = sent.replace("todav", "today")
+    result = await answer(corrected)
+    assert result.markdown == corrected
+    assert "[crew](https://a.example/crew)" in asked[0] and "inline:" not in asked[0]
+    # Without a change, the text as it was read stays, with its positions.
+    assert (await answer(sent)).markdown == original
+    # A model can't add positions of its own.
+    result = await answer(f"{corrected}\n\n<!-- inline: 0+3=https://b.example/ -->\nMore")
+    _assert_semantic_preserved(result, original, "provenance_changed")
 
 
 @pytest.mark.parametrize("marker", _SEMANTIC_MARKERS)

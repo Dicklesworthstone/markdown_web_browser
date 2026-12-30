@@ -20,7 +20,9 @@ from typing import Any, Literal, Sequence
 from pydantic import BaseModel, Field, field_validator
 from sqlmodel import col
 
-from app.citations import CitationError, _SourceEvidence, _source_evidence, _source_identity
+from app.citations import (
+    CitationError, _SourceEvidence, _source_evidence, _source_identity, shown_pattern, shown_places,
+)
 from app.embeddings import (
     DEFAULT_EMBEDDING_MODEL,
     EmbeddingSource,
@@ -328,36 +330,31 @@ def find_occurrences(
     )
     if request.start_char >= len(markdown):
         return result
-    pattern = re.compile(re.escape(request.query), 0 if request.case_sensitive else re.IGNORECASE)
     evidence = _source_evidence(markdown, known_sources=known_sources)
     line_number = markdown.count("\n", 0, request.start_char) + 1
     counted_until = request.start_char
-    first_region = bisect.bisect_right(evidence.visible, request.start_char, key=lambda r: r[1])
-    for region_index in range(first_region, len(evidence.visible)):
-        left, right = evidence.visible[region_index]
-        for match in pattern.finditer(markdown, max(left, request.start_char), right):
-            start, end = match.span()
-            if len(result.matches) == request.limit:
-                result.next_start_char = start
-                return result
-            context_start = max(left, start - request.context_chars)
-            line_number += markdown.count("\n", counted_until, start)
-            counted_until = start
-            result.matches.append(FindMatch(
-                quote=match[0], start_char=start, end_char=end, source_line=line_number,
-                context=markdown[context_start:min(right, end + request.context_chars)],
-                context_start=context_start, tile_index=_tile_hint(evidence, start, known_sources),
-            ))
+    for match, left, right in shown_places(
+        markdown, request.query, evidence, start=request.start_char, ignore_case=not request.case_sensitive,
+    ):
+        start, end = match.span()
+        if len(result.matches) == request.limit:
+            result.next_start_char = start
+            break
+        context_start = max(left, start - request.context_chars)
+        line_number += markdown.count("\n", counted_until, start)
+        counted_until = start
+        result.matches.append(FindMatch(
+            quote=match[0], start_char=start, end_char=end, source_line=line_number,
+            context=markdown[context_start:min(right, end + request.context_chars)],
+            context_start=context_start, tile_index=_tile_hint(evidence, start, known_sources),
+        ))
     return result
 
 
 def _patterns(query: str) -> list[re.Pattern[str]]:
     phrases = re.findall(r'"([^"]+)"', query)
     terms = re.sub(r'"[^"]+"', " ", query).split() + phrases
-    return [
-        re.compile(re.escape(term), re.IGNORECASE)
-        for term in dict.fromkeys(terms) if term.strip()
-    ]
+    return [shown_pattern(term, ignore_case=True) for term in dict.fromkeys(terms) if term.strip()]
 
 
 def _section_excerpt(

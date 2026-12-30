@@ -118,7 +118,7 @@ HTML examples contained in a captured page.
 ### Find and Navigate Within a Capture
 
 In `/browser`, **Find in page** searches the completed capture that is already
-open. Enter a literal word or phrase and optionally enable **Match case**.
+open. Enter a word or phrase as the page shows it and optionally enable **Match case**.
 Results follow source order, with line numbers and surrounding text. **Next
 results** and **Previous results** page through 25 occurrences at a time; an
 explicit end-of-results message distinguishes the last page. Generated source

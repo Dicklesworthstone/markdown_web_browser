@@ -154,14 +154,17 @@ def _prefilter_terms(query: str | None) -> list[str]:
 
     Short, non-ASCII and control-bearing terms still use the exact existing
     regex matcher. Other eligible terms may safely narrow that same request.
-    Quoting every term prevents FTS operators from changing query meaning.
+    Signs can be escaped in the stored text and a space can be a line break,
+    so only the letters and digits between them count. A term with a link or
+    code in it has another form without these and narrows nothing.
     """
     if query is None:
         return []
     terms = re.sub(r'"[^"]+"', " ", query).split() + re.findall(r'"([^"]+)"', query)
     eligible = [
-        term.lower() for term in terms
-        if term.strip() and len(term) >= 3 and all(32 <= ord(char) < 127 for char in term)
+        part.lower() for term in terms
+        if all(32 <= ord(char) < 127 for char in term) and "](" not in term and "`" not in term
+        for part in re.findall(r"[A-Za-z0-9]{3,}", term)
     ]
     return list(dict.fromkeys(eligible))
 

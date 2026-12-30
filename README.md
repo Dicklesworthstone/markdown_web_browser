@@ -146,10 +146,13 @@ On web captures with Tesseract, each recognized word is matched with the page el
 drawn around it, which gives headings, lists, tables, code blocks and paragraphs. The text
 follows the order of the page. A paragraph is one line, however often the browser wrapped it,
 and a word the browser hyphenated is whole again; line breaks the page itself makes stay. The
-words themselves stay as Tesseract read them, mistakes included. A `dom-assist` comment names
-each heading, list, table and code block formed this way. A menu or bar that stays on screen
-while the page scrolls is written once. Text that doesn't fit the page's elements is left as
-it was read. Scanned PDFs and offline replay skip this step.
+words themselves stay as Tesseract read them, mistakes included. Links and inline code stand
+at their words, footnote marks like [9] too, if what Tesseract read there agrees with the
+page. Inline code and footnote marks it misread are corrected from the page. A `dom-assist`
+comment names each heading, list, table and code block formed this way, and each such
+correction. A menu or bar that stays on screen while the page scrolls is written once. Text
+that doesn't fit the page's elements is left as it was read. Scanned PDFs and offline replay
+skip this step.
 
 Code is different, because one wrong character breaks it. A line of code is written exactly
 as the page has it, spaces and tabs included, if the letters Tesseract read there agree with
@@ -568,7 +571,7 @@ Article reading, find, screenshot citations, table and value extraction, summari
 
 Run `mdwb agent links <job-id> --query pricing` to inspect matching links without visiting them. Use a returned `agent follow` command to capture the selected destination. The command checks the saved link list before submitting a new job. A changed list requires a fresh selection. The new capture does not inherit the previous page’s login profile.
 
-To inspect repeated wording in one search result, run `mdwb agent find <job-id> "annual fee" --limit 10`. Corpus search also offers this command when a completed capture’s excerpt contains the literal query. Matches appear in document order with their surrounding text, line numbers and Unicode character offsets. Pass `--markdown-sha256` from corpus search to require the same revision. Continuations preserve that revision when paging and when citing a specific occurrence. Use `--case-sensitive` to match capitalization exactly. The HTTP endpoint is `POST /jobs/{job_id}/find`.
+To inspect repeated wording in one search result, run `mdwb agent find <job-id> "annual fee" --limit 10`. Corpus search also offers this command when a completed capture’s excerpt contains the query. Write names and signs as the page shows them, such as `model_dump` or `[1]`; this also works for `search` and `cite`, and a quotation copied from the Markdown can keep its links. Matches appear in document order with their surrounding text, line numbers and Unicode character offsets. Pass `--markdown-sha256` from corpus search to require the same revision. Continuations preserve that revision when paging and when citing a specific occurrence. Use `--case-sensitive` to match capitalization exactly. The HTTP endpoint is `POST /jobs/{job_id}/find`.
 
 Completed captures expose `source_metadata` in the manifest, `/jobs/{id}/result.json`, and `mdwb agent capture` or `watch`. The requested URL identifies the capture input, the document URL records the browser location at snapshot time, and the canonical URL records the publisher’s HTTP(S) declaration. Title, language and publication date carry their declaration sources alongside the SHA-256 and path of the retained DOM. Missing declarations are omitted. Older captures with retained DOM can expose this metadata through `result.json` without recapture.
 
@@ -716,7 +719,7 @@ uv run python scripts/run_smoke.py --date $(date -u +%Y-%m-%d) --category docs_a
 - `manifest.json` — CfT label/build, Playwright version, screenshot style hash, warnings, sweep stats, timings, and the new `seam_marker_events` list whenever seam hints were required to align tiles.
 - `artifact/dom.html` — raw DOM capture used for link diffs and hybrid recovery (when enabled).
 - `bundle.tar.zst` — optional tarball for incidents/export (`Store.build_bundle`).
-- Markdown output now includes seam markers (`<!-- seam-marker … -->`) and enriched provenance comments (`viewport_y`, `overlap_px`, highlight links) plus detailed `<!-- table-header-trimmed reason=… -->` breadcrumbs so reviewers can jump straight to stitched regions. Code longer than one screenshot has a block per screenshot; `<!-- code-continued -->` marks the later ones, and exports, `/extract` and the web pages show them as one.
+- Markdown output now includes seam markers (`<!-- seam-marker … -->`) and enriched provenance comments (`viewport_y`, `overlap_px`, highlight links) plus detailed `<!-- table-header-trimmed reason=… -->` breadcrumbs so reviewers can jump straight to stitched regions. Code longer than one screenshot has a block per screenshot; `<!-- code-continued -->` marks the later ones, and exports, `/extract` and the web pages show them as one. With Tesseract, an `<!-- inline: … -->` comment says where the links and the inline code of the text below are; the same outputs write them at their words.
 
 Use `mdwb jobs bundle …` or `mdwb jobs artifacts manifest …` (or `/jobs/{id}/artifact/...`) to reproduce a job locally and fetch its artifacts for debugging.
 

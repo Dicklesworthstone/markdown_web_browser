@@ -90,6 +90,35 @@ def test_text_search_finds_capture_older_than_the_first_500_runs(search_store):
     assert hit["quote"] == "Revenue grew"
 
 
+async def test_search_finds_names_and_addresses_as_the_page_shows_them(search_store):
+    from app.tesseract import _literal_markdown
+
+    page = (
+        "Call model_dump() on it, see [note 3] and https://docs.example/a_b.\n"
+        "Install @types/node for the <main> tag & more, C:\\temp *twice*."
+    )
+    stored = _literal_markdown(page.encode())
+    assert "model_dump" not in stored and "https://" not in stored
+    other = "Call the model, dump the note, install the types for the node and the main tag."
+    with search_store.session() as session:
+        session.add_all([_run_record(search_store, "names", stored), _run_record(search_store, "other", other)])
+        session.commit()
+    queries = [
+        "model_dump()", "MODEL_DUMP", '"see [note 3]"', "https://docs.example/a_b", "@types/node", "<main>",
+        '"tag & more"', r"C:\temp", "*twice*", r"model\_dump", "`model_dump()`",
+    ]
+    for query in [*queries, *queries]:  # the second time from the index
+        result = search_store.search_markdown(query=query, owner=None)
+        assert [hit["job_id"] for hit in result["matches"]] == ["names"], query
+        ranked = await retrieval.retrieve(
+            search_store, retrieval.RetrievalRequest(query=query, mode="lexical"), owner=None,
+        )
+        assert [hit.job_id for hit in ranked.matches] == ["names"], query
+        assert ranked.matches[0].quote in stored
+    for query in ("model_dumps", "[note 4]", "<mains>", "@types.node"):
+        assert not search_store.search_markdown(query=query, owner=None)["matches"], query
+
+
 def test_text_search_keeps_top_k_stable_without_truncating_the_corpus(search_store):
     with search_store.session() as session:
         session.add_all(

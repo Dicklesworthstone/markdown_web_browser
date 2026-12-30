@@ -257,6 +257,7 @@ async def test_real_web_page_gives_agents_its_tasks_table_and_section_links(loca
       <h2>Fares</h2><table><tr><th>Ticket</th><th>Weekday</th><th>Sunday</th></tr>
       <tr><td>Adult</td><td>13 dollars</td><td>13 dollars</td></tr></table>
       <p>See the <a href="/groups">group prices</a> and the <a href="#top">top</a>.</p>
+      <p>Boats call <code>open_gate()</code> first and wait.</p>
       <h2>Safety</h2><div>The <a href="/crew">boat crew</a> hands out life jackets.</div>
       <pre style="font-size: 26px">if fog &gt; 3:\n    stay_ashore()</pre>
       <div style="height: 1500px"></div><p>Thank you for reading.</p>"""
@@ -304,16 +305,40 @@ async def test_real_web_page_gives_agents_its_tasks_table_and_section_links(loca
             # The menu stays on screen, so the second screenshot has it where the first has the article.
             article = store.read_markdown(job).partition("## Links Appendix")[0]
             assert article.count("\n- ") == 3 and "\n\nThank you for reading." in article, article
+            # Readers get links and code at their words. The page gave them, so nothing claims that they were read.
+            readable = (await client.get(f"/jobs/{job}/result.md?raw=true")).text
+            for sentence in (
+                f"See the [group prices]({site}/groups) and the [top]({site}/guide#top).",
+                "Boats call `open_gate()` first and wait.",
+                f"The [boat crew]({site}/crew) hands out life jackets.",
+            ):
+                assert sentence in readable, readable
+            assert "](http" not in article and "<!-- inline: " in article
+            links = (await client.get(f"/jobs/{job}/links.json")).json()
+            assert {link["href"].removeprefix(site) for link in links} >= {"/groups", "/crew"}
+            assert {link["source"] for link in links} == {"DOM"}, links
             for heading, links in (("Open tasks", []), ("Fares", [f"{site}/groups"]), ("Safety", [f"{site}/crew"])):
                 section = (await client.get(f"/jobs/{job}/headings/{heading}")).json()
                 assert section["outbound_links"] == links, section
             # What only helped to put the text together isn't part of the saved evidence.
             assert {box["source"] for box in store.read_dom_overlay(job)} >= {"h1", "li", "td", "a"}
             assert all(box["source"] != "block" for box in store.read_dom_overlay(job))
+            assert not any(box.get("lines") for box in store.read_dom_overlay(job) if box["source"] in ("a", "code"))
             assert b'"words"' not in store.resolve_artifact(job, "artifact/ocr_layout.json").read_bytes()
-            for span in ("Renew the pier lease", "if fog > 3:", "    stay_ashore()"):
+            for span in (
+                "Renew the pier lease", "if fog > 3:", "    stay_ashore()",
+                "See the group prices and the top.", "Boats call open_gate() first",
+            ):
                 cite = await client.post(f"/jobs/{job}/cite", json={"span": span})
                 assert cite.is_success and cite.json()["support"] == "ocr_line", cite.text
+            # So can a sentence from the Markdown for readers, and the answer has the captured text.
+            linked = f"See the [group prices]({site}/groups) and the [top]({site}/guide#top)."
+            cite = (await client.post(f"/jobs/{job}/cite", json={"span": linked})).json()
+            assert cite["span"] == "See the group prices and the top."
+            assert store.read_markdown(job)[cite["start_char"]:cite["end_char"]] == cite["span"]
+            for span, problem in (("13 `dollars`", "ambiguous_span"), (linked.replace("top", "tip"), "span_not_found")):
+                cite = await client.post(f"/jobs/{job}/cite", json={"span": span})
+                assert cite.json()["detail"]["code"] == problem
     finally:
         await manager.shutdown()
         await store.aclose()

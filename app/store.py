@@ -4215,13 +4215,14 @@ class Store:
         asearch_markdown. Cancellation stops the scan between documents.
         """
         # Imports stay local because retrieval also uses Store's SQL scope.
+        from app.citations import shown_pattern
         from app.retrieval import _MarkdownTooLargeError
         from app.source_index import SourceRepairs, read_source
 
         raw = query.strip()
         quoted = re.findall(r'"([^"]+)"', raw)
         terms = re.sub(r'"[^"]+"', " ", raw).split() + quoted
-        patterns = [re.compile(re.escape(term), re.IGNORECASE) for term in terms if term.strip()]
+        patterns = [shown_pattern(term, ignore_case=True) for term in terms if term.strip()]
         response: dict[str, Any] = {
             "query": raw,
             "matches": [],

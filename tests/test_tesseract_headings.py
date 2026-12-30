@@ -5,8 +5,11 @@ from __future__ import annotations
 from dataclasses import replace
 import hashlib
 from io import BytesIO
+import json
+from pathlib import Path
 import re
 import shutil
+import subprocess
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
@@ -17,11 +20,12 @@ from app.capture import (
     CaptureManifest, CaptureResult, ScrollPolicy, SweepStats, _harvest_viewport_dom_overlay,
 )
 from app.citations import (
-    CODE_CONTINUED, _locate_span, _source_evidence, inline_markdown_links, strip_markdown_comments,
+    CODE_CONTINUED, _locate_span, _source_evidence, inline_markdown_links, strip_markdown_comments, write_inline,
 )
 from app.dom_links import DomHeading, DomTextOverlay, overlays_from_dom_boxes
 from app.extraction import extract_markdown, extract_source_todos
 from app.jobs import _parse_markdown_sections, _stitch_capture_markdown
+from app.rendering import _readable
 from app.stitch import stitch_markdown
 from app.tesseract import _literal_markdown, recognize_tile, validate_layout
 from app.tiler import TileSlice
@@ -414,6 +418,12 @@ def test_words_read_across_columns_go_into_their_cells():
         "| Dog \\| cat |  |\n\nMenu\n\nAfter"
     )
     assert [assist.reason for assist in result.dom_assists] == ["table"]
+    # The lower line of a cell came first, and the first one in two parts.
+    text, _ = _assemble(boxes, (0, [
+        ("Ticket >260 Price", 60, 120), ("for adults", 60, 190), ("ticket >260 13.OO dollars", 90, 166), ("Day", 60, 163),
+        ("on board", 260, 190),
+    ]))
+    assert "| Day ticket for adults | 13.OO dollars on board |" in text
 
 
 def test_plain_tables_need_regular_rows_and_layout_tables_stay_text():
@@ -717,6 +727,218 @@ def test_words_in_table_cells_are_separated_as_on_the_page():
         ("Ticket >260 Price", 60, 120), ("Dayticket for >260 13 dollars", 60, 170), ("0ld men >260 9dollars", 60, 230),
     ]))
     assert "| Day ticket for 0ld men | 13 dollars |" in text and "| 9 dollars |" in text
+
+
+def _prose(*lines, x=50, y=100, whole=None, **more):
+    """A paragraph with [links](target) and `code` as the capture describes it, and its lines as they are read.
+
+    Its letters are 10 pixels wide, and each line begins 30 pixels below the one before.
+    """
+    shown: list[str] = []
+    inline: dict[tuple[str, str], list[list[Any]]] = {}
+
+    def note(kind, name, text, before):
+        inline.setdefault((kind, name), []).append([x + 10 * before, y + 30 * len(shown), 10 * len(text), 20, text])
+
+    for line in lines:
+        text = ""
+        for label, target, code, letter in re.findall(r"\[(.+?)\]\((\S+?)\)|`(.+?)`|(.)", line):
+            part = (label or code or letter).replace("`", "")
+            if label:
+                note("a", target, part, len(text))
+            if within := code or "".join(re.findall("`(.+?)`", label)):
+                note("code", within, within, len(text) + label.find("`") + 1 if label else len(text))
+            text += part
+        shown.append(text)
+    boxes = [_element("p", whole or " ".join(shown), x, y, 10 * max(map(len, shown)), 30 * len(shown), breaks=[], **more)]
+    for (kind, name), found in inline.items():
+        left, top = min(line[0] for line in found), found[0][1]
+        boxes.append(_element(
+            kind, " ".join(line[4] for line in found), left, top,
+            max(line[0] + line[2] for line in found) - left, found[-1][1] + 20 - top,
+            lines=[[a - left, b - top, *rest] for a, b, *rest in found],
+            **({"href": name, "resolved_href": name} if kind == "a" else {}),
+        ))
+    return boxes, [(text, x, y + 30 * number) for number, text in enumerate(shown)]
+
+
+def test_links_and_code_stand_at_their_words_in_the_text_for_readers():
+    boxes, lines = _prose(
+        "Read [the `Flask` guide](https://a.example/guide) or set `port=80`, then ask [the](https://a.example/crew)",
+        "[whole crew](https://a.example/crew) or [mail us](mailto:crew@a.example) 🚢 about [it](javascript:run) and `x[0]`.",
+    )
+    lines = [(text.replace("port=80", "p0rt=8O"), *place) for text, *place in lines]
+    text, result = _assemble(boxes, (0, lines))
+    # Sentences of the captured text can be found and quoted, only misread code is put right.
+    whole = "Read the Flask guide or set port=80, then ask the whole crew or mail us 🚢 about it and x"
+    assert text == whole + r"\[0\]."
+    assert [assist.reason for assist in result.dom_assists] == ["inline-code"]
+    readable = strip_markdown_comments(result.markdown).strip()
+    assert readable == (
+        "Read [the `Flask` guide](https://a.example/guide) or set `port=80`, then ask "
+        "[the whole crew](https://a.example/crew) or [mail us](mailto:crew@a.example) 🚢 about it and `x[0]`."
+    )
+    assert _readable(result.markdown).endswith(readable)
+    [tile] = [match[0] for match in re.finditer("<!-- source: .*? -->", result.markdown)]
+    assert _locate_span(result.markdown, whole)[3] == tile
+
+
+def test_links_are_only_written_where_their_words_were_read():
+    boxes, lines = _prose("You can log in or [log in](https://a.example/in) or [leave](https://a.example/out) or [stay](https://a.example/stay).")
+    unseen = _element("a", "hidden", 400, 300, 60, 20, href="/h", resolved_href="https://a.example/h", lines=[[0, 0, 60, 20, "hidden"]])
+    title = _element("h2", "Tides", 50, 200, 50, 20)
+    own = _element("a", "Tides", 50, 200, 50, 20, href="#tides", resolved_href="https://a.example/#tides", lines=[[0, 0, 50, 20, "Tides"]])
+    read = [(lines[0][0].replace("leave", "enter").replace("stay", "stoy"), 50, 100), ("Tides", 50, 200)]
+    _, result = _assemble([*boxes, title, own, unseen], (0, read))
+    assert strip_markdown_comments(result.markdown).strip() == (
+        "You can log in or [log in](https://a.example/in) or enter or [stoy](https://a.example/stay).\n\n## Tides"
+    )
+
+
+def test_a_link_goes_on_in_the_next_line_and_a_page_can_draw_the_signs_of_code():
+    boxes, lines = _prose("The [se-](https://a.example/s)", "[quence](https://a.example/s) of `runs` ends.", whole="The sequence of runs ends.", hyphenated=[])
+    assert _assemble(boxes, (0, lines))[0] == "The sequence of runs ends."
+    boxes[2]["ticks"] = True
+    drawn = [lines[0], ("quence of", 50, 130), ("‘runs*", 140, 130), ("ends.", 210, 130)]
+    text, result = _assemble(boxes, (0, drawn))
+    assert text == "The sequence of runs ends."
+    assert strip_markdown_comments(result.markdown).strip() == "The [sequence](https://a.example/s) of `runs` ends."
+
+
+@pytest.mark.parametrize(("shown", "read", "expected"), [
+    ("It works.[9] Then", ("It works.!°! Then",), r"It works.[\[9\]](#9) Then"),
+    ("It works.[9] Then", ("It works. >140 !] Then",), r"It works. [\[9\]](#9) Then"),
+    ("It works.[9] Then", ("It works.[9] Then",), r"It works.[\[9\]](#9) Then"),
+    ("works.[13][27][28]", ("worKs.{4S1I271I28]",), r"worKs.[\[13\]](#13)[\[27\]](#27)[\[28\]](#28)"),
+    ("so said[note 1], too", ("so saidlnote >180 4], too",), r"so said[\[note 1\]](#note1), too"),
+    ("In 2011[1] it", ("In 2011!1! it",), r"In 2011[\[1\]](#1) it"),
+    ("The CMS[54] and", ("The cms] >170 and",), r"The cms[\[54\]](#54) and"),
+    # Another word stands there, or more than a mark can be.
+    ("It works.[9] Then", ("It stops here Then",), "It stops here Then"),
+    ("It works.[9]", ("It works.andmoretext",), "It works.andmoretext"),
+])
+def test_small_raised_links_are_taken_from_the_page(shown, read, expected):
+    boxes = [_element("p", shown, 50, 100, 600, 30, breaks=[])]
+    for match in re.finditer(r"\[(\w+ ?\d*)\]", shown):
+        name = "#" + match[1].replace(" ", "")
+        boxes.append(_element(
+            "a", match[0], 50 + 10 * match.start(), 94, 10 * len(match[0]), 20, href=name, resolved_href="https://a.example/" + name,
+            lines=[[0, 0, 10 * len(match[0]), 20, match[0]]], before=shown[:match.start()].split(" ")[-1],
+        ))
+    _, result = _assemble(boxes, (0, [(text, 50, 100) for text in read]))
+    assert strip_markdown_comments(result.markdown).strip().replace("https://a.example/", "") == expected
+    assert ("note-mark" in [assist.reason for assist in result.dom_assists]) == ("](#" in expected and "[" not in read[0])
+
+
+def test_code_that_ends_within_another_word_is_not_written_twice():
+    boxes, _ = _prose("Call `Session.commit()`, and wait.")
+    for read, text in (
+        ("Call Session. commit (), and wait.", "CallSession.commit(),andwait."),
+        ("Call Session.commit >230 (),and-wait.", "CallSession.commit(),and-wait."),
+        ("Call Sess1on.commit >230 (),and wait.", "CallSession.commit(),andwait."),
+        # Most of the last word is outside of the code, so all of it stays.
+        ("Call Sess1on.commit >230 (),and-wait.", "CallSess1on.commit(),and-wait."),
+    ):
+        assert _assemble(boxes, (0, [(read, 50, 100)]))[0].replace(" ", "") == text
+
+
+def test_a_link_and_its_code_that_were_read_as_two_lines_stay_one():
+    boxes, _ = _prose("[`200 OK`](https://a.example/200) [`410 Gone`](https://a.example/410) [`Not Found`](https://a.example/404)")
+    read = [("20O >90 OK", 50, 100), ("410", 120, 100), ("Gone", 160, 100), ("Mist", 210, 100)]
+    text, result = _assemble(boxes, (0, read))
+    assert text == "200 OK 410 Gone Mist"
+    assert strip_markdown_comments(result.markdown).strip() == (
+        "[`200 OK`](https://a.example/200) [`410 Gone`](https://a.example/410) Mist"
+    )
+    # A part of misread code isn't replaced by all of it.
+    assert _assemble(boxes, (0, [("200", 50, 100), ("OK", 90, 100)]))[0] == "200 OK"
+
+
+def test_links_and_code_in_a_table_that_goes_on_in_the_next_tile():
+    names = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
+    boxes = _table(("Name", "Value"), *((f"Row {name}", f"a|b {name}") for name in names[1:]), top=110)
+    for n in (2, 7, 9):
+        boxes.append(_element(
+            "a", f"Row {names[n]}", 60, 130 + 60 * n, 70, 20, href=f"/{n}", resolved_href=f"https://a.example/{n}",
+            lines=[[0, 0, 10 * len(f"Row {names[n]}"), 20, f"Row {names[n]}"]],
+        ))
+        boxes.append(_element("code", "a|b", 260, 130 + 60 * n, 30, 20, lines=[[0, 0, 30, 20, "a|b"]]))
+
+    def rows(numbers, top):
+        return [(f"Row {names[n]} >260 a|b {names[n]}", 60, 130 + 60 * n - top) for n in numbers]
+
+    _, result = _assemble(boxes, (0, [("Name >260 Value", 60, 130), *rows(range(1, 7), 0)]), (480, [*rows(range(7, 10), 480), ("After", 50, 300)]))
+    linked = {n: rf"| [Row {names[n]}](https://a.example/{n}) | `a\|b` {names[n]} |" for n in (2, 7, 9)}
+    assert strip_markdown_comments(result.markdown).strip().splitlines() == [
+        "| Name | Value |", "| --- | --- |",
+        *(linked.get(n, rf"| Row {names[n]} | a\|b {names[n]} |") for n in range(1, 10)), "", "After",
+    ]
+
+
+INLINE_EXAMPLES = [
+    ("<!-- inline: 2+3=https://a.example/x_(y) 7+1=code -->\n\none, `|`", r"[one](https://a.example/x_\(y\)), " + "`` ` ``|`"),
+    ("a\n\n<!-- inline: 4+3=https://a.example/ -->\n\n🚢 one two", "a\n\n🚢 [one](https://a.example/) two"),
+    # What a comment has beyond that stays without effect.
+    ("<!-- inline: 2+3=javascript:run 6+3=file:///etc 10+99=https://a.example/ -->\n\none two\nthree", "one two\nthree"),
+    ("<!-- inline: 2+7=https://a.example/1 6+3=https://a.example/2 4+9=code x 3+=code -->\n\none two three", "[one two](https://a.example/1) three"),
+    ("```\n<!-- inline: 2+3=code -->\n\none\n```", "```\n<!-- inline: 2+3=code -->\n\none\n```"),
+    ("| a |\n| --- |\n|<!-- inline: 1+8=code --> x\\|y&lt; |\n| b |", "| a |\n| --- |\n| `x\\|y<` |\n| b |"),
+]
+
+
+def test_readers_and_the_browser_write_the_same_links_and_code():
+    for markdown, expected in INLINE_EXAMPLES:
+        assert write_inline(markdown) == expected
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is unavailable")
+    client = Path(__file__).parent.parent / "web" / "client.js"
+    script = (
+        "const [source, examples] = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
+        "import('data:text/javascript;base64,' + Buffer.from(source).toString('base64')).then("
+        "({ writeInline }) => console.log(JSON.stringify(examples.map(writeInline))));"
+    )
+    shown = subprocess.run(
+        [node, "-e", script], input=json.dumps([client.read_text(), [markdown for markdown, _ in INLINE_EXAMPLES]]),
+        capture_output=True, text=True, check=True, timeout=20,
+    )
+    assert json.loads(shown.stdout) == [expected for _, expected in INLINE_EXAMPLES]
+
+
+async def test_the_capture_notes_the_lines_of_links_and_code():
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(channel="chromium", headless=True)
+        try:
+            page = await browser.new_page(viewport={"width": 900, "height": 800})
+            await page.set_content(
+                "<style>body { margin: 20px; font: 20px/30px monospace } p { width: 260px; margin: 0 }"
+                " .sr { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0) }"
+                " .nowrap { white-space: nowrap } .drawn::before { content: '`' }</style>"
+                '<p>see <a href="/a">the whole long guide<span class="sr"> (opens a window)</span></a> now</p>'
+                '<p><a href="/b"><code>run</code> it<span class="sr nowrap"> (opens a window)</span></a> <kbd>Ctrl</kbd> <code class="drawn">x</code></p>'
+                '<p><a href="/c"><img alt="ship" width="20" height="20"></a></p><pre><code>no line of prose</code></pre>'
+                '<p>at <b>sea</b>.<sup><a href="#1">[1]</a></sup><sup><a href="#2">[2]</a></sup> <a href="#3"><sup>3</sup></a></p>'
+                '<p>in port<span style="display: none">(hidden)</span><sup><a href="#4">[4]</a></sup></p>'
+                '<p><kbd><kbd>Ctrl</kbd><kbd style="margin-left: 8px">K</kbd></kbd></p>'
+            )
+            boxes = await _harvest_viewport_dom_overlay(page, y_offset=0, sweep_index=1, dpr=1)
+        finally:
+            await browser.close()
+    letter = 20 * 0.6
+    found = {
+        box["text"]: [(round(x / letter), round(y / 30), text.strip()) for x, y, _, _, text in box["lines"]]
+        for box in boxes if box["source"] in ("a", "code") and box.get("lines")
+    }
+    [[(first, *_), *more]] = [lines for text, lines in found.items() if text.startswith("the whole")]
+    assert first > 0 and [text for *_, text in more] and "opens" not in str(more)
+    [both] = [lines for text, lines in found.items() if text.startswith("run it")]
+    assert both == [(0, 0, "run it")] and found["run"] == [(0, 0, "run")] and found["Ctrl"] == [(0, 0, "Ctrl")]
+    assert [box.get("ticks") for box in boxes if box["text"] in ("x", "run")] == [None, True]
+    assert not any("no line" in text for text in found)
+    assert {box["text"]: box["before"] for box in boxes if "before" in box} == {
+        "[1]": "sea.", "[2]": "sea.[1]", "3": "", "[4]": "port",
+    }
+    assert [text for *_, text in found["CtrlK"]] == ["Ctrl K"]
 
 
 def _code(left, *lines):

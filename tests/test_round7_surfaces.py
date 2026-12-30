@@ -767,6 +767,36 @@ def test_find_preserves_unmarked_literal_offsets_and_excludes_hidden_ranges():
     assert find("nomatch").matches == []
 
 
+def test_find_takes_text_as_readers_see_it_and_code_as_it_is():
+    from app.retrieval import find_occurrences
+    from app.schemas import FindRequest
+
+    markdown = (
+        r"Call open\_gate() \[1\] &#60;now&gt; at https&#58;//a.example/x." "\n\n"
+        "```\nopen_gate()  # [1]\nopen\\_gate()\n```\n\nIn `a\\_b` the sign stays.\r\n"
+        "Then the harbor \nopens.\n\nThe pilot leaves."
+    )
+
+    def find(query, **kwargs):
+        page = find_occurrences(markdown, job_id="j", url="u", request=FindRequest(query=query, **kwargs))
+        assert all(markdown[hit.start_char:hit.end_char] == hit.quote for hit in page.matches)
+        return [hit.quote for hit in page.matches]
+
+    # In code, a backslash belongs to the text.
+    assert find("open_gate()") == [r"open\_gate()", "open_gate()"]
+    assert find(r"open\_gate()") == [r"open\_gate()", r"open\_gate()"]
+    assert find("[1]") == [r"\[1\]", "[1]"]
+    assert find("<now>") == ["&#60;now&gt;"] and find("https://a.example") == ["https&#58;//a.example"]
+    assert find("a_b") == [] and find(r"a\_b") == [r"a\_b"]
+    # A line break looks like a space, except in code. A new paragraph doesn't.
+    assert find("sign stays. Then the harbor opens.") == ["sign stays.\r\nThen the harbor \nopens."]
+    assert find("harbor\nopens") == ["harbor \nopens"] and find("[1] open") == []
+    assert find("opens. The pilot") == [] and find("opens.\n\nThe pilot") == ["opens.\n\nThe pilot"]
+    # From the Markdown for readers, with the links and the code that are written there.
+    assert find(r"Call `open_gate()` [\[1\]](https://a.example/(n)#1)") == [r"Call open\_gate() \[1\]"]
+    assert find("CALL OPEN_GATE()", case_sensitive=True) == [] and len(find("CALL OPEN_GATE()")) == 1
+
+
 def test_find_distinguishes_literal_markers_from_retained_tiles_in_code():
     from app.citations import _locate_span
     from app.retrieval import find_occurrences

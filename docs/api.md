@@ -578,7 +578,7 @@ does not qualify the rewritten text as literal screenshot evidence.
 }
 ```
 
-Omit `job_id` to search the caller's corpus. Terms are AND-combined, quoted phrases match literally, and matching is case insensitive. Provenance comments, the generated Links Appendix, and Markdown link destinations are excluded. A page whose best line holds more of the terms comes first; among equals, the line with fewer other words. The excerpt begins where the terms of that line stand closest together. `context_chars` controls the context around the first of them; the excerpt stays within the same source segment and line.
+Omit `job_id` to search the caller's corpus. Terms are AND-combined, the words of a quoted phrase must follow each other, and matching is case insensitive. Write names, addresses and signs as the page shows them (`model_dump`, `@types/node`, `<main>`). Provenance comments, the generated Links Appendix, and Markdown link destinations are excluded. A page whose best line holds more of the terms comes first; among equals, the line with fewer other words. The excerpt begins where the terms of that line stand closest together. `context_chars` controls the context around the first of them; the excerpt stays within the same source segment and line.
 
 Set `crawl_id` to search a crawl as a collection. Only captures reserved by that
 owned crawl and currently marked `DONE` are eligible. Completed captures are
@@ -905,7 +905,10 @@ updated list and choose the link again.
 ### Find every occurrence in one capture
 
 `POST /jobs/{id}/find` searches the visible Markdown of a completed capture in document order.
-The query is literal, including spaces and punctuation. Matching is case-insensitive by
+Write the text as the page shows it, with all its signs: `open_gate()` also finds
+`open\_gate()`, the way that name is stored outside of code, and a space also matches a
+single line break. Inside code only the exact text matches. Text copied from
+`result.md?raw=true` can keep its links and backticks. Matching is case-insensitive by
 default. It skips link destinations, source comments and the generated links appendix.
 
 ```json
@@ -1062,9 +1065,36 @@ first. `/code`, `/extract`, `/export.md`, `result.md?raw=true`, HTML and PDF
 exports and the web pages put the parts together again; do the same if you
 process the stored Markdown yourself.
 
+### Links and inline code of Tesseract captures
+
+Tesseract returns words without their links. In the Markdown for readers
+(`result.md?raw=true`, `/export.md`, HTML and PDF exports and the web pages)
+links and inline code stand at their words:
+
+```markdown
+Call [`open_gate()`](https://a.example/api#gate) before the [pilot](https://a.example/pilot) leaves.
+```
+
+A link is written only if the words read at its place in the screenshot are those
+of the page, and if it leads to an `http`, `https` or `mailto` address. In the
+stored Markdown the sentence stays whole, so that it can be found and cited. A
+comment after the `source` comment says where the links and the code are:
+
+```markdown
+<!-- inline: 7+12=https://a.example/api#gate 7+12=code 31+5=https://a.example/pilot -->
+
+Call open\_gate() before the pilot leaves.
+```
+
+Each entry is a start, a length and an address or `code`. Both count Unicode
+characters, from the end of the comment. `links.json` calls such links `DOM only`,
+because nothing read them from the picture. `/read`, `/find` and search return the
+sentence without them. The optional semantic pass gets the links written out, and
+its answer is stored that way.
+
 ### Citations from exact captured occurrences
 
-`POST /jobs/{id}/cite` accepts a literal span and optional occurrence and revision checks:
+`POST /jobs/{id}/cite` accepts a quotation and optional occurrence and revision checks:
 
 ```json
 {
@@ -1076,7 +1106,7 @@ process the stored Markdown yourself.
 
 `start_char` is a zero-based Unicode character offset in the original stored Markdown, including source comments and original line endings. It is not a UTF-8 byte offset or an offset in `?raw=true` output. The server verifies `markdown[start_char:start_char + len(span)] == span`; a mismatch returns HTTP 409 with `code: span_mismatch`. Supplying the SHA-256 rejects a changed document with HTTP 409 and `code: stale_capture` before resolving any evidence. Search returns the matching offset as `match_start`; numeric/date extraction returns it as `start_char`. Both return the document digest.
 
-The fields remain optional. Without `start_char`, the span must occur exactly once in eligible captured content; repeated text returns HTTP 409 and `code: ambiguous_span`. With an offset, repeated text can resolve to its particular source tile. Selecting generated provenance comments, crossing a provenance boundary, or selecting a generated link destination still fails with `source_unavailable`. Source-like comments and appendix headings inside fenced code are literal captured examples and do not change provenance. When code contains a marker matching an actual captured tile, the server refuses uncertain attribution with `source_unavailable` rather than assigning text to the preceding tile.
+The fields remain optional. Without `start_char`, the quotation can be written as the page shows it or as `result.md?raw=true` has it, with links and backticks (see `/find`); `span` in the answer is the stored text. It must occur exactly once in eligible captured content; repeated text returns HTTP 409 and `code: ambiguous_span`. With an offset, repeated text can resolve to its particular source tile. Selecting generated provenance comments, crossing a provenance boundary, or selecting a generated link destination still fails with `source_unavailable`. Source-like comments and appendix headings inside fenced code are literal captured examples and do not change provenance. When code contains a marker matching an actual captured tile, the server refuses uncertain attribution with `source_unavailable` rather than assigning text to the preceding tile.
 
 Successful responses include the verified document/tile SHA-256 values, the selected half-open `start_char`/`end_char` range, the tile path, and `support`. `dom_element` support includes a corroborated pixel band and highlight URL. Local Tesseract captures can return `ocr_line`, with `y0_px` and `y1_px` bounding the matching recognized line in the saved PNG, or all lines that the quotation runs over. This also works for scanned PDF pages and frozen-source OCR reruns. It identifies whole lines, not individual characters or words.
 

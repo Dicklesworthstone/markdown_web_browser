@@ -81,6 +81,7 @@ class DomTextOverlay:
     lines: tuple[tuple[float, float, float, float, str], ...] = ()
     # Of a link: where it leads, the way Markdown has it. Empty if that isn't a page or a mail address.
     destination: str = ""
+    before: str | None = None  # of a small raised link like [9]: the word that it follows
     ticks: bool = False  # of code: the page draws the signs around it that Markdown has too
     # Of text: where the page itself ends lines, in CSS pixels from the top, None if unknown;
     # and if the browser hyphenates its words, those that have a hyphen of their own.
@@ -214,7 +215,7 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
             item.get(name) for name in ("code_left", "letter_width", "line_height", "language")
         )
         order, breaks, hyphenated = item.get("order"), item.get("breaks"), item.get("hyphenated")
-        numbers, target = item.get("numbers_until"), item.get("resolved_href")
+        numbers, target, before = item.get("numbers_until"), item.get("resolved_href"), item.get("before")
         result.append(
             DomTextOverlay(
                 text=text,
@@ -242,6 +243,7 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
                 lines=code_lines(item.get("lines")),
                 destination=_markdown_destination(target, angled=True)
                 if isinstance(target, str) and re.match(r"(?i)https?://.|mailto:.", target) else "",
+                before=before if isinstance(before, str) else None,
                 ticks=item.get("ticks") is True,
                 breaks=tuple(map(float, breaks))
                 if isinstance(breaks, list) and all(isinstance(value, (int, float)) for value in breaks) else None,
