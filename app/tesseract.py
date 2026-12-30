@@ -295,7 +295,7 @@ def _identity(
     root = Path(match[1]) if match[1] else _tessdata(binary, set(rows[1:]))
     if not root.is_absolute():
         raise TesseractError("Unrecognized Tesseract language inventory")
-    digest = hashlib.sha256(f"mdwb.tesseract.v2\0{version}\0{language}\0".encode())
+    digest = hashlib.sha256(f"mdwb.tesseract.v3\0{version}\0{language}\0".encode())
     for path in [Path(binary), *(root / f"{name}.traineddata" for name in names)]:
         if not path.is_file():
             raise TesseractError("Tesseract installation is incomplete")
@@ -395,30 +395,281 @@ def _literal_markdown(output: bytes) -> str:
     return text.replace("@", "&#64;")
 
 
-def _legible(png: bytes) -> bytes:
-    """Return a gray copy where Tesseract would overlook colored text.
+# How dark something is drawn on white that differs this much from the dark color behind it.
+_INK = np.clip(255 - 1.2 * np.arange(256), 0, 255).astype(np.uint8)
 
-    It separates ink from paper in each color channel, and ignores a channel in which the
-    dark part covers between a quarter and three quarters of the picture. Beside a large
-    photo only one channel is left, and in the blue one a blue link is as bright as paper.
+
+def _dark_areas(image: Any) -> list[tuple[_Box, np.ndarray]]:
+    """Find plain dark areas, such as boxes with code, and the color behind each row of pixels."""
+    cell = 16
+    if min(image.width, image.height) < 10 * cell:
+        return []
+    dark = (image < 110).bandand()
+    cells = dark.shrink(cell, cell) > 127
+    if not cells.max():
+        return []
+    dark, cells, regions = dark.numpy() > 0, cells.numpy() > 0, cells.labelregions().numpy()
+    pixels = image.numpy()
+    areas: list[tuple[_Box, np.ndarray]] = []
+    for number in np.unique(regions[cells]).tolist():
+        y, x = np.nonzero(regions == number)
+        rows, columns = int(y.max() - y.min()) + 1, int(x.max() - x.min()) + 1
+        if rows < 3 or columns < 10 or len(y) < 0.7 * rows * columns:
+            continue
+        top, left = max(0, int(y.min()) - 1) * cell, max(0, int(x.min()) - 1) * cell
+        area = dark[top:(int(y.max()) + 2) * cell, left:(int(x.max()) + 2) * cell]
+        lines = np.flatnonzero(area.mean(axis=1) > 0.5)
+        if not lines.size:
+            continue
+        area = area[lines[0]:lines[-1] + 1]
+        sides = np.flatnonzero(area.mean(axis=0) > 0.5)
+        if not sides.size:
+            continue
+        box = (
+            left + int(sides[0]), top + int(lines[0]), left + int(sides[-1]) + 1, top + int(lines[-1]) + 1,
+        )
+        # Every row has its own color, as a menu or a marked line of code can differ from what is
+        # around it. The rows beside it decide where the strokes of letters fill most of a row.
+        sample = pixels[box[1]:box[3], box[0]:box[2]:8]
+        ground = np.pad(np.median(sample, axis=1), ((7, 7), (0, 0)), mode="edge")
+        ground = np.median(np.lib.stride_tricks.sliding_window_view(ground, 15, axis=0), axis=2)
+        ground = ground.astype(np.uint8)[:, None]
+        # A photo has many colors.
+        if (np.abs(sample.astype(np.int16) - ground).max(axis=2) < 10).mean() >= 0.5:
+            areas.append((box, ground))
+    return areas
+
+
+def _legible(png: bytes) -> bytes:
+    """Return a copy without colors that Tesseract would overlook, or the picture itself.
+
+    It separates ink from paper by one brightness per color channel for the whole picture.
+    Beside white paper, red words on a dark box are as dark as the box, so dark areas are
+    drawn as dark text on white. It also ignores a channel in which the dark part covers
+    between a quarter and three quarters of the picture. Beside a large photo only one
+    channel is left, and in the blue one a blue link is as bright as paper.
     """
     vips = _require_pyvips()
     try:
-        image = vips.Image.new_from_buffer(png, "", access="sequential")
+        image = vips.Image.new_from_buffer(png, "")
         if image.format != "uchar" or image.bands < 3:
             return png
-        counts = image[:3].hist_find().numpy().reshape(256, 3).astype(float)
+        image = image[:3].copy_memory()
+        areas = _dark_areas(image)
+        if areas:
+            pixels = image.numpy().copy()
+            for (left, top, right, bottom), ground in areas:
+                area = pixels[top:bottom, left:right]
+                away = np.maximum(area, ground) - np.minimum(area, ground)
+                away = np.maximum(np.maximum(away[..., 0], away[..., 1]), away[..., 2])
+                area[:] = _INK[away][..., None]
+            image = vips.Image.new_from_array(pixels)
+        counts = image.hist_find().numpy().reshape(256, 3).astype(float)
         below = np.cumsum(counts, axis=0) / counts.sum(axis=0)
         mean = np.cumsum(counts * np.arange(256)[:, None], axis=0) / counts.sum(axis=0)
         inside = np.where((below > 0) & (below < 1), below * (1 - below), np.inf)
         best = np.argmax((mean[-1] * below - mean) ** 2 / inside, axis=0)
         dark = below[best, np.arange(3)]
-        if not np.any((dark >= 0.25) & (dark <= 0.75)):
+        if np.any((dark >= 0.25) & (dark <= 0.75)):
+            image = image.colourspace("b-w")
+        elif not areas:
             return png
-        gray = vips.Image.new_from_buffer(png, "", access="sequential")[:3].colourspace("b-w")
-        return gray.pngsave_buffer(compression=1)
+        return image.pngsave_buffer(compression=1)
     except vips.Error:
         return png  # Tesseract says what is wrong with it.
+
+
+# Lines of code without any word. A lone "[]" or "()" is rather an empty box or circle.
+_BRACKETS = re.compile(r"[\])}]+(?:\(\)\)*)?[;,]?|[\[({]")
+_Box = tuple[int, int, int, int]  # left, top, right, bottom
+
+
+@dataclass(slots=True)
+class _Sign:
+    """A line with one short sign, which Tesseract takes for dirt or misreads without any context."""
+
+    box: _Box
+    line: int  # the recognized line it follows, or that is this sign
+    missed: bool
+    place: _Box = (0, 0, 0, 0)  # in the picture that shows it behind some text
+
+
+def _runs(ink: np.ndarray, axis: int) -> list[tuple[int, int]]:
+    """Where the columns (axis 0) or rows (axis 1) with ink begin and end."""
+    edges = np.flatnonzero(np.diff(ink.any(axis=axis).astype(np.int8), prepend=0, append=0)).tolist()
+    return list(zip(edges[::2], edges[1::2], strict=True))
+
+
+def _marks(area: np.ndarray, height: float) -> list[_Box]:
+    """The boxes of what is drawn on an area of one color, without the lines of frames."""
+    ink = np.abs(area.astype(np.int16) - int(np.median(area))) > 60
+    for lines, longest in ((ink, 4 * height), (ink.T, 1.6 * height)):
+        for number in np.flatnonzero(np.count_nonzero(lines, axis=1) > longest).tolist():
+            for start, stop in _runs(lines[number:number + 1], 0):
+                if stop - start > longest:
+                    lines[number, start:stop] = False
+    return [
+        (left, top, right, bottom) for left, right in _runs(ink, 0)
+        for top, bottom in _runs(ink[:, left:right], 1)
+    ]
+
+
+def _lone_signs(gray: np.ndarray, lines: list[dict[str, Any]]) -> list[_Sign]:
+    """Find short signs that stand alone below a recognized line, and lines read as one."""
+    height = float(np.median([line["height"] for line in lines]))
+    boxes: list[_Box] = [
+        (line["left"], line["top"], line["left"] + line["width"], line["top"] + line["height"]) for line in lines
+    ]
+    signs = [
+        _Sign(box, number, missed=False) for number, (line, box) in enumerate(zip(lines, boxes, strict=True))
+        if line["width"] <= 3.5 * height and len(text := recognized_text(line["text"])) <= 3
+        and not _BRACKETS.fullmatch(text)
+    ]
+    for left, above, right, bottom in boxes:  # grows by the signs found
+        start, stop = max(0, int(left - 8 * height)), min(gray.shape[1], int(max(right, left + 8 * height)))
+        top, end = bottom + 2, int(min(gray.shape[0], bottom + 3.2 * height))
+        if end - top < 0.8 * height or bottom - above > 3 * height:
+            continue
+        # What has been read already is painted over.
+        area = gray[top:end, start:stop].copy()
+        paper = np.median(area)
+        for box in boxes:
+            if box[1] < end and box[3] > top and box[0] < stop and box[2] > start:
+                area[max(0, box[1] - 2 - top):box[3] + 2 - top, max(0, box[0] - 2 - start):box[2] + 2 - start] = paper
+        marks = _marks(area, height)
+        for mark in marks:
+            if (
+                mark[1] == 0 or mark[3] == end - top or mark[2] - mark[0] > 0.9 * height
+                or not 0.6 * height <= mark[3] - mark[1] <= 1.5 * height
+            ):
+                continue
+            row = [
+                other for other in marks if other[1] < mark[3] and other[3] > mark[1]
+                and other[0] < mark[2] + 4 * height and other[2] > mark[0] - 4 * height
+            ]
+            found = (
+                start + min(other[0] for other in row), top + min(other[1] for other in row),
+                start + max(other[2] for other in row), top + max(other[3] for other in row),
+            )
+            if (
+                found[2] - found[0] > 3.5 * height or found[3] - found[1] > 2 * height or found[3] >= gray.shape[0] - 2
+                # It isn't alone in its line, or is known already.
+                or any(
+                    box[1] < found[3] - 2 and box[3] > found[1] + 2
+                    and box[0] < found[2] + 4 * height and box[2] > found[0] - 4 * height for box in boxes
+                )
+            ):
+                continue
+            boxes.append(found)
+            before = max((
+                (box[3], -number) for number, box in enumerate(boxes[:len(lines)])
+                if box[3] <= found[1] + 2 and box[0] < found[2] + 8 * height and box[2] > found[0] - 8 * height
+            ), default=None)
+            if before:
+                signs.append(_Sign(found, -before[1], missed=True))
+    return signs
+
+
+def _in_context(png: bytes, lines: list[dict[str, Any]]) -> tuple[bytes, list[_Sign]] | None:
+    """Draw each lone sign behind the end of a line above it, as Tesseract reads it there."""
+    if not lines:
+        return None
+    vips = _require_pyvips()
+    try:
+        image = vips.Image.new_from_buffer(png, "")
+        if image.format != "uchar":
+            return None
+        gray = (image[:3].colourspace("b-w") if image.bands >= 3 else image[0]).numpy()
+    except vips.Error:
+        return None
+    height = float(np.median([line["height"] for line in lines]))
+    edge, space = int(0.35 * height) + 1, int(0.8 * height) + 1
+
+    def cut(left: int, right: int, middle: float, size: int) -> np.ndarray:
+        """Take a piece out of the picture as black ink on white paper."""
+        top = max(0, int(middle - size / 2))
+        area = gray[top:top + size, left:right]
+        ink = np.abs(area.astype(np.int16) - int(np.median(area)))
+        paper = np.full((size, right - left), 255, np.uint8)
+        paper[:area.shape[0]] = 255 - ink * 255 // max(1, int(ink.max()))
+        return paper
+
+    signs: list[_Sign] = []
+    rows: list[np.ndarray] = []
+    top = edge
+    for sign in _lone_signs(gray, lines):
+        left, upper, right, lower = sign.box
+        above = max((
+            line for line in lines
+            if len(line["text"]) >= 4 and upper - 5 * height < line["top"] and line["top"] + line["height"] <= upper + 3
+            and line["left"] < right + 9 * height and line["left"] + line["width"] > left - 9 * height
+        ), key=lambda line: line["top"], default=None)
+        size = lower - upper + 2 * edge
+        if above is None or top + size + edge > 4096:
+            continue
+        end = above["left"] + above["width"]
+        words = [word[0] for word in above.get("words", []) if word[0] + word[1] > end - 14 * height]
+        begin = max(0, min(words, default=max(above["left"], int(end - 14 * height))) - 2)
+        text = cut(begin, min(gray.shape[1], end + 2), above["top"] + above["height"] / 2, size)
+        row = np.concatenate([
+            text, np.full((size, space), 255, np.uint8), cut(left, right, (upper + lower) / 2, size),
+        ], axis=1)
+        sign.place = (edge + text.shape[1] + space, top, edge + row.shape[1], top + size)
+        signs.append(sign)
+        rows.append(row)
+        top += size + edge
+    width = max((row.shape[1] for row in rows), default=0) + 2 * edge
+    if not rows or width > 4096:
+        return None
+    sheet = np.full((top, width), 255, np.uint8)
+    for row, sign in zip(rows, signs, strict=True):
+        sheet[sign.place[1]:sign.place[3], edge:edge + row.shape[1]] = row
+    return vips.Image.new_from_array(sheet).copy(interpretation="b-w").pngsave_buffer(compression=1), signs
+
+
+def _add_brackets(result: TesseractResult, output: bytes, sheet: bytes, signs: list[_Sign]) -> TesseractResult:
+    """Put the signs that turned out to be brackets into the text, at their place."""
+    read = _parse_tsv(output, *struct.unpack_from("!II", sheet, 16)).layout["lines"]
+    lines = result.layout["lines"]
+    changed: dict[int, dict[str, Any]] = {}
+    added: dict[int, list[dict[str, Any]]] = {}
+    for sign in signs:
+        left, top, right, bottom = sign.place
+        words = [
+            (start, word) for line in read
+            if "words" in line and top <= line["top"] + line["height"] / 2 <= bottom
+            for word, (start, size) in zip(recognized_text(line["text"]).split(), line["words"], strict=False)
+            if start < right and start + size > left
+        ]
+        text = "".join(word for _, word in words)
+        # A word that begins further left also holds the end of the text before the sign.
+        if not _BRACKETS.fullmatch(text) or min(words)[0] < left - 4:
+            continue
+        left, top, right, bottom = sign.box
+        entry: dict[str, Any] = {
+            "text": _literal_markdown(text.encode()), "left": left, "top": top,
+            "width": right - left, "height": bottom - top, "words": [[left, right - left]],
+        }
+        if sign.missed:
+            added.setdefault(sign.line, []).append(entry)
+        else:
+            changed[sign.line] = entry
+    if not changed and not added:
+        return result
+    markdown: list[str] = []
+    complete: list[dict[str, Any]] = []
+    numbers = iter(range(len(lines)))
+    for row in result.markdown.split("\n"):
+        if not row:  # between two paragraphs
+            markdown.append(row)
+            continue
+        number = next(numbers)
+        entries = [changed.get(number, lines[number]), *sorted(added.get(number, []), key=lambda entry: entry["top"])]
+        complete += entries
+        markdown += [entry["text"] for entry in entries]
+    result = TesseractResult("\n".join(markdown), {**result.layout, "lines": complete})
+    validate_layout(result.layout, result.markdown)
+    return result
 
 
 @overload
@@ -462,9 +713,14 @@ async def recognize_tile(
             args = ("stdin", "stdout", "-l", language, "--dpi", "150")
             if include_layout:
                 args += ("tsv",)
-            output = await _command(binary, args, inherited_fds, await asyncio.to_thread(_legible, png))
+            png = await asyncio.to_thread(_legible, png)
+            output = await _command(binary, args, inherited_fds, png)
             if include_layout:
-                return await asyncio.to_thread(_parse_tsv, output, width, height)
+                result = await asyncio.to_thread(_parse_tsv, output, width, height)
+                if again := await asyncio.to_thread(_in_context, png, result.layout["lines"]):
+                    output = await _command(binary, (*args[:-1], "--psm", "6", "tsv"), inherited_fds, again[0])
+                    result = await asyncio.to_thread(_add_brackets, result, output, *again)
+                return result
             return await asyncio.to_thread(_literal_markdown, output)
     except TimeoutError:
         raise TesseractError("Tesseract recognition timed out") from None

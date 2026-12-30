@@ -538,10 +538,12 @@ class _TesseractLayout:
         above = [0] * len(pieces)
         for index, piece in enumerate(pieces):
             left, right = piece.spans[0][0], piece.spans[-1][1]
+            code = piece.block if piece.block and piece.block.source == "pre" else None
             for number, other in enumerate(pieces):
                 if (
                     piece.middle < other.top and piece.bottom < other.middle
-                    and left < other.spans[-1][1] and other.spans[0][0] < right
+                    # Code has one column, although its closing brackets stand left of other lines.
+                    and (left < other.spans[-1][1] and other.spans[0][0] < right or code and other.block is code)
                 ):
                     lower[index].append(number)
                     above[number] += 1

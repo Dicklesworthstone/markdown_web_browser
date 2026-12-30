@@ -21,9 +21,12 @@ from app.citations import CitationError, _literal_span_bounds, _ocr_line_band, i
 from app.stitch import stitch_markdown
 from app.tesseract import (
     TesseractError,
+    TesseractResult,
+    _add_brackets,
     _legible,
     _literal_markdown,
     _parse_tsv,
+    _Sign,
     probe_identity,
     probe_version,
     recognize_tile,
@@ -115,6 +118,97 @@ async def test_colored_text_is_read_beside_a_dark_photo(ink, photo, gray):
     assert (Image.open(BytesIO(legible)).mode == "L") if gray else legible is picture
     text = await recognize_tile(picture, executable="tesseract", language="eng", timeout_seconds=30)
     assert "Lamps and lenses serve as a" in text and "navigational aid for pilots" in text
+
+
+async def test_colored_words_of_dark_code_are_read_on_a_light_page():
+    if not shutil.which("tesseract"):
+        pytest.skip("Optional local Tesseract unavailable")
+    page = Image.new("RGB", (1400, 900), "white")
+    draw = ImageDraw.Draw(page)
+    font = ImageFont.load_default(size=32)
+    pink, white = (249, 38, 114), (248, 248, 242)
+    draw.text((40, 30), "This function tells who may sail", font=font, fill="black")
+    draw.rectangle((40, 100, 1000, 440), fill=(39, 40, 34))
+    draw.rectangle((40, 260, 1000, 319), fill=(72, 77, 91))  # a marked line
+    for number, (keyword, rest) in enumerate([
+        ("export default function", "sail(crew) {"), ("const", "ready = crew.length"),
+        ("switch", "(ready) {"), ("return", "harbour"),
+    ]):
+        draw.text((80, 120 + 72 * number), keyword, font=font, fill=pink)
+        draw.text((100 + draw.textlength(keyword, font=font), 120 + 72 * number), rest, font=font, fill=white)
+    shades = random.Random(7)
+    for x in range(1100, 1400, 10):
+        for y in range(500, 900, 10):
+            draw.rectangle((x, y, x + 9, y + 9), fill=tuple(shades.randrange(0, 100) for _ in range(3)))
+    out = BytesIO()
+    page.save(out, "PNG")
+    picture = out.getvalue()
+    ready = Image.open(BytesIO(_legible(picture))).convert("RGB")
+    assert ready.getpixel((60, 110)) == ready.getpixel((60, 290)) == (255, 255, 255)
+    photo = (1100, 500, 1400, 900)  # A dark photo isn't paper with writing on it.
+    assert ready.crop(photo).tobytes() == page.crop(photo).tobytes()
+    text = await recognize_tile(picture, executable="tesseract", language="eng", timeout_seconds=30)
+    words = "This function tells who may sail export default function const ready switch return harbour".split()
+    assert not [word for word in words if word not in text], text
+
+
+async def test_lines_of_brackets_are_read_and_other_lone_signs_stay_as_they_are():
+    if not shutil.which("tesseract"):
+        pytest.skip("Optional local Tesseract unavailable")
+    code = [
+        (0, "function leave(boat) {"), (1, "if (boat.ready) {"), (2, "boat.sail();"), (1, "}"), (0, "}"),
+        (0, "crew.forEach((sailor) => {"), (1, "sailor.wave();"), (0, "});"),
+    ]
+    page = Image.new("RGB", (1400, 900), "white")
+    draw = ImageDraw.Draw(page)
+    font = ImageFont.load_default(size=30)
+    draw.rectangle((20, 20, 660, 440), fill="#eeeeee", outline="#333333", width=2)
+    for number, (indent, line) in enumerate(code):
+        draw.text((40 + 36 * indent, 40 + 46 * number), line, font=font, fill="black")
+    draw.text((760, 40), "Boats in the harbour today", font=font, fill="black")
+    draw.text((760, 86), "3", font=font, fill="black")
+    draw.text((760, 200), "Boats on the river today", font=font, fill="black")
+    draw.ellipse((760, 250, 780, 270), outline="black", width=3)
+    out = BytesIO()
+    page.save(out, "PNG")
+    found = await recognize_tile(
+        out.getvalue(), executable="tesseract", language="eng", timeout_seconds=30, include_layout=True,
+    )
+    lines = [(line["left"], recognized_text(line["text"])) for line in found.layout["lines"]]
+    left = [text for x, text in lines if x < 700]
+    assert left[2:5] == ["boat.sail();", "}", "}"] and left[-2:] == ["sailor.wave();", "});"], left
+    assert [x // 36 for x, text in lines if text == "}"] == [2, 1]  # each at its place
+    assert not [text for x, text in lines if x > 700 and set(text) & set("()[]{}")]
+    validate_layout(found.layout, found.markdown)
+
+
+def test_signs_are_only_taken_over_if_they_are_brackets_and_apart_from_the_text():
+    height = 25
+    lines = [
+        {"text": text, "left": 40, "top": top, "width": 200, "height": height, "words": [[40, 200]]}
+        for text, top in (("sail\\(\\)", 40), ("3", 80), ("wave\\(\\)", 200))
+    ]
+    before = TesseractResult("sail\\(\\)\n3\n\nwave\\(\\)", {
+        "schema": "mdwb.ocr-layout.v1", "width": 400, "height": 300, "lines": lines,
+    })
+    sheet = png()  # Only its size counts here.
+
+    def words(*found):
+        return tsv(*(
+            f"5\t1\t1\t1\t{number}\t1\t{left}\t{top}\t{width}\t20\t90\t{text}"
+            for number, (left, top, width, text) in enumerate(found, 1)
+        ))
+
+    signs = [
+        _Sign((20, 80, 30, 105), 1, missed=False, place=(300, 10, 310, 60)),
+        _Sign((20, 120, 30, 145), 1, missed=True, place=(300, 70, 310, 120)),
+        _Sign((20, 240, 30, 265), 2, missed=True, place=(300, 130, 310, 180)),
+    ]
+    after = _add_brackets(before, words((300, 20, 10, "}"), (300, 80, 10, "]"), (298, 140, 12, "}")), sheet, signs)
+    assert after.markdown == "sail\\(\\)\n}\n\\]\n\nwave\\(\\)\n}"
+    assert [line["top"] for line in after.layout["lines"]] == [40, 80, 120, 200, 240]
+    # A digit stays, and a word that begins in the text before the sign may hold a bracket of that text.
+    assert _add_brackets(before, words((300, 20, 10, "3"), (250, 80, 60, "x)}"), (300, 140, 10, "a")), sheet, signs) is before
 
 
 def test_tsv_preserves_reading_order_paragraphs_literal_text_and_word_union():

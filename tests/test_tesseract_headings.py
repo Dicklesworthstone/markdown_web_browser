@@ -582,6 +582,15 @@ def test_code_is_fenced_with_its_indentation_blank_lines_and_signs():
     assert "code" in [assist.reason for assist in result.dom_assists]
 
 
+def test_a_closing_bracket_stands_below_the_lines_it_closes():
+    pre = _element("pre", "if (ready) { wave(); sail(); }", 50, 100, 600, 120, letter_width=10, line_height=30, code_left=10)
+    # Tesseract can read a sign that stands apart before the indented lines above it.
+    text, _ = _assemble([pre], (0, _code(
+        60, ("if (ready) {", 102), ("}", 192), ("    wave();", 132), ("    sail();", 162),
+    )))
+    assert text == "```\nif (ready) {\n    wave();\n    sail();\n}\n```"
+
+
 def test_code_in_a_list_and_with_fences_of_its_own():
     boxes = [
         _element("li", "Start it: mdwb serve", 80, 100, 600, 100, marker="1."),
@@ -676,7 +685,7 @@ async def test_real_page_keeps_its_structure():
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(channel="chromium", headless=True)
         try:
-            page = await browser.new_page(viewport={"width": 900, "height": 1600})
+            page = await browser.new_page(viewport={"width": 900, "height": 1850})
             await page.set_content("""
               <style>body { font: 22px/1.5 sans-serif; margin: 30px } td, th { border: 1px solid; padding: 8px 14px }
                 .cards { display: flex; gap: 60px } .cards > div { width: 320px } table { border-collapse: collapse }</style>
@@ -703,7 +712,9 @@ async def test_real_page_keeps_its_structure():
               <style>.tasks div > div { float: left }</style>
               <details style="position: absolute; top: 440px; left: 30px"><summary></summary><p>Folded</p></details>
               <div class="highlight-python notranslate"><pre style="padding: 14px; background: #eee">"""
-              "def fare(age):\n    if not age:\n        return 0\n\n    return 13\n</pre></div><my-notes></my-notes>")
+              "def fare(age):\n    if not age:\n        return 0\n\n    return 13\n</pre></div>"
+              "<pre style='padding: 14px; border: 1px solid #444'>function leave(boat) {\n  if (boat.ready) {\n"
+              "    boat.sail();\n  }\n}</pre><my-notes></my-notes>")
             # Text inside of a web component is out of reach for ordinary selectors.
             await page.evaluate("""() => {
               const root = document.querySelector('my-notes').attachShadow({ mode: 'open' });
@@ -718,7 +729,7 @@ async def test_real_page_keeps_its_structure():
     found = " ".join(str(box["text"]) for box in boxes)
     assert "Appearing" in found and not {"Deutsch", "English", "Closed", "Folded"} & set(found.split())
     read = await recognize_tile(picture, executable="tesseract", language="eng", timeout_seconds=30, include_layout=True)
-    tile = replace(_tile(data=picture), width=900, height=1600)
+    tile = replace(_tile(data=picture), width=900, height=1850)
     capture = _capture(tile, boxes)
     capture.ocr_layout = [{"tile_index": 0, "tile_sha256": tile.sha256, **read.layout}]
     text = _stitch_capture_markdown(capture_result=capture, chunks=[read.markdown], job_id="demo").markdown
@@ -734,4 +745,5 @@ async def test_real_page_keeps_its_structure():
     # A box to click on, as beside the products of a shop, isn't a task.
     assert extract_source_todos(text).texts == ["Buy new ropes", "Ask for a mooring"]
     assert "```python\ndef fare(age):\n    if not age:\n        return 0\n\n    return 13\n```" in text
+    assert "```\nfunction leave(boat) {\n  if (boat.ready) {\n    boat.sail();\n  }\n}\n```" in text, text
     assert "3. Lower the flag\n" in text and "```\n    let  boat = 1\n```" in text, text
