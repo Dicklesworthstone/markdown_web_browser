@@ -345,11 +345,14 @@ class _TesseractLayout:
     A word belongs to the smallest captured element around it. The words stay as they
     were read. Only a list's bullet, for which Tesseract returns some similar sign, is
     replaced, a table row cut by the edge of a tile is left to the tile that shows all
-    of it, and a menu that stays on screen is written once.
+    of it, or put together from two tiles, and a menu that stays on screen is written once.
     """
 
-    def __init__(self, overlays: Sequence[DomTextOverlay] | None, *, once: bool) -> None:
+    def __init__(
+        self, overlays: Sequence[DomTextOverlay] | None, *, once: bool, job_id: str | None = None,
+    ) -> None:
         self._once = once  # whether lines two tiles share are written once
+        self._job_id = job_id  # for the comments that tell where text is from
         elements = [box for box in overlays or () if _page_rect(box)]
         self._blocks = [
             box for box in elements if re.fullmatch(r"h[1-6]|p|li|pre|caption|figcaption|block", box.source)
@@ -364,6 +367,7 @@ class _TesseractLayout:
         # What is written of a table: its last row, its header and the columns without any text.
         self._written: dict[int, tuple[int, list[str], set[int]]] = {}
         self._owed: dict[int, float] = {}  # table: where the rows left to the next tile begin
+        self._joined: dict[int, list[DomTextOverlay]] = {}  # table: cells written with the words of two tiles
         self._plain: set[int] = set()  # tables that stay as they were read
         self._read: Counter[tuple[str, str]] = Counter()  # element: how many of its words were read
         self._code: tuple[DomTextOverlay, float] | None = None  # the code written last and where it ended
@@ -390,7 +394,7 @@ class _TesseractLayout:
         blocks = self._blocks_in(tile)
         repeated = self._drop_repeated(lines, blocks, usual)
         places = [_page_place(line, tile) for line in lines]
-        tables, whole = self._read_tables(lines, blocks, tile, before, after)
+        tables, whole = self._read_tables(lines, blocks, tile, before, after, following)
         self._drop_shared(lines, places, blocks, tile, after, following)
         areas = [rect for table, _ in self._tables if (rect := _tile_rect(table, tile))]
         pieces: list[_Piece] = []
@@ -432,6 +436,18 @@ class _TesseractLayout:
             (entry[0][2] - entry[0][0]) * (entry[0][3] - entry[0][1]), -self._order[id(entry[1])],
         ))
 
+    def _later_lines(
+        self, tile: TileSlice, after: TileSlice | None, following: dict[str, Any] | None,
+    ) -> list[tuple[_Piece, _Place]]:
+        """The lines the next tile shows whole, if it begins before this one ends."""
+        if not after or not following or after.source_y_offset >= tile.source_y_offset + tile.height / _scale_y(tile):
+            return []
+        covered = [rect for rect, box in self._blocks_in(after) if box.repeated]
+        return [
+            (line, _page_place(line, after)) for line in _layout_lines(following)
+            if line.top > 2 and not any(_contains(rect, line.spans[0][0], line.middle) for rect in covered)
+        ]
+
     def _drop_shared(
         self, lines: list[_Piece], places: list[_Place], blocks: list[tuple[_Rect, DomTextOverlay]],
         tile: TileSlice, after: TileSlice | None, following: dict[str, Any] | None,
@@ -440,14 +456,9 @@ class _TesseractLayout:
         if not self._once:
             return
         end = tile.source_y_offset + tile.height / _scale_y(tile)
-        later: list[_Place] = []
+        later = [place for _, place in self._later_lines(tile, after, following)]
         titles: list[_Rect] = []
-        if after and following and after.source_y_offset < end:
-            covered = [rect for rect, box in self._blocks_in(after) if box.repeated]
-            later = [
-                _page_place(line, after) for line in _layout_lines(following)
-                if line.top > 2 and not any(_contains(rect, line.spans[0][0], line.middle) for rect in covered)
-            ]
+        if after and later:
             titles = [
                 rect for rect, box in blocks
                 if box.source[0] == "h" and rect[3] > tile.height and _heading_inside_tile(box, after)
@@ -590,7 +601,7 @@ class _TesseractLayout:
 
     def _read_tables(
         self, lines: list[_Piece], blocks: list[tuple[_Rect, DomTextOverlay]], tile: TileSlice,
-        before: TileSlice | None, after: TileSlice | None,
+        before: TileSlice | None, after: TileSlice | None, following: dict[str, Any] | None,
     ) -> tuple[dict[int, _Piece], set[int]]:
         """Take the words of tables out of the lines. Return the tables by the line they
         begin in, and the lines of tables that can't be read and stay as they are."""
@@ -600,6 +611,14 @@ class _TesseractLayout:
             area = _tile_rect(table, tile)
             if area is None or area[3] <= 0 or area[1] >= tile.height:
                 continue
+            # An earlier tile already wrote what this one shows of these cells.
+            done = [rect for box in self._joined.get(id(table), ()) if (rect := _tile_rect(box, tile))]
+            for line in lines if done else ():
+                new = [
+                    n for n, (left, right) in enumerate(line.spans)
+                    if not any(_contains(rect, (left + right) / 2, line.middle) for rect in done)
+                ]
+                line.words, line.spans = [line.words[n] for n in new], [line.spans[n] for n in new]
             captions = [rect for rect, box in blocks if box.source == "caption" and _center_inside(rect, area)]
             inside: list[tuple[_Piece, list[bool]]] = []
             for line in lines:
@@ -620,7 +639,7 @@ class _TesseractLayout:
                         line, words=[word for word, hit in zip(line.words, hits, strict=True) if hit],
                         spans=[span for span, hit in zip(line.spans, hits, strict=True) if hit],
                     ) for line, hits in inside
-                ], tile, before, after)
+                ], tile, before, after, following)
                 # Its frame can begin above the first row.
                 rows = [rect[1] for _, row in grid for box in row if box and (rect := _tile_rect(box, tile))]
                 top = min(rows, default=area[1]) / _scale_y(tile) + tile.source_y_offset
@@ -648,41 +667,93 @@ class _TesseractLayout:
                     unread.add(line.line)
         return result, unread
 
+    def _two_parts(
+        self, lines: list[_Piece], later: list[tuple[_Piece, _Place]], tile: TileSlice,
+    ) -> tuple[list[_Piece], list[_Piece]]:
+        """Divide what this tile and the next one read, so that each word is in one of them.
+
+        A line cut by the edge of this tile is left to the next one.
+        """
+        def covers(place: _Place, span: tuple[float, float]) -> bool:
+            return any(left - 2 <= sum(span) / 2 <= right + 2 for left, right in place.spans)
+
+        def without(line: _Piece, place: _Place, others: list[_Place]) -> _Piece:
+            rest = [n for n, span in enumerate(place.spans) if not any(covers(other, span) for other in others)]
+            return replace(line, words=[line.words[n] for n in rest], spans=[line.spans[n] for n in rest])
+
+        end = tile.source_y_offset + tile.height / _scale_y(tile)
+        own: list[_Piece] = []
+        for line in lines:
+            place = _page_place(line, tile)
+            own.append(without(line, place, [
+                other for _, other in later if other.top < place.bottom and other.bottom > end
+            ] if line.bottom >= tile.height - 2 else []))
+        known = [_page_place(line, tile) for line in own]
+        return own, [
+            without(line, place, [
+                other for other in known
+                if 2 * (min(other.bottom, place.bottom) - max(other.top, place.top))
+                >= min(other.bottom - other.top, place.bottom - place.top)
+            ]) for line, place in later
+        ]
+
     def _read_table(
         self, table: DomTextOverlay, grid: list[tuple[int, list[DomTextOverlay | None]]],
         lines: list[_Piece], tile: TileSlice, before: TileSlice | None, after: TileSlice | None,
+        following: dict[str, Any] | None,
     ) -> _Piece | None:
         """Put each word into the cell around it, or return None if the table can't be read."""
         rects = {id(box): rect for _, row in grid for box in row if box and (rect := _tile_rect(box, tile))}
-        visible = [(rect, key) for key, rect in rects.items() if rect[3] > 0 and rect[1] < tile.height]
-        read: dict[int, list[str]] = {}
-        spans: dict[int, list[tuple[float, float]]] = {}
-        for line in lines:
-            edge = (line.bottom - line.top) / 2
-            for word, (left, right) in zip(line.words, line.spans, strict=True):
-                found = next(((rect, key) for rect, key in visible if _contains(rect, (left + right) / 2, line.middle)), None)
-                if found is None:
-                    return None
-                if word == r"\|" and min(left - found[0][0], found[0][2] - right) < edge:
-                    continue  # the line between two cells
-                read.setdefault(found[1], []).append(word)
-                spans.setdefault(found[1], []).append((left, right))
-        usual = sorted(line.bottom - line.top for line in lines)[len(lines) // 2]
-        for key, box in {id(box): box for _, row in grid for box in row if box and id(box) in read}.items():
-            read[key] = _spaced(read[key], spans[key], box, usual)
-        words = Counter(word.replace("\\", "") for cell in read.values() for word in cell)
-        shown = Counter(
-            word.replace("\\", "") for _, row in grid for box in row if box and id(box) in read
-            for word in _literal(box.text).split()
-        )
-        if 2 * (words & shown).total() < words.total():
-            return None  # The page moved between its picture and its text.
 
         def shows(other: TileSlice | None, rect: _Rect) -> bool:
             if other is None:
                 return False
             top, bottom = (value / _scale_y(tile) + tile.source_y_offset for value in (rect[1], rect[3]))
             return other.source_y_offset <= top + 1 and bottom - 1 <= other.source_y_offset + other.height / _scale_y(other)
+
+        # Cells that begin in this tile and end in the next one, which doesn't show all of them.
+        own, below = lines, []
+        joined: dict[int, tuple[DomTextOverlay, _Rect]] = {}
+        if after and self._once and (later := self._later_lines(tile, after, following)):
+            joined = {
+                id(box): (box, rect) for _, row in grid for box in row
+                if box and (here := rects.get(id(box))) and -1 <= here[1] < tile.height < here[3] - 1
+                and not shows(after, here) and (rect := _tile_rect(box, after)) and rect[3] <= after.height + 1
+            }
+            if joined:
+                own, below = self._two_parts(lines, later, tile)
+        visible = {key: rect for key, rect in rects.items() if rect[3] > 0 and rect[1] < tile.height}
+        usual = sorted(line.bottom - line.top for line in lines)[len(lines) // 2]
+        boxes_by_key = {id(box): box for _, row in grid for box in row if box}
+
+        def by_cell(lines: list[_Piece], places: dict[int, _Rect]) -> tuple[dict[int, list[str]], bool]:
+            """The words of each cell, and whether all words are in one."""
+            found: dict[int, tuple[list[str], list[tuple[float, float]]]] = {}
+            everything = True
+            for line in lines:
+                edge = (line.bottom - line.top) / 2
+                for word, (left, right) in zip(line.words, line.spans, strict=True):
+                    key = next((key for key, rect in places.items() if _contains(rect, (left + right) / 2, line.middle)), None)
+                    if key is None:
+                        everything = False
+                    elif word != r"\|" or min(left - places[key][0], places[key][2] - right) >= edge:
+                        # Otherwise it is the line between two cells.
+                        words, spans = found.setdefault(key, ([], []))
+                        words.append(word)
+                        spans.append((left, right))
+            return {key: _spaced(*entry, boxes_by_key[key], usual) for key, entry in found.items()}, everything
+
+        read, complete = by_cell(own, visible)
+        if not complete:
+            return None
+        rest, _ = by_cell(below, {key: rect for key, (_, rect) in joined.items()})
+        words = Counter(word.replace("\\", "") for part in (read, rest) for cell in part.values() for word in cell)
+        shown = Counter(
+            word.replace("\\", "") for key, box in boxes_by_key.items() if key in read or key in rest
+            for word in _literal(box.text).split()
+        )
+        if 2 * (words & shown).total() < words.total():
+            return None  # The page moved between its picture and its text.
 
         columns = range(len(grid[0][1]))
         written, header, empty = self._written.get(id(table), (-1, [], {
@@ -695,11 +766,12 @@ class _TesseractLayout:
             return None
         continued = bool(header)
         result: list[str] = []
+        done: list[DomTextOverlay] = []
         owed: float | None = None
         for number, row in grid:
             boxes = [(box, rects[id(box)]) for box in row if box and id(box) in rects]
             single = [rect for box, rect in boxes if box.cell and box.cell[3] == 1] or [rect for _, rect in boxes]
-            if not single or not any(id(box) in read for box, _ in boxes):
+            if not single or not any(id(box) in read or id(box) in rest for box, _ in boxes):
                 continue
             band = (0, min(rect[1] for rect in single), 0, max(rect[3] for rect in single))
             if number <= written or band[1] < -1 - _scale_y(tile):
@@ -707,17 +779,33 @@ class _TesseractLayout:
                 if any(id(box) in read and not shows(before, rect) for box, rect in boxes):
                     return None
                 continue
-            if band[3] > tile.height + 1:
+            both = [box for box, _ in boxes if id(box) in joined]
+            if band[3] > tile.height + 1 and not both:
                 if not shows(after, band):
                     return None
                 if owed is None:
                     owed = band[1] / _scale_y(tile) + tile.source_y_offset
                 continue
-            cells = [" ".join(read.get(id(box), [])) if box else "" for column, box in enumerate(row) if column not in empty]
+            cells: list[str] = []
+            source = tile
+            for box in (box for column, box in enumerate(row) if column not in empty):
+                parts: list[str] = []
+                for other, found in ((tile, read), (after, rest)):
+                    if box and other and id(box) in found:
+                        # Each word stays with the picture that shows it.
+                        mark = "" if other is source else _format_provenance(other, job_id=self._job_id)
+                        parts.append(mark + " ".join(found[id(box)]))
+                        source = other
+                cells.append(" ".join(parts))
+            if source is not tile:
+                cells[-1] += _format_provenance(tile, job_id=self._job_id)
             values = "| " + " | ".join(cells) + " |"
             written = number
+            done += both
             if not header:
                 titled = number == grid[0][0] and all(box is None or box.source == "th" for box in row)
+                if titled and both:
+                    return None  # The next tile repeats the header without any marks.
                 header = [values if titled else "|" + "  |" * len(cells), "|" + " --- |" * len(cells)]
                 if titled:
                     continue
@@ -728,6 +816,7 @@ class _TesseractLayout:
             self._owed[id(table)] = owed
         if header:
             self._written[id(table)] = (written, header, empty)
+        self._joined.setdefault(id(table), []).extend(done)
         new = bool(result) or (bool(header) and not continued)
         return replace(
             lines[0], last=lines[-1].line, block=table, bottom=max(line.bottom for line in lines),
@@ -1467,7 +1556,7 @@ def stitch_markdown(
     captured_headings = _TesseractHeadings(dom_overlays) if tesseract_text else None
     captured_layout = None
     if tesseract_text and dom_overlays and ocr_layouts:
-        captured_layout = _TesseractLayout(dom_overlays, once=dedup_enabled)
+        captured_layout = _TesseractLayout(dom_overlays, once=dedup_enabled, job_id=job_id)
     heading_guide = HeadingGuide(dom_headings) if dom_headings and not tesseract_text else None
     overlay_index = DomOverlayIndex(dom_overlays) if dom_overlays and not tesseract_text else None
     dom_assists: list[DomAssistEntry] = []

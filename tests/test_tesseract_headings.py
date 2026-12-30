@@ -406,6 +406,53 @@ def test_a_table_cut_by_a_tile_continues_without_half_or_repeated_rows():
     )
 
 
+def test_a_table_row_that_no_tile_shows_whole_is_put_together_from_two():
+    # The second tile begins below the first line of the row, and the first tile cuts its last one.
+    boxes = _table(
+        ("Names", "Kind"), ("BLOB", "blob"), ("CHARACTER VARCHAR NCHAR TEXT CLOB", "text column"), ("REAL", "real"),
+        top=200, step=130,
+    )
+    first = (0, [
+        ("Names >260 Kind", 60, 220), ("BLOB >260 blob", 60, 350), ("CHARACTER", 60, 465), ("VARCHAR", 60, 490),
+        ("NCHAR >260 text column", 60, 515), ("TEXT", 60, 540), ("CI_0R", 60, 560),
+    ])
+    row = [("VARCHAR", 60, 10), ("NCHAR >260 text column", 60, 35), ("TEXT", 60, 60), ("CLOB", 60, 83)]
+    text, result = _assemble(boxes, first, (480, [*row, ("REAL >260 real", 60, 130), ("After", 50, 400)]))
+    table = (
+        "| Names | Kind |\n| --- | --- |\n| BLOB | blob |\n| CHARACTER VARCHAR NCHAR TEXT CLOB | text column |"
+    )
+    assert text == f"{table}\n| REAL | real |\n\nAfter"
+    # Every word can be cited in the picture that shows it.
+    assert [_locate_span(result.markdown, word)[1] for word in ("CHARACTER", "TEXT", "CLOB", "text column", "REAL")] == [
+        0, 0, 1, 0, 1,
+    ]
+    # A third tile that still shows the end of the row leaves it out as well.
+    text, _ = _assemble(
+        boxes, first, (480, [*row, ("REAL >260 real", 60, 130)]), (540, [("CLOB", 60, 23), ("REAL >260 real", 60, 70)]),
+    )
+    assert text == f"{table}\n| REAL | real |"
+    # Nothing is lost or repeated if the rest of the table can't be read.
+    text, _ = _assemble(boxes, first, (480, [*row, ("Quite different >260 words here now", 60, 130)]))
+    assert text == f"{table}\n\nQuite different words here now"
+    # Without the text of the next tile, the first one only has half of the row.
+    text, _ = _assemble(boxes, first)
+    assert "|" not in text
+
+
+def test_a_tall_table_cell_beside_several_rows_can_end_in_the_next_tile():
+    boxes = _table(("Region", "Port"), ("Ports of the north", "Bergen"), ("", "Kiel"), ("South", "Genoa"), top=200, step=130)
+    boxes[3].update(cell=[1, 0, 1, 2])
+    boxes[3]["css_box"]["height"] = 260
+    del boxes[5]
+    boxes[5].update(cell=[2, 0, 1, 1])
+    text, _ = _assemble(boxes, (0, [
+        ("Region >260 Port", 60, 220), ("Ports of >260 Bergen", 60, 350), ("Kiel", 260, 520),
+    ]), (480, [("Kiel", 260, 40), ("the north", 60, 85), ("South >260 Genoa", 60, 130)]))
+    assert text == (
+        "| Region | Port |\n| --- | --- |\n| Ports of the north | Bergen |\n|  | Kiel |\n| South | Genoa |"
+    )
+
+
 def test_a_table_at_the_edge_of_a_tile_is_read_where_it_is_whole():
     # The second tile begins below the frame of the table and one pixel into its first row.
     boxes = _table(("Ticket", "Price"), ("Day ticket", "13 dollars"), top=479)
