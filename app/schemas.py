@@ -1001,6 +1001,9 @@ class StructuredResult(BaseModel):
     source_metadata: PageSourceMetadata = Field(default_factory=dict)
     sections: list[StructuredSection]
     links: list[StructuredLink]
+    total_links: int = Field(
+        default=0, ge=0, description="All links of the page; `links` has the first 200"
+    )
     cache_hit: bool = False
     profile_id: str | None = None
 
@@ -1684,6 +1687,9 @@ class JobTocResponse(BaseModel):
     markdown_sha256: str | None = None
     sections: list["TocEntry"] = Field(default_factory=list)
     outbound_links: list[str] = Field(default_factory=list, max_length=200)
+    total_outbound_links: int = Field(
+        default=0, ge=0, description="All outbound links; `outbound_links` has the first `max_links`"
+    )
 
 
 class TocEntry(SectionLocation):
@@ -2134,6 +2140,7 @@ class ExtractResponse(BaseModel):
     job_id: str
     url: str
     links: list[ExtractedLink] = Field(default_factory=list)
+    total_links: int = Field(default=0, ge=0, description="All links of the page; `links` has the first 200")
     tables: list[ExtractedTable] = Field(default_factory=list)
     total_tables: int = 0
     table_preview_rows: int | None = Field(default=None, ge=0, le=200)

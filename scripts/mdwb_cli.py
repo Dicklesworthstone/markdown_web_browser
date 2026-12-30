@@ -4217,6 +4217,11 @@ def agent_extract(
                 outcome["warnings"].append("The overview contains the first 200 values; use --values to continue.")
             outcome["next_actions"] = []
             digest = data.get("markdown_sha256")
+            if overview and data["total_links"] > len(data["links"]):
+                outcome["warnings"].append(
+                    f"The overview has the first {len(data['links'])} of {data['total_links']} links; use agent links for all of them.",
+                )
+                outcome["next_actions"].append(_agent_links_command(job_id))
             if overview and digest:
                 if data["code_blocks"]:
                     cut = next(
@@ -4434,9 +4439,9 @@ def links_cmd(
             continue
         console.print(f"  [bold]{src}[/] ({len(items)}):")
         for item in items[:10]:
-            console.print(f"    - {item.get('text') or '<no text>'}  {item.get('href')}")
+            console.print(f"    - {item.get('text') or '<no text>'}  {item.get('href')}", markup=False)
         if len(items) > 10:
-            console.print(f"    ... ({len(items) - 10} more)")
+            console.print(f"    ... ({len(items) - 10} more; --json prints all)")
 
 
 @cli.command(name="artifacts")
@@ -6984,7 +6989,9 @@ def jobs_compare(
 def jobs_toc(
     job_id: str = typer.Argument(..., help="Job identifier"),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
-    max_links: int = typer.Option(50, "--max-links", help="Cap outbound link list"),
+    max_links: int = typer.Option(
+        50, "--max-links", min=0, max=200, help="Links in the --json output; mdwb links has them all"
+    ),
     json_output: bool = typer.Option(False, "--json"),
     http2: bool = typer.Option(True, "--http2/--no-http2"),
 ) -> None:
@@ -7006,11 +7013,11 @@ def jobs_toc(
         console.print(f"{indent}- [bold]{s.get('heading')}[/]  ({s.get('body_chars', 0)} chars)")
     outbound = data.get("outbound_links") or []
     if outbound:
-        console.print(
-            f"  [dim]{len(outbound)} outbound link{'s' if len(outbound) != 1 else ''} (showing first 5)[/]"
-        )
+        total = data["total_outbound_links"]
+        shown = " (showing first 5)" if total > 5 else ""
+        console.print(f"  [dim]{total} outbound link{'s' if total != 1 else ''}{shown}[/]")
         for href in outbound[:5]:
-            console.print(f"    - {href}")
+            console.print(f"    - {href}", markup=False)
 
 
 @jobs_cli.command("summary")
@@ -7195,11 +7202,11 @@ def jobs_extract(
         return
     if not only or only == "links":
         links = data.get("links", [])
-        console.print(f"[bold]{len(links)} outbound links[/]")
+        console.print(f"[bold]{data['total_links']} outbound links[/]")
         for link in links[:20]:
-            console.print(f"  - {link.get('text') or '<no text>'}  {link.get('href')}")
-        if len(links) > 20:
-            console.print(f"  ... ({len(links) - 20} more)")
+            console.print(f"  - {link.get('text') or '<no text>'}  {link.get('href')}", markup=False)
+        if data["total_links"] > 20:
+            console.print(f"  ... ({data['total_links'] - 20} more; mdwb links {job_id} --json prints all)")
     if not only or only == "tables":
         tables = data.get("tables", [])
         if tables:

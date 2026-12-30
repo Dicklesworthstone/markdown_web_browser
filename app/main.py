@@ -2672,13 +2672,15 @@ async def batch_queries(job_id: str, request: BatchQueryRequest) -> BatchQueryRe
                 outbound = sorted({str(a.get("href")) for a in anchors if a.get("href")})
                 results["toc"] = {
                     "sections": entries, "markdown_sha256": source.markdown_sha256,
-                    "outbound_links": outbound[:200],
+                    "outbound_links": outbound[:200], "total_outbound_links": len(outbound),
                 }
         if "links" in qset:
+            links = _normalize_links_anchors(source.links)
             results["links"] = [
                 {"href": a.get("href"), "text": a.get("text"), "source": a.get("source")}
-                for a in _normalize_links_anchors(source.links)[:200]
+                for a in links[:200]
             ]
+            results["total_links"] = len(links)
         if "summary" in qset:
             results["summary"] = {
                 "headings": [section["heading"] for section in sections if section.get("heading")],
@@ -2851,18 +2853,20 @@ async def job_extract(
 ) -> ExtractResponse:
     """Extract links, tables, code and literal numeric or date spans from one capture."""
     def extract(source: PublishedArticleSource) -> ExtractResponse:
-        anchors = _normalize_links_anchors(source.links)
+        anchors = [a for a in _normalize_links_anchors(source.links) if a.get("href")]
         links = [
             ExtractedLink(
-                href=a.get("href") or "", text=a.get("text"),
+                href=a["href"], text=a.get("text"),
                 title=a.get("title"), source=a.get("source"),
             )
-            for a in anchors[:200] if a.get("href")
+            for a in anchors[:200]
         ]
-        return extract_markdown(
+        result = extract_markdown(
             source.markdown, job_id=job_id, url=source.url, links=links,
             table_preview_rows=table_preview_rows, known_sources=source.known_sources,
         )
+        result.total_links = len(anchors)
+        return result
 
     return await _article_extraction_input(job_id, extract)
 
@@ -3223,7 +3227,9 @@ async def admin_cache_clear() -> AdminCacheClearResponse:
 
 
 @app.get("/jobs/{job_id}/toc", response_model=JobTocResponse)
-async def job_toc(job_id: str, max_links: int = 50) -> JobTocResponse:
+async def job_toc(
+    job_id: str, max_links: Annotated[int, Query(ge=0, le=200)] = 50,
+) -> JobTocResponse:
     """Text-only table of contents: headings + a bounded outbound link list.
 
     Designed for agents that want a quick overview of a captured page without
@@ -3256,6 +3262,7 @@ async def job_toc(job_id: str, max_links: int = 50) -> JobTocResponse:
         markdown_sha256=structured.get("markdown_sha256"),
         sections=[_toc_entry(s) for s in structured.get("sections", [])],
         outbound_links=outbound[:max_links],
+        total_outbound_links=len(outbound),
     )
 
 

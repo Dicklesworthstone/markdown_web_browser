@@ -723,6 +723,7 @@ def test_r6_cli_jobs_toc_invokes_endpoint(monkeypatch: pytest.MonkeyPatch) -> No
                     "url": "https://x.com",
                     "sections": [{"level": 1, "heading": "Top", "anchor": "top", "body_chars": 50}],
                     "outbound_links": ["https://a.com"],
+                    "total_outbound_links": 1,
                 },
                 request=_hx.Request("GET", url),
             )

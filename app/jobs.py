@@ -2688,6 +2688,7 @@ class JobManager:
             "source_metadata": source,
             "sections": sections,
             "links": links_raw[:200],  # cap so agent calls stay cheap
+            "total_links": len(links_raw),
             "cache_hit": bool(snap.get("cache_hit")),
             "profile_id": snap.get("profile_id"),
         }

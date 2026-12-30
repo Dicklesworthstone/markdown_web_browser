@@ -266,6 +266,52 @@ def test_agent_and_cli_reach_every_whole_code_block(client, isolated_store, monk
     assert "Code block 60 of 60" in printed and codes[7] in printed and codes[59] in printed
 
 
+def test_extract_says_how_many_links_a_page_has(client, isolated_store, monkeypatch):
+    import json
+    import shlex
+    from contextlib import nullcontext
+    from datetime import datetime, timezone
+
+    from typer.testing import CliRunner
+
+    from scripts import mdwb_cli
+
+    job_id, url = "many-links", "https://example.org/index"
+    links = [{"href": f"{url}/{number}", "text": f"[edit] {number}", "source": "DOM"} for number in range(230)]
+    isolated_store.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
+    isolated_store.write_manifest(job_id=job_id, manifest={"url": url})
+    isolated_store.write_markdown(job_id=job_id, content="# Index\n")
+    isolated_store.write_links(job_id=job_id, links=links)
+    _publish_source_fixture(isolated_store, job_id)
+    isolated_store.update_status(job_id=job_id, status="DONE")
+    monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *a, **kw: nullcontext(client))
+    monkeypatch.setattr(mdwb_cli, "_client", lambda *a, **kw: nullcontext(client))
+
+    overview = json.loads(CliRunner().invoke(mdwb_cli.cli, ["agent", "extract", job_id]).stdout)
+    assert len(overview["data"]["links"]) == 200 and overview["data"]["total_links"] == 230
+    assert overview["warnings"] == [
+        "The overview has the first 200 of 230 links; use agent links for all of them.",
+    ]
+    (action,) = overview["next_actions"]
+    page = json.loads(CliRunner().invoke(mdwb_cli.cli, ["agent", *shlex.split(action)[2:]]).stdout)
+    assert page["data"]["total"] == 230
+
+    printed = CliRunner().invoke(mdwb_cli.cli, ["jobs", "extract", job_id, "--only", "links"]).output
+    assert "230 outbound links" in printed and "[edit] 19 " in printed and "210 more" in printed
+
+    toc = json.loads(CliRunner().invoke(
+        mdwb_cli.cli, ["jobs", "toc", job_id, "--max-links", "200", "--json"],
+    ).stdout)
+    assert len(toc["outbound_links"]) == 200 and toc["total_outbound_links"] == 230
+    assert "230 outbound links" in CliRunner().invoke(mdwb_cli.cli, ["jobs", "toc", job_id]).output
+    assert client.get(f"/jobs/{job_id}/toc", params={"max_links": 230}).status_code == 422
+    result = client.get(f"/jobs/{job_id}/result.json").json()
+    assert len(result["links"]) == 200 and result["total_links"] == 230
+    answers = client.post(f"/jobs/{job_id}/queries", json={"queries": ["links", "toc"]}).json()["results"]
+    assert len(answers["links"]) == 200 and answers["total_links"] == 230
+    assert answers["toc"]["total_outbound_links"] == 230
+
+
 @pytest.mark.parametrize("arguments", [
     ["--values", "--table", "0"], ["--values", "--full-tables"],
     ["--values", "--table-preview-rows", "0"], ["--kind", "date"],

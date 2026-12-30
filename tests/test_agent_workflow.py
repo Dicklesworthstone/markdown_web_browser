@@ -1247,7 +1247,7 @@ def test_watch_and_extract_flag_incomplete_capture_evidence(monkeypatch, truncat
         if request.url.path.endswith("/extract"):
             return httpx.Response(200, json={
                 "job_id": "job", "url": "https://example.org",
-                "links": [], "tables": [], "code_blocks": [],
+                "links": [], "total_links": 0, "tables": [], "code_blocks": [],
             })
         return httpx.Response(200, json={
             "id": "job", "state": "DONE", "url": "https://example.org",

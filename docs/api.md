@@ -1029,6 +1029,11 @@ source capture truncation or validation failures set `partial`, include warnings
 and cause the CLI to exit 2. Request failures exit 1. Select `--values` separately
 from table preview or `--table` options.
 
+The overview and `/jobs/{id}/result.json` return the first 200 links and report
+the number of all links as `total_links`. `/jobs/{id}/toc` returns `max_links`
+of them (50, at most 200) and reports `total_outbound_links`.
+`/jobs/{id}/links.json`, `mdwb links` and `mdwb agent links` have them all.
+
 ### Page through code blocks
 
 `GET /jobs/{id}/code` returns the fenced code blocks of a completed capture in
