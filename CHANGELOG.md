@@ -34,6 +34,7 @@ All notable changes to [Markdown Web Browser](https://github.com/Dicklesworthsto
 - **Refused and nonexistent addresses look alike** in capture errors and manifests, so a tenant can't list private names. Manifests count `connections_refused_or_failed`; the reasons are in the server log. That log no longer contains the query strings of page URLs.
 
 ### Captures
+- **A page that blocks the browser ends its capture after two minutes** without progress, with a message that says at which stage. Scripts that never end, or endless alerts, held the capture and its browser for an hour or longer. The server log names the line it was waiting at.
 - **The browser page and the dashboard no longer freeze on some code**: a block in C++ or C#, one with more than three backticks around it, or a heading without text kept their Markdown view in an endless loop. They also show code inside lists as code now, keep HTML comments that are part of it, and go on counting after it.
 - **Pages on Linux are drawn with the fonts they ask for.** The browser's private font settings named no replacements, so Arial, Times, Courier, `serif` and `monospace` all became one font: a typewriter font in the Docker image, a serif font on a new Ubuntu install. Pages that bring their own fonts were fine. Captures saved before this look different from new ones. On Fedora, RHEL and Arch, `install.sh` now also installs the Liberation fonts; an existing install gets them by running it again.
 

@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Exercise real browser capture and PNG tiling against local, known content."""
 
+import asyncio
 import hashlib
+import time
 from dataclasses import replace
 from importlib import metadata
 from pathlib import Path
 
+import psutil
 import pyvips
 import pytest
 
@@ -118,6 +121,41 @@ async def test_full_capture(
     assert [tile.png_bytes for tile in repeated.tiles] == [
         tile.png_bytes for tile in result.tiles
     ], "Repeated captures must freeze the infinite color animation to identical pixels"
+
+
+@pytest.mark.parametrize(("script", "words"), [
+    ("while (true) {}", "while the page was loading"),
+    ("addEventListener('scroll', () => { while (true) {} })", "while the page was scrolled"),
+    ("setTimeout(() => { while (true) alert('Hello') }, 0)", ""),
+])
+async def test_a_page_that_blocks_the_browser_ends_the_capture(
+    monkeypatch, capture_fixture_url, operator_network_settings, caplog, script, words,
+):
+    monkeypatch.setattr(capture_module, "get_settings", lambda: operator_network_settings)
+    monkeypatch.setattr(capture_module, "_STAGE_LIMIT_S", 5)
+    url = capture_fixture_url(f"<!doctype html><p style='height: 3000px'>Text</p><script>{script}</script>".encode())
+    before = set(psutil.Process().children(recursive=True))
+    with pytest.raises(capture_module.CaptureStalledError, match=f"stopped responding {words}.*after 5 seconds"):
+        await asyncio.wait_for(capture_tiles(CaptureConfig(url=url, viewport_height=600)), 60)
+    assert set(psutil.Process().children(recursive=True)) <= before
+    assert "_perform_viewport_sweeps" in caplog.text  # where it hung
+
+
+@pytest.mark.parametrize("script", [
+    "setInterval(() => { const end = performance.now() + 300; while (performance.now() < end) {} }, 400)",
+    "requestAnimationFrame = () => 0",
+])
+async def test_a_slow_page_that_goes_on_is_captured(
+    monkeypatch, capture_fixture_url, operator_network_settings, script,
+):
+    monkeypatch.setattr(capture_module, "get_settings", lambda: operator_network_settings)
+    monkeypatch.setattr(capture_module, "_STAGE_LIMIT_S", 5)
+    url = capture_fixture_url(f"<!doctype html><p style='height: 2600px'>Text</p><script>{script}</script>".encode())
+    began = time.monotonic()
+    result = await asyncio.wait_for(capture_tiles(CaptureConfig(url=url, viewport_height=600)), 60)
+    assert time.monotonic() - began > 5  # more than one stage may take
+    assert result.manifest.sweep_stats.total_scroll_height > 2600
+    assert not result.manifest.sweep_stats.truncated_by_max_steps
 
 
 async def test_pinned_browser_exercises_real_cdp_and_refuses_mismatch():

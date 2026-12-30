@@ -363,6 +363,9 @@ class EgressProxy:
         finally:
             for stream in (upstream, writer):
                 if stream is not None:
+                    if self.closing:
+                        # Closing waits until the other side has read everything, or forever.
+                        stream.transport.abort()
                     stream.close()
                     with suppress(OSError):
                         await stream.wait_closed()

@@ -12,7 +12,7 @@ import re
 import sys
 import time
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from html import escape
 from importlib import metadata
 from pathlib import Path
@@ -61,6 +61,17 @@ _IMAGE_WAIT_PER_CAPTURE_MS = 5000
 _DATA_WAIT_PER_VIEWPORT_S = 2.0
 _DATA_WAIT_PER_CAPTURE_S = 5.0
 _MAX_DOCUMENT_RESTARTS = 2
+# Playwright gives a page load or screenshot 30 seconds, but waits forever for the
+# answer to a script or for something to close. Each stage gets more than they need.
+_STAGE_LIMIT_S = 120.0
+_CLOSE_LIMIT_S = 10.0
+_STAGE_WORDS = {
+    "BROWSER_STARTING": "while it was starting",
+    "NAVIGATING": "while the page was loading",
+    "CAPTURING": "during a screenshot",
+    "TILING": "after a screenshot",
+    "SCROLLING": "while the page was scrolled",
+}
 
 _VERSION_NUM_RE = re.compile(r"(\d+\.\d+\.\d+(?:\.\d+)?)")
 
@@ -71,6 +82,10 @@ class BrowserPinMismatchError(RuntimeError, ValueError):
 
 class UnsupportedTransportError(RuntimeError, ValueError):
     """Raised when a requested browser transport protocol is unsupported or unavailable."""
+
+
+class CaptureStalledError(RuntimeError):
+    """Raised when a stage of a browser capture never ends."""
 
 
 @dataclass(slots=True)
@@ -596,29 +611,70 @@ async def capture_tiles(config: CaptureConfig) -> CaptureResult:
     try:
         async with async_capacity_slot(capacity):
             waited_ms = int((time.perf_counter() - waiting_since) * 1000)
-            # Only one cancellation reaches the browser task. Further caller
-            # cancellation must not interrupt context/browser/driver cleanup
-            # and release a slot while its browser is still running.
-            capture = asyncio.create_task(_capture_tiles(config, settings))
+            stage, since = "", time.monotonic()
+
+            def reached(name: str, done: int | None, total: int | None) -> None:
+                nonlocal stage, since
+                if stage or name == "BROWSER_STARTING":  # PDFs have limits of their own.
+                    stage, since = name, time.monotonic()
+                config.report_stage(name, done, total)
+
+            capture = asyncio.create_task(_capture_tiles(replace(config, stage_callback=reached), settings))
             try:
-                result = await asyncio.shield(capture)
-            except asyncio.CancelledError:
+                while not capture.done():
+                    rest = since + _STAGE_LIMIT_S - time.monotonic() if stage else _STAGE_LIMIT_S
+                    if rest <= 0:
+                        LOGGER.error("Capture stalled in stage %s at %s", stage, _suspended_at(capture))
+                        raise CaptureStalledError(
+                            f"The browser stopped responding {_STAGE_WORDS.get(stage, '')}, so the capture ended "
+                            f"after {_STAGE_LIMIT_S:g} seconds without progress. A script on the page that never "
+                            "ends can cause this."
+                        )
+                    await asyncio.wait([capture], timeout=rest)
+            except (asyncio.CancelledError, CaptureStalledError) as error:
+                # Only one cancellation reaches the browser task. Further caller
+                # cancellation must not interrupt context/browser/driver cleanup
+                # and release a slot while its browser is still running.
+                reason: BaseException = error
                 capture.cancel()
                 while not capture.done():
                     try:
-                        await asyncio.shield(capture)
-                    except asyncio.CancelledError:
-                        continue
-                    except Exception:
-                        break
+                        await asyncio.wait([capture])
+                    except asyncio.CancelledError as cancelled:
+                        reason = cancelled
                 if not capture.cancelled():
                     capture.exception()
-                raise
+                raise reason
+            result = capture.result()
             result.manifest.browser_max_concurrency = capacity.limit
             result.manifest.browser_capacity_wait_ms = waited_ms
             return result
     finally:
         await capacity.aclose()
+
+
+def _suspended_at(task: asyncio.Task[Any]) -> str:
+    """List the lines a task is waiting at, from its first function to the last."""
+    places = []
+    inner: Any = task.get_coro()
+    while inner is not None:
+        frame = getattr(inner, "cr_frame", None) or getattr(inner, "gi_frame", None)
+        if frame is not None:
+            places.append(f"{Path(frame.f_code.co_filename).name}:{frame.f_lineno} {frame.f_code.co_name}")
+        inner = getattr(inner, "cr_await", None) or getattr(inner, "gi_yieldfrom", None)
+    return " > ".join(places)
+
+
+async def _close(resource: Page | BrowserContext | Browser) -> None:
+    """Close it, but don't wait for a browser that no longer answers.
+
+    Playwright's driver ends its browsers when it exits, by force after 30 seconds.
+    """
+    try:
+        async with asyncio.timeout(_CLOSE_LIMIT_S):
+            await resource.close()
+    except TimeoutError:
+        LOGGER.warning("The browser didn't close its %s in time", type(resource).__name__)
 
 
 async def _capture_tiles(config: CaptureConfig, settings: Settings) -> CaptureResult:
@@ -703,9 +759,9 @@ async def _capture_tiles(config: CaptureConfig, settings: Settings) -> CaptureRe
                                 context, config, settings.storage.profiles_root
                             )
                     finally:
-                        await context.close()
+                        await _close(context)
             finally:
-                await browser.close()
+                await _close(browser)
 
     capture_ms = int((time.perf_counter() - start) * 1000)
     ocr_cfg = getattr(settings, "ocr", None)
@@ -934,7 +990,7 @@ async def _perform_viewport_sweeps(
                     return result
         raise RuntimeError("The main document kept changing during capture; refusing mixed-document evidence")
     finally:
-        await page.close()
+        await _close(page)
 
 
 @dataclass(slots=True)
@@ -1713,7 +1769,11 @@ async ({ busyTimeoutMs, quietWindowMs }) => {
     await new Promise((r) => setTimeout(r, 25));
   }
 
-  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  // A page that isn't drawn gets no animation frames.
+  await Promise.race([
+    new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+    new Promise((r) => setTimeout(r, 1000)),
+  ]);
   const remainingBusy = hasBusy();
   return {
     supported: true,
@@ -2216,7 +2276,7 @@ async def _launch_browser(
                     return context.measureText('Capture text 7319').width;
                 }""")
             finally:
-                await probe.close()
+                await _close(probe)
             if not isinstance(width, (int, float)) or width <= 0:
                 raise ValueError(
                     "Browser fonts cannot render text; configure PLAYWRIGHT_FONTCONFIG_FILE"
@@ -2230,7 +2290,7 @@ async def _launch_browser(
             return browser, selected, actual_transport
         except BaseException as exc:
             if browser is not None:
-                await browser.close()
+                await _close(browser)
             if not isinstance(exc, Exception):
                 raise
             failures.append(f"{selected}: {exc}")
@@ -2298,7 +2358,8 @@ async def _save_profile_context(
         return "unavailable"
     cancelled = False
     try:
-        state = await context.storage_state(indexed_db=True)
+        async with asyncio.timeout(_STAGE_LIMIT_S / 4):
+            state = await context.storage_state(indexed_db=True)
         # A cancelled to_thread call keeps writing. Drain it before releasing
         # the browser slot or completing cleanup, including repeated cancels.
         task = asyncio.create_task(asyncio.to_thread(publish_profile, profiles_root, snapshot, state))

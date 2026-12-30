@@ -320,6 +320,36 @@ async def test_repeated_capture_cancellation_keeps_browser_slot_until_driver_cle
         capacity.close()
 
 
+@pytest.mark.parametrize("finished", [True, False])
+async def test_browser_that_never_closes_neither_costs_the_result_nor_keeps_the_slot(
+    browser_capture_controls, monkeypatch, finished,
+):
+    from app import capture as capture_module
+
+    control = browser_capture_controls
+    capacity = SharedResourceCapacity(control.settings.storage.db_path, 1, resource="browser")
+    monkeypatch.setattr(capture_module, "_CLOSE_LIMIT_S", 0.1)
+    monkeypatch.setattr(capture_module, "_STAGE_LIMIT_S", 0.5)
+    control.release_close.clear()
+    if finished:
+        control.finish.set()
+    try:
+        capture = capture_module.capture_tiles(capture_module.CaptureConfig(url="https://example.com/stuck"))
+        if finished:
+            assert (await asyncio.wait_for(capture, 5)).dom_snapshot == b"fixture"
+        else:
+            with pytest.raises(capture_module.CaptureStalledError, match="while it was starting"):
+                await asyncio.wait_for(capture, 5)
+        assert control.drivers == 0
+        lease = capacity.try_acquire()
+        assert lease is not None
+        lease.close()
+    finally:
+        control.finish.set()
+        control.release_close.set()
+        capacity.close()
+
+
 async def test_browser_limit_conflict_refuses_before_playwright_and_failure_releases_slot(
     browser_capture_controls,
 ):
