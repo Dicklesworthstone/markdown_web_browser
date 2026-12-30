@@ -80,7 +80,7 @@ async def test_real_viewport_sweeps_reach_content_and_obey_budget(
         mask_selectors=[],
         shrink_retry_limit=1,
         blocklist_config=BlocklistConfig("fixture-v1", (), {}),
-        warning_settings=WarningSettings(2, 2, 1, 0.5, 0.95, 4),
+        warning_settings=WarningSettings(2, 2, 1, 0.5),
     )
     tiles, stats, user_agent, hits, warnings, dom, failures, markers = result
     assert [tile.viewport_y_offset for tile in tiles] == expected_offsets
@@ -138,7 +138,7 @@ async def test_real_scroll_snap_uses_observed_offsets_without_inventing_overlap(
         mask_selectors=[],
         shrink_retry_limit=1,
         blocklist_config=BlocklistConfig("fixture-v1", (), {}),
-        warning_settings=WarningSettings(2, 2, 1, 0.5, 0.95, 4),
+        warning_settings=WarningSettings(2, 2, 1, 0.5),
         _artifacts_out=artifacts,
     )
     assert [tile.viewport_y_offset for tile in tiles] == [0, 240, 480, 720]
@@ -193,7 +193,7 @@ async def test_sweeps_retain_observed_link_targets_after_base_and_dom_change(
         mask_selectors=[],
         shrink_retry_limit=1,
         blocklist_config=BlocklistConfig("fixture-v1", (), {}),
-        warning_settings=WarningSettings(2, 2, 1, 0.5, 0.95, 4),
+        warning_settings=WarningSettings(2, 2, 1, 0.5),
         _artifacts_out=artifacts,
     )
     anchors = [
@@ -250,7 +250,7 @@ async def _capture_rows(context: BrowserContext, fixture: Path, bar: str, count:
             CaptureConfig(url=fixture.as_uri(), viewport_width=320, viewport_height=400, device_scale_factor=1),
             viewport_overlap_px=60, tile_overlap_px=60, target_long_side_px=1288, settle_ms=10, max_steps=20,
             mask_selectors=[], shrink_retry_limit=1, blocklist_config=BlocklistConfig("fixture-v1", (), {}),
-            warning_settings=WarningSettings(2, 2, 1, 0.5, 0.95, 99), _artifacts_out=artifacts,
+            warning_settings=WarningSettings(2, 2, 1, 0.5), _artifacts_out=artifacts,
         )
     columns = [
         [tuple(image.getpoint(40, y)[:3]) for y in range(image.height)]
@@ -314,7 +314,7 @@ async def test_screenshot_mask_changes_pixels_without_hiding_surrounding_content
         mask_selectors=["#volatile"] if masked else [],
         shrink_retry_limit=1,
         blocklist_config=BlocklistConfig("fixture-v1", (), {}),
-        warning_settings=WarningSettings(2, 2, 1, 0.5, 0.95, 4),
+        warning_settings=WarningSettings(2, 2, 1, 0.5),
     )
     assert stats.sweep_count == 1
     assert len(tiles) == 1

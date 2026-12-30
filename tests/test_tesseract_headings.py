@@ -406,6 +406,37 @@ def test_a_table_cut_by_a_tile_continues_without_half_or_repeated_rows():
     )
 
 
+def test_a_table_at_the_edge_of_a_tile_is_read_where_it_is_whole():
+    # The second tile begins below the frame of the table and one pixel into its first row.
+    boxes = _table(("Ticket", "Price"), ("Day ticket", "13 dollars"), top=479)
+    boxes[0]["css_box"].update(y=470, height=135)
+    first = (0, [("Before", 60, 440), ("T1cke7 >260 Pr1cc", 60, 500), ("Dav t1ckct >260 l3 do11ars", 60, 560)])
+    text, _ = _assemble(boxes, first, (480, [
+        ("Ticket >260 Price", 60, 20), ("Day ticket >260 13 dollars", 60, 80), ("After", 50, 200),
+    ]))
+    assert text == "Before\n\n| Ticket | Price |\n| --- | --- |\n| Day ticket | 13 dollars |\n\nAfter"
+    # If the second tile can't read it either, its words are still there, and only once.
+    text, _ = _assemble(boxes, first, (480, [("Sold out >260 today", 60, 20), ("Come back >260 tomorrow", 60, 80)]))
+    assert text.split() == "Before Sold out today Come back tomorrow".split()
+    # Without a next tile this is all there is.
+    text, _ = _assemble(boxes, first)
+    assert text.split() == "Before T1cke7 Pr1cc Dav t1ckct l3 do11ars".split()
+
+
+def test_a_table_that_cannot_be_read_stays_apart_from_the_text_around_it():
+    boxes = [
+        _element("p", "In 2012 a group of people wrote down the rules.", 50, 100, 800, 120, breaks=[]),
+        *_table(("Extension", ".md"), ("Type", "text"), top=100, x=(500, 650, 850), head=False),
+    ]
+    text, _ = _assemble(boxes, (0, [
+        ("In 2012 a group of >510 Fxtcnsi0n >660 rnd", 60, 120), ("people wrote down >510 Tvqe >660 tcxt", 60, 160),
+        ("the rules.", 60, 190),
+    ]))
+    lines = [line for line in text.splitlines() if line]
+    assert lines[0] == "In 2012 a group of people wrote down the rules."
+    assert " ".join(lines[1:]).split() == "Fxtcnsi0n rnd Tvqe tcxt".split()
+
+
 def test_columns_are_read_one_after_the_other():
     boxes = [
         _element("h3", "Two keys", 50, 100, 300, 30), _element("p", "Dangerous commands wait until a second agent signs off.", 50, 140, 300, 80),

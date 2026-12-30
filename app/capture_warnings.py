@@ -155,18 +155,4 @@ def build_sweep_warning(
             )
         )
 
-    if (
-        overlap_pairs >= settings.seam_warning_min_pairs
-        and settings.seam_warning_ratio > 0
-        and overlap_match_ratio >= settings.seam_warning_ratio
-    ):
-        warnings.append(
-            CaptureWarningEntry(
-                code="duplicate-seam",
-                message="High overlap match ratio suggests duplicate tiling seams.",
-                count=overlap_pairs,
-                threshold=settings.seam_warning_ratio,
-            )
-        )
-
     return warnings

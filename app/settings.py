@@ -182,8 +182,6 @@ class WarningSettings:
     video_warning_threshold: int
     shrink_warning_threshold: int
     overlap_warning_ratio: float
-    seam_warning_ratio: float
-    seam_warning_min_pairs: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -618,8 +616,6 @@ def get_settings(env_path: str = ".env") -> Settings:
         video_warning_threshold=_int(cfg, "VIDEO_WARNING_THRESHOLD", default=2),
         shrink_warning_threshold=_int(cfg, "SCROLL_SHRINK_WARNING_THRESHOLD", default=1),
         overlap_warning_ratio=_float(cfg, "OVERLAP_WARNING_RATIO", default=0.65),
-        seam_warning_ratio=_float(cfg, "SEAM_WARNING_RATIO", default=0.9),
-        seam_warning_min_pairs=_int(cfg, "SEAM_WARNING_MIN_PAIRS", default=5),
     )
     dedup_settings = DeduplicationSettings(
         enabled=_bool(cfg, "DEDUP_ENABLED", default=True),

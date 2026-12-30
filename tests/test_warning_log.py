@@ -15,8 +15,6 @@ class _DummyWarnings:
     video_warning_threshold = 2
     shrink_warning_threshold = 1
     overlap_warning_ratio = 0.65
-    seam_warning_ratio = 0.9
-    seam_warning_min_pairs = 5
 
 
 def _settings_with_log(path):
@@ -85,6 +83,21 @@ def test_append_warning_log_skips_when_empty(monkeypatch, tmp_path):
     )
 
     assert not log_path.exists()
+
+
+def test_append_warning_log_records_only_seams_that_do_not_fit(monkeypatch, tmp_path):
+    log_path = tmp_path / "warnings.jsonl"
+    monkeypatch.setattr("app.warning_log.get_settings", lambda: _settings_with_log(log_path))
+
+    class Manifest:
+        def __init__(self, ratio: float) -> None:
+            self.overlap_match_ratio = ratio
+            self.sweep_stats = {"overlap_pairs": 40, "overlap_match_ratio": ratio}
+
+    append_warning_log(job_id="run-fits", url="https://example.com", manifest=Manifest(1.0))
+    assert not log_path.exists()
+    append_warning_log(job_id="run-torn", url="https://example.com", manifest=Manifest(0.5))
+    assert json.loads(log_path.read_text())["job_id"] == "run-torn"
 
 
 def test_append_warning_log_records_validation_failures_without_other_warnings(

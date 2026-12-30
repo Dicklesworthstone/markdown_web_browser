@@ -140,7 +140,7 @@ async def _sweep_geometry_fixture(page: _FakePage, monkeypatch, *, retries: int 
         mask_selectors=(),
         shrink_retry_limit=retries,
         blocklist_config=BlocklistConfig("test", (), {}),
-        warning_settings=WarningSettings(3, 2, 1, 0.6, 0.8, 1),
+        warning_settings=WarningSettings(3, 2, 1, 0.6),
     )
 
 
@@ -282,7 +282,7 @@ async def test_multitile_sweeps_only_emit_new_rows_and_the_seam(monkeypatch, max
         mask_selectors=(),
         shrink_retry_limit=1,
         blocklist_config=BlocklistConfig("test", (), {}),
-        warning_settings=WarningSettings(3, 2, 1, 0.6, 0.8, 1),
+        warning_settings=WarningSettings(3, 2, 1, 0.6),
     )
     assert stats.truncated_by_max_steps == (max_steps == 1)
     assert ("max-sweeps-truncated" in {w.code for w in warnings}) == (max_steps == 1)
@@ -341,7 +341,7 @@ async def test_selected_reading_pane_pixels_reach_bottom_without_sidebar_repetit
         viewport_overlap_px=60, tile_overlap_px=20 * dpr, target_long_side_px=160 * dpr,
         settle_ms=1, max_steps=max_steps, mask_selectors=(), shrink_retry_limit=1,
         blocklist_config=BlocklistConfig("test", (), {}),
-        warning_settings=WarningSettings(3, 2, 1, 0.6, 0.8, 1), _artifacts_out=artifacts,
+        warning_settings=WarningSettings(3, 2, 1, 0.6), _artifacts_out=artifacts,
     )
     truncated = max_steps == 2
     assert stats.total_scroll_height == 760
@@ -409,8 +409,6 @@ async def test_perform_viewport_sweeps_handles_shrink_retry(
         video_warning_threshold=2,
         shrink_warning_threshold=1,
         overlap_warning_ratio=0.6,
-        seam_warning_ratio=0.8,
-        seam_warning_min_pairs=1,
     )
     monkeypatch.setattr(capture_module, "apply_blocklist", _stub_apply_blocklist)
     monkeypatch.setattr(capture_module, "collect_capture_warnings", _stub_collect_warnings)

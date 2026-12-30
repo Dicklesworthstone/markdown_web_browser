@@ -391,12 +391,13 @@ class _TesseractLayout:
         places = [_page_place(line, tile) for line in lines]
         tables, whole = self._read_tables(lines, blocks, tile, before, after)
         self._drop_shared(lines, places, blocks, tile, after, following)
+        areas = [rect for table, _ in self._tables if (rect := _tile_rect(table, tile))]
         pieces: list[_Piece] = []
         for line in lines:
             if line.line in tables:
                 pieces.append(tables[line.line])
             if line.words:
-                pieces.extend([line] if line.line in whole else _split_line(line, blocks, usual))
+                pieces.extend([line] if line.line in whole else _split_line(line, blocks, usual, areas))
         pieces = _attach_marks(pieces, blocks, usual)
         if any(piece.block is None for piece in pieces):
             others = self._blocks_in(tile, self._others)
@@ -616,6 +617,19 @@ class _TesseractLayout:
                         spans=[span for span, hit in zip(line.spans, hits, strict=True) if hit],
                     ) for line, hits in inside
                 ], tile, before, after)
+                # Its frame can begin above the first row.
+                rows = [rect[1] for _, row in grid for box in row if box and (rect := _tile_rect(box, tile))]
+                top = min(rows, default=area[1]) / _scale_y(tile) + tile.source_y_offset
+                if (
+                    piece is None and owed is None and id(table) not in self._written
+                    and after and after.source_y_offset <= top + 1
+                ):
+                    # Letters cut in half are misread. The next tile shows all of what this one does.
+                    self._owed[id(table)] = top
+                    piece = replace(
+                        inside[0][0], last=inside[-1][0].line, block=table, bottom=inside[-1][0].bottom,
+                        spans=[(area[0], area[2])], rows=[],
+                    )
             if piece:
                 result[piece.line] = piece
                 for line, hits in inside:
@@ -679,7 +693,7 @@ class _TesseractLayout:
             if not single or not any(id(box) in read for box, _ in boxes):
                 continue
             band = (0, min(rect[1] for rect in single), 0, max(rect[3] for rect in single))
-            if number <= written or band[1] < -1:
+            if number <= written or band[1] < -1 - _scale_y(tile):
                 # The last tile has these words, unless a tall cell only ends here.
                 if any(id(box) in read and not shows(before, rect) for box, rect in boxes):
                     return None
@@ -838,13 +852,20 @@ class _TesseractLayout:
         return output, assists, continued
 
 
-def _split_line(line: _Piece, blocks: list[tuple[_Rect, DomTextOverlay]], usual: float) -> list[_Piece]:
+def _split_line(
+    line: _Piece, blocks: list[tuple[_Rect, DomTextOverlay]], usual: float, tables: Sequence[_Rect] = (),
+) -> list[_Piece]:
     """Divide a recognized line where another block of the page begins."""
     size = max(usual, line.bottom - line.top)
     around = [entry for entry in blocks if entry[0][1] <= line.middle <= entry[0][3]]
     Owner = tuple[_Rect, DomTextOverlay] | None
     centers = [(left + right) / 2 for left, right in line.spans]
-    owners: list[Owner] = [next((e for e in around if e[0][0] <= x <= e[0][2]), None) for x in centers]
+    # The box of a paragraph also covers a table that floats beside its lines.
+    floating = [next((area for area in tables if _contains(area, x, line.middle)), None) for x in centers]
+    owners: list[Owner] = [
+        next((e for e in around if e[0][0] <= x <= e[0][2] and (area is None or _center_inside(e[0], area))), None)
+        for x, area in zip(centers, floating, strict=True)
+    ]
     items: list[Owner] = [
         next((e for e in around if e[1].source == "li" and e[0][0] <= x <= e[0][2]), None) for x in centers
     ]
@@ -881,7 +902,7 @@ def _split_line(line: _Piece, blocks: list[tuple[_Rect, DomTextOverlay]], usual:
         ):
             mark = word
             continue
-        if not pieces or mark or separate(
+        if not pieces or mark or floating[index] is not floating[index - 1] or separate(
             owner, owners[index], line.spans[index][0] - (pieces[-1].spans or line.spans[:1])[-1][1],
         ):
             pieces.append(replace(line, words=[], spans=[], mark=mark))

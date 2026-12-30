@@ -16,16 +16,12 @@ def _settings(
     video: int = 2,
     shrink: int = 1,
     overlap_ratio: float = 0.65,
-    seam_ratio: float = 0.9,
-    seam_pairs: int = 5,
 ) -> WarningSettings:
     return WarningSettings(
         canvas_warning_threshold=canvas,
         video_warning_threshold=video,
         shrink_warning_threshold=shrink,
         overlap_warning_ratio=overlap_ratio,
-        seam_warning_ratio=seam_ratio,
-        seam_warning_min_pairs=seam_pairs,
     )
 
 
@@ -57,7 +53,7 @@ async def test_collect_warning_stats_coerces_counts() -> None:
 @pytest.mark.asyncio()
 async def test_collect_capture_warnings_uses_dom_counts() -> None:
     page = _FakePage({"canvas": 3, "video": 2, "sticky": 3, "dialog": 1})
-    settings = _settings(canvas=2, video=1, seam_pairs=1)
+    settings = _settings(canvas=2, video=1)
 
     warnings = await collect_capture_warnings(page, settings=settings)
 
@@ -115,27 +111,10 @@ def test_build_sweep_warning_flags_overlap_ratio():
     assert abs(warnings[0].count - 0.5) < 1e-6
 
 
-def test_build_sweep_warning_emits_seam_warning():
-    settings = _settings(seam_ratio=0.8, seam_pairs=2)
-
-    warnings = build_sweep_warning(
+def test_screenshots_that_fit_together_are_no_warning():
+    assert not build_sweep_warning(
         shrink_events=0,
-        overlap_pairs=3,
-        overlap_match_ratio=0.9,
-        settings=settings,
+        overlap_pairs=40,
+        overlap_match_ratio=1.0,
+        settings=_settings(),
     )
-
-    assert warnings[-1].code == "duplicate-seam"
-
-
-def test_build_sweep_warning_respects_seam_thresholds():
-    settings = _settings(seam_ratio=0.95, seam_pairs=5)
-
-    warnings = build_sweep_warning(
-        shrink_events=0,
-        overlap_pairs=3,
-        overlap_match_ratio=0.9,
-        settings=settings,
-    )
-
-    assert all(w.code != "duplicate-seam" for w in warnings)

@@ -64,19 +64,10 @@ def append_warning_log(
         shrank = int(sweep_stats.get("shrink_events") or 0) > 0
         should_log = retried or shrank
     if not should_log and sweep_stats and overlap_ratio is not None:
-        overlap_pairs = int(sweep_stats.get("overlap_pairs") or 0)
-        warn_cfg = settings.warnings
-        seam_condition = (
-            warn_cfg.seam_warning_ratio > 0
-            and overlap_pairs >= warn_cfg.seam_warning_min_pairs
-            and overlap_ratio >= warn_cfg.seam_warning_ratio
+        should_log = (
+            int(sweep_stats.get("overlap_pairs") or 0) > 0
+            and overlap_ratio < settings.warnings.overlap_warning_ratio
         )
-        overlap_condition = (
-            warn_cfg.overlap_warning_ratio > 0
-            and overlap_pairs > 0
-            and overlap_ratio < warn_cfg.overlap_warning_ratio
-        )
-        should_log = seam_condition or overlap_condition
 
     if not should_log:
         return

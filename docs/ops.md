@@ -183,7 +183,7 @@ the workflows converge.
     (histograms for stage timing telemetry, already bucketed for the alert budgets in PLAN §20).
   - `mdwb_dom_assist_density` (assist density per run) and `mdwb_dom_assist_reason_ratio{reason="…"}` so dashboards can alert when hybrid recovery spikes (alert when any reason ratio >0.01 for critical categories). With Tesseract the reasons `heading-h1` to `heading-h6`, `list`, `table`, `code`, `columns` and `repeated` are normal on every page: they count structure taken from the page. Leave them out of the alert, and don't use the density, which includes them.
 - `mdwb_capture_warnings_total{code="…"}` and `mdwb_blocklist_hits_total{selector="…"}` so
-  noisy overlays or duplicate seams trigger dashboards without parsing manifests.
+  noisy overlays or seams that don't match trigger dashboards without parsing manifests.
 - `mdwb_job_completions_total{state="DONE|FAILED"}` to track success rates and
   `mdwb_sse_heartbeat_total` to alert on stalled `/jobs/{id}/stream` feeds.
 - Quick smoke check (API + exporter):

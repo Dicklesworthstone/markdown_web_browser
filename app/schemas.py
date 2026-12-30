@@ -376,7 +376,7 @@ class ManifestSweepStats(BaseModel):
         default=None,
         ge=0.0,
         le=1.0,
-        description="Ratio of overlap pairs that matched (duplicate seams indicator)",
+        description="Ratio of overlap pairs that matched; 1.0 means that all screenshots fit together",
     )
     attempt_count: int = Field(default=1, ge=1, description="Total sweep attempts executed")
     abandoned_tile_count: int = Field(
