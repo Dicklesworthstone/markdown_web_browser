@@ -49,7 +49,8 @@ def validate_layout(layout: Any, markdown: str) -> None:
     if not isinstance(lines, list) or len(lines) > 20000:
         raise invalid
     for line in lines:
-        if not isinstance(line, dict) or set(line) != {"text", "left", "top", "width", "height"}:
+        # Published evidence has no word positions; they only help to assemble the text.
+        if not isinstance(line, dict) or set(line) - {"words"} != {"text", "left", "top", "width", "height"}:
             raise invalid
         if (
             not isinstance(line["text"], str) or not line["text"].strip()
@@ -58,6 +59,16 @@ def validate_layout(layout: Any, markdown: str) -> None:
             or min(line["left"], line["top"]) < 0 or min(line["width"], line["height"]) <= 0
             or line["left"] + line["width"] > layout["width"]
             or line["top"] + line["height"] > layout["height"]
+        ):
+            raise invalid
+        words = line.get("words")
+        if words is not None and (
+            not isinstance(words, list) or len(words) != len(line["text"].split())
+            or any(
+                not isinstance(word, list) or len(word) != 2 or any(type(value) is not int for value in word)
+                or word[0] < line["left"] or word[1] <= 0 or word[0] + word[1] > line["left"] + line["width"]
+                for word in words
+            )
         ):
             raise invalid
     if [line["text"] for line in lines] != [line for line in markdown.splitlines() if line]:
@@ -111,7 +122,12 @@ def _parse_tsv(output: bytes, width: int, height: int) -> TesseractResult:
         left, top = min(word[1] for word in words), min(word[2] for word in words)
         right = max(word[1] + word[3] for word in words)
         bottom = max(word[2] + word[4] for word in words)
-        lines.append({"text": text, "left": left, "top": top, "width": right - left, "height": bottom - top})
+        line: dict[str, Any] = {
+            "text": text, "left": left, "top": top, "width": right - left, "height": bottom - top,
+        }
+        if len(text.split()) == len(words):
+            line["words"] = [[word[1], word[3]] for word in words]
+        lines.append(line)
         if markdown and key[:2] != previous_paragraph:
             markdown.append("")
         markdown.append(text)
@@ -343,6 +359,12 @@ async def probe_version(
     return version
 
 
+def escape_line_starts(text: str) -> str:
+    """Keep signs and numbers at the start of a line from becoming headings or lists."""
+    text = re.sub(r"^(#{1,6}|[-+=])(?=\s|$|[-=])", r"\\\1", text, flags=re.M)
+    return re.sub(r"^(\d{1,9})([.)])(?=\s|$)", r"\1\\\2", text, flags=re.M)
+
+
 def _literal_markdown(output: bytes) -> str:
     """Keep text paragraphs without inventing source markers, links or headings."""
     text = output.decode("utf-8")
@@ -352,10 +374,8 @@ def _literal_markdown(output: bytes) -> str:
     text = re.sub(r"\n{3,}", "\n\n", text)
     text = re.sub(r"&(?=[a-zA-Z0-9#]+;)", "&amp;", text)
     text = text.replace("<", "&lt;").replace(">", "&gt;")
-    text = re.sub(r"([\\\[\]*_~|`])", r"\\\1", text)
-    text = re.sub(r"^(#{1,6}|[-+=])(?=\s|$|[-=])", r"\\\1", text, flags=re.M)
+    text = escape_line_starts(re.sub(r"([\\\[\]*_~|`])", r"\\\1", text))
     text = text.replace("$$", r"\$\$")
-    text = re.sub(r"^(\d{1,9})([.)])(?=\s|$)", r"\1\\\2", text, flags=re.M)
     # GFM also turns bare URLs and addresses into links.
     text = re.sub(r"(?i)\b(https?|ftp)://", r"\1&#58;//", text)
     text = re.sub(r"(?i)\b(www)\.", r"\1&#46;", text)

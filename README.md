@@ -112,8 +112,9 @@ The check starts the browser and reads a generated test image with Tesseract.
 Set `MDWB_TESSERACT_LANGUAGE=eng+deu` for installed English and German packs.
 Set `MDWB_OCR_BACKEND=tesseract` on the API and workers to require this engine.
 Local OCR sends no tiles to a hosted provider. Fetching the original URL still uses
-the network. Tesseract transcribes text and paragraphs and does not infer complex
-tables or describe images. A restarted job can reuse completed tiles when the pixels,
+the network. Tesseract returns plain text. On web pages, headings, lists, tables,
+paragraphs and columns come back from where the browser drew them. PDFs and scans
+stay plain text, and images aren't described. A restarted job can reuse completed tiles when the pixels,
 executable and language data match, and a new job for the same page reuses a finished
 capture under the same condition. `focr` captures are always made anew.
 
@@ -141,9 +142,11 @@ versions of the same URL and can show the screenshot behind a passage.
    The command `mdwb agent diff OLD_JOB NEW_JOB` also returns revision-bound
    commands for reading, citing and paging through changes.
 
-On web captures, Tesseract can promote a recognized line to a Markdown heading
-when it matches an unambiguous heading observed within the same screenshot.
-Scanned PDFs and offline replay retain the recognized text without this DOM step.
+On web captures with Tesseract, each recognized word is matched with the page element
+drawn around it, which gives headings, lists, tables and paragraphs. The words
+themselves stay as Tesseract read them, mistakes included. A `dom-assist` comment
+names each heading, list and table formed this way. Text that doesn't fit the page's
+elements is left as it was read. Scanned PDFs and offline replay skip this step.
 
 ### Access the Browser
 
@@ -252,7 +255,7 @@ mdwb fetch https://example.com --watch
 
 | Engine | Set up | Good for |
 |---|---|---|
-| Tesseract (default) | Nothing; it runs on your CPU | Plain text, no account, nothing leaves your machine |
+| Tesseract (default) | Nothing; it runs on your CPU | Most web pages; no account, nothing leaves your machine |
 | Hosted olmOCR | Install with `--ocr-key=KEY`, or set `OLMOCR_API_KEY` and `MDWB_OCR_BACKEND=auto` in `.env` | Tables, complex layouts |
 | Your own olmOCR server | `OCR_LOCAL_URL=http://localhost:8001` and `MDWB_OCR_BACKEND=auto` | The same on your GPU |
 | OpenAI, Anthropic, Gemini | [Native providers](docs/config.md) and `MDWB_OCR_BACKEND=auto` | Accounts you already have |

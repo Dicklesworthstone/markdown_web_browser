@@ -192,7 +192,10 @@ the saved `markdown_sha256`. Read a matching section with
 URL-encode the rendered heading text. Matching ignores case and starts at
 occurrence zero. The response includes `match_count`, the section's own body,
 up to 200 distinct outbound links, and a separate list of descendant headings.
-The endpoint returns 404 for a missing occurrence and 409 with `stale_capture`
+Tesseract returns text without links. The section then lists the page's links
+whose visible text stands in it. A link whose text occurs elsewhere too is listed
+only if the page and the article show that text equally often; otherwise you find
+it only in `/links`. The endpoint returns 404 for a missing occurrence and 409 with `stale_capture`
 when the supplied revision has changed.
 
 The heading, TOC, `/sections` and `/result.json` views share character offsets

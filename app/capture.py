@@ -1075,7 +1075,7 @@ async def _sweep_document(
     abandoned_tiles: List[TileSlice] = []
     attempt_history: list[dict[str, object]] = []
     dom_overlay_entries: list[dict[str, object]] = []
-    seen_overlay_keys: set[tuple[str, str, int, str]] = set()
+    seen_overlay: dict[tuple[str, str, int, int, str], dict[str, object]] = {}
     validation_failures: list[str] = []
     unsettled_sweeps = 0
     viewport_step = max(1, config.viewport_height - viewport_overlap_px)
@@ -1118,7 +1118,7 @@ async def _sweep_document(
         overlap_matches = 0
         previous_tile = None
         dom_overlay_entries.clear()
-        seen_overlay_keys.clear()
+        seen_overlay.clear()
         validation_failures.clear()
         unsettled_sweeps = 0
         y_offset = 0.0
@@ -1247,15 +1247,21 @@ async def _sweep_document(
             unsettled_sweeps += 1
         for box_entry in step_boxes:
             css_box = box_entry.get("css_box")
-            css_y = int(round(float(css_box.get("y", 0)))) if isinstance(css_box, dict) else 0
+            css_x, css_y = (
+                (round(float(css_box.get(side, 0))) for side in ("x", "y"))
+                if isinstance(css_box, dict) else (0, 0)
+            )
             dedup_key = (
                 str(box_entry.get("tag") or ""),
                 str(box_entry.get("text") or ""),
+                css_x,
                 css_y,
                 str(box_entry.get("resolved_href") or box_entry.get("href") or ""),
             )
-            if dedup_key not in seen_overlay_keys:
-                seen_overlay_keys.add(dedup_key)
+            if known := seen_overlay.get(dedup_key):
+                known["last_viewport_y_offset"] = box_entry["viewport_y_offset"]
+            else:
+                seen_overlay[dedup_key] = box_entry
                 dom_overlay_entries.append(box_entry)
         config.report_stage("TILING")
         # The browser clamps a final scroll to the page bottom. Keep the
@@ -1767,7 +1773,34 @@ async def _harvest_viewport_dom_overlay(
         """
 ({ yOffset, sweepIndex, dpr, pane, left, top, right, bottom, atBottom }) => {
   const selectors = 'h1,h2,h3,h4,h5,h6,p,li,figcaption,caption,pre,code,table,th,td,a,[role="heading"]';
-  const nodes = document.querySelectorAll(selectors);
+  // Other text stands in blocks too, mostly a div. Their boxes keep columns apart.
+  const blocks = new Set();
+  const parents = new Set();
+  const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    let el = walker.currentNode.parentElement;
+    if (!el || parents.has(el) || !walker.currentNode.data.trim()) continue;
+    parents.add(el);
+    if (el.closest('h1,h2,h3,h4,h5,h6,p,figcaption,caption,pre,[role="heading"],script,style,noscript')) continue;
+    while (el && /^(inline|contents)/.test(window.getComputedStyle(el).display)) el = el.parentElement;
+    if (el && !el.matches(selectors)) blocks.add(el);
+  }
+  const nodes = [...document.querySelectorAll('*')].filter((el) => blocks.has(el) || el.matches(selectors));
+  // The numbers of a list's items, as the browser counts them.
+  const lists = new Map();
+  const ordinal = (item) => {
+    const list = item.parentElement;
+    if (!lists.has(list)) {
+      const items = [...list.children].filter((el) => el.localName === 'li' && window.getComputedStyle(el).display === 'list-item');
+      let next = list.reversed && !list.hasAttribute('start') ? items.length : (list.start ?? 1);
+      lists.set(list, new Map(items.map((el) => {
+        if (el.hasAttribute('value')) next = el.value;
+        next += list.reversed ? -1 : 1;
+        return [el, list.reversed ? next + 1 : next - 1];
+      })));
+    }
+    return lists.get(list).get(item);
+  };
   const vh = window.innerHeight || 2000;
   const vw = window.innerWidth || 1280;
   const scrollY = pane ? yOffset : window.scrollY;
@@ -1792,7 +1825,8 @@ async def _harvest_viewport_dom_overlay(
     const tag = (el.tagName || '').toLowerCase();
     const href = tag === 'a' ? (el.getAttribute('href') || null) : null;
     const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
-    if (!text && !href) continue;
+    const row = tag === 'td' || tag === 'th' ? el.closest('tr') : null;
+    if (!text && !href && !row) continue;
     const cssX = Math.round((rect.left + scrollX) * 10) / 10;
     const cssY = Math.round((rect.top + scrollY) * 10) / 10;
     const cssW = Math.round(rect.width * 10) / 10;
@@ -1801,14 +1835,14 @@ async def _harvest_viewport_dom_overlay(
     const srcY = Math.round(cssY * dpr * 10) / 10;
     const srcW = Math.round(cssW * dpr * 10) / 10;
     const srcH = Math.round(cssH * dpr * 10) / 10;
-    try {
+    if (!blocks.has(el)) try {
       el.setAttribute('data-mdwb-css-y', String(cssY));
       el.setAttribute('data-mdwb-css-h', String(cssH));
       el.setAttribute('data-mdwb-src-y', String(srcY));
       el.setAttribute('data-mdwb-src-h', String(srcH));
     } catch (_e) {}
     const role = el.getAttribute('role');
-    const source = role === 'heading' ? "[role='heading']" : tag;
+    const source = role === 'heading' ? "[role='heading']" : blocks.has(el) ? 'block' : tag;
     let resolvedHref = null;
     if (href) {
       try {
@@ -1816,10 +1850,19 @@ async def _harvest_viewport_dom_overlay(
         if (targetUrl.length <= 16384) resolvedHref = targetUrl;
       } catch (_e) {}
     }
+    let marker = null;
+    if (tag === 'li' && style.display === 'list-item') {
+      const own = window.getComputedStyle(el, '::marker').content;
+      marker = own && own !== 'normal' ? 'none'
+        : style.listStyleImage !== 'none' ? 'image'
+        : /^decimal/.test(style.listStyleType) ? `${ordinal(el)}.` : style.listStyleType;
+    }
     results.push({
       tag,
       source,
-      text: text.slice(0, 500),
+      ...(marker && { marker }),
+      ...(row && { cell: [row.rowIndex, el.cellIndex, el.colSpan, el.rowSpan] }),
+      text: text.slice(0, source === 'block' ? 80 : 500),
       href,
       resolved_href: resolvedHref,
       document_url: document.URL,

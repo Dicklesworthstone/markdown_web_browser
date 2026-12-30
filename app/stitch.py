@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field, replace
 import difflib
 import math
 import re
-from typing import Iterator, Sequence
+from typing import Any, Iterator, Sequence, cast
 from urllib.parse import quote_plus
 
 from app.dedup import (
@@ -238,7 +238,8 @@ class _TesseractHeadings:
 
     def match(
         self, lines: list[str], tile: TileSlice | None, protected: set[int],
-    ) -> dict[str, int]:
+    ) -> dict[int, int]:
+        """Return the level of each line that is a heading, by line number."""
         if not self._boxes or tile is None or tile.coordinate_space.startswith("PDF page "):
             return {}
         unique: dict[str, int] = {}
@@ -247,7 +248,7 @@ class _TesseractHeadings:
             if key in self._boxes:
                 unique[key] = -1 if key in unique else index
 
-        matches: dict[str, int] = {}
+        matches: dict[int, int] = {}
         for key, index in unique.items():
             # A title can run directly into its first body line in Tesseract,
             # but a line inside a paragraph may simply be wrapped prose.
@@ -263,12 +264,543 @@ class _TesseractHeadings:
                 continue
             if not _heading_inside_tile(box, tile):
                 continue
-            line = lines[index]
-            if re.search(r"\s#+$", line):  # ATX closing hashes would hide visible text.
+            if re.search(r"\s#+$", lines[index]):  # ATX closing hashes would hide visible text.
                 continue
-            matches[line] = int(box.source[1])
+            matches[index] = int(box.source[1])
             self._seen.add(id(box))
         return matches
+
+
+_Rect = tuple[float, float, float, float]  # left, top, right, bottom in tile pixels
+
+
+@dataclass(slots=True)
+class _Piece:
+    """Words of a recognized line that belong to one part of the page."""
+
+    line: int  # numbers of its first and last recognized line
+    last: int
+    words: list[str]
+    spans: list[tuple[float, float]]  # left and right end of each word in tile pixels
+    top: float
+    bottom: float
+    block: DomTextOverlay | None = None
+    item: DomTextOverlay | None = None
+    mark: str = ""  # the bullet or number of a list item, as it was read
+    level: int = 0  # of a heading
+    rows: list[str] | None = None  # of a table
+    continued: bool = False  # the table began in an earlier tile
+    beside: bool = False  # another block was read in the same line
+    kept: bool = False  # an earlier tile left these words to this one
+
+    @property
+    def text(self) -> str:
+        return " ".join(self.words)
+
+    @property
+    def middle(self) -> float:
+        return (self.top + self.bottom) / 2
+
+
+class _TesseractLayout:
+    """Recover headings, lists, tables and paragraphs from where the recognized words are.
+
+    A word belongs to the smallest captured element around it. The words stay as they
+    were read. Only a list's bullet, for which Tesseract returns some similar sign, is
+    replaced, and a table row cut by the edge of a tile is left to the tile that shows
+    all of it.
+    """
+
+    def __init__(self, overlays: Sequence[DomTextOverlay] | None) -> None:
+        elements = [box for box in overlays or () if _page_rect(box)]
+        self._blocks = [
+            box for box in elements if re.fullmatch(r"h[1-6]|p|li|pre|caption|figcaption|block", box.source)
+        ]
+        self._order = {id(box): number for number, box in enumerate(self._blocks)}
+        self._tables = _data_tables(elements)
+        self._headings: set[int] = set()
+        # What is written of a table: its last row, its header and the columns without any text.
+        self._written: dict[int, tuple[int, list[str], set[int]]] = {}
+        self._owed: dict[int, float] = {}  # table: where the rows left to the next tile begin
+        self._plain: set[int] = set()  # tables that stay as they were read
+
+    def plan(
+        self, texts: list[str], layout: dict[str, Any], tile: TileSlice,
+        before: TileSlice | None, after: TileSlice | None,
+    ) -> list[_Piece] | None:
+        """Divide the recognized lines of one tile among the elements of the page."""
+        rows = layout["lines"]
+        if not rows or [row["text"] for row in rows] != texts:
+            return None
+        lines = []
+        for number, row in enumerate(rows):
+            spans = row.get("words")
+            lines.append(_Piece(
+                number, number, row["text"].split() if spans else [row["text"]],
+                [(left, left + width) for left, width in spans or [[row["left"], row["width"]]]],
+                row["top"], row["top"] + row["height"],
+            ))
+        usual = sorted(row["height"] for row in rows)[len(rows) // 2]
+        blocks = [
+            (rect, box) for box in self._blocks
+            if (rect := _tile_rect(box, tile)) and rect[3] > 0 and rect[1] < tile.height
+            # A menu that stays on screen is elsewhere in every screenshot.
+            and (box.seen is None or box.seen[0] <= tile.viewport_y_offset <= box.seen[1])
+        ]
+        tables, whole = self._read_tables(lines, blocks, tile, before, after)
+        pieces: list[_Piece] = []
+        for line in lines:
+            if line.line in tables:
+                pieces.append(tables[line.line])
+            if line.words:
+                pieces.extend([line] if line.line in whole else _split_line(line, blocks, usual))
+        return self._join_headings(self._in_page_order(_attach_marks(pieces, blocks, usual)), tile)
+
+    def _in_page_order(self, pieces: list[_Piece]) -> list[_Piece]:
+        """Where blocks stand side by side, finish one before the next begins."""
+        result: list[_Piece] = []
+        run: list[tuple[int, _Piece]] = []
+        for piece in pieces:
+            order = self._order.get(id(piece.block))
+            if piece.beside or (run and order is not None and any(order == other for other, _ in run)):
+                run.append((run[-1][0] if order is None and run else order or 0, piece))
+                continue
+            result.extend(entry for _, entry in sorted(run, key=lambda entry: entry[0]))
+            run = []
+            result.append(piece)
+        return [*result, *(entry for _, entry in sorted(run, key=lambda entry: entry[0]))]
+
+    def _join_headings(self, pieces: list[_Piece], tile: TileSlice) -> list[_Piece]:
+        result: list[_Piece] = []
+        index = 0
+        while index < len(pieces):
+            piece, box = pieces[index], pieces[index].block
+            index += 1
+            if box and box.source[0] == "h" and id(box) not in self._headings and _heading_inside_tile(box, tile):
+                end = index
+                while end < len(pieces) and pieces[end].block is box:
+                    end += 1
+                text = " ".join(part.text for part in pieces[index - 1:end])
+                # ATX closing hashes would hide visible text.
+                if _agree(text, _literal(box.text)) and not re.search(r"\s#+$", text):
+                    self._headings.add(id(box))
+                    piece = replace(piece, last=pieces[end - 1].last, words=[text], level=int(box.source[1]))
+                    index = end
+            result.append(piece)
+        return result
+
+    def _read_tables(
+        self, lines: list[_Piece], blocks: list[tuple[_Rect, DomTextOverlay]], tile: TileSlice,
+        before: TileSlice | None, after: TileSlice | None,
+    ) -> tuple[dict[int, _Piece], set[int]]:
+        """Take the words of tables out of the lines. Return the tables by the line they
+        begin in, and the lines of tables that can't be read and stay as they are."""
+        result: dict[int, _Piece] = {}
+        unread: set[int] = set()
+        for table, grid in self._tables:
+            area = _tile_rect(table, tile)
+            if area is None or area[3] <= 0 or area[1] >= tile.height:
+                continue
+            captions = [rect for rect, box in blocks if box.source == "caption" and _center_inside(rect, area)]
+            inside: list[tuple[_Piece, list[bool]]] = []
+            for line in lines:
+                hits = [
+                    _contains(area, (left + right) / 2, line.middle)
+                    and not any(_contains(rect, (left + right) / 2, line.middle) for rect in captions)
+                    for left, right in line.spans
+                ]
+                if any(hits):
+                    inside.append((line, hits))
+            if not inside:
+                continue
+            owed = self._owed.pop(id(table), None)
+            piece = None
+            if id(table) not in self._plain and inside[0][0].line not in result:
+                piece = self._read_table(table, grid, [
+                    replace(
+                        line, words=[word for word, hit in zip(line.words, hits, strict=True) if hit],
+                        spans=[span for span, hit in zip(line.spans, hits, strict=True) if hit],
+                    ) for line, hits in inside
+                ], tile, before, after)
+            if piece:
+                result[piece.line] = piece
+                for line, hits in inside:
+                    line.words = [word for word, hit in zip(line.words, hits, strict=True) if not hit]
+                    line.spans = [span for span, hit in zip(line.spans, hits, strict=True) if not hit]
+                continue
+            self._plain.add(id(table))
+            self._owed.pop(id(table), None)
+            for line, hits in inside:
+                line.kept = owed is not None and line.middle / _scale_y(tile) + tile.source_y_offset >= owed
+                if all(hits):
+                    unread.add(line.line)
+        return result, unread
+
+    def _read_table(
+        self, table: DomTextOverlay, grid: list[tuple[int, list[DomTextOverlay | None]]],
+        lines: list[_Piece], tile: TileSlice, before: TileSlice | None, after: TileSlice | None,
+    ) -> _Piece | None:
+        """Put each word into the cell around it, or return None if the table can't be read."""
+        rects = {id(box): rect for _, row in grid for box in row if box and (rect := _tile_rect(box, tile))}
+        visible = [(rect, key) for key, rect in rects.items() if rect[3] > 0 and rect[1] < tile.height]
+        read: dict[int, list[str]] = {}
+        for line in lines:
+            edge = (line.bottom - line.top) / 2
+            for word, (left, right) in zip(line.words, line.spans, strict=True):
+                found = next(((rect, key) for rect, key in visible if _contains(rect, (left + right) / 2, line.middle)), None)
+                if found is None:
+                    return None
+                if word == r"\|" and min(left - found[0][0], found[0][2] - right) < edge:
+                    continue  # the line between two cells
+                read.setdefault(found[1], []).append(word)
+        words = Counter(word.replace("\\", "") for cell in read.values() for word in cell)
+        shown = Counter(
+            word.replace("\\", "") for _, row in grid for box in row if box and id(box) in read
+            for word in _literal(box.text).split()
+        )
+        if 2 * (words & shown).total() < words.total():
+            return None  # The page moved between its picture and its text.
+
+        def shows(other: TileSlice | None, rect: _Rect) -> bool:
+            if other is None:
+                return False
+            top, bottom = (value / _scale_y(tile) + tile.source_y_offset for value in (rect[1], rect[3]))
+            return other.source_y_offset <= top + 1 and bottom - 1 <= other.source_y_offset + other.height / _scale_y(other)
+
+        columns = range(len(grid[0][1]))
+        written, header, empty = self._written.get(id(table), (-1, [], {
+            column for column in columns
+            if not any(box and (box.text or id(box) in read) for _, row in grid for box in (row[column],))
+        }))
+        if len(columns) - len(empty) < 2 or any(
+            box and id(box) in read for _, row in grid for column, box in enumerate(row) if column in empty
+        ):
+            return None
+        continued = bool(header)
+        result: list[str] = []
+        owed: float | None = None
+        for number, row in grid:
+            boxes = [(box, rects[id(box)]) for box in row if box and id(box) in rects]
+            single = [rect for box, rect in boxes if box.cell and box.cell[3] == 1] or [rect for _, rect in boxes]
+            if not single or not any(id(box) in read for box, _ in boxes):
+                continue
+            band = (0, min(rect[1] for rect in single), 0, max(rect[3] for rect in single))
+            if number <= written or band[1] < -1:
+                # The last tile has these words, unless a tall cell only ends here.
+                if any(id(box) in read and not shows(before, rect) for box, rect in boxes):
+                    return None
+                continue
+            if band[3] > tile.height + 1:
+                if not shows(after, band):
+                    return None
+                if owed is None:
+                    owed = band[1] / _scale_y(tile) + tile.source_y_offset
+                continue
+            cells = [" ".join(read.get(id(box), [])) if box else "" for column, box in enumerate(row) if column not in empty]
+            values = "| " + " | ".join(cells) + " |"
+            written = number
+            if not header:
+                titled = number == grid[0][0] and all(box is None or box.source == "th" for box in row)
+                header = [values if titled else "|" + "  |" * len(cells), "|" + " --- |" * len(cells)]
+                if titled:
+                    continue
+            result.append(values)
+        if not result and not continued and owed is None:
+            return None  # a title without any rows
+        if owed is not None:
+            self._owed[id(table)] = owed
+        if header:
+            self._written[id(table)] = (written, header, empty)
+        new = bool(result) or (bool(header) and not continued)
+        return replace(
+            lines[0], last=lines[-1].line, rows=[*header, *result] if new else [], continued=continued, kept=new,
+        )
+
+    def render(
+        self, pieces: list[_Piece], numbers: list[int], removed: int, tile_index: int,
+    ) -> tuple[list[str], list[DomAssistEntry], bool]:
+        """Write the pieces as Markdown without the first ``removed`` lines, which the last tile has.
+
+        ``numbers`` tells where each recognized line is in the raw text with its blank lines.
+        """
+        from app.tesseract import escape_line_starts
+
+        output: list[str] = []
+        assists: list[DomAssistEntry] = []
+        indents: dict[int, int] = {}  # list item: where its text begins
+        items: list[DomTextOverlay] = []
+        previous: _Piece | None = None
+        continued = False
+
+        def write(lines: list[str], *, blank: bool, reason: str = "") -> None:
+            if blank and output:
+                output.append("")
+            if reason:
+                assists.append(DomAssistEntry(tile_index, len(output), reason, lines[0], piece.text))
+            output.extend(lines)
+
+        for piece in pieces:
+            if numbers[piece.last] < removed and not piece.kept:
+                continue
+            item, in_list = piece.item, bool(items)
+            step = numbers[piece.line] - numbers[previous.last] if previous else 1
+            gap = not 0 <= step <= 1 and not (previous and _same_paragraph(previous, piece))
+            entry = _list_item(piece) if item and id(item) not in indents else None
+            if piece.rows is not None or piece.level:
+                if piece.rows:
+                    continued = continued or (piece.continued and not output)
+                    write(piece.rows, blank=True, reason="table")
+                elif piece.level:
+                    write([f"{'#' * piece.level} {piece.text}"], blank=True, reason=f"heading-h{piece.level}")
+                indents, items = {}, []
+            elif item and entry:
+                indent = max((indents[id(box)] for box in items if _surrounds(box, item)), default=0)
+                write(
+                    [" " * indent + entry[0] + escape_line_starts(entry[1])],
+                    blank=not in_list, reason="" if in_list else "list",
+                )
+                indents[id(item)] = indent + len(entry[0])
+                items.append(item)
+            else:
+                text = escape_line_starts(f"{piece.mark} {piece.text}".strip())
+                same = previous is not None and previous.block is piece.block
+                if item and id(item) in indents:
+                    write([" " * indents[id(item)] + text], blank=gap or bool(previous and previous.item is not item))
+                else:
+                    blocks = {box.source for box in (piece.block, previous.block if previous else None) if box}
+                    beside = piece.beside or bool(previous and previous.beside)
+                    write([text], blank=bool(
+                        in_list or gap or (previous and (previous.level or previous.rows))
+                        or (not same and (beside or (len(blocks) > 1 or blocks == {"p"}) and piece.block and previous and previous.block))
+                    ))
+                    indents, items = {}, []
+            previous = piece
+        if any(piece.beside for piece in pieces):
+            assists.append(DomAssistEntry(tile_index, 0, "columns", output[0] if output else "", ""))
+        return output, assists, continued
+
+
+def _split_line(line: _Piece, blocks: list[tuple[_Rect, DomTextOverlay]], usual: float) -> list[_Piece]:
+    """Divide a recognized line where another block of the page begins."""
+    size = max(usual, line.bottom - line.top)
+    around = sorted(
+        ((rect, box) for rect, box in blocks if rect[1] <= line.middle <= rect[3]),
+        key=lambda entry: (entry[0][2] - entry[0][0]) * (entry[0][3] - entry[0][1]),
+    )
+    Owner = tuple[_Rect, DomTextOverlay] | None
+    centers = [(left + right) / 2 for left, right in line.spans]
+    owners: list[Owner] = [next((e for e in around if e[0][0] <= x <= e[0][2]), None) for x in centers]
+    items: list[Owner] = [
+        next((e for e in around if e[1].source == "li" and e[0][0] <= x <= e[0][2]), None) for x in centers
+    ]
+
+    def separate(first: Owner, second: Owner) -> bool:
+        if first is second or (first and second and first[1] is second[1]):
+            return False
+        if any(owner and owner[1].source[0] == "h" for owner in (first, second)):
+            return True
+        if not first or not second or (first[0][2] > second[0][0] + 2 and second[0][2] > first[0][0] + 2):
+            return False
+        # Short entries of a menu or a row of facts read well in one line.
+        return max(first[0][3] - first[0][1], second[0][3] - second[0][1]) > 2.8 * size
+
+    pieces: list[_Piece] = []
+    owner: Owner = None
+    mark = ""
+    for index, word in enumerate(line.words):
+        item = items[index + 1] if index + 1 < len(items) else None
+        if (
+            item and item[1].marker not in (None, "none") and _is_mark(word)
+            and item[0][0] - 4 * size <= centers[index] < item[0][0]
+        ):
+            mark = word
+            continue
+        if not pieces or mark or separate(owner, owners[index]):
+            pieces.append(replace(line, words=[], spans=[], mark=mark))
+            mark, owner = "", None
+        piece = pieces[-1]
+        piece.words.append(word)
+        piece.spans.append(line.spans[index])
+        if owner is None and owners[index]:
+            owner = owners[index]
+            piece.block = owner[1] if owner else None
+        if piece.item is None and (entry := items[index]):
+            piece.item = entry[1]
+    beside = len({id(piece.block) for piece in pieces if piece.block and not piece.mark}) > 1
+    for piece in pieces:
+        piece.beside = beside
+    return pieces
+
+
+def _attach_marks(
+    pieces: list[_Piece], blocks: list[tuple[_Rect, DomTextOverlay]], usual: float,
+) -> list[_Piece]:
+    """Give numbers and bullets that were read as lines of their own to their list items."""
+    rects = {id(box): rect for rect, box in blocks}
+    first: dict[int, _Piece] = {}
+    for piece in pieces:
+        if piece.item and piece.item.marker not in (None, "none") and not (len(piece.words) == 1 and _is_mark(piece.text)):
+            first.setdefault(id(piece.item), piece)
+    result = []
+    for piece in pieces:
+        if piece.rows is None and sum(
+            piece.top <= rect[1] + usual / 2 <= piece.bottom
+            and rect[0] - 4 * usual <= piece.spans[0][0] and piece.spans[-1][1] <= rect[0] + 2
+            for rect, box in blocks if id(box) in first
+        ) > 1:
+            continue  # the numbers of several items, read as one tall word
+        if len(piece.words) == 1 and _is_mark(piece.text) and not piece.mark:
+            target = next((
+                other for key, other in first.items()
+                if not other.mark and abs(other.middle - piece.middle) < usual / 2
+                and rects[key][0] - 4 * usual <= piece.spans[0][0] and piece.spans[0][1] <= rects[key][0] + 2
+            ), None)
+            if target:
+                target.mark = piece.text
+                continue
+        result.append(piece)
+    return result
+
+
+def _is_mark(word: str) -> bool:
+    plain = word.replace("\\", "")
+    return len(plain) <= 3 or bool(re.fullmatch(r"\(?\w{1,9}[.)]", plain))
+
+
+def _page_rect(box: DomTextOverlay) -> _Rect | None:
+    if box.x is None or box.y is None or box.width is None or box.height is None:
+        return None
+    return box.x, box.y, box.x + box.width, box.y + box.height
+
+
+def _contains(rect: _Rect, x: float, y: float) -> bool:
+    return rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3]
+
+
+def _scale_y(tile: TileSlice) -> float:
+    return (tile.scale_y or tile.scale) * tile.device_scale_factor
+
+
+def _tile_rect(box: DomTextOverlay, tile: TileSlice) -> _Rect | None:
+    """Where a captured element is in the pixels of one tile."""
+    if box.x is None or box.y is None or box.width is None or box.height is None:
+        return None
+    dpr = tile.device_scale_factor
+    factor = dpr if box.coordinate_space == "screenshot_document" else 1
+    scale_x, scale_y = (tile.scale_x or tile.scale) * dpr, _scale_y(tile)
+    left = (box.x / factor - tile.source_crop_x / dpr) * scale_x
+    top = (box.y / factor - tile.source_y_offset) * scale_y
+    rect = (left, top, left + box.width / factor * scale_x, top + box.height / factor * scale_y)
+    return rect if all(map(math.isfinite, rect)) and rect[2] > rect[0] and rect[3] > rect[1] else None
+
+
+def _center_inside(inner: _Rect, outer: _Rect) -> bool:
+    return _contains(outer, (inner[0] + inner[2]) / 2, (inner[1] + inner[3]) / 2)
+
+
+def _surrounds(outer: DomTextOverlay, inner: DomTextOverlay) -> bool:
+    a, b = _page_rect(outer), _page_rect(inner)
+    return bool(a and b) and a[0] <= b[0] + 1 and a[1] <= b[1] + 1 and b[2] <= a[2] + 1 and b[3] <= a[3] + 1
+
+
+def _literal(text: str) -> str:
+    """Page text the way recognized text is escaped."""
+    from app.tesseract import _literal_markdown
+
+    return " ".join(_literal_markdown(text.encode("utf-8", errors="replace").replace(b"\0", b"")).split())
+
+
+def _agree(read: str, shown: str) -> bool:
+    """Whether two texts are the same but for a few misread characters."""
+    return difflib.SequenceMatcher(None, read, shown, autojunk=False).ratio() >= 0.8
+
+
+def _list_item(piece: _Piece) -> tuple[str, str] | None:
+    """Return the Markdown marker and the text if a list item begins with this piece."""
+    kind = piece.item.marker if piece.item else None
+    if piece.item is None or kind is None or kind == "none":
+        return None
+    shown = _literal(piece.item.text).replace("\\", "")
+
+    def likeness(text: str) -> float:
+        text = text.replace("\\", "")
+        return difflib.SequenceMatcher(None, text, shown[:len(text)], autojunk=False).ratio() if text else 0
+
+    mark, text = piece.mark, piece.text
+    first, _, rest = text.partition(" ")
+    if not mark and _is_mark(first) and likeness(rest) > likeness(text):
+        mark, text = first, rest
+    if likeness(text) < (0.5 if piece.mark else 0.8):
+        return None
+    if re.fullmatch(r"\d{1,9}\.", kind):
+        return f"{kind} ", text
+    if kind in {"disc", "circle", "square", "image"} or not re.fullmatch(r"[a-z-]+", kind):
+        return "- ", text
+    # Markdown has no letters or Roman numerals, so those stay part of the text.
+    return ("- ", f"{mark} {text}") if mark else None
+
+
+def _same_paragraph(first: _Piece, second: _Piece) -> bool:
+    """Whether two neighboring lines are one wrapped paragraph on the page."""
+    if first.block is None or first.block is not second.block or first.block.source not in {"p", "li", "figcaption", "caption", "block"}:
+        return False
+    # Two line breaks look like two paragraphs, and a list item can hold several blocks.
+    height = max(first.bottom - first.top, second.bottom - second.top)
+    return second.top - first.bottom <= (1 if first.block.source == "li" else 1.6) * height
+
+
+def _data_tables(
+    elements: list[DomTextOverlay],
+) -> list[tuple[DomTextOverlay, list[tuple[int, list[DomTextOverlay | None]]]]]:
+    """Find the tables with data, and their rows."""
+    placed = [(cast(_Rect, _page_rect(box)), box) for box in elements if box.source == "table" or box.cell]
+    tables = [(rect, box) for rect, box in placed if box.source == "table"]
+    result = []
+    for rect, table in tables:
+        if any(other[3] - other[1] < rect[3] - rect[1] and _center_inside(other, rect) for other, _ in tables):
+            continue  # A table around other tables only arranges the page.
+        grid = _table_grid([box for cell, box in placed if box.cell and _center_inside(cell, rect)])
+        if grid:
+            result.append((table, grid))
+    return result
+
+
+def _table_grid(found: list[DomTextOverlay]) -> list[tuple[int, list[DomTextOverlay | None]]] | None:
+    """Arrange the cells of a table with data in rows, or return None for any other table."""
+    rows: dict[int, dict[int, DomTextOverlay]] = {}
+    places = 0
+    for box in found:
+        row, number, across, down = cast(tuple[int, int, int, int], box.cell)
+        places += across * down
+        if places > 100_000:
+            return None  # A page can declare any number of columns and rows.
+        if rows.setdefault(row, {}).setdefault(number, box) is not box:
+            return None  # The same cell in two places moved while the page was read.
+    used = [row for row in rows.values() if any(box.text for box in row.values())]
+    filled = {number for row in used for number, box in row.items() if box.text}
+    if not any(box.source == "th" for box in found) and (
+        len({len(row) for row in used}) != 1
+        or any(box.cell and box.cell[2:] != (1, 1) or len(box.text) > 200 for box in found)
+        or any(not box.text for row in used for number, box in row.items() if number in filled)
+    ):
+        return None  # Without header cells it may only arrange the page.
+    taken: set[tuple[int, int]] = set()
+    placed: dict[int, dict[int, DomTextOverlay]] = {}
+    for row, cells in sorted(rows.items()):
+        column = position = 0
+        for number, box in sorted(cells.items()):
+            while position < number or (row, column) in taken:  # Hidden cells aren't collected.
+                position += (row, column) not in taken
+                column += 1
+            _, _, across, down = cast(tuple[int, int, int, int], box.cell)
+            placed.setdefault(row, {})[column] = box
+            taken.update((row + r, column + c) for r in range(down) for c in range(across))
+            column += across
+            position += 1
+    width = max((column for _, column in taken), default=0) + 1
+    if not 2 <= width <= 40 or len(placed) < 2:
+        return None
+    return [(row, [cells.get(column) for column in range(width)]) for row, cells in sorted(placed.items())]
 
 
 def _heading_inside_tile(box: DomTextOverlay, tile: TileSlice) -> bool:
@@ -322,7 +854,7 @@ class DomOverlayIndex:
         self._map: dict[str, deque[DomTextOverlay]] = {}
         if overlays:
             for entry in overlays:
-                if not entry.normalized:
+                if not entry.normalized or entry.source == "block":
                     continue
                 queue = self._map.setdefault(entry.normalized, deque())
                 queue.append(entry)
@@ -497,8 +1029,12 @@ def stitch_markdown(
     job_id: str | None = None,
     deduplicate_overlaps: bool | None = None,
     tesseract_text: bool = False,
+    ocr_layouts: Sequence[dict[str, Any] | None] | None = None,
 ) -> StitchResult:
-    """Join OCR-derived Markdown segments with provenance + DOM assists."""
+    """Join OCR-derived Markdown segments with provenance + DOM assists.
+
+    ``ocr_layouts`` has the line positions Tesseract returned for each chunk.
+    """
 
     if not chunks:
         return StitchResult(markdown="", dom_assists=[], seam_marker_events=[])
@@ -518,6 +1054,7 @@ def stitch_markdown(
     fence: _Fence | None = None
     math_delimiter: str | None = None
     captured_headings = _TesseractHeadings(dom_overlays) if tesseract_text else None
+    captured_layout = _TesseractLayout(dom_overlays) if tesseract_text and dom_overlays and ocr_layouts else None
     heading_guide = HeadingGuide(dom_headings) if dom_headings and not tesseract_text else None
     overlay_index = DomOverlayIndex(dom_overlays) if dom_overlays and not tesseract_text else None
     dom_assists: list[DomAssistEntry] = []
@@ -539,11 +1076,25 @@ def stitch_markdown(
         literal, raw_protected, fence, math_delimiter = _literal_lines(
             lines, incoming_fence, incoming_math,
         )
-        titles = captured_headings.match(lines, tile, raw_protected) if captured_headings else {}
-        if titles:
-            # Only exact overlap can remove a witnessed heading. Leave the raw
-            # lines unprefixed so the following tile can still match the seam.
-            raw_protected.update(i for i, line in enumerate(lines) if line in titles)
+        layout = ocr_layouts[idx] if ocr_layouts and idx < len(ocr_layouts) else None
+        numbers = [number for number, line in enumerate(lines) if line.strip()]
+        pieces = None
+        titles: dict[int, int] = {}
+        if captured_layout and layout and tile and tiles:
+            pieces = captured_layout.plan(
+                [lines[number] for number in numbers], layout, tile, previous_tile,
+                tiles[idx + 1] if idx + 1 < len(tiles) else None,
+            )
+        if pieces:
+            titles = {
+                numbers[line]: piece.level for piece in pieces if piece.level
+                for line in range(piece.line, piece.last + 1)
+            }
+        elif captured_headings:
+            titles = captured_headings.match(lines, tile, raw_protected)
+        # Only exact overlap can remove a witnessed heading. Leave the raw
+        # lines unprefixed so the following tile can still match the seam.
+        raw_protected.update(titles)
         protected = raw_protected
         markers: list[str] = []
         # A repeated table header is structure. Comparing the entire table as
@@ -610,21 +1161,28 @@ def stitch_markdown(
                 markers.append(_format_dedup_comment(dedup_result))
 
         heading_changes: list[str] = []
-        if titles and tile:
+        assists: list[DomAssistEntry] = []
+        removed = len(raw_lines) - len(lines)
+        if pieces and tile and captured_layout:
+            lines, assists, continues = captured_layout.render(pieces, numbers, removed, tile.index)
+            continuation = continuation or continues
+        elif titles and tile:
             lines = lines.copy()
-            for index, line in enumerate(lines):
-                if level := titles.get(line):
-                    lines[index] = f"{'#' * level} {line}"
-                    reason = f"heading-h{level}"
-                    dom_assists.append(DomAssistEntry(tile.index, index, reason, line, line))
-                    markers.append(
-                        f"<!-- dom-assist: tile={tile.index}, line={index}, reason={reason} -->"
-                    )
+            for number, level in titles.items():
+                if number >= removed:
+                    line = lines[number - removed]
+                    lines[number - removed] = f"{'#' * level} {line}"
+                    assists.append(DomAssistEntry(tile.index, number - removed, f"heading-h{level}", line, line))
         elif not tesseract_text:
             lines, last_heading_level, heading_changes = _normalize_headings(
                 lines, last_heading_level, heading_guide, literal
             )
 
+        dom_assists.extend(assists)
+        markers.extend(
+            f"<!-- dom-assist: tile={assist.tile_index}, line={assist.line}, reason={assist.reason} -->"
+            for assist in assists
+        )
         if overlay_index:
             lines, assists = _apply_dom_overlays(
                 lines,

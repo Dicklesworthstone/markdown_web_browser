@@ -127,6 +127,35 @@ def test_missing_stale_and_foreign_selections_never_silently_fall_back(guide):
     assert client.get(HEADING).status_code == 404
 
 
+def test_plain_text_sections_get_the_links_seen_on_the_page(guide):
+    store, client, _ = guide
+    store.write_markdown(job_id="guide", content=(
+        "# One\n\nRead the manual\\_v2 and more.\n\n# Two\n\nRead more or\nask us. Manuals are here.\n\n"
+        "# Three\n\nSold out. Sold out.\n\n## Links Appendix\n<!-- links-appendix: total=1 -->\n- [more](/x)\n"
+    ))
+
+    def box(text, href, y, x=0, resolved=None):
+        return {
+            "tag": "a", "source": "a", "text": text, "href": href, "css_box": {"x": x, "y": y, "width": 9, "height": 9},
+            "resolved_href": resolved or f"https://docs.example.org{href}",
+        }
+
+    store.write_dom_overlay(job_id="guide", overlay=[
+        box("more", "/second", 200), box("more", "/first", 100, 50), box("manual_v2", "/manual", 100),
+        box("ask us", "/ask", 220), box("ask us", "/ask-again", 220, 90),
+        box("here", "/anywhere", 230), box("here", "/elsewhere", 900),  # one section, so both belong to it
+        box("Sold", "/sold", 300),  # one section, too
+        box("Read", "/ambiguous", 100),  # twice in the text, once on the page
+        box("Manual", "/part-of-a-word", 240), box("•", "/sign", 100), box("One", "#one", 20, resolved="https://example.org/start#one"),
+        box("out", "javascript:void(0)", 300, resolved="javascript:void(0)"),
+    ])
+    links = {s["heading"]: s["outbound_links"] for s in client.get("/jobs/guide/result.json").json()["sections"]}
+    site = "https://docs.example.org"
+    assert links["One"] == [f"{site}/first", f"{site}/manual"]
+    assert links["Two"] == [f"{site}/second", f"{site}/ask", f"{site}/ask-again", f"{site}/anywhere", f"{site}/elsewhere"]
+    assert links["Three"] == [f"{site}/sold"]
+
+
 def test_unicode_casefold_and_collision_free_anchors_for_repeated_and_multiline_titles():
     md = "# Straße\n# STRASSE\n# Test-2\n# Test\n# Test\n\n[Next](next)\nsteps\n---"
     sections = _parse_markdown_sections(md, navigation_base="https://example.org/")

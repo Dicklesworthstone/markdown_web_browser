@@ -11,6 +11,8 @@ Hybrid text recovery (bd-805) now emits DOM-assist summaries everywhere (manifes
 - `tiles_total`: total number of tiles for the run (when available) to support normalized alerting.
 - `sample`: `{tile_index, line, reason, dom_text}` for quick inspection in CLI/UI logs.
 
+With Tesseract most entries aren't repairs. `heading-h1` to `heading-h6`, `list` and `table` say where the page's own elements gave the recognized text its structure, and `columns` marks a tile in which text standing side by side was put back in page order.
+
 All fields are optional but present when the underlying data exists. Manifest snapshots now include this block even when the raw `dom_assists` list is trimmed or unavailable (cache hits, SSE snapshots, etc.).
 
 ## Consumers

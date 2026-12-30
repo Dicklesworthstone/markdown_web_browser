@@ -246,3 +246,70 @@ async def test_real_scanned_pdf_citation_and_frozen_reprocess(local, tmp_path, m
     finally:
         await manager.shutdown()
         await store.aclose()
+
+
+@pytest.mark.skipif(not shutil.which("tesseract"), reason="Optional local Tesseract unavailable")
+async def test_real_web_page_gives_agents_its_tasks_table_and_section_links(local, tmp_path, monkeypatch):
+    article = """<!doctype html><title>Harbour</title><style>body { font: 24px/1.5 sans-serif; margin: 40px }
+      td, th { border: 1px solid; padding: 10px 20px } nav { position: sticky; top: 0; background: white }</style>
+      <nav><ul><li>Departures</li></ul></nav><h1>Harbour guide</h1><p>Read the notes before you board.</p>
+      <h2>Open tasks</h2><ul><li>Renew the pier lease</li><li>Order red paint</li></ul>
+      <h2>Fares</h2><table><tr><th>Ticket</th><th>Weekday</th><th>Sunday</th></tr>
+      <tr><td>Adult</td><td>13 dollars</td><td>13 dollars</td></tr></table>
+      <p>See the <a href="/groups">group prices</a> and the <a href="#top">top</a>.</p>
+      <h2>Safety</h2><div>The <a href="/crew">boat crew</a> hands out life jackets.</div>
+      <div style="height: 1500px"></div><p>Thank you for reading.</p>"""
+
+    async def serve(reader, writer):
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            body = article.encode()
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+                         b"Connection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    settings = replace(
+        local, REQUIRE_API_KEY=False, NETWORK_TRUST_LOCAL_OPERATOR=True,
+        NETWORK_PRIVATE_CIDRS=("127.0.0.1/32",),
+    )
+    store = Store(StorageConfig(tmp_path / "cache", settings.storage.db_path))
+    manager = jobs.JobManager(store=store)
+    monkeypatch.setenv("REQUIRE_API_KEY", "false")
+    monkeypatch.setattr(main, "settings", settings)
+    monkeypatch.setattr(main, "store", store)
+    monkeypatch.setattr(main, "JOB_MANAGER", manager)
+    monkeypatch.setattr(jobs, "global_settings", settings)
+    monkeypatch.setattr(capture, "get_settings", lambda: settings)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+            async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
+                site = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+                response = await client.post("/jobs", json={"url": f"{site}/guide", "long_side_px": 1600})
+                assert response.is_success, response.text
+                job = response.json()["id"]
+                await _done(client, job)
+            await manager.wait_for_job_cleanup(job)
+            todos = (await client.get(f"/jobs/{job}/todos")).json()
+            assert todos["todos"] == ["Renew the pier lease", "Order red paint"], store.read_markdown(job)
+            [table] = (await client.get(f"/jobs/{job}/extract")).json()["tables"]
+            assert (table["headers"], table["rows"]) == (
+                ["Ticket", "Weekday", "Sunday"], [["Adult", "13 dollars", "13 dollars"]],
+            )
+            # The menu stays on screen, so the second screenshot has it where the first has the article.
+            article = store.read_markdown(job).partition("## Links Appendix")[0]
+            assert article.count("\n- ") == 3 and "\n\nThank you for reading." in article, article
+            for heading, links in (("Open tasks", []), ("Fares", [f"{site}/groups"]), ("Safety", [f"{site}/crew"])):
+                section = (await client.get(f"/jobs/{job}/headings/{heading}")).json()
+                assert section["outbound_links"] == links, section
+            # What only helped to put the text together isn't part of the saved evidence.
+            assert {box["source"] for box in store.read_dom_overlay(job)} >= {"h1", "li", "td", "a"}
+            assert all(box["source"] != "block" for box in store.read_dom_overlay(job))
+            assert b'"words"' not in store.resolve_artifact(job, "artifact/ocr_layout.json").read_bytes()
+            cite = await client.post(f"/jobs/{job}/cite", json={"span": "Renew the pier lease"})
+            assert cite.is_success and cite.json()["support"] == "ocr_line", cite.text
+    finally:
+        await manager.shutdown()
+        await store.aclose()

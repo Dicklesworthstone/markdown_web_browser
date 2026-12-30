@@ -59,6 +59,12 @@ class DomTextOverlay:
     width: float | None = None
     href: str | None = None
     coordinate_space: Literal["css_document", "screenshot_document"] = "css_document"
+    # The number ("3.") or list-style-type of a list item, "none" when no sign is
+    # drawn; and row, column, colspan and rowspan of a table cell.
+    marker: str | None = None
+    cell: tuple[int, int, int, int] | None = None
+    # Scroll positions of the first and last screenshot that showed it at this place.
+    seen: tuple[float, float] | None = None
 
 
 def extract_headings_from_html(html: bytes | str) -> Sequence[DomHeading]:
@@ -156,11 +162,9 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
     result: list[DomTextOverlay] = []
     for item in boxes:
         text = str(item.get("text") or "").strip()
-        if not text:
-            continue
-        normalized = normalize_heading_text(text)
-        if not normalized:
-            continue
+        normalized = normalize_heading_text(text)  # empty for other scripts than Latin
+        if not text and not item.get("cell"):
+            continue  # An empty cell still holds its place in a table.
         source = str(item.get("source") or item.get("tag") or "dom")
         src_box = item.get("screenshot_box")
         css_box = item.get("css_box")
@@ -171,6 +175,9 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
         x_val = box.get("x")
         w_val = box.get("width")
         href_raw = item.get("href")
+        marker, cell = item.get("marker"), item.get("cell")
+        first = item.get("viewport_y_offset")
+        last = item.get("last_viewport_y_offset", first)
         result.append(
             DomTextOverlay(
                 text=text,
@@ -182,6 +189,12 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
                 width=float(w_val) if isinstance(w_val, (int, float)) else None,
                 href=str(href_raw) if isinstance(href_raw, str) and href_raw else None,
                 coordinate_space="css_document" if css_coordinates else "screenshot_document",
+                marker=marker if isinstance(marker, str) else None,
+                cell=(cell[0], cell[1], cell[2], cell[3])
+                if isinstance(cell, list) and len(cell) == 4
+                and all(type(value) is int and value >= 0 for value in cell) else None,
+                seen=(float(first), float(last))
+                if isinstance(first, (int, float)) and isinstance(last, (int, float)) else None,
             )
         )
     return result

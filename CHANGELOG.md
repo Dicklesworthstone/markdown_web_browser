@@ -34,6 +34,9 @@ All notable changes to [Markdown Web Browser](https://github.com/Dicklesworthsto
 - **Refused and nonexistent addresses look alike** in capture errors and manifests, so a tenant can't list private names. Manifests count `connections_refused_or_failed`; the reasons are in the server log. That log no longer contains the query strings of page URLs.
 
 ### Tesseract
+- **Web pages keep their lists, tables, headings and paragraphs.** Bullets came out as "¢" or "e", table rows as loose lines, and wrapped sentences as two paragraphs, so `/todos` found no tasks and `/extract` no tables. Each recognized word is now matched with the page element drawn around it. Wikipedia's article on ferries has 67 headings instead of 1, and GitHub's file list is a table.
+- **Text standing side by side is no longer mixed up.** Tesseract often reads straight across two cards or columns; each is now finished before the next begins.
+- **`/headings/{heading}` lists the links of its section** for these captures too. The list was always empty.
 - **A page captured before is reused**, as with the other engines, for 24 hours if the Tesseract program and language files are still the same. Until now every capture with Tesseract was made anew. The commands and the browser page say when they show a saved copy; `--no-cache` or Refresh loads the page again.
 - **Reads pages at full resolution**: tiles were shrunk to half size for vision models first. On jeffreysprompts.com it now finds 96% of the page's words instead of 89%.
 - **Works with Tesseract 4.1.1**, the version of Ubuntu 22.04 and Enterprise Linux 9. Every capture there failed with "Unrecognized Tesseract language inventory".

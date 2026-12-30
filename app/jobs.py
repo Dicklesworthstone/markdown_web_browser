@@ -2638,9 +2638,13 @@ class JobManager:
                 source = retained_source_metadata(parse_dom_snapshot(dom), dom, source)
             except (FileNotFoundError, KeyError, OSError):
                 pass
-        sections = _parse_markdown_sections(
-            markdown, navigation_base=source.get("document_url") or source.get("requested_url") or "",
-        )
+        document_url = source.get("document_url") or source.get("requested_url") or ""
+        sections = _parse_markdown_sections(markdown, navigation_base=document_url)
+        if not any(section["outbound_links"] for section in sections):
+            try:
+                _add_observed_links(sections, self.store.read_dom_overlay(job_id), document_url)
+            except Exception as exc:
+                LOGGER.warning("Could not place the links of %s in its sections: %s", job_id, exc)
         links_raw: list[dict[str, Any]] = []
         try:
             links_payload = self.store.read_links(job_id)
@@ -4205,7 +4209,11 @@ def _persist_capture_artifacts(
     # model or contacting a provider.
     storage.write_markdown(job_id=job_id, content=markdown, index_sections=False)
     if isinstance(storage, Store):
-        storage.write_ocr_layout(job_id=job_id, layout=capture_result.ocr_layout)
+        # Word positions have done their work; citations only claim whole lines.
+        storage.write_ocr_layout(job_id=job_id, layout=[
+            {**row, "lines": [{key: value for key, value in line.items() if key != "words"} for line in row["lines"]]}
+            for row in capture_result.ocr_layout
+        ])
     try:
         count = storage.index_markdown(
             job_id=job_id, markdown=markdown,
@@ -4262,7 +4270,10 @@ def _persist_capture_source_artifacts(
             manifest.source_metadata = retained_source_metadata(
                 parse_dom_snapshot(retained), retained, manifest.source_metadata,
             )
-    storage.write_dom_overlay(job_id=job_id, overlay=capture_result.dom_overlay)
+    storage.write_dom_overlay(job_id=job_id, overlay=[
+        # Plain blocks only kept columns apart. Citations need the elements with a meaning.
+        box for box in capture_result.dom_overlay if box.get("source") != "block"
+    ])
     if capture_result.abandoned_tiles:
         artifacts = storage.write_tiles(
             job_id=job_id, tiles=capture_result.tiles,
@@ -4377,9 +4388,11 @@ def _stitch_capture_markdown(
                 dom_overlays = box_overlays
         except Exception as exc:  # pragma: no cover - defensive logging
             LOGGER.warning("Failed to parse DOM overlay boxes for %s: %s", job_id, exc)
+    layouts = {row["tile_index"]: row for row in getattr(capture_result, "ocr_layout", None) or ()}
     return stitch_markdown(
         chunks,
         capture_result.tiles,
+        ocr_layouts=[layouts.get(tile.index) for tile in capture_result.tiles] if tesseract_text else None,
         deduplicate_overlaps=False if capture_result.manifest.browser_transport == "pdfium" else None,
         tesseract_text=tesseract_text,
         dom_headings=dom_headings,
@@ -5323,6 +5336,57 @@ def _parse_markdown_sections(
                 if href not in targets:
                     targets.append(href)
     return sections
+
+
+def _add_observed_links(
+    sections: list[dict[str, Any]], boxes: Sequence[Mapping[str, Any]], base: str,
+) -> None:
+    """Give sections without Markdown links the ones seen on the page.
+
+    Plain text recognition returns no links, but the visible text of a link tells its
+    section. Text that occurs several times counts only if the page shows it as often
+    as the article; a link that can't be placed stays in the list for the whole page.
+    """
+    import bisect
+
+    from app.dom_links import _http_source_url, is_hash_route
+    from app.stitch import _literal
+
+    if not sections or not boxes:
+        return
+    texts = [" ".join(f"{section['heading']} {section['body']}".split()) for section in sections]
+    starts, position = [], 0
+    for text in texts:
+        starts.append(position)
+        position += len(text) + 1
+    article = "\n".join(texts)
+    seen: dict[str, list[tuple[float, float, str | None]]] = {}
+    for box in boxes:
+        css, raw = box.get("css_box"), box.get("href")
+        if box.get("tag") != "a" or not isinstance(css, Mapping) or not isinstance(raw, str):
+            continue
+        label = _literal(str(box.get("text") or ""))
+        if not any(char.isalnum() for char in label):
+            continue
+        page_only = raw.strip().startswith("#") and not is_hash_route(raw.strip())
+        target = None if page_only else _http_source_url(box.get("resolved_href"), base)
+        seen.setdefault(label, []).append((float(css.get("y") or 0), float(css.get("x") or 0), target))
+    for label, found in seen.items():
+        places: list[int] = []
+        start = article.find(label)
+        while start >= 0:
+            end = start + len(label)
+            if not (article[start - 1:start].isalnum() or article[end:end + 1].isalnum()):
+                places.append(bisect.bisect_right(starts, start) - 1)
+            start = article.find(label, end)
+        if len(set(places)) == 1:
+            places = places[:1] * len(found)
+        if len(places) != len(found):
+            continue
+        for index, (_, _, target) in zip(places, sorted(found, key=lambda entry: entry[:2]), strict=True):
+            targets = sections[index]["outbound_links"]
+            if target and target not in targets and len(targets) < 200:
+                targets.append(target)
 
 
 def _extract_markdown_links(markdown: str) -> list[str]:
