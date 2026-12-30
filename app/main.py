@@ -989,6 +989,7 @@ async def schema_discovery() -> dict[str, Any]:
             "mdwb jobs reprocess <job_id> [--ocr-policy] [--semantic-post/--no-semantic-post] [--no-watch] [--json]": "Reprocess frozen capture evidence as a new job; waits for completion by default.",
             "mdwb jobs ocr-metrics <job_id>": "OCR batch telemetry.",
             "mdwb jobs embeddings search <job_id>": "sqlite-vec section search.",
+            "mdwb agent doctor [--ocr-policy]": "Check browser, OCR engine and export on the server's machine and name what to fix.",
             "mdwb agent find <job_id> <query>": "Read each visible literal occurrence with revision-pinned pagination and citation commands.",
             "mdwb agent diff <job_a> <job_b> [--limit 10]": "Find changed sections with exact before and after quotes. Continue, read or cite each revision by its digest.",
             "mdwb agent links <job_id> [--query TEXT] [--source dom|ocr|pdf|both|other]": "Page through stored links and obtain exact follow commands without navigating.",

@@ -350,16 +350,7 @@ def _check_server(settings: APISettings) -> _Check:
     return _Check("Server", True, f"running at {address}")
 
 
-@cli.command()
-def doctor(
-    ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy", help="Check this OCR policy instead of the configured one."),
-    json_output: bool = typer.Option(False, "--json", help="Print the checks as JSON."),
-) -> None:
-    """Check that this machine can capture, read and export pages.
-
-    Starts the browser, reads a small test image and renders a test document. A
-    hosted OCR provider receives that one image. Exits 1 if a check fails.
-    """
+def _check_machine(ocr_policy: str | None) -> list[_Check]:
     import asyncio
     import logging
 
@@ -379,7 +370,20 @@ def doctor(
             await _check_browser(settings), await _check_ocr(settings), await _check_exports(settings),
         ]
 
-    checks = [*asyncio.run(machine()), _check_server(_load_env_settings())]
+    return [*asyncio.run(machine()), _check_server(_load_env_settings())]
+
+
+@cli.command()
+def doctor(
+    ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy", help="Check this OCR policy instead of the configured one."),
+    json_output: bool = typer.Option(False, "--json", help="Print the checks as JSON."),
+) -> None:
+    """Check that this machine can capture, read and export pages.
+
+    Starts the browser, reads a small test image and renders a test document. A
+    hosted OCR provider receives that one image. Exits 1 if a check fails.
+    """
+    checks = _check_machine(ocr_policy)
     ok = all(check.ok is not False for check in checks)
     if json_output:
         typer.echo(json.dumps({"ok": ok, "checks": [asdict(check) for check in checks]}))
@@ -3321,6 +3325,21 @@ def _agent_submit_capture(
     )
     if outcome["data"]["snapshot"].get("cache_hit"):
         outcome["warnings"].append(SAVED_COPY_NOTICE)
+
+
+@agent_cli.command("doctor")
+def agent_doctor(
+    ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy", help="Check this OCR policy instead of the configured one."),
+    json_output: bool = typer.Option(True, "--json/--text"),
+) -> None:
+    """Check that this machine can capture, read and export pages, like `mdwb doctor`."""
+    def operation(outcome: dict[str, Any]) -> None:
+        checks = _check_machine(ocr_policy)
+        outcome["data"]["checks"] = [asdict(check) for check in checks]
+        failed = [f"{check.name}: {check.detail}" for check in checks if check.ok is False]
+        if failed:
+            raise _AgentFailure("not_ready", " | ".join(failed))
+    _run_agent("doctor", operation, json_output=json_output)
 
 
 @agent_cli.command("capture")

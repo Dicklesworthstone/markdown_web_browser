@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -14,6 +15,7 @@ import pytest
 from typer.testing import CliRunner
 
 from app.rendering import FMD_VERSION
+from app.schemas import AgentEnvelope
 from scripts import mdwb_cli
 
 REPO = Path(__file__).resolve().parents[1]
@@ -38,7 +40,7 @@ def doctor(monkeypatch, tmp_path):
         "http://user:secret@127.0.0.1:9", None, tmp_path / "warnings",
     ))
 
-    def run(*arguments: str, rendering: dict[str, Any] | None = None, **ocr: Any):
+    def run(*arguments: str, rendering: dict[str, Any] | None = None, group: tuple[str, ...] = (), **ocr: Any):
         cfg = replace(
             original,
             ocr=replace(original.ocr, **ocr),
@@ -46,7 +48,7 @@ def doctor(monkeypatch, tmp_path):
             storage=replace(original.storage, db_path=tmp_path / "runs.db"),
         )
         monkeypatch.setattr(settings_module, "get_settings", lambda: cfg)
-        result = runner.invoke(mdwb_cli.cli, ["doctor", *arguments])
+        result = runner.invoke(mdwb_cli.cli, [*group, "doctor", *arguments])
         assert "secret" not in result.output
         return result
 
@@ -68,6 +70,25 @@ def test_doctor_fails_when_the_engine_is_installed_but_cannot_read(doctor, tmp_p
     assert [(check["name"], check["ok"]) for check in report["checks"]] == [
         ("Browser", True), ("OCR", False), ("Exports", None), ("Server", None),
     ]
+
+
+def test_agents_get_the_checks_in_their_usual_envelope(doctor, tmp_path):
+    focr = _program(tmp_path / "focr", "[ \"$1\" = --version ] && echo 'focr 0.10.0' || exit 5")
+    result = doctor("--ocr-policy", "focr", group=("agent",), focr_executable=focr, focr_model="unlimited-ocr")
+    envelope = AgentEnvelope.model_validate_json(result.stdout)
+    assert (result.exit_code, envelope.verb, envelope.status) == (1, "doctor", "error")
+    assert envelope.diagnostics.error and envelope.diagnostics.error.code == "not_ready"
+    assert envelope.diagnostics.error.message.startswith("OCR: ")
+    [reading] = [check for check in envelope.data["checks"] if check["ok"] is False]
+    assert reading["name"] == "OCR" and reading["fix"]
+    if not shutil.which("tesseract"):
+        pytest.skip("Optional local Tesseract unavailable")
+    result = doctor("--ocr-policy", "tesseract", group=("agent",))
+    envelope = AgentEnvelope.model_validate_json(result.stdout)
+    assert (result.exit_code, envelope.status) == (0, "complete"), result.output
+    assert {check["name"]: check["ok"] for check in envelope.data["checks"]} == {
+        "Browser": True, "OCR": True, "Exports": None, "Server": None,
+    }
 
 
 def test_doctor_names_a_wrong_setting_instead_of_crashing():

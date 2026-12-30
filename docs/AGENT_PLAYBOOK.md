@@ -6,7 +6,9 @@
 
 `mdwb agent` provides a common result contract for `capture`, `watch`, `search`,
 `summarize`, `todos`, `extract`, and `cite`. Each command defaults to one JSON
-object on stdout. Use `--text` for human-readable output.
+object on stdout. Use `--text` for human-readable output. On the machine that runs
+the server, `mdwb agent doctor` starts the browser, reads a test image and names
+what to fix (`not_ready`).
 Set `API_BASE_URL` and `MDWB_API_KEY` in the environment, or pass `--api-base`
 to a command. Authentication and ownership checks are those of the public API.
 
