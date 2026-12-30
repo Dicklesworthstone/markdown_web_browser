@@ -37,6 +37,9 @@ All notable changes to [Markdown Web Browser](https://github.com/Dicklesworthsto
 - **Pages on Linux are drawn with the fonts they ask for.** The browser's private font settings named no replacements, so Arial, Times, Courier, `serif` and `monospace` all became one font: a typewriter font in the Docker image, a serif font on a new Ubuntu install. Pages that bring their own fonts were fine. Captures saved before this look different from new ones. On Fedora, RHEL and Arch, `install.sh` now also installs the Liberation fonts; an existing install gets them by running it again.
 
 ### Tesseract
+- **A sentence copied from the page is found and can be cited**, even if the browser wrapped it. Each paragraph is now one line, words the browser hyphenated are whole again, and the page's own line breaks stay. On twelve test pages `find` and `cite` missed a third of all eight-word quotations that Tesseract had read correctly; now they miss about 1%. The highlight covers all lines of the quotation.
+- **Text follows the order of the page.** Tesseract sometimes reads a column or a card last, so its text ended up far below. On those twelve pages 75 lines stood after text that is below them; now none does.
+- **Closed menus no longer get mixed into the text.** A menu that is transparent or folded up still has its place in the page, and visible text was taken for its entries. FastAPI's sidebar was therefore repeated on every screen.
 - **Code is a code block** with its indentation, blank lines and, if the page names it, its language. Its lines were ordinary text with escapes, so nobody could copy them and `/extract` found no code. Lines of code can be cited like other lines.
 - **A sidebar or banner that stays on screen is written once** instead of once per screenshot. It made up 39% of the text of FastAPI's tutorial.
 - **Lines at the edge of two tiles are no longer doubled or cut in half.** Twelve test pages had 145 doubled lines; 6 are left, most of which the pages themselves repeat.
@@ -52,7 +55,7 @@ All notable changes to [Markdown Web Browser](https://github.com/Dicklesworthsto
 - **Vector search no longer slows down with every saved page**: 38 ms instead of 6.5 seconds over 4,000 sections of 200 pages, and 1 ms instead of 130 ms within one page. Saved embeddings move to an ordinary table the first time the new version opens the database.
 
 ### Command line
-- **`mdwb doctor`** replaces `mdwb ocr-doctor`: it starts the browser, sends a test image through the configured OCR engine, renders an export and says how to fix what fails.
+- **`mdwb doctor`** replaces `mdwb ocr-doctor`: it starts the browser, sends a test image through the configured OCR engine, renders an export and says how to fix what fails. `mdwb agent doctor` gives agents the same result as one JSON object.
 - **`mdwb fetch --watch` and `mdwb watch` exit 1 when the capture fails** or is cancelled, and print the reason. They exited 0 before, so scripts took a failed capture for a good one. Heartbeats and provisional text appear only with `--raw`.
 - **`mdwb` waits when it reaches the rate limit**, as long as the server asks for, and then goes on. Two captures followed at the same time already need more than the default 60 requests per minute, and the command failed with "Rate limit exceeded".
 - **`mdwb serve` stops after Ctrl+C** even while its web page is open in a browser. It waited for that page's event stream forever.

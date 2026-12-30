@@ -63,6 +63,8 @@ class DomTextOverlay:
     # drawn; and row, column, colspan and rowspan of a table cell.
     marker: str | None = None
     cell: tuple[int, int, int, int] | None = None
+    # Its number among all elements of the page.
+    order: int | None = None
     # Scroll positions of the first and last screenshot that showed it at this place.
     seen: tuple[float, float] | None = None
     # It stays on screen, and an earlier screenshot showed all of it.
@@ -72,6 +74,10 @@ class DomTextOverlay:
     letter_width: float = 0
     line_height: float = 0
     language: str = ""
+    # Of text: where the page itself ends lines, in CSS pixels from the top, None if unknown;
+    # and if the browser hyphenates its words, those that have a hyphen of their own.
+    breaks: tuple[float, ...] | None = None
+    hyphenated: tuple[str, ...] | None = None
 
 
 def extract_headings_from_html(html: bytes | str) -> Sequence[DomHeading]:
@@ -188,6 +194,7 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
         left, letter, height, language = (
             item.get(name) for name in ("code_left", "letter_width", "line_height", "language")
         )
+        order, breaks, hyphenated = item.get("order"), item.get("breaks"), item.get("hyphenated")
         result.append(
             DomTextOverlay(
                 text=text,
@@ -203,6 +210,7 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
                 cell=(cell[0], cell[1], cell[2], cell[3])
                 if isinstance(cell, list) and len(cell) == 4
                 and all(type(value) is int and value >= 0 for value in cell) else None,
+                order=order if type(order) is int else None,
                 seen=(float(first), float(last))
                 if isinstance(first, (int, float)) and isinstance(last, (int, float)) else None,
                 repeated=item.get("repeated") is True,
@@ -210,6 +218,9 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
                 letter_width=float(letter) if isinstance(letter, (int, float)) else 0,
                 line_height=float(height) if isinstance(height, (int, float)) else 0,
                 language=language if isinstance(language, str) and re.fullmatch(r"[a-z0-9+#]{1,20}", language) else "",
+                breaks=tuple(map(float, breaks))
+                if isinstance(breaks, list) and all(isinstance(value, (int, float)) for value in breaks) else None,
+                hyphenated=tuple(map(str, hyphenated)) if isinstance(hyphenated, list) else None,
             )
         )
     return result

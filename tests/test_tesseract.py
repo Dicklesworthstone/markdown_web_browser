@@ -179,8 +179,22 @@ def test_ocr_line_citation_requires_unique_literal_text_and_verified_geometry():
     layout = {"tile_index": 0, "tile_sha256": tile["sha256"], **code.layout}
     assert _ocr_line_band("    row_ids[0]   = <none>", tile, [layout], code=True) == (19, 49)
     assert _ocr_line_band("row_ids[0] = <none>", tile, [layout]) is None
-    assert _ocr_line_band("<none>\nreturn", tile, [layout], code=True) is None
+    assert _ocr_line_band("<none>\n    return", tile, [layout], code=True) == (19, 100)
+    assert _ocr_line_band("<none>\nraise", tile, [layout], code=True) is None
     assert _ocr_line_band("&lt;none", tile, [layout], code=True) is None
+    # A quotation from a wrapped paragraph covers its lines, also when a divided word was joined.
+    prose = _parse_tsv(tsv(
+        "5\t1\t1\t1\t1\t1\t32\t19\t360\t30\t95\tThe pier lease ends on the se-",
+        "5\t1\t1\t1\t2\t1\t32\t70\t180\t30\t90\tcond of May",
+        "5\t1\t1\t1\t3\t1\t32\t120\t180\t30\t90\tunless renewed.",
+        "5\t1\t2\t1\t1\t1\t32\t220\t180\t30\t90\tcond of May",
+        "5\t1\t2\t1\t2\t1\t32\t270\t180\t30\t90\tunless cancelled.",
+    ), 720, 340)
+    layout = {"tile_index": 0, "tile_sha256": tile["sha256"], **prose.layout}
+    assert _ocr_line_band("ends on the second of May", tile, [layout]) == (19, 100)
+    assert _ocr_line_band("lease ends on the second of May unless renewed", tile, [layout]) == (19, 150)
+    assert _ocr_line_band("of May unless", tile, [layout]) is None  # It is there twice.
+    assert _ocr_line_band("ends on the third of May", tile, [layout]) is None
     malformed = {**layout, "lines": [{**layout["lines"][0], "top": 339}]}
     with pytest.raises(CitationError):
         _ocr_line_band("example.test", tile, [malformed])

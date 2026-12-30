@@ -143,8 +143,10 @@ versions of the same URL and can show the screenshot behind a passage.
    commands for reading, citing and paging through changes.
 
 On web captures with Tesseract, each recognized word is matched with the page element
-drawn around it, which gives headings, lists, tables, code blocks and paragraphs. The words
-themselves stay as Tesseract read them, mistakes included. A `dom-assist` comment
+drawn around it, which gives headings, lists, tables, code blocks and paragraphs. The text
+follows the order of the page. A paragraph is one line, however often the browser wrapped it,
+and a word the browser hyphenated is whole again; line breaks the page itself makes stay. The
+words themselves stay as Tesseract read them, mistakes included. A `dom-assist` comment
 names each heading, list, table and code block formed this way. A menu or bar that stays
 on screen while the page scrolls is written once. Text that doesn't fit the page's
 elements is left as it was read. Scanned PDFs and offline replay skip this step.

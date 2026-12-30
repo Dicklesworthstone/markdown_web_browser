@@ -407,6 +407,7 @@ def test_columns_are_read_one_after_the_other():
     boxes = [
         _element("h3", "Two keys", 50, 100, 300, 30), _element("p", "Dangerous commands wait until a second agent signs off.", 50, 140, 300, 80),
         _element("h3", "One memory", 450, 100, 300, 30), _element("block", "Lessons from old sessions become rules.", 450, 140, 300, 80),
+        _element("p", "The end", 50, 395, 700, 30),
     ]
     text, result = _assemble(boxes, (0, [
         ("Two keys >460 One memory", 60, 102), ("Dangerous commands >460 Lessons from old", 60, 142),
@@ -417,6 +418,47 @@ def test_columns_are_read_one_after_the_other():
         "### One memory\n\nLessons from old\nsessions become rules.\n\nThe end"
     )
     assert [assist.reason for assist in result.dom_assists] == ["heading-h3", "heading-h3", "columns"]
+
+
+def test_text_follows_the_page_when_tesseract_reads_a_column_last():
+    boxes = [
+        _element("figcaption", "A ferry in Ontario where vehicles load via the front", 450, 100, 300, 90, order=7, breaks=[]),
+        _element("p", "Every boat leaves on time.", 50, 100, 300, 60, order=4, breaks=[]),
+        _element("block", "Before the list Pier two After the list", 50, 200, 300, 90, order=9, breaks=[]),
+        _element("block", "Pier two", 60, 230, 280, 30, order=10, breaks=[]),
+        # Drawn above the others, although it comes last in the page.
+        _element("p", "Notice of today", 50, 40, 300, 30, order=20),
+    ]
+    lines = {
+        "notice": ("Notice of today", 60, 42), "one": ("Every boat", 60, 102), "two": ("leaves on time.", 60, 132),
+        "a": ("A ferry in Ontario", 460, 102), "b": ("where vehicles load", 460, 132), "c": ("via the front", 460, 162),
+        "before": ("Before the list", 60, 202), "pier": ("Pier two", 70, 232), "after": ("After the list", 60, 262),
+    }
+    expected = (
+        "Notice of today\n\nEvery boat leaves on time.\n\nA ferry in Ontario where vehicles load via the front\n\n"
+        "Before the list\n\nPier two\n\nAfter the list"
+    )
+    for order in ("notice one two before pier after a b c", "a b c notice one two before pier after", "notice one a two b c before pier after"):
+        text, _ = _assemble(boxes, (0, [lines[name] for name in order.split()]))
+        assert re.sub(r"\n+", "\n", text) == re.sub(r"\n+", "\n", expected), order
+
+
+def test_layout_tables_and_block_links_have_a_place_in_the_page():
+    essay = "The crew will hand out life jackets. Dogs stay on deck."
+    boxes = [
+        _element("table", f"Menu {essay}", 40, 90, 700, 400, order=1),
+        _element("td", "Menu", 50, 100, 100, 300, order=3, cell=[0, 0, 1, 1], breaks=[]),
+        _element("td", essay, 200, 100, 300, 160, order=4, cell=[0, 1, 1, 1], breaks=[42, 66]),
+        _element("a", "All essays", 550, 100, 150, 30, order=2, href="/all"),
+    ]
+    text, _ = _assemble(boxes, (0, [
+        ("The crew will hand", 210, 102), ("out life jackets.", 210, 132),
+        # Lines this close together look like one paragraph, but the page ended two lines here.
+        ("Dogs stay", 210, 180), ("on deck.", 210, 210),
+        ("Menu", 60, 102), ("Pictured", 60, 130), ("All essays", 560, 102),
+    ]))
+    assert text.endswith("\n\nThe crew will hand out life jackets.\n\nDogs stay on deck.")
+    assert text.split()[:4] == ["All", "essays", "Menu", "Pictured"]
 
 
 def test_repeated_wrapped_and_annotated_titles_are_found_by_position():
@@ -448,6 +490,49 @@ def test_paragraph_breaks_follow_the_page():
     assert text == (
         "The crew will\nhand out life jackets there.\n\nDogs stay on deck.\n\nAddress line\n\nSecond part"
     )
+
+
+def test_a_wrapped_paragraph_is_one_line_and_forced_breaks_stay():
+    lines = [("The crew will hand", 60, 102), ("out life jackets.", 60, 132), ("Ask on deck", 60, 162), ("two.", 60, 192)]
+    whole = "The crew will hand out life jackets. Ask on deck two."
+
+    def read(**more):
+        return _assemble([_element("p", whole, 50, 100, 300, 120, **more)], (0, lines))[0]
+
+    assert read(breaks=[]) == whole
+    # Tesseract took a wide space for the end of the line.
+    parts = [("The crew", 60, 102), ("will hand", 200, 104), ("out life jackets.", 60, 132)]
+    assert _assemble([_element("p", whole, 50, 100, 300, 60, breaks=[])], (0, parts))[0] == "The crew will hand out life jackets."
+    # A line read across the box and what stands beside it isn't a paragraph.
+    across = [("The crew will hand >400 return 0", 60, 102), ("out life jackets.", 60, 132)]
+    assert _assemble([_element("p", whole, 50, 100, 300, 60, breaks=[])], (0, across))[0] == (
+        "The crew will hand return 0\nout life jackets."
+    )
+    assert read(breaks=[45]) == "The crew will hand out life jackets.\nAsk on deck two."
+    # A block inside of the paragraph begins and ends between two lines.
+    assert read(breaks=[60, 90]) == "The crew will hand out life jackets.\nAsk on deck\ntwo."
+    assert read() == "\n".join(text for text, _, _ in lines)  # The page didn't tell.
+
+    boxes = [
+        _element("li", "Renew the lease before May", 60, 100, 300, 60, marker="disc", breaks=[]),
+        _element("li", "1. of May: order paint", 60, 160, 300, 60, marker="disc", breaks=[]),
+    ]
+    text, _ = _assemble(boxes, (0, [
+        ("e Renew the lease", 40, 102), ("before May", 60, 132), ("e 1. of May:", 40, 162), ("order paint", 60, 192),
+    ]))
+    assert text == "- Renew the lease before May\n- 1\\. of May: order paint"
+
+
+@pytest.mark.parametrize(("first", "second", "more", "expected"), [
+    ("a two-", "cycle engine", {}, "a two-cycle engine"),
+    ("the se-", "quence ends", {"hyphenated": []}, "the sequence ends"),
+    ("a two-", "cycle engine", {"hyphenated": ["two-cycle"]}, "a two-cycle engine"),
+    ("pre-", "and post-war", {"text": "pre- and post-war"}, "pre- and post-war"),
+    ("a pier -", "closed", {"hyphenated": []}, "a pier - closed"),
+])
+def test_words_divided_at_the_end_of_a_line_are_joined(first, second, more, expected):
+    box = _element("p", more.pop("text", "Another part of a long text"), 50, 100, 300, 60, breaks=[], **more)
+    assert _assemble([box], (0, [(first, 60, 102), (second, 60, 132)]))[0] == expected
 
 
 def _code(left, *lines):
@@ -532,7 +617,7 @@ def test_lines_two_tiles_share_are_written_once():
         boxes, (0, [("at noon from", 60, 520), ("the pier on the", 60, 559)]),
         (480, [("at noon from", 60, 40), ("the pier on the >500 °", 60, 79), ("east side.", 60, 113)]),
     )
-    assert " ".join(text.split()) == "at noon from the pier on the ° east side.", text
+    assert " ".join(text.split()) == "at noon from the pier on the east side. °", text
     # Repetitions stay if someone wants them.
     text, result = _assemble(boxes, first, second, deduplicate_overlaps=False)
     assert "at noon from" in text and "at n00n from" in text and "tnc piei" in text and not result.dedup_events
@@ -579,6 +664,13 @@ async def test_real_page_keeps_its_structure():
                 <tr><td>Bicycle</td><td></td><td>4 dollars</td></tr></table>
               <div class="cards"><div>Every boat leaves on time unless the harbour master closes the port.</div>
                 <div>Tickets stay valid for one year and can be used on any of our boats.</div></div>
+              <p style="width: 330px">The office stays open until the last boat has left.<br>Ask there about lost
+                bags and coats.</p>
+              <p style="width: 200px">Our inter&shy;national&shy;ization is a two-engine boat</p>
+              <div style="position: absolute; top: 440px; left: 30px; opacity: 0"><ul><li>Deutsch</li><li>English</li></ul></div>
+              <div style="position: absolute; top: 440px; left: 30px; height: 0; overflow: hidden"><p>Closed</p></div>
+              <style>@keyframes appear { from { opacity: 0 } to { opacity: 1 } }</style>
+              <div style="position: absolute; top: 20px; left: 700px; animation: appear 900s steps(1, end)"><p>Appearing</p></div>
               <ul style="list-style: none; display: flex; gap: 20px; padding: 0"><li>Home</li><li>Contact</li></ul>
               <div class="highlight-python notranslate"><pre style="padding: 14px; background: #eee">"""
               "def fare(age):\n    if not age:\n        return 0\n\n    return 13\n</pre></div><my-notes></my-notes>")
@@ -592,6 +684,9 @@ async def test_real_page_keeps_its_structure():
             picture = await page.screenshot()
         finally:
             await browser.close()
+    # Closed menus lie over the text without being seen. The screenshot shows what is fading in.
+    found = " ".join(str(box["text"]) for box in boxes)
+    assert "Appearing" in found and not {"Deutsch", "English", "Closed"} & set(found.split())
     read = await recognize_tile(picture, executable="tesseract", language="eng", timeout_seconds=30, include_layout=True)
     tile = replace(_tile(data=picture), width=900, height=1300)
     capture = _capture(tile, boxes)
@@ -599,9 +694,10 @@ async def test_real_page_keeps_its_structure():
     text = _stitch_capture_markdown(capture_result=capture, chunks=[read.markdown], job_id="demo").markdown
     assert "# Harbour notes\n\n- Renew the pier lease\n  - Bring both copies\n- Order red paint\n7. Close the gate\n8. Ring the bell\n" in text
     assert "| Ticket | Price |\n| --- | --- |\n| Adult | 13 dollars |\n| Bicycle | 4 dollars |" in text
-    flat = " ".join(text.split())
-    assert "Every boat leaves on time unless the harbour master closes the port." in flat
-    assert "Tickets stay valid for one year and can be used on any of our boats." in flat
-    assert re.search(r"^Home Contact$", text, re.M)
+    assert "Every boat leaves on time unless the harbour master closes the port.\n" in text
+    assert "Tickets stay valid for one year and can be used on any of our boats.\n" in text
+    assert "The office stays open until the last boat has left.\nAsk there about lost bags and coats.\n" in text
+    assert "Our internationalization is a two-engine boat\n" in text
+    assert re.search(r"^Home\s+Contact$", text, re.M)
     assert "```python\ndef fare(age):\n    if not age:\n        return 0\n\n    return 13\n```" in text
     assert "3. Lower the flag\n" in text and "```\n    let  boat = 1\n```" in text, text

@@ -53,7 +53,7 @@ from app.tiler import (
 from app.worker_capacity import SharedResourceCapacity, async_capacity_slot
 
 LOGGER = logging.getLogger(__name__)
-CAPTURE_PIPELINE_VERSION = "dominant-scroll-capture-v15"
+CAPTURE_PIPELINE_VERSION = "dominant-scroll-capture-v16"
 
 # Do not spend one full network timeout per picture or per scroll step.
 _IMAGE_WAIT_PER_VIEWPORT_MS = 2000
@@ -1827,7 +1827,7 @@ async def _harvest_viewport_dom_overlay(
     while (el && /^(inline|contents)/.test(window.getComputedStyle(el).display)) el = parentOf(el);
     if (el && !el.matches(selectors)) blocks.add(el);
   }
-  const nodes = elements.filter((el) => blocks.has(el) || el.matches(selectors));
+  const nodes = [...elements.entries()].filter(([, el]) => blocks.has(el) || el.matches(selectors));
   // The numbers of a list's items, as the browser counts them.
   const lists = new Map();
   const ordinal = (item) => {
@@ -1848,17 +1848,51 @@ async def _harvest_viewport_dom_overlay(
   const memory = Symbol.for('mdwb.shown');
   if (yOffset === 0 || !(window[memory] instanceof WeakMap)) window[memory] = new WeakMap();
   const shown = window[memory];
-  const pinned = new Map();
-  const staysOnScreen = (element) => {
-    const path = [];
-    let el = element;
-    while (el && !pinned.has(el) && !/^(fixed|sticky)$/.test(window.getComputedStyle(el).position)) {
-      path.push(el);
-      el = parentOf(el);
+  // Whether something is true of an element or of anything around it.
+  const around = (isTrue) => {
+    const known = new Map();
+    return (element) => {
+      const path = [];
+      let el = element;
+      while (el && !known.has(el) && !isTrue(el)) {
+        path.push(el);
+        el = parentOf(el);
+      }
+      const found = Boolean(el) && (known.get(el) ?? true);
+      for (const inner of [...path, element]) known.set(inner, found);
+      return found;
+    };
+  };
+  const staysOnScreen = around((el) => /^(fixed|sticky)$/.test(window.getComputedStyle(el).position));
+  // Closed menus lie over the text, transparent or cut off by a parent without height.
+  // What is just fading in is in the picture, because the screenshot ends animations.
+  const moving = new Set(document.getAnimations().map((animation) => animation.effect?.target));
+  const transparent = around((el) => parseFloat(window.getComputedStyle(el).opacity) === 0 && !moving.has(el));
+  const windows = new Map([[document.body, null], [document.documentElement, null]]);
+  const windowOf = (el) => {
+    // The part of the page in which an element can show its content, null for all of it.
+    if (!el || windows.has(el)) return windows.get(el) ?? null;
+    windows.set(el, null);
+    const style = window.getComputedStyle(el);
+    let outer = style.position === 'fixed' ? null : parentOf(el);
+    while (outer && style.position === 'absolute' && window.getComputedStyle(outer).position === 'static') outer = parentOf(outer);
+    let area = windowOf(outer);
+    const [cutsX, cutsY] = [style.overflowX, style.overflowY].map((value) => value !== 'visible');
+    if ((cutsX || cutsY) && !/^(inline|contents)$/.test(style.display)) {
+      const own = el.getBoundingClientRect();
+      const [left, top, right, bottom] = area || [-Infinity, -Infinity, Infinity, Infinity];
+      area = [
+        cutsX ? Math.max(left, own.left) : left, cutsY ? Math.max(top, own.top) : top,
+        cutsX ? Math.min(right, own.right) : right, cutsY ? Math.min(bottom, own.bottom) : bottom,
+      ];
     }
-    const found = Boolean(el) && (pinned.get(el) ?? true);
-    for (const inner of [...path, element]) pinned.set(inner, found);
-    return found;
+    windows.set(el, area);
+    return area;
+  };
+  const cutOff = (el, rect) => {
+    const area = windowOf(el);
+    return Boolean(area) && (Math.min(rect.right, area[2]) - Math.max(rect.left, area[0]) <= 0
+      || Math.min(rect.bottom, area[3]) - Math.max(rect.top, area[1]) <= 0);
   };
   // Where lines of code begin inside its box, how wide a space is and how high a line:
   // these tell indentation and blank lines.
@@ -1893,6 +1927,44 @@ async def _harvest_viewport_dom_overlay(
     }
     return left === null ? {} : { code_left: round(left), letter_width: round(width), line_height: round(height) };
   };
+  // Lines that end where the page says so, measured from the top of the box: all others
+  // only end because the box is full. Without an answer, no lines may be joined.
+  const forcedBreaks = (el, box, shownText) => {
+    const breaks = [];
+    if (!shownText.includes('\\n')) return { breaks };
+    const add = (y) => breaks.push(Math.round((y - box.top) * 10) / 10);
+    const inside = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    for (let count = 0; inside.nextNode(); count++) {
+      if (count >= 5000 || breaks.length >= 1000) return {};
+      const node = inside.currentNode;
+      if (node.localName === 'br') {
+        const area = node.getBoundingClientRect();
+        if (area.height > 0) add((area.top + area.bottom) / 2);
+      } else if (node.nodeType === Node.ELEMENT_NODE) {
+        const style = window.getComputedStyle(node);
+        const area = node.getBoundingClientRect();
+        if (/^(inline|contents|none)/.test(style.display) || style.float !== 'none' || area.height <= 0
+            || /^(absolute|fixed)$/.test(style.position)
+            || /(flex|grid)$/.test(window.getComputedStyle(node.parentElement || el).display)) continue;
+        add(area.top);
+        add(area.bottom);
+      } else if (node.data.includes('\\n')
+          && /^(pre|break)/.test(window.getComputedStyle(node.parentElement || el).whiteSpace)) {
+        for (const found of node.data.matchAll(/\\n/g)) {
+          range.setStart(node, found.index);
+          range.setEnd(node, found.index + 1);
+          const area = range.getBoundingClientRect();
+          if (area.height > 0) add((area.top + area.bottom) / 2);
+          if (breaks.length >= 1000) return {};
+        }
+      }
+    }
+    return { breaks };
+  };
+  // Where the browser hyphenates words itself, the words that have a hyphen of their own.
+  const hyphenated = (style, shownText) => style.hyphens === 'auto' || shownText.includes('\\u00ad')
+    ? { hyphenated: [...new Set(shownText.match(/[^\\s-]+(?:-[^\\s-]+)+/g))].slice(0, 200).map((word) => word.slice(0, 80)) } : {};
   // Syntax highlighters keep the language in a class of the code or of what surrounds it.
   const language = (el) => {
     for (const place of [el.querySelector('code'), el, el.parentElement, el.parentElement?.parentElement]) {
@@ -1907,14 +1979,13 @@ async def _harvest_viewport_dom_overlay(
   const scrollY = pane ? yOffset : window.scrollY;
   const scrollX = typeof window.scrollX === 'number' ? window.scrollX : 0;
   const results = [];
-  for (const el of nodes) {
+  for (const [order, el] of nodes) {
     const style = window.getComputedStyle(el);
-    if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) {
-      continue;
-    }
+    if (!style || style.display === 'none' || style.visibility === 'hidden') continue;
     const rect = el.getBoundingClientRect();
     if (!rect || rect.width <= 0 || rect.height <= 0) continue;
     if (rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw) continue;
+    if (transparent(el) || cutOff(el, rect)) continue;
     if (pane) {
       if (rect.right <= left || rect.left >= right) continue;
       if (pane.contains(el)) {
@@ -1925,7 +1996,8 @@ async def _harvest_viewport_dom_overlay(
     }
     const tag = (el.tagName || '').toLowerCase();
     const href = tag === 'a' ? (el.getAttribute('href') || null) : null;
-    const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+    const shownText = el.innerText || el.textContent || '';
+    const text = shownText.replace(/\\s+/g, ' ').trim();
     const row = tag === 'td' || tag === 'th' ? el.closest('tr') : null;
     if (!text && !href && !row) continue;
     const cssX = Math.round((rect.left + scrollX) * 10) / 10;
@@ -1966,9 +2038,13 @@ async def _harvest_viewport_dom_overlay(
     results.push({
       tag,
       source,
+      order,
       ...(marker && { marker }),
       ...(repeated && { repeated }),
       ...(tag === 'pre' && { ...codeGrid(el, rect), language: language(el) }),
+      ...(/^(p|li|figcaption|caption|td|th|block)$/.test(source) && {
+        ...forcedBreaks(el, rect, shownText), ...hyphenated(style, shownText),
+      }),
       ...(row && { cell: [row.rowIndex, el.cellIndex, el.colSpan, el.rowSpan] }),
       text: text.slice(0, source === 'block' ? 80 : 500),
       href,

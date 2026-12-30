@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 import hashlib
 import io
+from itertools import accumulate
 import json
 import math
 import os
@@ -1033,9 +1034,10 @@ def _literal_span_bounds(text: str, start: int, end: int) -> bool:
 def _ocr_line_band(
     span: str, tile: dict[str, Any], layouts: list[dict[str, Any]], *, code: bool = False,
 ) -> tuple[int, int] | None:
-    """Highlight only an exact, unambiguous recognized line on this verified PNG.
+    """Highlight only exact, unambiguous recognized lines on this verified PNG.
 
     A code block has the recognized text without escapes and with its spaces restored.
+    A wrapped paragraph is one line of Markdown, so a quotation can run over several.
     """
     rows = [row for row in layouts if row.get("tile_index") == tile["index"]]
     if not rows:
@@ -1060,8 +1062,8 @@ def _ocr_line_band(
         validate_layout(layout, "\n".join(line.get("text", "") for line in lines))
     except (TesseractError, TypeError) as exc:
         raise invalid from exc
-    # Do not guess across line breaks or pick the first repeated occurrence.
-    # A line band deliberately makes no claim about individual word boxes.
+    # Do not pick the first repeated occurrence. A line band deliberately
+    # makes no claim about individual word boxes.
     matches = []
     if code:
         words = " ".join(span.split())
@@ -1074,6 +1076,19 @@ def _ocr_line_band(
                 matches.append(line)
                 break
             start = line["text"].find(span, start + 1)
+    if not matches:
+        # Joining wrapped lines can also remove the hyphen of a divided word.
+        quoted, *parts = (
+            re.sub(r"[\s-]+", "", text)
+            for text in (span, *(recognized_text(line["text"]) if code else line["text"] for line in lines))
+        )
+        whole = "".join(parts)
+        start = whole.find(quoted)
+        if quoted and start >= 0 and whole.find(quoted, start + 1) < 0:
+            ends = list(accumulate(map(len, parts)))
+            found = lines[bisect.bisect_right(ends, start) : bisect.bisect_left(ends, start + len(quoted)) + 1]
+            if len(found) > 1:
+                return min(line["top"] for line in found), max(line["top"] + line["height"] for line in found)
     if len(matches) != 1:
         return None
     line = matches[0]

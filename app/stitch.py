@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter, deque
 from dataclasses import dataclass, field, replace
 import difflib
+from heapq import heapify, heappop, heappush
 import math
 import re
 from typing import Any, Iterator, Sequence, cast
@@ -285,6 +286,7 @@ class _Piece:
     top: float
     bottom: float
     block: DomTextOverlay | None = None
+    place: DomTextOverlay | None = None  # a link or something else around it, if it has no block
     item: DomTextOverlay | None = None
     mark: str = ""  # the bullet or number of a list item, as it was read
     level: int = 0  # of a heading
@@ -350,7 +352,11 @@ class _TesseractLayout:
         self._blocks = [
             box for box in elements if re.fullmatch(r"h[1-6]|p|li|pre|caption|figcaption|block", box.source)
         ]
-        self._order = {id(box): number for number, box in enumerate(self._blocks)}
+        known = set(map(id, self._blocks))
+        self._others = [box for box in elements if id(box) not in known]
+        self._order = {
+            id(box): number if box.order is None else box.order for number, box in enumerate(elements)
+        }
         self._tables = _data_tables(elements)
         self._headings: set[int] = set()
         # What is written of a table: its last row, its header and the columns without any text.
@@ -389,17 +395,28 @@ class _TesseractLayout:
                 pieces.append(tables[line.line])
             if line.words:
                 pieces.extend([line] if line.line in whole else _split_line(line, blocks, usual))
-        pieces = self._join_headings(self._in_page_order(_attach_marks(pieces, blocks, usual)), tile)
+        pieces = _attach_marks(pieces, blocks, usual)
+        if any(piece.block is None for piece in pieces):
+            others = self._blocks_in(tile, self._others)
+            for piece in pieces:
+                if piece.block is None:
+                    x = (piece.spans[0][0] + piece.spans[-1][1]) / 2
+                    piece.place = next((box for rect, box in others if _contains(rect, x, piece.middle)), None)
+                    if piece.place and piece.place.cell:
+                        piece.block = piece.place  # of a table that only arranges the page
+        pieces = self._join_headings(self._in_page_order(pieces), tile)
         rects = {id(box): rect for rect, box in blocks}
         for piece in pieces:
             if piece.block and piece.block.source == "pre" and piece.rows is None:
                 piece.code = _code_line(piece, piece.block, rects[id(piece.block)], tile)
         return pieces, repeated
 
-    def _blocks_in(self, tile: TileSlice) -> list[tuple[_Rect, DomTextOverlay]]:
+    def _blocks_in(
+        self, tile: TileSlice, among: list[DomTextOverlay] | None = None,
+    ) -> list[tuple[_Rect, DomTextOverlay]]:
         """The elements a tile shows, the smallest first and of two with the same size the inner one."""
         blocks = [
-            (rect, box) for box in self._blocks
+            (rect, box) for box in (self._blocks if among is None else among)
             if (rect := _tile_rect(box, tile)) and rect[3] > 0 and rect[1] < tile.height
             # A menu that stays on screen is elsewhere in every screenshot.
             and (box.seen is None or box.seen[0] <= tile.viewport_y_offset <= box.seen[1])
@@ -508,18 +525,40 @@ class _TesseractLayout:
         return " ".join(dropped)
 
     def _in_page_order(self, pieces: list[_Piece]) -> list[_Piece]:
-        """Where blocks stand side by side, finish one before the next begins."""
+        """Write what stands above in the same column first, and columns in the order of the page.
+
+        Tesseract reads across columns, or puts one of them behind everything else.
+        """
+        ranks: list[tuple[int, int]] = []
+        for number, piece in enumerate(pieces):
+            # Text outside of all elements stays behind what was read before it.
+            box = piece.block or piece.place
+            ranks.append((self._order.get(id(box), ranks[-1][0] if ranks else 0), number))
+        lower: list[list[int]] = [[] for _ in pieces]
+        above = [0] * len(pieces)
+        for index, piece in enumerate(pieces):
+            left, right = piece.spans[0][0], piece.spans[-1][1]
+            for number, other in enumerate(pieces):
+                if (
+                    piece.middle < other.top and piece.bottom < other.middle
+                    and left < other.spans[-1][1] and other.spans[0][0] < right
+                ):
+                    lower[index].append(number)
+                    above[number] += 1
+        # What stands above something comes before it, wherever it is in the page.
+        for index in sorted(range(len(pieces)), key=lambda number: -pieces[number].middle):
+            ranks[index] = (min([ranks[index][0], *(ranks[number][0] for number in lower[index])]), index)
+        ready = [rank for rank in ranks if not above[rank[1]]]
+        heapify(ready)
         result: list[_Piece] = []
-        run: list[tuple[int, _Piece]] = []
-        for piece in pieces:
-            order = self._order.get(id(piece.block))
-            if piece.beside or (run and order is not None and any(order == other for other, _ in run)):
-                run.append((run[-1][0] if order is None and run else order or 0, piece))
-                continue
-            result.extend(entry for _, entry in sorted(run, key=lambda entry: entry[0]))
-            run = []
-            result.append(piece)
-        return [*result, *(entry for _, entry in sorted(run, key=lambda entry: entry[0]))]
+        while ready:
+            _, index = heappop(ready)
+            result.append(pieces[index])
+            for number in lower[index]:
+                above[number] -= 1
+                if not above[number]:
+                    heappush(ready, ranks[number])
+        return result
 
     def _join_headings(self, pieces: list[_Piece], tile: TileSlice) -> list[_Piece]:
         result: list[_Piece] = []
@@ -664,7 +703,9 @@ class _TesseractLayout:
             self._written[id(table)] = (written, header, empty)
         new = bool(result) or (bool(header) and not continued)
         return replace(
-            lines[0], last=lines[-1].line, rows=[*header, *result] if new else [], continued=continued, kept=new,
+            lines[0], last=lines[-1].line, block=table, bottom=max(line.bottom for line in lines),
+            spans=[(min(line.spans[0][0] for line in lines), max(line.spans[-1][1] for line in lines))],
+            rows=[*header, *result] if new else [], continued=continued, kept=new,
         )
 
     def _join_code(self, pieces: list[_Piece], scale_y: float) -> list[_Piece]:
@@ -720,7 +761,9 @@ class _TesseractLayout:
         for piece in self._join_code(rest, _scale_y(tile)):
             item, in_list = piece.item, bool(items)
             step = numbers[piece.line] - numbers[previous.last] if previous else 1
-            gap = not 0 <= step <= 1 and not (previous and _same_paragraph(previous, piece))
+            gap = bool(previous) and _breaks_between(previous, piece, tile) == 2 or (
+                not 0 <= step <= 1 and not (previous and _same_paragraph(previous, piece))
+            )
             entry = _list_item(piece) if item and id(item) not in indents else None
             if piece.code and piece.rows:
                 if item and entry:
@@ -751,6 +794,11 @@ class _TesseractLayout:
                 )
                 indents[id(item)] = indent + len(entry[0])
                 items.append(item)
+            elif (
+                previous and output and previous.rows is None and not previous.level
+                and (joined := _continue_line(output[-1], previous, piece, tile))
+            ):
+                output[-1] = joined
             else:
                 text = escape_line_starts(f"{piece.mark} {piece.text}".strip())
                 same = previous is not None and previous.block is piece.block
@@ -848,7 +896,7 @@ def _attach_marks(
             for rect, box in blocks if id(box) in first
         ) > 1:
             continue  # the numbers of several items, read as one tall word
-        if len(piece.words) == 1 and _is_mark(piece.text) and not piece.mark:
+        if piece.rows is None and len(piece.words) == 1 and _is_mark(piece.text) and not piece.mark:
             target = next((
                 other for key, other in first.items()
                 if not other.mark and abs(other.middle - piece.middle) < usual / 2
@@ -959,11 +1007,55 @@ def _list_item(piece: _Piece) -> tuple[str, str] | None:
 
 def _same_paragraph(first: _Piece, second: _Piece) -> bool:
     """Whether two neighboring lines are one wrapped paragraph on the page."""
-    if first.block is None or first.block is not second.block or first.block.source not in {"p", "li", "figcaption", "caption", "block"}:
+    if first.block is None or first.block is not second.block or first.block.source not in {
+        "p", "li", "figcaption", "caption", "td", "th", "block",
+    }:
         return False
     # Two line breaks look like two paragraphs, and a list item can hold several blocks.
     height = max(first.bottom - first.top, second.bottom - second.top)
     return second.top - first.bottom <= (1 if first.block.source == "li" else 1.6) * height
+
+
+def _breaks_between(first: _Piece, second: _Piece, tile: TileSlice) -> int | None:
+    """How often the page itself ends a line between two lines of one element, at most twice.
+
+    Twice makes a blank line. None means that the page didn't tell.
+    """
+    box, pitch = first.block, second.middle - first.middle
+    if box is None or box is not second.block or box.breaks is None or pitch <= 0 or not (rect := _tile_rect(box, tile)):
+        return None
+    ends = [
+        y for y in (rect[1] + value * _scale_y(tile) for value in box.breaks)
+        if first.middle - pitch / 2 < y < first.middle + 0.75 * pitch
+    ]
+    blank = any(first.top <= y <= first.bottom for y in ends) and any(first.bottom < y < second.top for y in ends)
+    return 2 if blank else min(1, len(ends))
+
+
+def _continue_line(written: str, first: _Piece, second: _Piece, tile: TileSlice) -> str | None:
+    """Add a line that only began because the last one was full, also inside of a word.
+
+    Return None if the second line isn't the rest of the first one.
+    """
+    box, text = first.block, second.text
+    # An element without text of its own shows pictures.
+    if box is None or not box.text or second.mark or first.item is not second.item or not _same_paragraph(first, second):
+        return None
+    rect, height = _tile_rect(box, tile), max(first.bottom - first.top, second.bottom - second.top)
+    if 2 * abs(second.middle - first.middle) < min(first.bottom - first.top, second.bottom - second.top):
+        # Tesseract took two parts of a line for two lines.
+        return f"{written} {text}" if first.spans[-1][1] <= second.spans[0][0] else None
+    if rect is None or _breaks_between(first, second, tile) != 0 or any(
+        piece.spans[0][0] < rect[0] - height or piece.spans[-1][1] > rect[2] + height for piece in (first, second)
+    ):
+        return None  # It was read together with what stands beside the box.
+    start, end = re.search(r"(\w+)-$", written), re.match(r"\w+", text)
+    if not start or not end or f"{start[1]}- {end[0]}" in box.text:
+        return f"{written} {text}"
+    whole = f"{start[1]}-{end[0]}"
+    if box.hyphenated is None or whole in box.text or any(whole in word for word in box.hyphenated):
+        return written + text
+    return written[:-1] + text  # The browser put this hyphen there.
 
 
 def _data_tables(
