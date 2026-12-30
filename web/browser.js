@@ -1,5 +1,5 @@
 // Markdown Web Browser - Main logic
-import { readSourceBytes, renderSafeHtml, setupAuthentication, setupProfiles, sourceHighlight, verifiedCitationTile, verifiedTile } from './client.js';
+import { readSourceBytes, renderSafeHtml, setupAuthentication, setupProfiles, sourceHighlight, verifiedCitationTile, verifiedTile, writeInline } from './client.js';
 
 // ============================================================================
 // CONSTANTS & CONFIGURATION
@@ -3392,6 +3392,7 @@ async function exportCapture(format) {
 function renderMarkdown(markdown) {
     // Prefer vendored marked; fall back to the offline parser. Its output needs
     // the sanitizer too: a link inside an image's alt text breaks its quoting.
+    markdown = writeInline(markdown);
     const html = typeof marked !== 'undefined' && typeof marked.parse === 'function'
         ? marked.parse(markdown) : parseMarkdownSafe(markdown, state.currentUrl);
     renderSafeHtml(elements.renderedContent, html);

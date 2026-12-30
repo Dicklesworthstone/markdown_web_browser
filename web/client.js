@@ -31,6 +31,58 @@ export function safeHtml(value) {
   return fragment;
 }
 
+// A block of code, or the comment in front of recognized text that tells where its links and code are.
+const INLINE = /^[ \t]*(`{3,}|~{3,})[^\n]*\n(?:[\s\S]*?\n)??[ \t]*\1[`~]*[ \t]*$|<!-- inline: ([^<>\r\n]*) -->(?:\n\n)?/gm;
+const ENTITIES = { amp: '&', lt: '<', gt: '>', '#46': '.', '#58': ':', '#64': '@' };
+
+// Write them into the text, as write_inline in app/citations.py does.
+export function writeInline(markdown) {
+  const comments = [...markdown.matchAll(INLINE)].filter(match => match[2] !== undefined);
+  let result = markdown.slice(0, comments[0]?.index);
+  comments.forEach((match, number) => {
+    const comment = match[0].trimEnd().length;
+    // Places are counted in characters, and some of them are two in a string.
+    const text = Array.from(markdown.slice(match.index + comment, comments[number + 1]?.index));
+    let cursor = match[0].length - comment;
+    let link = null; // one that has begun: where it ends and leads
+    const write = until => {
+      result += text.slice(cursor, until).join('');
+      cursor = until;
+    };
+    const close = () => {
+      write(link.end);
+      result += `](${link.target.replace(/[()]/g, '\\$&')})`;
+      link = null;
+    };
+    for (const [, offset, length, target] of match[2].matchAll(/(?<!\S)(\d{1,9})\+(\d{1,9})=(code|https?:\/\/\S+|mailto:\S+)(?!\S)/gi)) {
+      const start = Number(offset);
+      const end = start + Number(length);
+      if (link && link.end <= start) close();
+      let code = text.slice(start, end).join('');
+      if (start < cursor || end > text.length || !code.trim() || code.includes('\n') || code.includes('<!--')) continue;
+      if (target !== 'code') {
+        if (link) continue;
+        write(start);
+        result += '[';
+        link = { end, target };
+      } else if (!link || end <= link.end) {
+        write(start);
+        code = code.replace(/&(amp|lt|gt|#46|#58|#64);/g, (_, name) => ENTITIES[name]).replace(/\\(.)/g, '$1');
+        const line = text.lastIndexOf('\n', Math.max(start - 1, 0));
+        const first = line < 0 ? markdown[markdown.lastIndexOf('\n', match.index) + 1] : text[line + 1];
+        if (first === '|') code = code.replaceAll('|', '\\|'); // A table divides its cells first.
+        const ticks = '`'.repeat(1 + Math.max(0, ...(code.match(/`+/g) ?? []).map(run => run.length)));
+        const space = code.startsWith('`') || code.endsWith('`') ? ' ' : '';
+        result += ticks + space + code + space + ticks;
+        cursor = end;
+      }
+    }
+    if (link) close();
+    write(text.length);
+  });
+  return result;
+}
+
 export function safeLink(value) {
   try {
     const url = new URL(value, window.location.href);
