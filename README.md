@@ -232,7 +232,7 @@ curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/markdown_web_brow
 
 1. **Checks your system** - Detects your OS (Ubuntu/Debian, macOS, RHEL, Arch)
 2. **Installs uv package manager** - The modern Python package manager from Astral
-3. **Installs system dependencies** - Tesseract, which reads the captured pages on your machine; Git and `libatomic1` on Ubuntu and Debian, where libvips (image processing library) comes ready-made with the Python packages; on macOS, RHEL and Arch it installs libvips itself
+3. **Installs system dependencies** - Git, `libatomic` and Tesseract, which reads the captured pages on your machine. libvips (image processing library) comes ready-made with the Python packages
 4. **Clones the repository** - Downloads the latest Markdown Web Browser code
 5. **Sets up Python 3.13 environment** - Creates isolated virtual environment with all dependencies
 6. **Installs Playwright browsers** - Downloads Chrome for Testing with bot detection evasion built-in

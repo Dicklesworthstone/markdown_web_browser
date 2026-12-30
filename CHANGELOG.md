@@ -8,8 +8,10 @@ All notable changes to [Markdown Web Browser](https://github.com/Dicklesworthsto
 
 ### Installation
 - **A new install can capture pages**: `install.sh` installs Tesseract and selects it unless you pass `--ocr-key`. Until now the settings pointed OCR at `http://localhost:8001`, where nothing runs, so every capture failed. Rerunning the installer repairs an untouched `.env` and keeps the original as `.env.bak-ocr-<timestamp>`; if you run your own server, set `OCR_LOCAL_URL`.
+- **Installs as root without `sudo`**, as in containers and minimal Debian images. It stopped there with "sudo: command not found".
+- **Fedora, RHEL and Arch get the libraries Chrome needs**. Playwright installs them only through `apt`, so a new install there ended with a Chrome that couldn't start.
 - **`mdwb` works from any folder**: file arguments such as `--out page.pdf` now mean the folder you are in. Settings, job database and cache stay with the checkout.
-- **Ready-made libvips**: `pyvips[binary]` brings libvips with the Python packages, so `install.sh` on Ubuntu and Debian and the `Dockerfile` no longer install `libvips-dev` (277 packages on a new Ubuntu 26.04 server) or compile `pyvips`.
+- **Ready-made libvips**: `pyvips[binary]` brings libvips with the Python packages, so `install.sh` and the `Dockerfile` no longer install libvips from the system's packages (277 packages on a new Ubuntu 26.04 server) or compile `pyvips`.
 - **Chrome for Testing 159.0.8154.112, also on ARM**: the installer and the `Dockerfile` fetch a verified build on x86_64 and aarch64. The previous pin, 130.0.6723.69, had no ARM build, so installs on ARM servers failed. An existing `.env` keeps the version it names; set `CFT_VERSION=chrome-159.0.8154.112` there and rerun `install.sh` to move to the new one.
 
 ### Tesseract

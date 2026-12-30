@@ -217,7 +217,12 @@ wait_for_apt_locks() {
 
 run_apt_get() {
     wait_for_apt_locks
-    sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1 apt-get "$@"
+    as_root env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1 apt-get "$@"
+}
+
+# Root needs no sudo, and minimal systems and containers don't have it.
+as_root() {
+    if [ "$EUID" -eq 0 ]; then "$@"; else sudo "$@"; fi
 }
 
 # Function to detect OS
@@ -315,10 +320,10 @@ install_system_deps() {
 
     print_color "$BLUE" "Installing system dependencies for $os_type..."
 
+    # libvips comes with the Python environment (pyvips[binary]). Playwright's
+    # own Node.js needs libatomic.so.1, which a minimal system doesn't have.
     case $os_type in
         debian)
-            # libvips comes with the Python environment (pyvips[binary]). Playwright's
-            # own Node.js needs libatomic.so.1, which a minimal system doesn't have.
             if [ "$SKIP_CONFIRM" = false ]; then
                 read -p "Install system dependencies (git, libatomic1, tesseract-ocr)? [Y/n] " -n 1 -r
                 echo
@@ -335,34 +340,24 @@ install_system_deps() {
             ;;
 
         macos)
-            if ! command_exists brew; then
-                print_color "$RED" "Homebrew is required on macOS. Please install it first:"
-                print_color "$YELLOW" "/bin/bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""
-                exit 1
-            fi
-
-            print_color "$BLUE" "Installing libvips via Homebrew..."
-            brew install vips
+            print_color "$BLUE" "Installing Tesseract via Homebrew..."
             install_tesseract brew install tesseract
             ;;
 
         redhat)
-            print_color "$BLUE" "Installing libvips on RedHat-based system..."
-            sudo yum install -y vips-devel git
-            install_tesseract sudo yum install -y tesseract
+            print_color "$BLUE" "Installing git, libatomic and Tesseract..."
+            as_root yum install -y git libatomic
+            install_tesseract as_root yum install -y tesseract
             ;;
 
         arch)
-            print_color "$BLUE" "Installing libvips on Arch Linux..."
-            sudo pacman -S --noconfirm libvips git
-            install_tesseract sudo pacman -S --noconfirm tesseract tesseract-data-eng
+            print_color "$BLUE" "Installing git, libatomic and Tesseract..."
+            as_root pacman -S --needed --noconfirm git libatomic
+            install_tesseract as_root pacman -S --noconfirm tesseract tesseract-data-eng
             ;;
 
         *)
-            print_color "$YELLOW" "Unknown OS. Please install libvips manually:"
-            print_color "$YELLOW" "  macOS: brew install vips"
-            print_color "$YELLOW" "  RedHat/CentOS: sudo yum install vips-devel"
-            print_color "$YELLOW" "  Arch Linux: sudo pacman -S libvips"
+            print_color "$YELLOW" "Unknown OS. Please install git, libatomic and Tesseract yourself."
 
             if [ "$SKIP_CONFIRM" = false ]; then
                 read -p "Continue anyway? [y/N] " -n 1 -r
@@ -461,12 +456,13 @@ print_browser_dep_notice() {
         redhat)
             print_color "$YELLOW" "  Install Chromium runtime libraries with: sudo yum install -y \\"
             print_color "$YELLOW" "    nss nspr atk at-spi2-atk cups-libs libdrm libXcomposite \\"
-            print_color "$YELLOW" "    libXdamage libXfixes libXrandr mesa-libgbm libxkbcommon alsa-lib"
+            print_color "$YELLOW" "    libXdamage libXfixes libXrandr mesa-libgbm libxkbcommon alsa-lib \\"
+            print_color "$YELLOW" "    pango cairo dejavu-sans-fonts"
             ;;
         arch)
             print_color "$YELLOW" "  Install Chromium runtime libraries with: sudo pacman -S \\"
-            print_color "$YELLOW" "    nss nspr atk at-spi2-atk cups libdrm libxcomposite libxdamage \\"
-            print_color "$YELLOW" "    libxfixes libxrandr mesa libxkbcommon alsa-lib"
+            print_color "$YELLOW" "    nss nspr at-spi2-core cups libdrm libxcomposite libxdamage \\"
+            print_color "$YELLOW" "    libxfixes libxrandr mesa libxkbcommon alsa-lib pango cairo ttf-dejavu"
             ;;
         macos)
             print_color "$YELLOW" "  No extra system packages are typically required on macOS."
@@ -482,6 +478,23 @@ print_browser_dep_notice() {
     print_color "$YELLOW" "  ~/.cache/mdwb/cft/<build>/chrome-linux64/chrome location on Linux"
     print_color "$YELLOW" "  (chrome-linux-arm64 on ARM)."
     print_color "$YELLOW" "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+}
+
+# Playwright's --with-deps only knows apt, so other Linux systems get the libraries
+# (and a font) that Chrome needs from here. Returns 1 where Playwright does it.
+install_browser_libraries() {
+    case "$(detect_os)" in
+        redhat)
+            as_root yum install -y nss nspr atk at-spi2-atk cups-libs libdrm libXcomposite \
+                libXdamage libXfixes libXrandr mesa-libgbm libxkbcommon alsa-lib pango cairo \
+                dejavu-sans-fonts
+            ;;
+        arch)
+            as_root pacman -S --needed --noconfirm nss nspr at-spi2-core cups libdrm libxcomposite \
+                libxdamage libxfixes libxrandr mesa libxkbcommon alsa-lib pango cairo ttf-dejavu
+            ;;
+        *) return 1 ;;
+    esac
 }
 
 # Function to install Playwright browsers
@@ -509,7 +522,10 @@ install_playwright_browsers() {
     # hard-coded) and fall back to a browser-only install so the tool still
     # works against the bundled Chromium or system Chrome. This whole step is
     # best-effort and must never abort the overall installation.
-    if uv run --frozen playwright install chromium --with-deps; then
+    if [ "$INSTALL_DEPS" = true ] && install_browser_libraries; then
+        uv run --frozen playwright install chromium \
+            || print_color "$YELLOW" "⚠ Playwright could not install its bundled Chromium. Captures use Chrome for Testing instead."
+    elif uv run --frozen playwright install chromium --with-deps; then
         print_color "$GREEN" "✓ Playwright Chromium installed (with system dependencies)"
     else
         print_color "$YELLOW" "⚠ 'playwright install chromium --with-deps' failed on this system."
