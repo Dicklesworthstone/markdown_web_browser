@@ -611,15 +611,20 @@ To capture a site on the server itself, such as `http://localhost:3000`, set
 keys also set `NETWORK_TRUST_LOCAL_OPERATOR=true`; with them, list the owner in
 `NETWORK_TRUSTED_OWNERS`. Pages you capture can then reach those addresses too.
 The machine's own public addresses need a grant as well, because connections from
-the machine to itself bypass its firewall. Tenant request/profile fields cannot
+the machine to itself bypass its firewall. A container knows only its own
+addresses, not the public one of its host: keep other services on that host bound
+to `127.0.0.1`, as `docker-compose.yml` does, or block them for the container
+network in the host's firewall. Tenant request/profile fields cannot
 grant network access. Link-local and cloud metadata destinations, mapped IPv6 and
 transition addresses stay denied even with grants. Mixed allowed/disallowed DNS
 answers are refused together before any target connection. URL credentials are
 refused; use owner-scoped browser profiles for intentional authenticated sites.
 
-The capture manifest records policy mode, grant count, policy digest, connection
-count and destination-free denial reasons. Policy identity participates in the
-cache key, so withdrawing a grant cannot reuse a previously granted capture.
+The capture manifest records policy mode, grant count, policy digest and how many
+connections were opened and how many were refused or failed. A refused address and
+one that doesn't exist look alike there and in capture errors, so that a tenant
+can't list private names; the server log has the reasons. Policy identity
+participates in the cache key, so withdrawing a grant cannot reuse a previously granted capture.
 Webhook events use the stored job owner's policy; logs omit destination URLs and
 resolved addresses. Proxy headers are limited to64KiB, concurrent connections
 to64, establishment to15s and relay lifetime to120s. Capture connection-boundary

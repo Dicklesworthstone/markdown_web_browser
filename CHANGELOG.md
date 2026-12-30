@@ -17,6 +17,8 @@ All notable changes to [Markdown Web Browser](https://github.com/Dicklesworthsto
 ### Security
 - **A captured page can't send WebRTC traffic past the network policy.** Chrome 159 ignores the switch that blocked it, so a page could send UDP packets to private addresses.
 - **The server's own public addresses need a grant** in `NETWORK_PRIVATE_CIDRS`, like `localhost`. Connections from a machine to itself bypass its firewall, so a capture could read services that are closed to the outside.
+- **`docker-compose.yml` publishes its ports on `127.0.0.1` only.** Docker's published ports bypass `ufw`, so the API without keys, Redis without a password and Grafana with its default password were open to the internet. To reach the API from other machines, set `MDWB_PUBLISH_ADDRESS=0.0.0.0` and `REQUIRE_API_KEY=true`.
+- **Refused and nonexistent addresses look alike** in capture errors and manifests, so a tenant can't list private names. Manifests count `connections_refused_or_failed`; the reasons are in the server log. That log no longer contains the query strings of page URLs.
 
 ### Tesseract
 - **Reads pages at full resolution**: tiles were shrunk to half size for vision models first. On jeffreysprompts.com it now finds 96% of the page's words instead of 89%.

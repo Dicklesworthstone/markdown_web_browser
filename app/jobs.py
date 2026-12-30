@@ -4334,7 +4334,8 @@ async def _post_webhook(url: str, body: bytes, headers: dict[str, str]) -> None:
                     )
     except Exception as exc:
         LOGGER.warning(
-            "Webhook delivery failed: error=%s policy=%s", type(exc).__name__, backend.summary()
+            "Webhook delivery failed: error=%s policy=%s reasons=%s",
+            type(exc).__name__, backend.summary(), backend.denials,
         )
         raise
 

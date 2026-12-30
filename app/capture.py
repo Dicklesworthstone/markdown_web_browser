@@ -900,7 +900,9 @@ async def _perform_viewport_sweeps(
             # The egress proxy answers a refused or failed HTTPS connection this way.
             if "ERR_TUNNEL_CONNECTION_FAILED" in exc.message:
                 raise EgressDenied(PAGE_UNREACHABLE) from exc
-            reason = exc.message.partition("\nCall log:")[0].removeprefix("Page.goto: ")
+            # Without the URL that follows: the server logs this and URLs can hold tokens.
+            reason = exc.message.partition("\nCall log:")[0].partition(" at http")[0]
+            reason = reason.removeprefix("Page.goto: ")
             raise RuntimeError(f"The page can't be opened: {reason}") from exc
         # A client redirect/reload can invalidate pixels, overlays, blocklist
         # CSS and readiness observations together. Retry on the live page;

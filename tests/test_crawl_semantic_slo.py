@@ -1233,7 +1233,8 @@ def test_cli_slo_help_works() -> None:
 
 @pytest.mark.asyncio
 async def test_crawl_orchestrator_expands_persisted_links_and_serves_status(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, client: TestClient
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, client: TestClient,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """CrawlOrchestrator must read canonical list[dict] links.json and expand depth-1 pages."""
     import asyncio
@@ -1253,7 +1254,7 @@ async def test_crawl_orchestrator_expands_persisted_links_and_serves_status(
                 job_id=job_id,
                 links=[
                     {"href": "https://example.com/about", "text": "About", "source": "dom"},
-                    {"href": "/docs#intro", "text": "Docs", "source": "dom"},
+                    {"href": "/docs?token=secret7319#intro", "text": "Docs", "source": "dom"},
                     {"href": "https://other.org/skip", "text": "External", "source": "dom"},
                 ],
             )
@@ -1264,6 +1265,7 @@ async def test_crawl_orchestrator_expands_persisted_links_and_serves_status(
     jm = JobManager(store=store, runner=_crawl_runner)
     orchestrator = CrawlOrchestrator(store=store)
     monkeypatch.setattr("app.main._crawler", orchestrator)
+    caplog.set_level("INFO", logger="app.crawler")
 
     async def _capture(url: str) -> str:
         return await submit_and_wait_for_job(jm, url=url, reuse_cache=False, timeout_s=5.0)
@@ -1294,8 +1296,11 @@ async def test_crawl_orchestrator_expands_persisted_links_and_serves_status(
     assert captured_urls == {
         "https://example.com",
         "https://example.com/about",
-        "https://example.com/docs",
+        "https://example.com/docs?token=secret7319",
     }
+    # Signed links hold secrets in the query, so the server log leaves it out.
+    assert "Crawling https://example.com/docs (" in caplog.text
+    assert "secret7319" not in caplog.text
 
 
 @pytest.mark.asyncio

@@ -1013,6 +1013,13 @@ async def test_proxy_denies_actual_private_http_and_connect_before_connection():
                 await client.get(url.replace("http:", "https:"))
         assert received == [] and proxy.opened == 0
         assert sum(proxy.denials.values()) == 2
+        # Tenants see the summary in the manifest: a refused address and a name
+        # that doesn't exist look alike there. The reasons are for the server log.
+        async with EgressProxy(NetworkPolicy()) as other:
+            async with httpx.AsyncClient(proxy=other.url, trust_env=False, timeout=5) as client:
+                for _ in range(2):
+                    assert (await client.get("http://no-such-host.invalid/")).status_code == 403
+            assert other.summary() == proxy.summary() and other.denials != proxy.denials
     assert proxy.tasks == set()
 
 
@@ -1454,6 +1461,24 @@ async def test_capture_refuses_private_navigation_before_tiling(monkeypatch):
                 await capture.capture_tiles(capture.CaptureConfig(url=target))
             assert "Call log" not in str(refusal.value)
         assert received == []
+
+
+async def test_failed_navigation_error_leaves_out_the_url(monkeypatch, operator_network_settings):
+    """The server logs this error, and page URLs can hold tokens."""
+    from app import capture
+
+    async def hang_up(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.close()
+
+    monkeypatch.setattr(capture, "get_settings", lambda: operator_network_settings)
+    async with await asyncio.start_server(hang_up, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        with pytest.raises(RuntimeError, match="can't be opened: net::ERR_") as failure:
+            await capture.capture_tiles(
+                capture.CaptureConfig(url=f"http://127.0.0.1:{port}/page?token=secret7319")
+            )
+    assert "secret7319" not in str(failure.value) and "Call log" not in str(failure.value)
 
 
 async def test_webrtc_sends_nothing_past_the_proxy():

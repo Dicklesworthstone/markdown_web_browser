@@ -180,18 +180,20 @@ class PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
                     self.opened += 1
                     return stream
                 raise httpcore.ConnectError("No validated destination accepted the connection")
-        except EgressDenied as error:
-            self.denials[str(error)] = self.denials.get(str(error), 0) + 1
+        except (EgressDenied, OSError, httpcore.NetworkError, httpcore.TimeoutException) as error:
+            reason = str(error) if isinstance(error, EgressDenied) else "failed-connection"
+            self.denials[reason] = self.denials.get(reason, 0) + 1
             raise
 
     async def sleep(self, seconds: float) -> None:
         await asyncio.sleep(seconds)
 
     def summary(self) -> dict[str, object]:
+        """What a tenant may see. ``denials`` with the reasons is for the server log."""
         return {
             **self.policy.summary(),
             "connections_opened": self.opened,
-            "denials": dict(self.denials),
+            "connections_refused_or_failed": sum(self.denials.values()),
         }
 
 
@@ -231,10 +233,11 @@ class EgressProxy:
         return f"http://127.0.0.1:{self.server.sockets[0].getsockname()[1]}"
 
     def summary(self) -> dict[str, object]:
+        """What a tenant may see. ``denials`` with the reasons is for the server log."""
         return {
             **self.policy.summary(),
             "connections_opened": self.opened,
-            "denials": dict(self.denials),
+            "connections_refused_or_failed": sum(self.denials.values()),
         }
 
     def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

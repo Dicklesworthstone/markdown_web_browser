@@ -281,9 +281,13 @@ async def origin():
 async def test_policy_applies_before_requests_and_after_redirects(origin, tmp_path, monkeypatch, auto_detect, profiled):
     url, _, requests = origin
     profile = _profile(tmp_path, [_cookie(domain="127.0.0.1")]) if profiled else None
-    with pytest.raises(EgressDenied, match="non-public"):
+    with pytest.raises(EgressDenied) as refused:
         await fetch_pdf(url + "/download", NetworkPolicy(), auto_detect=auto_detect, profile=profile)
     assert requests == []
+    # A tenant must not learn from the answer which private names exist.
+    with pytest.raises(EgressDenied) as missing:
+        await fetch_pdf("http://no-such-host.invalid/download", NetworkPolicy(), profile=profile)
+    assert str(refused.value) == str(missing.value)
     for path in ("/deny", "/auth", "/bad"):
         with pytest.raises(EgressDenied):
             await fetch_pdf(url + path, LOCAL, auto_detect=auto_detect, profile=profile)

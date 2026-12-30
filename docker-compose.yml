@@ -8,9 +8,11 @@ services:
     image: markdown-web-browser:latest
     container_name: mdwb-web
     restart: unless-stopped
+    # Docker's published ports bypass ufw. Before you set MDWB_PUBLISH_ADDRESS=0.0.0.0
+    # to open the API to other machines, set REQUIRE_API_KEY=true.
     ports:
-      - "8000:8000"  # FastAPI
-      - "9000:9000"  # Prometheus metrics
+      - "${MDWB_PUBLISH_ADDRESS:-127.0.0.1}:8000:8000"  # FastAPI
+      - "127.0.0.1:9000:9000"  # Prometheus metrics
     environment:
       - OLMOCR_SERVER=${OLMOCR_SERVER:-https://ai2endpoints.cirrascale.ai/api}
       - OLMOCR_API_KEY=${OLMOCR_API_KEY}
@@ -45,7 +47,7 @@ services:
     command: ["python", "scripts/mock_ocr_server.py", "--host", "0.0.0.0", "--port", "8001"]
     restart: unless-stopped
     ports:
-      - "8001:8001"
+      - "127.0.0.1:8001:8001"
     networks:
       - mdwb-network
 
@@ -56,7 +58,7 @@ services:
     profiles: ["full"]  # Only starts with --profile full
     restart: unless-stopped
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis-data:/data
     networks:
@@ -74,7 +76,7 @@ services:
       - POSTGRES_USER=${DB_USER:-mdwb}
       - POSTGRES_PASSWORD=${DB_PASSWORD:-changeme}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     networks:
@@ -109,7 +111,7 @@ services:
     profiles: ["monitoring"]  # Only starts with --profile monitoring
     restart: unless-stopped
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
@@ -128,7 +130,7 @@ services:
     profiles: ["monitoring"]  # Only starts with --profile monitoring
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-admin}
       - GF_USERS_ALLOW_SIGN_UP=false

@@ -82,6 +82,11 @@ def _crawl_child_outcome(snapshot: Any) -> tuple[str, str | None]:
     return state, str(error) if error else None
 
 
+def _log_url(url: str) -> str:
+    """A URL for the server log, without the query, where signed links hold secrets."""
+    return urlparse(url)._replace(params="", query="", fragment="").geturl()
+
+
 def _crawl_hostname(url: str) -> str:
     """Use capture admission's URL parser without granting network access."""
     validate_network_url(url)
@@ -1027,7 +1032,7 @@ class CrawlOrchestrator:
         task = asyncio.create_task(self._run_crawl(crawl_id, capture_fn))
         self._tasks[crawl_id] = task
 
-        LOGGER.info(f"Started crawl {crawl_id} from {config.seed_url}")
+        LOGGER.info(f"Started crawl {crawl_id} from {_log_url(config.seed_url)}")
 
         return crawl_id
 
@@ -1057,18 +1062,18 @@ class CrawlOrchestrator:
                 url = min(state.pending, key=lambda u: (state.url_depths.get(u, 0), u))
                 depth = state.url_depths.get(url, 0)
 
-                LOGGER.info(f"Crawling {url} (depth={depth})")
+                LOGGER.info(f"Crawling {_log_url(url)} (depth={depth})")
 
                 # Check if we should crawl
                 if not self._should_crawl(url, config, depth):
-                    LOGGER.debug(f"Skipping {url} (depth or domain filter)")
+                    LOGGER.debug(f"Skipping {_log_url(url)} (depth or domain filter)")
                     state.pending.remove(url)
                     continue
 
                 # Check robots.txt
                 if config.respect_robots_txt and robots_checker:
                     if not await robots_checker.can_fetch(url):
-                        LOGGER.info(f"Skipping {url} (robots.txt)")
+                        LOGGER.info(f"Skipping {_log_url(url)} (robots.txt)")
                         state.pending.remove(url)
                         continue
 
@@ -1136,7 +1141,7 @@ class CrawlOrchestrator:
                         state.failed.add(url)
                         raise
                     except Exception as e:
-                        LOGGER.error(f"Failed to capture {url}: {e}")
+                        LOGGER.error(f"Failed to capture {_log_url(url)}: {e}")
                         result.job_id = getattr(e, "job_id", result.job_id)
                         result.status = "failed"
                         result.error = str(e)

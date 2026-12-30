@@ -7,6 +7,7 @@ import hashlib
 from http import cookiejar
 from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 import ipaddress
+import logging
 import time
 from importlib.metadata import version
 import re
@@ -16,13 +17,18 @@ from urllib.request import Request
 import httpcore
 import httpx
 
-from app.egress import EgressDenied, NetworkPolicy, PinnedNetworkBackend, network_policy, validate_network_url
+from app.egress import (
+    PAGE_UNREACHABLE, EgressDenied, NetworkPolicy, PinnedNetworkBackend, network_policy,
+    validate_network_url,
+)
 from app.profiles import ProfileError
 
 if TYPE_CHECKING:
     from app.capture import CaptureConfig, CaptureResult
     from app.profiles import ProfileSnapshot
     from app.settings import Settings
+
+LOGGER = logging.getLogger(__name__)
 
 USER_AGENT = "markdown_web_browser (+https://github.com/Dicklesworthstone/markdown_web_browser)"
 MAX_REDIRECTS = 5
@@ -373,14 +379,19 @@ async def fetch_pdf(
                             return None
                         raise ValueError("Response is not a PDF document")
                     return bytes(data), str(target), pinned.summary(), redirects
-    except TimeoutError as exc:
-        if auto_detect and not pdf_response:
+    except (
+        EgressDenied, httpcore.NetworkError, httpcore.ProtocolError, httpcore.TimeoutException, OSError,
+    ) as exc:
+        refused = isinstance(exc, EgressDenied)
+        if refused and not pinned.denials:
+            raise  # an invalid URL or redirect, refused before any connection
+        if auto_detect and not pdf_response and not refused:
             return None
-        raise ValueError("PDF download timed out") from exc
-    except (httpcore.NetworkError, httpcore.ProtocolError, httpcore.TimeoutException, OSError) as exc:
-        if auto_detect and not pdf_response:
-            return None
-        raise ValueError("PDF download failed") from exc
+        if pinned.denials:
+            LOGGER.warning("PDF not opened. Connections refused or failed: %s", pinned.denials)
+            raise EgressDenied(PAGE_UNREACHABLE) from exc
+        outcome = "timed out" if isinstance(exc, TimeoutError) else "failed"
+        raise ValueError(f"PDF download {outcome}") from exc
     raise ValueError("Too many PDF redirects")
 
 
