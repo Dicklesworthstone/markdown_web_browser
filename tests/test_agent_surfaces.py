@@ -2700,13 +2700,13 @@ async function exercisePreviewUi(browserSource, appSource) {
   let browserFetch = async () => { throw new Error("Unexpected browser fetch"); };
   const makeBrowser = new Function(
     "document", "window", "renderSafeHtml", "setupAuthentication", "setupProfiles", "fetch", "console",
-    "setTimeout", "clearTimeout", "AbortController", "marked",
+    "setTimeout", "clearTimeout", "AbortController", "marked", "writeInline",
     executable(browserSource) + "\nreturn { state, elements, displayMarkdownPreview, displayMarkdown, pollJobCompletion };"
   );
   const browser = makeBrowser(
     browserDocument, browserWindow, safeRender, async () => {}, () => ({ reset() {}, refresh() {} }),
     (...args) => browserFetch(...args),
-    quiet, callback => setTimeout(callback, 0), clearTimeout, Controller, marked
+    quiet, callback => setTimeout(callback, 0), clearTimeout, Controller, marked, value => value
   );
   for (const key of Object.keys(browser.elements)) browser.elements[key] = node();
   browser.state.currentJobId = "active";
