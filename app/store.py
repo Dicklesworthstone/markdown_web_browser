@@ -28,7 +28,9 @@ from typing import TYPE_CHECKING, Any, AsyncGenerator, BinaryIO, Callable, Gener
 import aiosqlite
 import sqlite_vec
 import zstandard as zstd
-from sqlalchemy import Column, LargeBinary, String, UniqueConstraint, event, func, literal, or_, text, update
+from sqlalchemy import (
+    Column, LargeBinary, String, UniqueConstraint, and_, event, func, literal, or_, text, update,
+)
 from sqlalchemy.dialects.sqlite import JSON as SQLITE_JSON
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
@@ -69,6 +71,10 @@ from app.auth import APIKey, ResourceOwner, current_owner  # noqa: E402, F401
 from app.rate_limit import RateLimitBucket  # noqa: E402, F401 - table registration
 
 DEFAULT_JOB_STATE = "BROWSER_STARTING"
+SOURCE_IDENTITY_CHANGED = (
+    "Capture source checkpoint request identity changed: the server's settings or the saved login"
+    " are not those this page was captured with. Submit the page again."
+)
 
 # Provisional OCR text has its own bounded read contract. It is never a result
 # artifact and must not be used for exports, retrieval, citations, or cache hits.
@@ -1584,7 +1590,7 @@ class Store:
             return None
         identity = self._capture_source_identity_from_checkpoint(checkpoint)
         if self._validate_capture_source_identity(request_identity) != identity:
-            raise ValueError("Capture source checkpoint request identity changed")
+            raise ValueError(SOURCE_IDENTITY_CHANGED)
         capture, _, _ = self._read_capture_source_payload(checkpoint=checkpoint, identity=identity)
         return capture
 
@@ -3132,6 +3138,28 @@ class Store:
                 .limit(max(1, limit))
             )
             return list(session.exec(page)), total
+
+    def run_errors(self, job_ids: Sequence[str]) -> dict[str, str]:
+        """Why each of these runs failed or was cancelled, from its last journaled snapshot."""
+        errors = {}
+        with self.session() as session:
+            for start in range(0, len(job_ids), 500):
+                last = (
+                    select(JobEventRecord.job_id, func.max(JobEventRecord.sequence).label("sequence"))
+                    .where(
+                        col(JobEventRecord.job_id).in_(job_ids[start : start + 500]),
+                        col(JobEventRecord.payload)["event"].as_string() == "snapshot",
+                    )
+                    .group_by(col(JobEventRecord.job_id))
+                    .subquery()
+                )
+                for row in session.exec(select(JobEventRecord).join(last, and_(
+                    col(JobEventRecord.job_id) == last.c.job_id,
+                    col(JobEventRecord.sequence) == last.c.sequence,
+                ))):
+                    if error := row.payload["snapshot"].get("error"):
+                        errors[row.job_id] = str(error)
+        return errors
 
     @staticmethod
     def _capture_file_hashes(paths: RunPaths) -> dict[str, str]:

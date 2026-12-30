@@ -23,6 +23,13 @@ from sqlmodel import col, select
 console = Console()
 
 
+def _rate_limit(key: APIKey) -> str:
+    """Requests per minute that the server allows this key."""
+    if key.rate_limit:
+        return f"{key.rate_limit}/min"
+    return f"{get_settings().RATE_LIMIT_PER_MINUTE}/min (server default)"
+
+
 def cmd_create(
     name: str,
     rate_limit: Optional[int] = None,
@@ -44,7 +51,7 @@ def cmd_create(
         table.add_row("Key ID", str(api_key.id))
         table.add_row("Name", api_key.name)
         table.add_row("Prefix", api_key.key_prefix)
-        table.add_row("Rate Limit", str(api_key.rate_limit) if api_key.rate_limit else "Unlimited")
+        table.add_row("Rate Limit", _rate_limit(api_key))
         table.add_row("Owner", api_key.owner or "None")
         table.add_row("Admin", "Yes" if api_key.is_admin else "No")
         table.add_row("Created", api_key.created_at.isoformat())
@@ -89,7 +96,7 @@ def cmd_list() -> None:
                 key.key_prefix,
                 "✅" if key.is_active else "❌",
                 "Yes" if key.is_admin else "No",
-                str(key.rate_limit) if key.rate_limit else "∞",
+                _rate_limit(key),
                 key.owner or "-",
                 key.created_at.strftime("%Y-%m-%d %H:%M"),
                 key.last_used_at.strftime("%Y-%m-%d %H:%M") if key.last_used_at else "Never",
@@ -135,7 +142,7 @@ def cmd_show(key_id: int) -> None:
         table.add_row("Prefix", api_key.key_prefix)
         table.add_row("Active", "✅ Yes" if api_key.is_active else "❌ No")
         table.add_row("Admin", "Yes" if api_key.is_admin else "No")
-        table.add_row("Rate Limit", str(api_key.rate_limit) if api_key.rate_limit else "Unlimited")
+        table.add_row("Rate Limit", _rate_limit(api_key))
         table.add_row("Owner", api_key.owner or "None")
         table.add_row("Created", api_key.created_at.isoformat())
         table.add_row(
@@ -182,7 +189,7 @@ Examples:
     create_parser.add_argument(
         "--rate-limit",
         type=int,
-        help="Rate limit in requests per minute (default: unlimited)",
+        help="Rate limit in requests per minute (default: RATE_LIMIT_PER_MINUTE, 60)",
     )
     create_parser.add_argument("--owner", help="Owner identifier for the key")
     create_parser.add_argument(

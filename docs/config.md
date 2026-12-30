@@ -140,7 +140,7 @@ reader has more content than the configured sweep budget permits.
 | `API_KEY_HEADER` | `X-API-Key` | HTTP header inspected for API keys alongside `Authorization: Bearer`. |
 | `RATE_LIMIT_PER_MINUTE` | `60` | Token-bucket rate limit per minute per identity/IP. |
 | `OCR_LOCAL_URL` | *(unset)* | Optional self-hosted olmOCR endpoint; overrides `OLMOCR_SERVER` when set. |
-| `MDWB_OCR_BACKEND` | `auto` | Select `focr` or `tesseract` to require that local backend for all jobs. `auto` uses the HTTP policy unless a job explicitly requests a local engine. `install.sh` writes `tesseract` unless you give it an OCR key. |
+| `MDWB_OCR_BACKEND` | `auto` | Select `focr` or `tesseract` to require that local backend for all jobs. `auto` uses the HTTP policy unless a job explicitly requests a local engine. `.env.example` and `docker-compose.yml` select `tesseract`; `install.sh --ocr-key` writes `auto`. |
 | `MDWB_TESSERACT_EXECUTABLE` | `tesseract` | Local Tesseract CLI executable name or path. |
 | `MDWB_TESSERACT_LANGUAGE` | `eng` | Ordered list of up to eight installed language IDs separated by `+`. |
 | `MDWB_TESSERACT_TIMEOUT_SECONDS` | `60` | Per-tile wall-clock limit in seconds, from 1 to 600. |
@@ -193,7 +193,7 @@ reader has more content than the configured sweep budget permits.
 | `SCREENSHOT_STYLE_HASH` | auto-derived if blank | Hash of viewport/mask settings included in manifests & bug reports. |
 | `PROMETHEUS_PORT` | `9000` | Port for the standalone Prometheus exporter (the API also exposes `/metrics`). |
 | `HTMX_SSE_HEARTBEAT_MS` | `4000` | Interval (ms) for SSE heartbeat events streamed to the UI. |
-| `WEBHOOK_SECRET` | `mdwb-dev-webhook` | Shared secret used to sign `/jobs/{id}/webhooks` callbacks. |
+| `WEBHOOK_SECRET` | `mdwb-dev-webhook` | Shared secret used to sign `/jobs/{id}/webhooks` callbacks and share links. The default is public; `install.sh` generates a private one. With `REQUIRE_API_KEY=true`, sharing needs a private secret of at least 32 characters. |
 | `SEMANTIC_POST_ENABLED` | `false` | Default enablement for optional LLM semantic post-processing. |
 | `SEMANTIC_POST_ENDPOINT` | *(empty)* | HTTP(S) or OpenAI-compatible `/v1/chat/completions` endpoint for semantic post-processing. |
 | `SEMANTIC_POST_MODEL` | *(empty)* | Model identifier sent to the semantic post-processor. |

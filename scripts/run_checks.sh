@@ -16,6 +16,12 @@ if [[ $# -gt 0 ]]; then
   exit 2
 fi
 
+# Without it pytest skips every test of the Redis workers and still passes.
+if ! command -v redis-server > /dev/null; then
+  echo "ERROR: install redis-server; the capture worker tests start their own instance." >&2
+  exit 2
+fi
+
 run_step() {
   local label="$1"
   shift

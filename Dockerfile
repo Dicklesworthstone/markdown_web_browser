@@ -33,7 +33,7 @@ RUN case "$(dpkg --print-architecture)" in \
       arm64) sha256=e843c235a8544e90d5db31d8113d49b3cffc40e57e3701280791a455c2994b5d ;; \
       *) echo "Chrome for Testing has no build for this processor." >&2; exit 1 ;; \
     esac && \
-    python -m scripts.install_helpers install-cft --root /opt/cft \
+    .venv/bin/python -m scripts.install_helpers install-cft --root /opt/cft \
       --build 159.0.8154.112 --sha256 "$sha256" && \
     cd /opt/cft && ln -s 159.0.8154.112/chrome-linux*/chrome chrome
 

@@ -266,7 +266,7 @@ def test_r8_cli_jobs_headings_invokes_endpoint(monkeypatch: pytest.MonkeyPatch) 
                 request=_hx.Request("GET", url),
             )
 
-    monkeypatch.setattr(mdwb_cli.httpx, "Client", _StubClient)
+    monkeypatch.setattr(mdwb_cli, "_PatientClient", _StubClient)
     monkeypatch.setattr(mdwb_cli, "_resolve_settings", _fake_settings)
 
     runner = CliRunner()
@@ -316,7 +316,7 @@ def test_r8_cli_admin_cache_invalidate_invokes_endpoint(monkeypatch: pytest.Monk
                 request=_hx.Request("POST", url),
             )
 
-    monkeypatch.setattr(mdwb_cli.httpx, "Client", _StubClient)
+    monkeypatch.setattr(mdwb_cli, "_PatientClient", _StubClient)
     monkeypatch.setattr(mdwb_cli, "_resolve_settings", _fake_settings)
 
     runner = CliRunner()

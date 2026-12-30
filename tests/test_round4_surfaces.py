@@ -502,7 +502,7 @@ def test_r4_cli_tags_add_invokes_correct_endpoint(monkeypatch: pytest.MonkeyPatc
                 request=_hx.Request("POST", url, json=json),
             )
 
-    monkeypatch.setattr(mdwb_cli.httpx, "Client", _StubClient)
+    monkeypatch.setattr(mdwb_cli, "_PatientClient", _StubClient)
     monkeypatch.setattr(mdwb_cli, "_resolve_settings", _fake_settings)
 
     runner = CliRunner()
@@ -547,7 +547,7 @@ def test_r4_cli_batch_status_invokes_correct_endpoint(monkeypatch: pytest.Monkey
                 request=_hx.Request("POST", url, json=json),
             )
 
-    monkeypatch.setattr(mdwb_cli.httpx, "Client", _StubClient)
+    monkeypatch.setattr(mdwb_cli, "_PatientClient", _StubClient)
     monkeypatch.setattr(mdwb_cli, "_resolve_settings", _fake_settings)
 
     runner = CliRunner()
@@ -591,7 +591,7 @@ def test_r4_cli_schema_json_writes_to_file(tmp_path, monkeypatch: pytest.MonkeyP
                 request=_hx.Request("GET", url),
             )
 
-    monkeypatch.setattr(mdwb_cli.httpx, "Client", _StubClient)
+    monkeypatch.setattr(mdwb_cli, "_PatientClient", _StubClient)
     monkeypatch.setattr(mdwb_cli, "_resolve_settings", _fake_settings)
 
     out = tmp_path / "schema.json"

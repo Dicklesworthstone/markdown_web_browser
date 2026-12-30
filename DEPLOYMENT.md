@@ -4,12 +4,12 @@
 
 ### One-Line Installation
 ```bash
-curl -fsSL https://raw.githubusercontent.com/yourusername/markdown_web_browser/main/install.sh | bash -s -- --yes
+curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/markdown_web_browser/main/install.sh | bash -s -- --yes
 ```
 
 ### Deploy with Docker Compose
 
-From the checkout, with the storage directories and OCR credentials configured as described below, start the API and check its readiness.
+From the checkout, with the storage directories created as described below, start the API and check its readiness. The image reads pages itself with Tesseract; [another engine](#configuration) is optional.
 
 ```bash
 docker compose up --build -d web
@@ -57,11 +57,11 @@ The installer script handles all dependencies:
 
 ```bash
 # Interactive installation
-curl -fsSL https://raw.githubusercontent.com/yourusername/markdown_web_browser/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/markdown_web_browser/main/install.sh | bash
 
 # Non-interactive with custom directory
-curl -fsSL https://raw.githubusercontent.com/yourusername/markdown_web_browser/main/install.sh | bash -s -- \
-  --yes --dir=/opt/mdwb --ocr-key=your-api-key
+curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/markdown_web_browser/main/install.sh | bash -s -- \
+  --yes --dir=/opt/mdwb
 ```
 
 ### 2. Docker Installation
@@ -69,11 +69,6 @@ curl -fsSL https://raw.githubusercontent.com/yourusername/markdown_web_browser/m
 #### Build from source:
 ```bash
 docker build -t markdown-web-browser:latest .
-```
-
-#### Or pull from registry:
-```bash
-docker pull yourusername/markdown-web-browser:latest
 ```
 
 #### Run container:
@@ -84,14 +79,15 @@ The image targets Linux amd64 and includes the verified Chrome for Testing build
 mkdir -p data .cache ops
 docker run -d \
   --name mdwb \
-  -p 8000:8000 \
-  -p 9000:9000 \
+  -p 127.0.0.1:8000:8000 \
   -v $(pwd)/data:/app/data \
   -v $(pwd)/.cache:/app/.cache \
   -v $(pwd)/ops:/app/ops \
-  -e OLMOCR_API_KEY=your-api-key \
+  -e MDWB_OCR_BACKEND=tesseract \
   markdown-web-browser:latest
 ```
+
+Docker's published ports bypass `ufw`. Set up [API keys](#api-authentication) before you publish port 8000 on another address.
 
 ### 3. Docker Compose Deployment
 
@@ -104,8 +100,9 @@ volumes. This creates a separate deployment with its own storage. Existing
 captures from the bind-mounted Compose deployment stay in their original paths.
 
 From the checkout, prepare a private `.env` from `.env.example` if needed.
-Set your OCR endpoint and credentials, and set `WEBHOOK_SECRET` to a private
-random value of at least 32 bytes if using signed sharing or callbacks.
+It reads pages with Tesseract unless you choose [another engine](#configuration).
+Set `WEBHOOK_SECRET` to a private random value of at least 32 bytes if using
+signed sharing or callbacks.
 
 ```bash
 docker compose -f compose.workers.yaml up --build --wait -d
@@ -174,17 +171,17 @@ Create a `.env` file from the example:
 cp .env.example .env
 ```
 
-**Required variables:**
+The example needs no changes to read pages with Tesseract. To use the hosted
+olmOCR service instead:
 ```env
-# OCR API Configuration
+MDWB_OCR_BACKEND=auto
 OLMOCR_SERVER=https://ai2endpoints.cirrascale.ai/api
 OLMOCR_API_KEY=your-api-key-here
 OLMOCR_MODEL=olmOCR-2-7B-1025-FP8
-
-# API Configuration
-API_BASE_URL=http://your-domain.com:8000
-MDWB_API_KEY=your-internal-api-key
 ```
+
+Restart the API and the workers after a change. Captures that still wait then run
+with the new settings.
 
 **Production optimizations:**
 ```env
@@ -301,16 +298,22 @@ kubectl logs -f -n mdwb deployment/mdwb-web
 ## Security
 
 ### API Authentication
-```python
-# Enable API key authentication
-MDWB_API_KEY=generate-strong-key-here
+The API accepts everyone until you set `REQUIRE_API_KEY=true` in `.env` and
+restart it. `compose.workers.yaml` and the Kubernetes manifests already set it.
+Then create a key where the server runs:
+
+```bash
+docker compose exec web python -m scripts.manage_api_keys create "Capture client" --rate-limit 600
 ```
+
+Clients send it as `X-API-Key`. The CLI reads it from `MDWB_API_KEY`; on the
+server that variable protects nothing. A key without `--rate-limit` may send
+`RATE_LIMIT_PER_MINUTE` requests per minute, 60 by default.
 
 ### Network Security
 - Use HTTPS in production
-- Implement rate limiting
-- Configure CORS properly
-- Use firewall rules
+- Keep port 8000 on `127.0.0.1` behind the reverse proxy
+- Use firewall rules; Docker's published ports bypass `ufw`
 
 ### Container Security
 - Run as non-root user

@@ -634,17 +634,18 @@ setup_config() {
     if ! (
         umask 077
         MDWB_INSTALL_OCR_API_KEY="$OCR_API_KEY" uv run --frozen --python 3.13 python - <<'PY'
-import shutil
+import secrets
 from pathlib import Path
 from app.settings import load_config
 
+# Signs shared links and webhooks; sharing refuses the public default.
+chosen = {"WEBHOOK_SECRET": secrets.token_hex(32)}
 key = load_config(".env.example")("MDWB_INSTALL_OCR_API_KEY", default="")
-template = Path(".env.example").read_text(encoding="utf-8")
-lines = template.splitlines()
 if key:
-    lines = [f"OLMOCR_API_KEY={key}" if line.startswith("OLMOCR_API_KEY=") else line for line in lines]
-elif shutil.which("tesseract"):
-    lines = ["MDWB_OCR_BACKEND=tesseract" if line == "MDWB_OCR_BACKEND=auto" else line for line in lines]
+    chosen |= {"OLMOCR_API_KEY": key, "MDWB_OCR_BACKEND": "auto"}
+lines = Path(".env.example").read_text(encoding="utf-8").splitlines()
+names = [line.split("=", 1)[0] for line in lines]
+lines = [f"{name}={chosen[name]}" if name in chosen else line for name, line in zip(names, lines)]
 with Path(".env").open("x", encoding="utf-8") as stream:
     stream.write("\n".join(lines) + "\n")
 PY

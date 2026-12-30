@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
+from threading import Thread
 from types import SimpleNamespace
 from typing import Any
 
@@ -39,6 +42,41 @@ def _fake_settings():
     )
 
 
+@pytest.mark.parametrize("refusals,delay,statuses,waits", [
+    (2, "3", [429, 429, 200], [3, 3]),
+    (9, "20", [429] * 4, [20] * 3),
+    (1, "61", [429], []),
+])
+def test_client_waits_as_long_as_the_server_asks(monkeypatch, refusals, delay, statuses, waits):
+    slept, answered = [], []
+
+    class Server(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            assert self.rfile.read(int(self.headers["Content-Length"])) == b'{"url":"https://example.com"}'
+            answered.append(429 if len(answered) < refusals else 200)
+            self.send_response(answered[-1])
+            self.send_header("Retry-After", delay)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    monkeypatch.setattr(mdwb_cli.time, "sleep", slept.append)
+    server = HTTPServer(("127.0.0.1", 0), Server)
+    thread = Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        settings = replace(_fake_settings(), base_url=f"http://127.0.0.1:{server.server_port}")
+        with mdwb_cli._client(settings) as client:
+            response = client.post("/jobs", json={"url": "https://example.com"})
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+    assert response.status_code == statuses[-1] and answered == statuses and slept == waits
+
+
 @pytest.mark.parametrize(
     "destination,within_api",
     [
@@ -61,9 +99,9 @@ def test_client_scopes_both_api_key_headers_on_redirect(monkeypatch, destination
             return httpx.Response(302, headers={"Location": destination})
         return httpx.Response(200)
 
-    client_type = httpx.Client
+    client_type = mdwb_cli._PatientClient
     monkeypatch.setattr(
-        httpx, "Client", lambda **kwargs: client_type(transport=httpx.MockTransport(serve), **kwargs)
+        mdwb_cli, "_PatientClient", lambda **kwargs: client_type(transport=httpx.MockTransport(serve), **kwargs)
     )
     with mdwb_cli._client(settings) as client:
         assert client.get("jobs/start", follow_redirects=True).status_code == 200

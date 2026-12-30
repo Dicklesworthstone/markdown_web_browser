@@ -727,7 +727,7 @@ def test_r6_cli_jobs_toc_invokes_endpoint(monkeypatch: pytest.MonkeyPatch) -> No
                 request=_hx.Request("GET", url),
             )
 
-    monkeypatch.setattr(mdwb_cli.httpx, "Client", _StubClient)
+    monkeypatch.setattr(mdwb_cli, "_PatientClient", _StubClient)
     monkeypatch.setattr(mdwb_cli, "_resolve_settings", _fake_settings)
 
     runner = CliRunner()
@@ -791,7 +791,7 @@ def test_r6_cli_metrics_combines_two_endpoints(monkeypatch: pytest.MonkeyPatch) 
                 )
             return _hx.Response(404, json={"detail": "not found"}, request=_hx.Request("GET", url))
 
-    monkeypatch.setattr(mdwb_cli.httpx, "Client", _StubClient)
+    monkeypatch.setattr(mdwb_cli, "_PatientClient", _StubClient)
     monkeypatch.setattr(mdwb_cli, "_resolve_settings", _fake_settings)
 
     runner = CliRunner()

@@ -500,7 +500,7 @@ def test_manage_keys_admin_flag_and_custom_header(monkeypatch, tmp_path):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     output = StringIO()
     monkeypatch.setattr(manage_api_keys, "build_store", lambda: store)
-    settings = replace(get_settings(), API_KEY_HEADER="X-Research-Key")
+    settings = replace(get_settings(), API_KEY_HEADER="X-Research-Key", RATE_LIMIT_PER_MINUTE=45)
     monkeypatch.setattr(manage_api_keys, "get_settings", lambda: settings)
     monkeypatch.setattr(manage_api_keys, "console", Console(file=output, width=140))
     monkeypatch.setattr(sys, "argv", ["manage_api_keys.py", "create", "Ops", "--admin"])
@@ -522,6 +522,8 @@ def test_manage_keys_admin_flag_and_custom_header(monkeypatch, tmp_path):
     manage_api_keys.cmd_list()
     assert plain_key not in output.getvalue()
     assert "Admin" in output.getvalue()
+    # The server applies its default to a key without a limit of its own.
+    assert rendered.count("45/min") == 1 and output.getvalue().count("45/min") == 2
     store.engine.dispose()
 
 

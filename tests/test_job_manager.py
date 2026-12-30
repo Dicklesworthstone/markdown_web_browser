@@ -306,7 +306,7 @@ async def test_interrupted_capture_resumes_saved_pixels_in_a_fresh_attempt(tmp_p
             await resumed_store.aclose()
 
 
-@pytest.mark.parametrize("changed", ["source", "request", "settings", "ocr-endpoint", "unbound-ocr"])
+@pytest.mark.parametrize("changed", ["source", "request", "settings", "ocr-endpoint"])
 async def test_capture_source_corruption_and_identity_changes_never_recapture(tmp_path, monkeypatch, changed):
     from app.store import CaptureSourceCheckpoint
     from sqlmodel import Session
@@ -327,14 +327,7 @@ async def test_capture_source_corruption_and_identity_changes_never_recapture(tm
     monkeypatch.setattr(jobs_module, "capture_tiles", capture)
     monkeypatch.setattr(jobs_module, "_run_ocr_pipeline", ocr)
     try:
-        with monkeypatch.context() as previous, pytest.raises(RuntimeError, match="controlled provider refusal"):
-            if changed == "unbound-ocr":
-                from functools import partial
-
-                previous.setattr(
-                    jobs_module, "_build_cache_seed",
-                    partial(jobs_module._build_cache_seed, legacy_unbound_ocr=True),
-                )
+        with pytest.raises(RuntimeError, match="controlled provider refusal"):
             await jobs_module.execute_capture_job(
                 job_id="refused", url=url, store=storage, config=config, request=request,
             )
@@ -3387,6 +3380,8 @@ async def test_job_timeout_marks_failed_and_persists(tmp_path: Path):
     record = store.fetch_run(job_id)
     assert record is not None
     assert record.status == JobState.FAILED.value
+    (listed,), _ = JobManager(store=store).list_jobs()
+    assert listed["error"] and listed["error"] == final_snap["error"]
 
 
 @pytest.mark.asyncio

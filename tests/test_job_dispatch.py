@@ -123,24 +123,9 @@ async def test_redis_worker_rechecks_cache_after_queue_wait(tmp_path, monkeypatc
         await store.aclose()
 
 
-@pytest.mark.parametrize("case", ["capture", "current-hit", "settings-drift"])
-@pytest.mark.parametrize("previous_version,legacy_url_identity", [
-    ("inner-scroll-capture-v14", False),
-    ("observed-viewport-geometry-v7", False),
-    ("table-aware-stitch-v8", False),
-    ("visible-image-readiness-v9", False),
-    ("observed-viewport-geometry-v7", True),
-    ("table-aware-stitch-v8", True),
-    ("visible-image-readiness-v9", True),
-    ("committed-document-v13", False),
-    ("rendered-autolinks-v12", False),
-    ("viewport-data-readiness-v11", False),
-    ("source-aware-links-v10", False),
-    ("source-aware-links-v10", True),
-])
-async def test_claimed_reservation_executes_with_current_identity(
-    tmp_path, monkeypatch, case, previous_version, legacy_url_identity
-):
+@pytest.mark.parametrize("case", ["capture", "current-hit"])
+@pytest.mark.parametrize("changed", ["version", "settings"])
+async def test_waiting_capture_runs_with_the_settings_of_today(tmp_path, monkeypatch, case, changed):
     from app import jobs
     from app.auth import queued_owner
     from app.queue import process_capture_job
@@ -174,17 +159,12 @@ async def test_claimed_reservation_executes_with_current_identity(
 
     try:
         with queued_owner(owner), monkeypatch.context() as previous:
-            previous.setattr(jobs, "CAPTURE_PIPELINE_VERSION", previous_version)
-            current_seed = jobs._build_cache_seed
-
-            def original_identity(**kwargs):
-                return current_seed(**{
-                    **kwargs, "legacy_url_identity": legacy_url_identity,
-                    # Historical reservations did not include the OCR endpoint.
-                    "legacy_unbound_ocr": previous_version == "inner-scroll-capture-v14",
-                })
-
-            previous.setattr(jobs, "_build_cache_seed", original_identity)
+            if changed == "version":
+                previous.setattr(jobs, "CAPTURE_PIPELINE_VERSION", "earlier-release")
+            else:
+                previous.setattr(jobs, "global_settings", replace(
+                    settings, ocr=replace(settings.ocr, server_url="https://old-ocr.example/v1"),
+                ))
             old_id = (await api.create_job(force))["id"]
             reserved_id = (await api.create_job(request))["id"]
             await deliver(old_id, force)
@@ -197,18 +177,6 @@ async def test_claimed_reservation_executes_with_current_identity(
         with pytest.raises(ValueError, match="cache key disagrees"):
             await deliver("unreserved", request, cache_key=old.cache_key)
         assert store.fetch_run("unreserved") is None
-
-        if case == "settings-drift":
-            monkeypatch.setattr(jobs, "global_settings", replace(
-                settings, browser=replace(settings.browser, screenshot_style_hash="new-stylesheet"),
-            ))
-            with pytest.raises(ValueError, match="cache key disagrees"):
-                await deliver(reserved_id, request)
-            failed = store.fetch_run(reserved_id)
-            assert failed is not None and failed.status == "FAILED"
-            assert store.fetch_dispatch(reserved_id, owner=owner) == reservation
-            assert calls == [old_id]
-            return
 
         fresh_id = None
         if case == "current-hit":

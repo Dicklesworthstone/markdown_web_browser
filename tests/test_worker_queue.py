@@ -1694,8 +1694,12 @@ async def test_redis_worker_setup_failure_and_fenced_interruption(
     api = JobManager(store=store, dispatch_queue=redis_queue)
     request = JobCreateRequest(url="https://example.com/worker-test", reuse_cache=False)
     first = await api.create_job(request)
+
+    def broken_setup(**kwargs):
+        raise ValueError("cache key unavailable")
+
     with monkeypatch.context() as m:
-        m.setattr(jobs, "_build_cache_key", lambda **kwargs: "different-worker-config")
+        m.setattr(jobs, "_build_cache_key", broken_setup)
         with pytest.raises(ValueError, match="cache key"):
             await JobManager(store=store).run_queued_capture(
                 first["id"], request, retry=False, cache_key=None

@@ -423,7 +423,7 @@ def test_round3_cli_embed_passes_text_through(monkeypatch: pytest.MonkeyPatch) -
                 request=request,
             )
 
-    monkeypatch.setattr(mdwb_cli.httpx, "Client", _StubClient)
+    monkeypatch.setattr(mdwb_cli, "_PatientClient", _StubClient)
     monkeypatch.setattr(mdwb_cli, "_resolve_settings", _fake_settings)
 
     runner = CliRunner()

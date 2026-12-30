@@ -18,7 +18,7 @@ import hashlib
 import hmac
 import json
 import re
-from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
+from urllib.parse import urlparse, urlunparse
 import logging
 import math
 
@@ -79,9 +79,9 @@ from app.schemas import (
 from app.settings import Settings, load_config, resolve_semantic_post_settings, settings as global_settings
 from app.store import (
     PREVIEW_TILE_BYTES, PREVIEW_TILE_LIMIT, CaptureAdmission, CaptureAdmissionGone,
-    CaptureAdmissionReceipt, DispatchCapacityError, PreparedCaptureSourceAdmission, Store,
-    WEBHOOK_DELIVERY_SLOTS, WEBHOOK_REGISTRATIONS_PER_JOB, WebhookDelivery, build_store,
-    WebhookRegistrationUnavailableError,
+    CaptureAdmissionReceipt, DispatchCapacityError, PreparedCaptureSourceAdmission,
+    SOURCE_IDENTITY_CHANGED, Store, WEBHOOK_DELIVERY_SLOTS, WEBHOOK_REGISTRATIONS_PER_JOB,
+    WebhookDelivery, WebhookRegistrationUnavailableError, build_store,
 )
 from app.queue import JobPriority, JobQueue
 from app.semantic_post import SemanticPostSettings, apply_semantic_post
@@ -1326,51 +1326,18 @@ class JobManager:
                 ),
             )
             if saved_identity is not None and current_identity != saved_identity:
-                raise ValueError("Capture source checkpoint request identity changed")
+                raise ValueError(SOURCE_IDENTITY_CHANGED)
             capture_config.cache_seed = current_identity["capture_cache_seed"]
             cache_key = current_identity["capture_cache_key"]
-            if expected_cache_key is not None and expected_cache_key != cache_key:
-                # Upgrade only claimed requests whose entire old fingerprint
-                # still matches. Legacy URL identity is never used for lookup:
-                # it can alias different browser routes and query strings.
-                if not preallocated:
-                    raise ValueError("Capture cache key disagrees with the request configuration")
-                # Before compatible endpoints were fingerprinted, a queued
-                # reservation could not attest to its original route. Only a
-                # job with no frozen source can start under the new identity.
-                allow_unbound_ocr = (
-                    saved_identity is None and not active_settings.ocr.local_engine
-                    and not active_settings.ocr.remote_provider
-                )
-                previous_identities = (
-                    (previous, legacy, unbound_ocr)
-                    for previous in dict.fromkeys((
-                        CAPTURE_PIPELINE_VERSION, "inner-scroll-capture-v14",
-                        "committed-document-v13", "rendered-autolinks-v12",
-                        "viewport-data-readiness-v11", "source-aware-links-v10",
-                        "visible-image-readiness-v9", "table-aware-stitch-v8",
-                        "observed-viewport-geometry-v7",
-                    ))
-                    for legacy in (False, True)
-                    for unbound_ocr in ((False, True) if allow_unbound_ocr else (False,))
-                )
-                for previous, legacy, unbound_ocr in previous_identities:
-                    old_seed = _build_cache_seed(
-                        config=capture_config, settings=active_settings,
-                        pipeline_version=previous, legacy_url_identity=legacy,
-                        legacy_unbound_ocr=unbound_ocr,
-                        captured_profile=captured_profile,
-                        reprocess_source_sha256=(
-                            saved_identity.get("reprocess_source_sha256") if saved_identity is not None else None
-                        ),
-                    )
-                    old_key = _build_cache_key(
-                        config=replace(capture_config, cache_seed=old_seed), settings=active_settings
-                    )
-                    if expected_cache_key == old_key:
-                        break
-                else:
-                    raise ValueError("Capture cache key disagrees with the request configuration")
+            # The settings or the version of MDWB can change while a claimed capture
+            # waits. It then runs like a new request; the stored request keeps every
+            # choice of its client. A page that is already captured stays bound to
+            # the settings it was captured with.
+            if (
+                expected_cache_key is not None and expected_cache_key != cache_key
+                and (not preallocated or saved_identity is not None)
+            ):
+                raise ValueError("Capture cache key disagrees with the request configuration")
             return active_settings, capture_config, cache_key, saved_identity is not None
 
         # Profile hashing, policy files and cache manifests are blocking IO too.
@@ -2605,6 +2572,7 @@ class JobManager:
                 limit=limit,
                 offset=offset,
             )
+        errors = self.store.run_errors([r.id for r in rows if r.status in {"FAILED", "CANCELLED"}])
         items: list[dict[str, Any]] = []
         for r in rows:
             is_cache_hit = bool(getattr(r, "cache_hit", False))
@@ -2619,7 +2587,7 @@ class JobManager:
                     "cache_source_job_id": getattr(r, "cache_source_job_id", None),
                     "profile_id": r.profile_id,
                     "tags": list(r.tags or []),
-                    "error": None,
+                    "error": errors.get(r.id),
                     "manifest_path": r.manifest_path,
                     "embedding_model": getattr(r, "embedding_model", None),
                     "embedding_dim": getattr(r, "embedding_dim", None),
@@ -3976,7 +3944,7 @@ async def execute_capture_job(
             ),
         )
         if saved_identity is not None and source_identity != saved_identity:
-            raise ValueError("Capture source checkpoint request identity changed")
+            raise ValueError(SOURCE_IDENTITY_CHANGED)
         capture_result = await _await_thread_write(
             storage.read_capture_source,
             job_id=job_id, request_identity=source_identity, owner=owner,
@@ -4862,22 +4830,18 @@ _OCR_PROMPT_VERSION = "v8_plain_text_accepted"
 
 
 def _build_cache_seed(
-    *, config: CaptureConfig, settings: Settings, pipeline_version: str | None = None,
-    legacy_url_identity: bool = False, legacy_unbound_ocr: bool = False,
+    *, config: CaptureConfig, settings: Settings,
     captured_profile: tuple[str, str | None] | None = None,
     reprocess_source_sha256: str | None = None,
 ) -> str:
     """Build the capture and requested OCR configuration identity."""
 
-    normalized_url = (
-        _legacy_capture_url(config.url) if legacy_url_identity else normalize_capture_url(config.url)
-    )
     owner = config.owner if config.owner is not None else current_owner()
-    pipeline_version = pipeline_version or CAPTURE_PIPELINE_VERSION
     pdf = uses_pdf_capture(config.url, config.capture_mode)
     payload: dict[str, Any] = {
-        "url": normalized_url,
-        "capture_pipeline_version": pipeline_version,
+        "url": normalize_capture_url(config.url),
+        "url_identity_version": CAPTURE_URL_IDENTITY_VERSION,
+        "capture_pipeline_version": CAPTURE_PIPELINE_VERSION,
         "long_side_px": config.long_side_px or settings.browser.long_side_px,
         "ocr_model": settings.ocr.model,
         "ocr_use_fp8": settings.ocr.use_fp8,
@@ -4921,13 +4885,9 @@ def _build_cache_seed(
             "viewport_overlap_px": settings.browser.viewport_overlap_px,
             "tile_overlap_px": settings.browser.tile_overlap_px,
             "scroll_settle_ms": getattr(settings.browser, "scroll_settle_ms", 350),
-            "screenshot_style_hash": effective_screenshot_hash(
-                config, settings.browser, pipeline_version=pipeline_version
-            ),
+            "screenshot_style_hash": effective_screenshot_hash(config, settings.browser),
             "mask_selectors": list(settings.browser.screenshot_mask_selectors),
         })
-    if not legacy_url_identity:
-        payload["url_identity_version"] = CAPTURE_URL_IDENTITY_VERSION
     if reprocess_source_sha256 is not None:
         payload["reprocess_source_sha256"] = reprocess_source_sha256
     if settings.embedders.default_model == "openai-compatible":
@@ -4950,7 +4910,7 @@ def _build_cache_seed(
             "language": settings.ocr.tesseract_language,
             "protocol": "tesseract-tsv-v2",
         }
-    elif not settings.ocr.remote_provider and not legacy_unbound_ocr:
+    elif not settings.ocr.remote_provider:
         payload["compatible_ocr_routes"] = compatible_ocr_cache_fingerprints(settings)
     if settings.ocr.remote_provider:
         from app.remote_ocr import OCR_PROMPT, remote_endpoint
@@ -5059,26 +5019,6 @@ def _refresh_manifest_cache_key(manifest: CaptureManifest) -> None:
         served_ocr_model=str(served_ocr_model) if isinstance(served_ocr_model, str) else None,
         ocr_model=str(ocr_model) if isinstance(ocr_model, str) else None,
     )
-
-
-def _legacy_capture_url(url: str) -> str:
-    """Reconstruct old pending fingerprints, never identify reusable captures."""
-    parsed = urlparse(url)
-    scheme = (parsed.scheme or "http").lower()
-    netloc = (parsed.netloc or "").lower()
-    path = parsed.path or "/"
-    if path != "/" and path.endswith("/"):
-        path = path.rstrip("/")
-    query_pairs = parse_qsl(parsed.query, keep_blank_values=True)
-    canonical_query = urlencode(sorted(query_pairs))
-    normalized = parsed._replace(
-        scheme=scheme,
-        netloc=netloc,
-        path=path,
-        query=canonical_query,
-        fragment="",
-    )
-    return urlunparse(normalized)
 
 
 def _summarize_ocr_batches(manifest: CaptureManifest) -> dict[str, Any] | None:

@@ -925,20 +925,23 @@ async def test_default_local_capture_survives_process_death_without_redis(tmp_pa
         )
         assert await asyncio.wait_for(replacement.wait(), 90) == 0
         final = await _local_terminal(cold, job_id)
-        expected = {"resume": "DONE", "cancel": "CANCELLED", "config-drift": "FAILED"}[outcome]
+        expected = "CANCELLED" if outcome == "cancel" else "DONE"
         assert final["id"] == job_id and final["state"] == expected
         with queued_owner(_LOCAL_OWNER):
             record = store.fetch_run(job_id)
             assert record is not None and record.status == expected and record.owner_key == _LOCAL_OWNER
             persisted = store.fetch_dispatch(job_id, owner=_LOCAL_OWNER)
-            assert persisted == saved, "recovery must retain the original request and cache identity"
+            assert persisted is not None and persisted[0] == saved[0], "recovery must retain the original request"
+            assert persisted[1] == (record.cache_key if outcome == "config-drift" else saved[1])
             events = store.read_job_events(job_id, owner=_LOCAL_OWNER)
             states = [event.get("snapshot", {}).get("state") for event in events]
             assert states.count(expected) == 1 and states[-1] == expected
             calls_path = tmp_path / f"{mode}-calls.jsonl"
             calls = [json.loads(line) for line in calls_path.read_text().splitlines()] if calls_path.exists() else []
-            if outcome == "resume":
+            if outcome != "cancel":
                 assert calls == [{"id": job_id, "owner": _LOCAL_OWNER}]
+                # No page was captured yet, so changed settings apply to this job too.
+                assert (record.cache_key != saved[1]) == (outcome == "config-drift")
                 assert Path(record.cache_path) != partial.parent
                 assert not (Path(record.cache_path) / partial.name).exists()
                 assert "Invoice 7319." in store.read_markdown(job_id)
@@ -947,12 +950,7 @@ async def test_default_local_capture_survives_process_death_without_redis(tmp_pa
                     assert manifest["request_options"][key] == value
             else:
                 assert calls == [] and "DONE" not in states
-                error = final["error"]
-                assert error is not None
-                if outcome == "cancel":
-                    assert "cancel survives process death" in error
-                else:
-                    assert "cache key" in error.lower()
+                assert "cancel survives process death" in final["error"]
             assert partial.read_text(encoding="utf-8") == "original interrupted local attempt"
         await cold.recover_dispatches()
         with queued_owner(_LOCAL_OWNER):

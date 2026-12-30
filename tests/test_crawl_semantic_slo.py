@@ -383,7 +383,7 @@ def crawl_cli_http(monkeypatch):
         base_url="https://api.example", api_key="test-crawl-secret", warning_log_path=Path("warnings"),
     )
     monkeypatch.setattr(mdwb_cli, "_load_env_settings", lambda: settings)
-    original_client = httpx.Client
+    original_client = mdwb_cli._PatientClient
     opened = []
     calls = []
 
@@ -399,7 +399,7 @@ def crawl_cli_http(monkeypatch):
             opened.append(client)
             return client
 
-        monkeypatch.setattr(mdwb_cli.httpx, "Client", make_client)
+        monkeypatch.setattr(mdwb_cli, "_PatientClient", make_client)
         return calls, opened
 
     return install

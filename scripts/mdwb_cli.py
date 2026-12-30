@@ -613,6 +613,34 @@ def _auth_headers(settings: APISettings) -> dict[str, str]:
     return headers
 
 
+class _PatientClient(httpx.Client):
+    """Wait when the server refuses a request for now and says for how long.
+
+    It answers 429 before it does any work, so a request of any kind can be sent again.
+    Following two captures at once needs more than a key's default 60 requests per minute.
+    """
+
+    def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+        # Commands that share a key compete for the next free request, so the
+        # request's own timeout ends the waiting, not a number of attempts.
+        patience = request.extensions.get("timeout", {}).get("read") or 60
+        while True:
+            response = super().send(request, **kwargs)
+            asked = response.headers.get("Retry-After", "")
+            if (
+                response.status_code != 429
+                or not asked.isdecimal()
+                or not isinstance(request.stream, httpx.ByteStream)
+            ):
+                return response
+            delay = max(1, int(asked))
+            patience -= delay
+            if patience < 0:
+                return response
+            response.close()
+            time.sleep(delay)
+
+
 def _client(
     settings: APISettings,
     http2: bool = True,
@@ -644,7 +672,7 @@ def _client(
             request.headers.pop("Authorization", None)
             request.headers.pop("X-API-Key", None)
 
-    return httpx.Client(
+    return _PatientClient(
         base_url=settings.base_url,
         timeout=effective_timeout,
         http2=http2,
@@ -6790,6 +6818,8 @@ def jobs_list(
             f"  {item.get('id', '?')[:8]:8s} [{item.get('state', '?'):>8s}] {cache_marker} "
             f"{item.get('url', '?')[:60]}{'  [' + tags + ']' if tags else ''}"
         )
+        if item.get("error"):
+            console.print(f"           {item['error']}", style="red", markup=False)
 
 
 @jobs_cli.command("tag")

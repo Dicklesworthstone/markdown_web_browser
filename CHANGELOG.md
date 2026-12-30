@@ -14,6 +14,15 @@ All notable changes to [Markdown Web Browser](https://github.com/Dicklesworthsto
 - **Ready-made libvips**: `pyvips[binary]` brings libvips with the Python packages, so `install.sh` and the `Dockerfile` no longer install libvips from the system's packages (277 packages on a new Ubuntu 26.04 server) or compile `pyvips`.
 - **Chrome for Testing 159.0.8154.112, also on ARM**: the installer and the `Dockerfile` fetch a verified build on x86_64 and aarch64. The previous pin, 130.0.6723.69, had no ARM build, so installs on ARM servers failed. An existing `.env` keeps the version it names; set `CFT_VERSION=chrome-159.0.8154.112` there and rerun `install.sh` to move to the new one.
 
+- **Each new install has its own `WEBHOOK_SECRET`.** Webhooks and share links were signed with the public default from `.env.example`, so anyone could forge them, and with `REQUIRE_API_KEY=true` sharing was refused. Existing installs keep their `.env`: set a random value of at least 32 characters there.
+
+### Docker and workers
+- **Docker reads pages without an account**: `.env.example` and `docker-compose.yml` select Tesseract, which the image contains. They pointed at the hosted olmOCR service, so without its key every capture failed. To use olmOCR, set its key and `MDWB_OCR_BACKEND=auto`.
+- **Waiting captures survive a settings change or an upgrade.** They run with the new settings. Until now all of them failed with "Capture cache key disagrees with the request configuration". A capture whose page was already loaded under the old settings still fails, and the message now says to submit it again.
+- **`GET /jobs` and `mdwb jobs list` say why a capture failed.** The `error` field was always empty.
+- **`manage_api_keys` shows the real rate limit.** It called keys without their own limit "Unlimited", but the server allows them `RATE_LIMIT_PER_MINUTE`, 60 by default.
+- **The deployment guide explains how to protect the API**: `REQUIRE_API_KEY=true` and a stored key. It said to set `MDWB_API_KEY`, which only the client reads.
+
 ### Security
 - **A captured page can't send WebRTC traffic past the network policy.** Chrome 159 ignores the switch that blocked it, so a page could send UDP packets to private addresses.
 - **The server's own public addresses need a grant** in `NETWORK_PRIVATE_CIDRS`, like `localhost`. Connections from a machine to itself bypass its firewall, so a capture could read services that are closed to the outside.
@@ -27,6 +36,7 @@ All notable changes to [Markdown Web Browser](https://github.com/Dicklesworthsto
 ### Command line
 - **`mdwb doctor`** replaces `mdwb ocr-doctor`: it starts the browser, sends a test image through the configured OCR engine, renders an export and says how to fix what fails.
 - **`mdwb fetch --watch` and `mdwb watch` exit 1 when the capture fails** or is cancelled, and print the reason. They exited 0 before, so scripts took a failed capture for a good one. Heartbeats and provisional text appear only with `--raw`.
+- **`mdwb` waits when it reaches the rate limit**, as long as the server asks for, and then goes on. Two captures followed at the same time already need more than the default 60 requests per minute, and the command failed with "Rate limit exceeded".
 - **`mdwb serve` stops after Ctrl+C** even while its web page is open in a browser. It waited for that page's event stream forever.
 - **A page that can't be opened** is reported in plain words, with the settings that allow `localhost`, instead of Playwright's call log. The server log says whether the address was refused or didn't answer.
 
