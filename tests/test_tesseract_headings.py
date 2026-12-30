@@ -17,6 +17,7 @@ from app.capture import (
 )
 from app.citations import _locate_span, inline_markdown_links
 from app.dom_links import DomHeading, DomTextOverlay, overlays_from_dom_boxes
+from app.extraction import extract_source_todos
 from app.jobs import _parse_markdown_sections, _stitch_capture_markdown
 from app.stitch import stitch_markdown
 from app.tesseract import _literal_markdown, recognize_tile, validate_layout
@@ -420,6 +421,27 @@ def test_columns_are_read_one_after_the_other():
     assert [assist.reason for assist in result.dom_assists] == ["heading-h3", "heading-h3", "columns"]
 
 
+def test_a_menu_read_with_the_article_beside_it_is_no_part_of_it():
+    whole = "A ferry carries passengers across the water, and most of them leave every hour."
+    boxes = [
+        _element("li", "History", 50, 100, 100, 25, order=80), _element("li", "Routes", 50, 125, 100, 25, order=83),
+        _element("p", whole, 250, 100, 500, 50, order=200, breaks=[]), _element("block", "See also", 790, 100, 100, 25, order=140),
+        _element("block", "Price", 50, 200, 100, 25, order=300), _element("block", "13 dollars", 600, 200, 100, 25, order=301),
+        _element("block", "[1]", 50, 300, 20, 25, order=400), _element("p", whole.replace("ferry", "boat"), 80, 300, 700, 25, order=402, breaks=[]),
+        _element("li", "Imprint", 50, 400, 100, 25, order=900), _element("p", "Last edited in May", 600, 400, 200, 25, order=700),
+    ]
+    text, _ = _assemble(boxes, (0, [
+        ("History >260 A ferry carries passengers across the water, >790 See also", 60, 102),
+        ("Routes >260 and most of them leave every hour.", 60, 127), ("Price >600 13 dollars", 60, 202),
+        ("[1] >80 A boat carries passengers across the water, and most of them leave every hour.", 50, 302),
+        ("Imprint >600 Last edited in May", 60, 402),
+    ]))
+    lines = [line for line in text.splitlines() if line]
+    assert lines == [
+        "History", "Routes", "See also", whole, "Price 13 dollars", r"\[1\] " + whole.replace("ferry", "boat"), "Last edited in May", "Imprint",
+    ]
+
+
 def test_text_follows_the_page_when_tesseract_reads_a_column_last():
     boxes = [
         _element("figcaption", "A ferry in Ontario where vehicles load via the front", 450, 100, 300, 90, order=7, breaks=[]),
@@ -654,7 +676,7 @@ async def test_real_page_keeps_its_structure():
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(channel="chromium", headless=True)
         try:
-            page = await browser.new_page(viewport={"width": 900, "height": 1300})
+            page = await browser.new_page(viewport={"width": 900, "height": 1500})
             await page.set_content("""
               <style>body { font: 22px/1.5 sans-serif; margin: 30px } td, th { border: 1px solid; padding: 8px 14px }
                 .cards { display: flex; gap: 60px } .cards > div { width: 320px } table { border-collapse: collapse }</style>
@@ -672,6 +694,10 @@ async def test_real_page_keeps_its_structure():
               <style>@keyframes appear { from { opacity: 0 } to { opacity: 1 } }</style>
               <div style="position: absolute; top: 20px; left: 700px; animation: appear 900s steps(1, end)"><p>Appearing</p></div>
               <ul style="list-style: none; display: flex; gap: 20px; padding: 0"><li>Home</li><li>Contact</li></ul>
+              <style>.tasks input { width: 18px; height: 18px; margin: 0 6px 4px -28px }</style>
+              <ul class="tasks" style="list-style: none"><li><input type="checkbox" checked disabled>Paint the hull</li>
+                <li><p style="margin: 0"><input type="checkbox" disabled>Buy new ropes</p><ul><li>Twelve metres each</li></ul></li>
+                <li><input type="checkbox">Only red boats</li></ul>
               <div class="highlight-python notranslate"><pre style="padding: 14px; background: #eee">"""
               "def fare(age):\n    if not age:\n        return 0\n\n    return 13\n</pre></div><my-notes></my-notes>")
             # Text inside of a web component is out of reach for ordinary selectors.
@@ -688,7 +714,7 @@ async def test_real_page_keeps_its_structure():
     found = " ".join(str(box["text"]) for box in boxes)
     assert "Appearing" in found and not {"Deutsch", "English", "Closed"} & set(found.split())
     read = await recognize_tile(picture, executable="tesseract", language="eng", timeout_seconds=30, include_layout=True)
-    tile = replace(_tile(data=picture), width=900, height=1300)
+    tile = replace(_tile(data=picture), width=900, height=1500)
     capture = _capture(tile, boxes)
     capture.ocr_layout = [{"tile_index": 0, "tile_sha256": tile.sha256, **read.layout}]
     text = _stitch_capture_markdown(capture_result=capture, chunks=[read.markdown], job_id="demo").markdown
@@ -699,5 +725,8 @@ async def test_real_page_keeps_its_structure():
     assert "The office stays open until the last boat has left.\nAsk there about lost bags and coats.\n" in text
     assert "Our internationalization is a two-engine boat\n" in text
     assert re.search(r"^Home\s+Contact$", text, re.M)
+    assert "- [x] Paint the hull\n- [ ] Buy new ropes\n  - Twelve metres each\n" in text and "Only red boats" in text
+    # A box to click on, as beside the products of a shop, isn't a task.
+    assert extract_source_todos(text).texts == ["Buy new ropes"]
     assert "```python\ndef fare(age):\n    if not age:\n        return 0\n\n    return 13\n```" in text
     assert "3. Lower the flag\n" in text and "```\n    let  boat = 1\n```" in text, text

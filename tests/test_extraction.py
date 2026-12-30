@@ -361,6 +361,43 @@ def test_todos_require_explicit_source_tasks_preserve_wrapping_and_report_limits
     assert not extract_source_todos("# TODO\nAn ordinary explanatory paragraph.").sources
 
 
+def test_summaries_of_web_pages_begin_with_the_article():
+    menu = "Search\nDonate Create account\n\n- Main page\n- Random article\n\nOur site has a new look. Tell us what you think.\n\n"
+    article = (
+        "From the free encyclopedia\n\nA ferry carries passengers, e.g. across a river. Dr. P. G. Wood built "
+        "No. 5 in the U.S. It still runs!\n\n- Read more\n\n"
+    )
+    more = "Many towns depend on their boats, and most of these leave every hour until midnight.\n"
+    sentences = [
+        "A ferry carries passengers, e.g. across a river.", "Dr. P. G. Wood built No. 5 in the U.S. It still runs!",
+        "Many towns depend on their boats, and most of these leave every hour until midnight.",
+    ]
+    for title in ("# Ferry\n\n", "Ferry\n=====\n\n"):
+        result = summarize_source(menu + title + article + more)
+        assert result.texts == sentences and not result.partial
+    # Without one title above most of the text, the whole page counts.
+    banner = ["Our site has a new look.", "Tell us what you think."]
+    assert summarize_source(menu + article + more).texts == banner + sentences
+    assert summarize_source(menu + article + more + "# Newsletter\n\nWe send you our news once a week.").texts == [*banner, *sentences]
+    assert summarize_source(menu + "# One\n\n" + article + "# Two\n\n" + more).texts == banner + sentences
+    # A page without sentences still says what is on it.
+    assert summarize_source("# Prices\n\nAdult 13\n\n- Bicycle 4").texts == ["Adult 13", "Bicycle 4"]
+    assert summarize_source("登录\n\n渡轮把乘客送到对岸。它每小时开一次。\n").texts == ["渡轮把乘客送到对岸。", "它每小时开一次。"]
+
+
+@pytest.mark.parametrize("heading,announces", [
+    ("Next steps", True), ("Conclusion and Next Steps:", True), ("What’s next?", True), ("Next", True), ("5. Tasks", True),
+    ("Open tasks", True), ("Tasks for Monday", True), ("TODO (before release)", True), ("To-dos", True), ("Actions required", True),
+    ("Action items", True), ("Our action plan", True),
+    ("GitHub Actions", False), ("Next.js", False), ("Next topic", False), ("Communication & task tracking", False),
+    ("Links tab (domain grouping + actions)", False), ("Build a todo app", False), ("Background tasks", False),
+    ("Transaction history", False), ("Task list syntax", False), ("Read next", False),
+])
+def test_only_headings_that_announce_tasks_make_their_lists_tasks(heading, announces):
+    found = extract_source_todos(f"# Boat\n\n## {heading}\n\n- Paint the hull\n\n## Crew\n\n- Anna\n").texts
+    assert found == (["Paint the hull"] if announces else [])
+
+
 def test_summary_limits_and_empty_sources_are_explicit():
     markdown = "A " + "long " * 2000 + "sentence. Another sentence."
     result = summarize_source(markdown, sentences=1)
