@@ -324,6 +324,12 @@ install_system_deps() {
     # own Node.js needs libatomic.so.1, which a minimal system doesn't have.
     case $os_type in
         debian)
+            # Without this, every update would need sudo.
+            if command_exists git && command_exists tesseract && dpkg -s libatomic1 >/dev/null 2>&1; then
+                print_color "$GREEN" "✓ git, libatomic1 and Tesseract are already installed"
+                return 0
+            fi
+
             if [ "$SKIP_CONFIRM" = false ]; then
                 read -p "Install system dependencies (git, libatomic1, tesseract-ocr)? [Y/n] " -n 1 -r
                 echo
@@ -525,6 +531,11 @@ install_playwright_browsers() {
     if [ "$INSTALL_DEPS" = true ] && install_browser_libraries; then
         uv run --frozen playwright install chromium \
             || print_color "$YELLOW" "⚠ Playwright could not install its bundled Chromium. Captures use Chrome for Testing instead."
+    elif { [ "$INSTALL_DEPS" = false ] ||
+        uv run --frozen playwright install-deps --dry-run chromium >/dev/null 2>&1; } &&
+        uv run --frozen playwright install chromium; then
+        # --with-deps calls sudo even when no package is missing.
+        print_color "$GREEN" "✓ Playwright Chromium installed"
     elif uv run --frozen playwright install chromium --with-deps; then
         print_color "$GREEN" "✓ Playwright Chromium installed (with system dependencies)"
     else
