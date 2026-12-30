@@ -495,7 +495,7 @@ than switching the accepted request to different credentials.
 - Manifests (`ocr_autotune`) and CLI commands (`mdwb diag`, `mdwb jobs ocr-metrics`) include the initial/peak/final limits plus a short history of adjustments. Use `MDWB_SERVER_IMPL=granian` + higher worker counts when you want the autotune headroom to matter.
 
 ### Cache reuse
-- `POST /jobs` now deduplicates captures using a content-address (`url + CfT + viewport + DSF + OCR model + profile`). By default the CLI enables this, so identical requests return immediately with `cache_hit=true` and reuse existing artifacts.
+- `POST /jobs` now deduplicates captures using a content-address (`url + CfT + viewport + DSF + OCR model + profile`). By default the CLI enables this, so identical requests within 24 hours return immediately with `cache_hit=true` and reuse existing artifacts. `mdwb fetch --watch`, `mdwb agent capture` and the browser page say when they show such a saved copy.
 - Disable reuse with `mdwb fetch --no-cache` (or `reuse_cache=false` in the API payload) when you need a fresh capture even if nothing changed.
 - Manifests, `/jobs/{id}` snapshots, SSE logs, and `mdwb diag` all expose `cache_hit` so downstream tooling can tell whether a job ran or reused cached output.
 - `mdwb jobs reprocess <job-id>` also accepts cache-hit jobs. It verifies their saved source chain and copies the original captured pixels and DOM into an independent OCR job, preserving the selected job's accepted options and current tags. No browser or current login credentials are required; see [reprocessing saved capture evidence](docs/api.md#reprocess-saved-capture-evidence).

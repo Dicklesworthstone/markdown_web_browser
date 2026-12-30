@@ -69,7 +69,8 @@ def test_agent_envelope_rejects_contradictory_outcomes(outcome):
         )
 
 
-def test_capture_polls_for_public_markdown_and_reports_observed_provenance(monkeypatch):
+@pytest.mark.parametrize("saved", [False, True])
+def test_capture_polls_for_public_markdown_and_reports_observed_provenance(monkeypatch, saved):
     deterministic_clock(monkeypatch)
     markdown = "# Résultats\n\nRevenue grew 12%.\n"
     requests = []
@@ -84,7 +85,7 @@ def test_capture_polls_for_public_markdown_and_reports_observed_provenance(monke
             return httpx.Response(202, json={"id": "job", "state": "QUEUED", "url": submitted.url})
         if request.url.path == "/jobs/job":
             return httpx.Response(200, json={
-                "id": "job", "state": "DONE", "url": "https://example.org",
+                "id": "job", "state": "DONE", "url": "https://example.org", "cache_hit": saved,
                 "manifest": {
                     "backend_id": "recorded-backend",
                     "environment": {"browser_transport": "cdp", "cft_version": "recorded-build"},
@@ -100,6 +101,7 @@ def test_capture_polls_for_public_markdown_and_reports_observed_provenance(monke
     ])
     assert result.exit_code == 0, result.output
     assert payload["status"] == "complete" and payload["ok"]
+    assert payload["warnings"] == ([mdwb_cli.SAVED_COPY_NOTICE] if saved else [])
     assert payload["data"]["markdown"] == markdown
     assert payload["data"]["markdown_sha256"] == hashlib.sha256(markdown.encode()).hexdigest()
     assert payload["diagnostics"] == {

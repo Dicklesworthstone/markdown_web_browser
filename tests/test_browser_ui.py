@@ -223,7 +223,8 @@ def ui_server():
                     assert state["release_slow"].wait(10), "test never released old navigation"
                 self.send(state["markdown"] + f"\n\nURL: {url}\nJob: {job_id}", "text/markdown")
             elif path.startswith("/jobs/"):
-                self.send('{"state":"DONE","progress":{"done":3,"total":3}}')
+                saved = "saved-copy" in state["jobs"].get(path.split("/")[2], "")
+                self.send(json.dumps({"state": "DONE", "progress": {"done": 3, "total": 3}, "cache_hit": saved}))
             else:
                 self.send("missing", status=404)
 
@@ -399,6 +400,8 @@ async def test_navigation_cache_refresh_retry_and_keyboard(browser_page, ui_serv
     assert len(state["jobs"]) == 5
     assert len(set(state["idempotency_keys"][:4])) == 4
     assert all(state["idempotency_keys"])
+    await page.evaluate("window.mdwbBrowser.loadUrl('https://example.com/saved-copy')")
+    assert "saved copy, up to 24 hours old" in await page.locator("#status-text").inner_text()
     assert await page.locator("#loading-spinner").is_hidden()
     assert errors == []
 

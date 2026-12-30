@@ -1569,6 +1569,9 @@ def _watch_job_events_pretty(
                 return
 
 
+SAVED_COPY_NOTICE = "This is a saved copy, up to 24 hours old. Use --no-cache to load the page again."
+
+
 def _exit_unless_captured(state: str, snapshot: dict[str, Any] | None) -> None:
     """End a command that waited for a capture the way the capture ended."""
     if state == "DONE":
@@ -1899,6 +1902,8 @@ def fetch(
             )
             if outcome is not None:
                 _exit_unless_captured(*outcome)
+                if (outcome[1] or {}).get("cache_hit"):
+                    typer.echo(SAVED_COPY_NOTICE, err=True)
         if not raw:
             typer.echo(
                 f"Read the page with: mdwb jobs result {job_id}" if watch
@@ -3314,6 +3319,8 @@ def _agent_submit_capture(
         client, outcome, snapshot, follow=follow, timeout=timeout,
         poll_interval=poll_interval, read_chars=read_chars, ocr_policy=payload.get("ocr_policy"),
     )
+    if outcome["data"]["snapshot"].get("cache_hit"):
+        outcome["warnings"].append(SAVED_COPY_NOTICE)
 
 
 @agent_cli.command("capture")

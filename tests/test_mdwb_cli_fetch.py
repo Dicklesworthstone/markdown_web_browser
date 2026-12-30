@@ -51,7 +51,7 @@ def test_client_waits_as_long_as_the_server_asks(monkeypatch, refusals, delay, s
     slept, answered = [], []
 
     class Server(BaseHTTPRequestHandler):
-        def log_message(self, *args):
+        def log_message(self, format, *args):
             pass
 
         def do_POST(self):
@@ -748,7 +748,7 @@ def test_fetch_resume_recovers_lost_receipt_across_invocations_and_preserves_don
     def watch(job_id, *args, on_terminal=None, **kwargs):
         watched.append(job_id)
         assert on_terminal is not None
-        on_terminal("DONE", {"id": job_id, "state": "DONE"})
+        on_terminal("DONE", {"id": job_id, "state": "DONE", "cache_hit": True})
 
     monkeypatch.setattr(mdwb_cli, "_watch_events_with_fallback", watch)
     arguments = [
@@ -759,6 +759,7 @@ def test_fetch_resume_recovers_lost_receipt_across_invocations_and_preserves_don
     assert first.exit_code == 1 and len(calls) == 3 and not watched
     second = runner.invoke(mdwb_cli.cli, arguments)
     assert second.exit_code == 0, (second.output, second.exception)
+    assert mdwb_cli.SAVED_COPY_NOTICE in second.stderr
     assert len(calls) == 4 and sleeps == [0.25, 0.5]
     assert len({request.headers["Idempotency-Key"] for request in calls}) == 1
     assert len({request.content for request in calls}) == 1

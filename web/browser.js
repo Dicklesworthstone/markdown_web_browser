@@ -2972,7 +2972,7 @@ async function loadUrl(url, options = {}) {
         setStatus(`Job ${jobId} submitted, waiting for completion...`);
 
         // Poll for completion
-        await pollJobCompletion(jobId, signal);
+        const job = await pollJobCompletion(jobId, signal);
 
         // Fetch markdown
         setLoading(true, 'Fetching markdown...');
@@ -2990,7 +2990,9 @@ async function loadUrl(url, options = {}) {
         displayMarkdown(markdown);
         state.pendingCapture = null;
         resetCaptureControls();
-        setStatus(reprocess ? `Reran OCR · ${jobId} · from ${reprocess.sourceJobId}` : `Successfully loaded: ${url}`);
+        setStatus(reprocess ? `Reran OCR · ${jobId} · from ${reprocess.sourceJobId}`
+            : job.cache_hit ? `Successfully loaded a saved copy, up to 24 hours old. Refresh to load the page again: ${url}`
+                : `Successfully loaded: ${url}`);
         setLoading(false);
 
     } catch (error) {
