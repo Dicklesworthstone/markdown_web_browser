@@ -366,6 +366,10 @@ async def test_encoded_size_limit_includes_exact_utf8_json_and_final_newline(sto
 
 
 async def test_download_retains_export_capacity_until_released(store, monkeypatch):
+    from fastapi import Request
+
+    from app import main
+
     _crawl(store)
     monkeypatch.setattr(crawl_export, "_EXPORT_SLOTS", BoundedSemaphore(1))
     first = await export_crawl(store, "corpus")
@@ -373,6 +377,9 @@ async def test_download_retains_export_capacity_until_released(store, monkeypatc
         with pytest.raises(CrawlExportError) as caught:
             await export_crawl(store, "corpus")
         assert (caught.value.status, caught.value.code) == (429, "export_capacity")
+        # The command line waits for its turn only if the answer names a time.
+        busy = await main.crawl_export_failed(Request({"type": "http"}), caught.value)
+        assert busy.headers["Retry-After"] == "1"
     finally:
         first.release()
     first.release()

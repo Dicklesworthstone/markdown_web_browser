@@ -50,14 +50,19 @@ The JSON receipt includes hashes of the original and replayed Markdown and the o
 
 ## HTML and PDF exports
 
-Install [fmd 0.11.1](https://github.com/Dicklesworthstone/franken_markdown/releases/tag/v0.11.1)
-on the API server and set `MDWB_FMD_EXECUTABLE` to its executable path when it is
-not on `PATH`, for example `MDWB_FMD_EXECUTABLE=/opt/fmd-0.11.1/fmd`.
-The verified Linux x86-64 release archive is
-[`fmd-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/Dicklesworthstone/franken_markdown/releases/download/v0.11.1/fmd-x86_64-unknown-linux-gnu.tar.gz),
-SHA-256 `7a709f9bb9e0d230d51e79b1568c2ba116477db07e6becc34cb401c76a2475d2`.
-Choose the corresponding v0.11.1 asset for other platforms. Captures and the
-existing Markdown views do not require fmd; unconfigured exports return 503.
+`install.sh` and the Docker image bring
+[fmd 0.11.1](https://github.com/Dicklesworthstone/franken_markdown/releases/tag/v0.11.1),
+the program that writes the documents. In a checkout without it, run
+
+```sh
+uv run python -m scripts.install_helpers install-fmd
+```
+
+This downloads the release archive for Linux or macOS (x86-64 or ARM), compares it
+with the SHA-256 in `scripts/install_helpers.py`, and puts `fmd` into the project's
+virtual environment. The server looks there first and then on `PATH`. To use a copy
+elsewhere, name it: `MDWB_FMD_EXECUTABLE=/opt/fmd-0.11.1/fmd`. Captures and the
+existing Markdown views do not require fmd; without it, exports return 503.
 Documents rendered by an earlier fmd stay in their capture; exporting again
 renders them with this version.
 Export a completed job with
@@ -68,7 +73,9 @@ The server passes captured Markdown on stdin with `--no-config`,
 `--no-remote-images`, and a fixed `SOURCE_DATE_EPOCH=0`. Native config, local
 includes, local images, and network image downloads are not available to the
 renderer. Missing image content remains alt text in PDF and is blocked by the
-HTML document's content security policy. Original Markdown and capture artifacts
+HTML document's content security policy. fmd can't print right-to-left scripts in
+a PDF; `(Arabic script)` or `(Hebrew script)` stands there instead, and the HTML
+export has the text itself. Original Markdown and capture artifacts
 remain available. HTML preview is sandboxed with scripts disabled; the existing
 Markdown view retains its source navigation.
 
@@ -82,7 +89,7 @@ Exports are limited to 4 MiB input, 32 MiB output, two concurrent renders and
 four concurrent downloads per API process, and the configured render
 deadline. Cancellation kills and reaps the renderer; admitted disk reads and
 publication finish before their capacity is released. Each document lives under
-`exports/<markdown-sha256>/fmd-0.11.1-v1/<html|pdf>/` in its capture, alongside `receipt.json`
+`exports/<markdown-sha256>/fmd-0.11.1-v2/<html|pdf>/` in its capture, alongside `receipt.json`
 with renderer version, source/output hashes, sizes, policy, and warning codes.
 The document and receipt are published together atomically. Repeated requests
 reuse only hash-verified files. Downloads refuse a changed
@@ -147,7 +154,7 @@ reader has more content than the configured sweep budget permits.
 | `MDWB_FOCR_MODEL` | *(unset)* | Installed model identifier or absolute artifact path on the worker. Setting this enables jobs to request `"ocr_policy": "focr"`. |
 | `MDWB_FOCR_EXECUTABLE` | `focr` | Operator-installed FrankenOCR v0.10.0 executable name or path. |
 | `MDWB_FOCR_TIMEOUT_SECONDS` | `300` | Positive wall-clock budget in seconds for the local batch. |
-| `MDWB_FMD_EXECUTABLE` | `fmd` | Optional fmd v0.11.1 executable name or absolute path on the API server; used only for requested HTML/PDF exports. |
+| `MDWB_FMD_EXECUTABLE` | `fmd` | fmd v0.11.1 executable name or absolute path on the API server; used only for requested HTML/PDF exports. A name is looked up in the virtual environment, where `install.sh` puts it, and then on `PATH`. |
 | `MDWB_EXPORT_TIMEOUT_SECONDS` | `30` | Export deadline in seconds, from 1 to 300, including version probing, rendering and publication. |
 | `OCR_LOCAL_AUTOSTART` | `true` | Enables automatic probe/reuse + local server autostart for local OpenAI-compatible OCR backends. |
 | `OCR_LOCAL_STARTUP_TIMEOUT_S` | `180` | Max seconds to wait for local OCR service readiness before deterministic failure/restart handling. |

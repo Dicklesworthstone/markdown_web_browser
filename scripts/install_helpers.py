@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Installer helpers: repair legacy .env residue and fetch the pinned Chrome for Testing build."""
+"""Installer helpers: repair legacy .env residue, fetch the pinned Chrome for Testing and fmd."""
 
 from __future__ import annotations
 
@@ -8,11 +8,14 @@ import hashlib
 import importlib.util
 import io
 import os
+import platform
 import re
 import shutil
 import socket
 import stat
+import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.request
@@ -21,12 +24,36 @@ from collections.abc import Callable
 from pathlib import Path
 
 from app import cft_executable_path, cft_platform
+from app.rendering import FMD_VERSION
 
 USER_AGENT = "mdwb-installer (+https://github.com/Dicklesworthstone/markdown_web_browser)"
 CFT_URL = (
     "https://storage.googleapis.com/chrome-for-testing-public/"
     "{build}/{platform}/chrome-{platform}.zip"
 )
+FMD_URL = (
+    "https://github.com/Dicklesworthstone/franken_markdown/releases/download/"
+    "v{version}/fmd-{target}.tar.gz"
+)
+# Checksums of the 0.11.1 archives; a new version needs new ones.
+FMD_ARCHIVES = {
+    "Linux x86_64": (
+        "x86_64-unknown-linux-gnu",
+        "7a709f9bb9e0d230d51e79b1568c2ba116477db07e6becc34cb401c76a2475d2",
+    ),
+    "Linux aarch64": (
+        "aarch64-unknown-linux-gnu",
+        "6d56e0475704b221c63b77697678cf34894dde8355f539b0090742251d213acf",
+    ),
+    "Darwin x86_64": (
+        "x86_64-apple-darwin",
+        "d0ab3cb1d247de47e881f7df12a00478991e9e928ce2447b0f5b295ee43bb0a8",
+    ),
+    "Darwin arm64": (
+        "aarch64-apple-darwin",
+        "c552f3d110df50fc768baf86eb242208df01caffda8f6769017667e6eb1ca38e",
+    ),
+}
 HOSTED_OCR = "https://ai2endpoints.cirrascale.ai/api"
 ESC = "\x1b["
 BARE_BUILD = re.compile(r"chrome-\d+\.\d+\.\d+\.\d+")
@@ -181,6 +208,50 @@ def install_cft(
     return executable
 
 
+def _is_pinned_fmd(executable: Path) -> bool:
+    try:
+        run = subprocess.run([executable, "--version"], capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return run.stdout.strip() == f"fmd {FMD_VERSION}".encode()
+
+
+def install_fmd(
+    directory: Path | None = None, fetch: Callable[[str], bytes] = download
+) -> Path:
+    """Place the verified fmd beside this Python, where exports look for it first.
+
+    The archive is hashed in memory. A program that doesn't start on this system or names
+    another version never takes the place of one that was there.
+    """
+    executable = (directory or Path(sys.executable).parent) / "fmd"
+    if _is_pinned_fmd(executable):
+        return executable
+    system = f"{platform.system()} {platform.machine()}"
+    if system not in FMD_ARCHIVES:
+        raise RuntimeError(f"fmd {FMD_VERSION} has no build for {system}")
+    target, sha256 = FMD_ARCHIVES[system]
+    archive = fetch(FMD_URL.format(version=FMD_VERSION, target=target))
+    observed = hashlib.sha256(archive).hexdigest()
+    if observed != sha256:
+        raise RuntimeError(
+            f"fmd {FMD_VERSION} archive checksum mismatch ({observed}); nothing was installed"
+        )
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as bundle:
+        program = bundle.extractfile("fmd")
+        if program is None:
+            raise RuntimeError(f"fmd {FMD_VERSION} archive holds no program")
+        content = program.read()
+    with tempfile.TemporaryDirectory(dir=executable.parent, prefix=".fmd.") as folder:
+        staged = Path(folder) / "fmd"
+        staged.write_bytes(content)
+        staged.chmod(0o755)
+        if not _is_pinned_fmd(staged):
+            raise RuntimeError(f"fmd {FMD_VERSION} does not start on this system")
+        staged.replace(executable)
+    return executable
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -193,6 +264,7 @@ def main(argv: list[str] | None = None) -> int:
     fetch.add_argument("--build", required=True)
     fetch.add_argument("--sha256", required=True)
     fetch.add_argument("--root", type=Path)
+    commands.add_parser("install-fmd", help="fetch the pinned program for HTML and PDF exports")
     args = parser.parse_args(argv)
     try:
         if args.command == "repair-legacy-env":
@@ -212,6 +284,8 @@ def main(argv: list[str] | None = None) -> int:
                     + ("; pages are now read with Tesseract" if selected else "")
                     + f". Original kept at {backup}"
                 )
+        elif args.command == "install-fmd":
+            print(f"fmd executable: {install_fmd()}")
         else:
             executable = install_cft(args.build, args.sha256, args.root)
             print(f"Chrome for Testing executable: {executable}")

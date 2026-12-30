@@ -15,6 +15,7 @@ All notable changes to [Markdown Web Browser](https://github.com/Dicklesworthsto
 - **Ready-made libvips**: `pyvips[binary]` brings libvips with the Python packages, so `install.sh` and the `Dockerfile` no longer install libvips from the system's packages (277 packages on a new Ubuntu 26.04 server) or compile `pyvips`.
 - **Chrome for Testing 159.0.8154.112, also on ARM**: the installer and the `Dockerfile` fetch a verified build on x86_64 and aarch64. The previous pin, 130.0.6723.69, had no ARM build, so installs on ARM servers failed. An existing `.env` keeps the version it names; set `CFT_VERSION=chrome-159.0.8154.112` there and rerun `install.sh` to move to the new one.
 
+- **HTML and PDF exports work after installation.** Their buttons, commands and API were there, but nothing installed fmd, the program that writes the documents, so every export ended with "Install fmd 0.11.1". `install.sh` and the `Dockerfile` now fetch it and verify its checksum; an existing install gets it by running `install.sh` again.
 - **Each new install has its own `WEBHOOK_SECRET`.** Webhooks and share links were signed with the public default from `.env.example`, so anyone could forge them, and with `REQUIRE_API_KEY=true` sharing was refused. Existing installs keep their `.env`: set a random value of at least 32 characters there.
 
 ### Docker and workers
@@ -71,6 +72,11 @@ All notable changes to [Markdown Web Browser](https://github.com/Dicklesworthsto
 
 ### Search
 - **Vector search no longer slows down with every saved page**: 38 ms instead of 6.5 seconds over 4,000 sections of 200 pages, and 1 ms instead of 130 ms within one page. Saved embeddings move to an ordinary table the first time the new version opens the database.
+
+### Exports
+- **A link to an Arabic or Hebrew edition no longer costs the whole PDF.** fmd has no letters for right-to-left scripts and refuses a document that contains one, which met 4 of 8 public pages in our tests, Wikipedia among them. The PDF now names the script, as in "(Arabic script)", and the export carries the warning `right_to_left_text`. HTML exports show the text itself.
+- **HTML and PDF exports give the page's links as one paragraph.** Each link had a line of its own, with a note such as "source: DOM (DOM only)", which filled 26 of 31 PDF pages for a page of the Kubernetes documentation. Links to places on the captured page itself are left out. The Markdown keeps its list.
+- **A busy server says when to ask again for the export of a crawl**, so `mdwb` waits instead of failing.
 
 ### Command line
 - **`mdwb doctor`** replaces `mdwb ocr-doctor`: it starts the browser, sends a test image through the configured OCR engine, renders an export and says how to fix what fails. `mdwb agent doctor` gives agents the same result as one JSON object.

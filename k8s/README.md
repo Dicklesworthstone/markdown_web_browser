@@ -55,9 +55,9 @@ mount a real ConfigMap containing blocklist.json into both application pods.
 1. Build and push the repository Dockerfile to a registry reachable by the
    cluster. Set the same immutable image reference in deployment.yaml and
    deployment-worker.yaml. The current image installs the pinned Chrome for
-   Testing build for Linux amd64. Optional focr, fmd, and native remote-transport
-   binaries must be included in a derived image or provided explicitly; they
-   are not installed by these manifests.
+   Testing build for Linux amd64 and fmd for HTML and PDF exports. Optional focr
+   and native remote-transport binaries must be included in a derived image or
+   provided explicitly; they are not installed by these manifests.
 
 2. Select one Linux amd64 node with enough allocatable resources for the pod
    requests, configured capture concurrency, and rolling-update headroom.

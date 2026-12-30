@@ -37,6 +37,9 @@ RUN case "$(dpkg --print-architecture)" in \
       --build 159.0.8154.112 --sha256 "$sha256" && \
     cd /opt/cft && ln -s 159.0.8154.112/chrome-linux*/chrome chrome
 
+# HTML and PDF exports; goes into the virtual environment, checksum verified.
+RUN .venv/bin/python -m scripts.install_helpers install-fmd
+
 # Stage 2: Runtime
 FROM python:3.13-slim-bookworm
 
@@ -96,7 +99,7 @@ ENV CFT_EXECUTABLE=/opt/cft/chrome \
     CACHE_ROOT=/app/.cache \
     WARNING_LOG_PATH=/app/ops/warnings.jsonl
 
-RUN "$CFT_EXECUTABLE" --version && mdwb serve --help > /dev/null
+RUN "$CFT_EXECUTABLE" --version && fmd --version && mdwb serve --help > /dev/null
 
 # Expose ports
 EXPOSE 8000 9000

@@ -30,6 +30,9 @@ run_step() {
   echo
 }
 
+# Likewise the export tests that need the real renderer.
+run_step "fmd" uv run --python 3.13 python -m scripts.install_helpers install-fmd
+
 run_step "ruff check" uv run --python 3.13 ruff check
 run_step "ruff format check" uv run --python 3.13 ruff format --check
 PROJECT_PYTHON="$(uv run --python 3.13 python -c 'import sys; print(sys.executable)')"

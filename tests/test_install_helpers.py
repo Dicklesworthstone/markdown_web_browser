@@ -3,13 +3,22 @@ from __future__ import annotations
 import hashlib
 import io
 import stat
+import subprocess
+import tarfile
 import zipfile
 from pathlib import Path
 
 import pytest
 
 from app import cft_executable_path
-from scripts.install_helpers import install_cft, repair_legacy_env, repair_ocr_defaults
+from app.rendering import FMD_VERSION
+from scripts import install_helpers
+from scripts.install_helpers import (
+    install_cft,
+    install_fmd,
+    repair_legacy_env,
+    repair_ocr_defaults,
+)
 
 BUILD = "130.0.6723.69"
 DETECTING = "\x1b[0;34mDetecting Playwright Chromium version...\x1b[0m"
@@ -203,3 +212,68 @@ def test_install_cft_reports_incomplete_dirs_without_fetching(tmp_path: Path, le
     with pytest.raises(RuntimeError, match="move it aside"):
         install_cft(BUILD, "0" * 64, tmp_path, fetch)
     assert sorted(path.name for path in tmp_path.iterdir()) == [leftover]
+
+
+def _fmd_archive(monkeypatch: pytest.MonkeyPatch, answer: str) -> bytes:
+    """Pack a program that gives this answer to `--version` and expect its checksum."""
+    program = f"#!/bin/sh\necho '{answer}'\n".encode()
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w:gz") as bundle:
+        member = tarfile.TarInfo("fmd")
+        member.size = len(program)
+        bundle.addfile(member, io.BytesIO(program))
+    archive = stream.getvalue()
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr("platform.machine", lambda: "aarch64")
+    monkeypatch.setitem(
+        install_helpers.FMD_ARCHIVES,
+        "Linux aarch64",
+        ("aarch64-unknown-linux-gnu", hashlib.sha256(archive).hexdigest()),
+    )
+    return archive
+
+
+def test_install_fmd_replaces_another_version_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    archive = _fmd_archive(monkeypatch, f"fmd {FMD_VERSION}")
+    (tmp_path / "fmd").write_text("#!/bin/sh\necho 'fmd 0.9.0'\n")
+    (tmp_path / "fmd").chmod(0o755)
+    urls: list[str] = []
+
+    def fetch(url: str) -> bytes:
+        urls.append(url)
+        return archive
+
+    for _ in range(2):
+        executable = install_fmd(tmp_path, fetch)
+        answer = subprocess.run([executable, "--version"], capture_output=True, timeout=30)
+        assert answer.stdout == f"fmd {FMD_VERSION}\n".encode()
+    assert urls == [
+        "https://github.com/Dicklesworthstone/franken_markdown/releases/download/"
+        f"v{FMD_VERSION}/fmd-aarch64-unknown-linux-gnu.tar.gz"
+    ]
+    assert [path.name for path in tmp_path.iterdir()] == ["fmd"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "sent", "reason"),
+    [
+        ("fmd 0.0.1", None, "does not start"),
+        (f"fmd {FMD_VERSION}", b"something else", "checksum mismatch"),
+    ],
+)
+def test_install_fmd_keeps_what_was_there_when_the_download_is_unusable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str, sent: bytes | None, reason: str
+):
+    archive = _fmd_archive(monkeypatch, answer)
+    (tmp_path / "fmd").write_text("earlier")
+    with pytest.raises(RuntimeError, match=reason):
+        install_fmd(tmp_path, lambda _url: sent or archive)
+    assert [path.name for path in tmp_path.iterdir()] == ["fmd"]
+    assert (tmp_path / "fmd").read_text() == "earlier"
+
+
+def test_install_fmd_says_when_there_is_no_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("platform.machine", lambda: "riscv64")
+
+    with pytest.raises(RuntimeError, match="no build for .* riscv64"):
+        install_fmd(tmp_path, lambda _url: b"")

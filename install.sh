@@ -608,6 +608,16 @@ PY
     fi
 }
 
+# Fetch the pinned program that writes HTML and PDF exports. Captures work without it.
+install_fmd() {
+    print_color "$BLUE" "Installing fmd for HTML and PDF exports..."
+    if uv run --frozen --python 3.13 python -m scripts.install_helpers install-fmd; then
+        print_color "$GREEN" "✓ fmd verified and in place"
+    else
+        print_color "$YELLOW" "⚠ fmd was not installed, so HTML and PDF exports are off; see the error above."
+    fi
+}
+
 # Function to setup configuration
 setup_config() {
     print_color "$BLUE" "Setting up configuration..."
@@ -887,6 +897,7 @@ main() {
     install_playwright_browsers
     setup_config
     install_pinned_cft
+    install_fmd
 
     # Run tests
     echo

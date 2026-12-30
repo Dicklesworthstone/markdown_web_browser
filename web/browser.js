@@ -3370,8 +3370,13 @@ async function exportCapture(format) {
             downloadDocument(blob, jobId, format);
             setStatus(`${format.toUpperCase()} export downloaded.`);
         }
-        if (receipt.warnings?.includes('unresolved_image')) {
-            setStatus(`${format.toUpperCase()} export ready. Unavailable or external images were omitted.`);
+        const omitted = Object.entries({
+            unresolved_image: 'Unavailable or external images were omitted.',
+            right_to_left_text: 'Right-to-left text is only named here; the HTML export shows it.',
+            missing_glyphs: 'Some characters appear as boxes; the HTML export shows them.'
+        }).filter(([code]) => receipt.warnings?.includes(code)).map(([, note]) => note);
+        if (omitted.length) {
+            setStatus(`${format.toUpperCase()} export ready. ${omitted.join(' ')}`);
         }
     } catch (error) {
         if (!controller.signal.aborted) setStatus(`Export failed: ${error.message}`);

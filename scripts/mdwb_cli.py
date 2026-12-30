@@ -321,7 +321,7 @@ async def _check_ocr(settings: Settings) -> _Check:
 
 
 async def _check_exports(settings: Settings) -> _Check:
-    from app.rendering import FMD_VERSION, ExportError, check_exports
+    from app.rendering import FMD_VERSION, INSTALL_FMD, ExportError, check_exports
 
     try:
         await check_exports(settings.rendering)
@@ -329,8 +329,8 @@ async def _check_exports(settings: Settings) -> _Check:
         missing = exc.code == "renderer_unavailable"
         return _Check(
             "Exports", None if missing else False,
-            "fmd is not installed; HTML and PDF export stay off" if missing else str(exc),
-            None if missing else f"Install fmd {FMD_VERSION} and point MDWB_FMD_EXECUTABLE at it.",
+            f"HTML and PDF export are off; to turn them on: {INSTALL_FMD}" if missing else str(exc),
+            None if missing else f"Run: {INSTALL_FMD} (and leave MDWB_FMD_EXECUTABLE at fmd)",
         )
     return _Check("Exports", True, f"fmd {FMD_VERSION} made an HTML page and a PDF")
 

@@ -1463,12 +1463,12 @@ X-API-Key: mdwb_your_api_key
 {"format": "pdf"}
 ```
 
-This opt-in endpoint renders a `DONE` capture with the configured **fmd 0.11.1**
-binary. `format` is `html` (the default) or `pdf`. Add `markdown_sha256` to require
+This opt-in endpoint renders a `DONE` capture with **fmd 0.11.1**, which `install.sh`
+and the Docker image bring. `format` is `html` (the default) or `pdf`. Add `markdown_sha256` to require
 an exact captured revision; a mismatch returns 409. The same job ownership and
 authentication rules apply to rendering, downloading, and the receipt.
 Cookie-authenticated POST requests require the existing same-origin protection.
-See [configuration](config.md#html-and-pdf-exports) for the optional renderer.
+See [configuration](config.md#html-and-pdf-exports) for the renderer.
 
 The 200 response contains `job_id`, `format`, `source_sha256`, `source_bytes`,
 `sha256` (the document digest), `size_bytes`, `renderer`, `renderer_version`,
@@ -1476,7 +1476,7 @@ The 200 response contains `job_id`, `format`, `source_sha256`, `source_bytes`,
 `remote_images: false`, warning codes, and `reused`. `artifact_url` downloads the
 document, `receipt_url` downloads its JSON receipt, and `preview_url` is provided
 for HTML. `artifact_path` locates the derived document inside the capture:
-`exports/<source_sha256>/fmd-0.11.1-v1/<format>/out.<format>`.
+`exports/<source_sha256>/fmd-0.11.1-v2/<format>/out.<format>`.
 
 ```http
 GET /jobs/{job_id}/exports/html?markdown_sha256=<source_sha256>
@@ -1494,7 +1494,12 @@ Markdown browsing view and its links.
 
 Native config, local file includes/assets, and remote image fetching are disabled.
 External HTML images are blocked by the document policy; missing PDF images use
-their alt text and produce `unresolved_image` warnings. The original Markdown,
+their alt text and produce `unresolved_image` warnings. A PDF can't show
+right-to-left scripts: it names them, as in `(Arabic script)`, with the warning
+`right_to_left_text`. The warning `missing_glyphs` says that other characters
+appear as boxes. HTML exports show both. Both formats give the Links Appendix as
+one paragraph, without links to places on the captured page itself and without
+the notes on how each link was found. The original Markdown,
 tiles, capture manifest, and provenance are retained. Derived files and receipts
 appear in artifact inventories and refreshed bundles.
 

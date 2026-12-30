@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import unicodedata
 from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from app import rendering
+from app.dom_links import LinkRecord, append_links_appendix
 from app.rendering import ExportError, ExportRequest, export_job, read_export
 from app.settings import RenderingSettings
 from app.store import StorageConfig, Store
@@ -79,7 +81,7 @@ elif mode == "overflow":
 elif sys.argv[sys.argv.index("--to") + 1] == "html":
     print("<!DOCTYPE html><html><head></head><body><pre>" + html.escape(source) + "</pre></body></html>")
 else:
-    sys.stdout.buffer.write(b"%PDF-1.7\\nfixture contract\\n%%EOF\\n")
+    sys.stdout.buffer.write(b"%PDF-1.7\\n" + source.encode() + b"\\n%%EOF\\n")
 print(json.dumps({"event": "warning", "warning": "unresolved_image", "detail": "source-secret /operator/private/path"}), file=sys.stderr)
 ''',
             encoding="utf-8",
@@ -126,6 +128,57 @@ async def test_export_joins_code_that_two_screenshots_share(stored_job, fake_fmd
     content, _ = read_export(store, "capture", "html", result.source_sha256)
     assert result.source_sha256 == hashlib.sha256(paths.markdown_path.read_bytes()).hexdigest()
     assert b"<pre>```py\na\nb\n```\n\nMenu\n" in content
+
+
+async def test_export_makes_one_paragraph_of_the_list_of_links(stored_job, fake_fmd):
+    store, paths = stored_job
+    links = [
+        LinkRecord(text=text, href=href, source="DOM", delta="DOM only")
+        for text, href in (
+            ("Skip", "#main"), ("a `tick", "https://example.com/a_(b)"),
+            ("costs $5 — [new]", "https://example.com/c"), ("another ` one", "https://example.com/d"),
+        )
+    ]
+    paths.markdown_path.write_text(append_links_appendix("# Page\n\nText\n", links))
+    result = await export_job(store, "capture", ExportRequest(format="pdf"), fake_fmd())
+    content, _ = read_export(store, "capture", "pdf", result.source_sha256)
+    assert content.decode() == (
+        "%PDF-1.7\n# Page\n\nText\n\n## Links Appendix\n\n"
+        r"[a \`tick](https://example.com/a_\(b\)) · [costs \$5 — \[new\]](https://example.com/c)"
+        " · [another \\` one](https://example.com/d)\n\n%%EOF\n"
+    )
+    # An ordinary section of that name, and a page with links to itself only.
+    for text, expected in (
+        ("## Links Appendix\n\n- [a](https://example.com/) — source: me\n", None),
+        (append_links_appendix("Text", links[:1]), "Text\n\n"),
+    ):
+        assert rendering._readable(text) == (expected or text)
+
+
+async def test_pdf_names_right_to_left_text_and_html_shows_it(stored_job, fake_fmd):
+    store, paths = stored_job
+    text = "- [العربية](https://ar.example/) — link\n- עברית חדשה\u200f, `می\u200cخواهم`\n"
+    paths.markdown_path.write_text(text, encoding="utf-8")
+    result = await export_job(store, "capture", ExportRequest(format="pdf"), fake_fmd())
+    content, _ = read_export(store, "capture", "pdf", result.source_sha256)
+    named = "- [(Arabic script)](https://ar.example/) — link\n- (Hebrew script), `(Arabic script)`\n"
+    assert named in content.decode()
+    assert result.warnings == ["right_to_left_text", "unresolved_image"]
+    result = await export_job(store, "capture", ExportRequest(format="html"), fake_fmd())
+    content, _ = read_export(store, "capture", "html", result.source_sha256)
+    assert text in content.decode() and result.warnings == ["unresolved_image"]
+
+
+async def test_exports_prefer_the_installed_copy_beside_python(fake_fmd, tmp_path, monkeypatch):
+    for folder, program in (("venv", fake_fmd()), ("elsewhere", fake_fmd("version"))):
+        (tmp_path / folder).mkdir()
+        shutil.copy(program.executable, tmp_path / folder / "fmd")
+    monkeypatch.setenv("PATH", str(tmp_path / "elsewhere"))
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "bare" / "python"))
+    with pytest.raises(ExportError, match="require the verified"):
+        await rendering._renderer(RenderingSettings())
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "venv" / "python"))
+    assert await rendering._renderer(RenderingSettings()) == str((tmp_path / "venv" / "fmd").resolve())
 
 
 @pytest.mark.parametrize(("mode", "code"), [
@@ -453,10 +506,36 @@ async def test_concurrent_publishers_reuse_one_complete_document_receipt(stored_
     assert receipt.sha256 == hashlib.sha256(content).hexdigest() == results[0][0].sha256
 
 
-async def test_real_fmd_does_not_fetch_images_or_read_local_includes(stored_job, tmp_path):
-    binary = config("MDWB_TEST_FMD_BINARY", default="") or shutil.which("fmd")
-    if not binary:
-        pytest.skip("Set MDWB_TEST_FMD_BINARY to qualify native asset isolation")
+@pytest.fixture
+async def real_fmd():
+    settings = RenderingSettings(config("MDWB_TEST_FMD_BINARY", default="fmd"), 30)
+    try:
+        await rendering._renderer(settings)
+    except ExportError as exc:
+        if exc.code != "renderer_unavailable":
+            raise
+        pytest.skip(str(exc))
+    return settings
+
+
+async def test_real_fmd_prints_pages_with_every_right_to_left_letter(stored_job, real_fmd):
+    store, paths = stored_job
+    letters = [
+        char for char in map(chr, range(0x110000))
+        if unicodedata.bidirectional(char) in {
+            "R", "AL", "AN", "LRE", "RLE", "LRO", "RLO", "PDF", "LRI", "RLI", "FSI", "PDI",
+        } or "\u0590" <= char <= "\u08ff"
+    ]
+    assert len(letters) > 2000
+    paths.markdown_path.write_text(
+        "# Languages\n\n" + "\n".join(f"- [{char}](https://example.com/) — link" for char in letters)
+        + "\n\n| עברית |\n| --- |\n| فارسی |\n\n```\nاردو\n```\n", encoding="utf-8",
+    )
+    result = await export_job(store, "capture", ExportRequest(format="pdf"), real_fmd)
+    assert "right_to_left_text" in result.warnings
+
+
+async def test_real_fmd_does_not_fetch_images_or_read_local_includes(stored_job, real_fmd, tmp_path):
     store, paths = stored_job
     connections = []
 
@@ -469,8 +548,7 @@ async def test_real_fmd_does_not_fetch_images_or_read_local_includes(stored_job,
     try:
         port = server.sockets[0].getsockname()[1]
         paths.markdown_path.write_text(f"# Offline\n\n![remote](http://127.0.0.1:{port}/secret-image)", encoding="utf-8")
-        settings = RenderingSettings(str(binary), 30)
-        result = await export_job(store, "capture", ExportRequest(format="pdf"), settings)
+        result = await export_job(store, "capture", ExportRequest(format="pdf"), real_fmd)
         assert "unresolved_image" in result.warnings
         assert connections == []
     finally:
@@ -480,14 +558,11 @@ async def test_real_fmd_does_not_fetch_images_or_read_local_includes(stored_job,
     secret.write_text("private-contents-must-never-be-rendered", encoding="utf-8")
     paths.markdown_path.write_text("{{#include " + str(secret) + "}}", encoding="utf-8")
     with pytest.raises(ExportError) as included:
-        await export_job(store, "capture", ExportRequest(), settings)
+        await export_job(store, "capture", ExportRequest(), real_fmd)
     assert included.value.code == "render_failed"
 
 
-async def test_real_fmd_html_pdf_content_and_determinism(stored_job, tmp_path):
-    binary = config("MDWB_TEST_FMD_BINARY", default="") or shutil.which("fmd")
-    if not binary:
-        pytest.skip(f"Set MDWB_TEST_FMD_BINARY to the fmd {rendering.FMD_VERSION} executable for native export qualification")
+async def test_real_fmd_html_pdf_content_and_determinism(stored_job, real_fmd, tmp_path):
     store, paths = stored_job
     markdown = (
         "# Native export\n\nRevenue grew 12%.\n\n"
@@ -502,10 +577,9 @@ async def test_real_fmd_html_pdf_content_and_determinism(stored_job, tmp_path):
     second = store.allocate_run(job_id="second", url="https://example.com/second", started_at=datetime.now(timezone.utc))
     second.markdown_path.write_text(markdown, encoding="utf-8")
     store.update_status(job_id="second", status="DONE")
-    settings = RenderingSettings(str(binary), 30)
     for format in ("html", "pdf"):
-        first = await export_job(store, "capture", ExportRequest(format=format), settings)
-        repeat = await export_job(store, "second", ExportRequest(format=format), settings)
+        first = await export_job(store, "capture", ExportRequest(format=format), real_fmd)
+        repeat = await export_job(store, "second", ExportRequest(format=format), real_fmd)
         content, _ = read_export(store, "capture", format, first.source_sha256)
         assert first.sha256 == repeat.sha256
         assert not first.reused and not repeat.reused

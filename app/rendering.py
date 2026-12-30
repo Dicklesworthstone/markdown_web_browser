@@ -16,7 +16,9 @@ import os
 import re
 import shutil
 import signal
+import sys
 import tempfile
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from threading import BoundedSemaphore
@@ -25,14 +27,15 @@ from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.citations import join_continued_code
+from app.citations import _source_evidence, join_continued_code
 
 if TYPE_CHECKING:
     from app.settings import RenderingSettings
     from app.store import Store
 
 FMD_VERSION: Literal["0.11.1"] = "0.11.1"
-EXPORT_DIRECTORY = f"fmd-{FMD_VERSION}-v1"
+INSTALL_FMD = "uv run python -m scripts.install_helpers install-fmd"
+EXPORT_DIRECTORY = f"fmd-{FMD_VERSION}-v2"
 EXPORT_POLICY = "mdwb.export.v1"
 MAX_INPUT_BYTES = 4 * 1024 * 1024
 MAX_OUTPUT_BYTES = 32 * 1024 * 1024
@@ -45,6 +48,10 @@ HTML_CSP = (
     "font-src data:; img-src data:; object-src 'none'; frame-src 'none'; "
     "base-uri 'none'; form-action 'none'"
 )
+_LISTED_LINK = re.compile(r"- \[((?:\\.|[^\\\]])*)\]\((.*)\) — source: [^—]+")  # see format_links_appendix
+_DIRECTION_MARKS = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u206f]")
+_RIGHT_TO_LEFT = "[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc\U00010800-\U00010fff\U0001e800-\U0001efff]+"
+_RIGHT_TO_LEFT_TEXT = re.compile(f"{_RIGHT_TO_LEFT}(?:[ \u00a0\u200c\u200d]+{_RIGHT_TO_LEFT})*")
 ExportFormat = Literal["html", "pdf"]
 
 
@@ -360,10 +367,14 @@ def _response(job_id: str, receipt: ExportReceipt, reused: bool) -> ExportRespon
 
 
 async def _renderer(settings: RenderingSettings) -> str:
-    """Return the installed fmd, refusing any release these exports weren't verified with."""
-    executable = shutil.which(settings.executable)
+    """Return the installed fmd, refusing any release these exports weren't verified with.
+
+    The installer's own copy lies beside this Python and comes before others on PATH.
+    """
+    folders = [str(Path(sys.executable).parent), *os.get_exec_path()]
+    executable = shutil.which(settings.executable, path=os.pathsep.join(folders))
     if executable is None:
-        raise ExportError(503, "renderer_unavailable", f"Install fmd {FMD_VERSION} and configure MDWB_FMD_EXECUTABLE to enable exports.")
+        raise ExportError(503, "renderer_unavailable", f"Install fmd {FMD_VERSION} to enable exports: {INSTALL_FMD}")
     executable = str(Path(executable).resolve())
     version, _ = await _command(executable, ["--version"], b"", 1024)
     if version.strip() != f"fmd {FMD_VERSION}".encode():
@@ -371,9 +382,46 @@ async def _renderer(settings: RenderingSettings) -> str:
     return executable
 
 
+def _readable(markdown: str) -> str:
+    """Join code that two screenshots share and make one paragraph of the list of links.
+
+    The Markdown gives every link a line that says how it was found. In a PDF that was 26 of
+    31 pages for a page of documentation. Links within the original page lead nowhere here.
+    """
+    markdown = join_continued_code(markdown)
+    end = _source_evidence(markdown).regions[-1][1]
+    heading, *lines = markdown[end:].strip().splitlines() or [""]
+    links = [_LISTED_LINK.fullmatch(line) for line in lines[1:]]
+    if not links or None in links:
+        return markdown
+    outside = [
+        # Within one paragraph these signs could pair up across two links.
+        f"[{re.sub(r'([`<$])', r'\\\1', link[1])}]({link[2]})"
+        for link in links if link and not link[2].startswith("#")
+    ]
+    return markdown[:end] + (f"{heading}\n\n{' · '.join(outside)}\n" if outside else "")
+
+
+def _without_right_to_left(markdown: str) -> tuple[str, bool]:
+    """Name the script of text that fmd can't print, and tell whether there was any.
+
+    fmd has no letters for right-to-left scripts in a PDF and refuses the whole document
+    over a single word, such as the link to the Arabic edition of an English page.
+    """
+    text, count = _RIGHT_TO_LEFT_TEXT.subn(
+        lambda found: f"({unicodedata.name(found[0][0], 'Unknown').split()[0].capitalize()} script)",
+        _DIRECTION_MARKS.sub("", markdown),
+    )
+    return text, count > 0
+
+
 async def _render(
     executable: str, markdown: bytes, digest: str, format: ExportFormat
-) -> tuple[bytes, bytes]:
+) -> tuple[bytes, list[str]]:
+    replaced = False
+    if format == "pdf":
+        text, replaced = await asyncio.to_thread(_without_right_to_left, markdown.decode())
+        markdown = text.encode()
     content, diagnostics = await _command(executable, [
         "--no-config", "render", "-", "--to", format, "--out", "-",
         "--no-remote-images", "--max-input-bytes", str(MAX_INPUT_BYTES), "--json",
@@ -381,7 +429,8 @@ async def _render(
     content = _document(content, format, digest)
     if len(content) > MAX_OUTPUT_BYTES:
         raise ExportError(422, "render_limit", "The rendered document exceeds its output limit.")
-    return content, diagnostics
+    warnings = _warnings(diagnostics)
+    return content, sorted([*warnings, "right_to_left_text"]) if replaced else warnings
 
 
 async def check_exports(settings: RenderingSettings) -> None:
@@ -410,11 +459,11 @@ async def export_job(
             if existing is not None:
                 return _response(job_id, existing[1], True)
             executable = await _renderer(settings)
-            whole = await asyncio.to_thread(join_continued_code, source.markdown.decode("utf-8"))
-            content, diagnostics = await _render(executable, whole.encode(), source.sha256, request.format)
+            text = await asyncio.to_thread(_readable, source.markdown.decode("utf-8"))
+            content, warnings = await _render(executable, text.encode(), source.sha256, request.format)
             receipt = ExportReceipt(
                 format=request.format, source_sha256=source.sha256, source_bytes=len(source.markdown),
-                sha256=_digest(content), size_bytes=len(content), warnings=_warnings(diagnostics),
+                sha256=_digest(content), size_bytes=len(content), warnings=warnings,
             )
             receipt, reused = await _drained(asyncio.create_task(asyncio.to_thread(
                 _publish, store, job_id, source, content, receipt

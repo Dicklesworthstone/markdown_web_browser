@@ -1463,7 +1463,7 @@ async def crawl_export_failed(request: Request, exc: CrawlExportError) -> JSONRe
     return JSONResponse(
         status_code=exc.status,
         content={"detail": {"code": exc.code, "message": str(exc)}},
-        headers={"Cache-Control": "private, no-store"},
+        headers={"Cache-Control": "private, no-store", **({"Retry-After": "1"} if exc.status == 429 else {})},
     )
 
 
