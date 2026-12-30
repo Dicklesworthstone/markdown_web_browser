@@ -146,13 +146,19 @@ On web captures with Tesseract, each recognized word is matched with the page el
 drawn around it, which gives headings, lists, tables, code blocks and paragraphs. The text
 follows the order of the page. A paragraph is one line, however often the browser wrapped it,
 and a word the browser hyphenated is whole again; line breaks the page itself makes stay. The
-words themselves stay as Tesseract read them, mistakes included. In code, the page corrects
-characters that don't occur there, such as curly quotes, supplies lines that are only signs
-where the screenshot shows something, and tells which numbers only count the lines; those are
-left out. A `dom-assist` comment names each heading, list, table and code block formed this
-way. A menu or bar that stays on screen while the page scrolls is written once. Text that
-doesn't fit the page's elements is left as it was read. Scanned PDFs and offline replay skip
-this step.
+words themselves stay as Tesseract read them, mistakes included. A `dom-assist` comment names
+each heading, list, table and code block formed this way. A menu or bar that stays on screen
+while the page scrolls is written once. Text that doesn't fit the page's elements is left as
+it was read. Scanned PDFs and offline replay skip this step.
+
+Code is different, because one wrong character breaks it. A line of code is written exactly
+as the page has it, spaces and tabs included, if the letters Tesseract read there agree with
+it. A line it overlooked is added if the screenshot shows something at the place of each of
+its words, and a long line in a box that scrolls sideways is complete. Line numbers, the name
+of the language and buttons are left out. The reading stays if another word was read or part
+of the line isn't visible. Up to three wrong letters in a row count as misread, and signs
+aren't compared, so check a command in the screenshot before you run it if you don't trust the
+page. The `dom-assist` comment of such a block says `code-text`.
 
 ### Access the Browser
 

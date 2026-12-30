@@ -9,7 +9,8 @@ from heapq import heapify, heappop, heappush
 from itertools import accumulate
 import math
 import re
-from typing import Any, Iterator, Sequence, cast
+from typing import Any, Iterable, Iterator, Sequence, cast
+import unicodedata
 from urllib.parse import quote_plus
 
 from app.citations import CODE_CONTINUED
@@ -319,6 +320,17 @@ class _Place:
     words: list[str]
 
 
+@dataclass(slots=True)
+class _CodeLine:
+    """A line of code of the page that a tile shows whole, and what was read at its place."""
+
+    key: tuple[int, int]  # the element and the number of the line in it
+    place: _Rect
+    text: str
+    read: str  # see ``_plain``
+    page: str
+
+
 def _layout_lines(layout: dict[str, Any]) -> list[_Piece]:
     lines = []
     for number, row in enumerate(layout["lines"]):
@@ -375,6 +387,10 @@ class _TesseractLayout:
         self._plain: set[int] = set()  # tables that stay as they were read
         self._read: Counter[tuple[str, str]] = Counter()  # element: how many of its words were read
         self._code: tuple[DomTextOverlay, float] | None = None  # the code written last and where it ended
+        self._confirmed: dict[int, bool] = {}  # code: whether what was read agrees with the page
+        self._from_page: set[int] = set()  # code with lines from the page in this tile
+        self._beside_code: list[str] = []  # words in this tile that are in the box of code, but not in the code
+        self._shown_code: set[tuple[int, int]] = set()  # lines of code that earlier tiles have
         self._last: list[_Place] = []  # where the lines are that the last tile showed whole
         self._left = False  # whether the last tile left lines to this one
         self._unfinished: DomTextOverlay | None = None  # the element the last tile showed in part
@@ -391,6 +407,8 @@ class _TesseractLayout:
         because it stays on screen and an earlier screenshot already had it.
         """
         self.shared, self.placed = 0, False
+        self._from_page.clear()
+        self._beside_code.clear()
         rows = layout["lines"]
         if not rows or [row["text"] for row in rows] != texts:
             return None
@@ -400,10 +418,13 @@ class _TesseractLayout:
         self._drop_icons(lines, blocks, tile)
         self._drop_line_numbers(lines, blocks, tile)
         repeated = self._drop_repeated(lines, blocks, usual)
-        self._read_signs(lines, blocks, tile)
+        self.placed, self._left = self._left, False
+        shown = self._read_code(lines, blocks, tile, after, following)
         places = [_page_place(line, tile) for line in lines]
         tables, whole = self._read_tables(lines, blocks, tile, before, after, following)
         self._drop_shared(lines, places, blocks, tile, after, following)
+        if self._once:
+            self._shown_code.update(key for key, line in shown if line.words)
         areas = [rect for table, _ in self._tables if (rect := _tile_rect(table, tile))]
         pieces: list[_Piece] = []
         for line in lines:
@@ -473,7 +494,6 @@ class _TesseractLayout:
                 if box.source[0] == "h" and rect[3] > tile.height and _heading_inside_tile(box, after)
             ]
         last, self._last = self._last, []
-        self.placed, self._left = self._left, False
         for line, place in zip(lines, places, strict=True):
             left, right = place.spans[0][0] if place.spans else 0, place.spans[-1][1] if place.spans else 0
             cut = line.bottom >= tile.height - 2
@@ -555,41 +575,121 @@ class _TesseractLayout:
                 if len(kept) < len(line.words):
                     line.words, line.spans = [line.words[n] for n in kept], [line.spans[n] for n in kept]
 
-    def _read_signs(self, lines: list[_Piece], blocks: list[tuple[_Rect, DomTextOverlay]], tile: TileSlice) -> None:
-        """Take a sign that is a whole line of code from the page, if something is drawn at its place.
+    def _read_code(
+        self, lines: list[_Piece], blocks: list[tuple[_Rect, DomTextOverlay]], tile: TileSlice,
+        after: TileSlice | None, following: dict[str, Any] | None,
+    ) -> list[tuple[tuple[int, int], _Piece]]:
+        """Take lines of code from the page if what was read confirms that the picture shows them.
 
-        Tesseract overlooks a closing bracket there or takes it for "3" or "?".
+        Tesseract misreads single characters, and it overlooks pale comments and lone brackets.
+        Lines that were read as something else stay as they were read. Return the lines this
+        tile shows whole, each with a piece that has words of it.
         """
-        scale_x, scale_y = (tile.scale_x or tile.scale) * tile.device_scale_factor, _scale_y(tile)
+        from app.tesseract import recognized_text
+
         tables = [rect for table, _ in self._tables if (rect := _tile_rect(table, tile))]
-        picture = None
+        below = {id(box): rect for rect, box in self._blocks_in(after)} if self._once and after and following else {}
+        below_lines = _layout_lines(following) if below and following else []
+        pictures: list[Any] = []
+
+        def is_written(code: _CodeLine, box: DomTextOverlay) -> bool:
+            if not pictures:
+                pictures.append(_require_pyvips().Image.new_from_buffer(tile.png_bytes, ""))
+            return _is_written(pictures[0], code, box, tile)
+
+        shown: list[tuple[tuple[int, int], _Piece]] = []
         for rect, box in blocks:
-            if not box.signs or box.repeated or any(_center_inside(rect, table) for table in tables):
+            if not box.lines or box.repeated or any(_center_inside(rect, table) for table in tables):
                 continue
-            inside = [line for line in lines if any(_contains(rect, sum(span) / 2, line.middle) for span in line.spans)]
-            for x, y, width, height, text in box.signs:
-                left, top = rect[0] + x * scale_x, rect[1] + y * scale_y
-                place = left, top, left + width * scale_x, top + height * scale_y
-                sign = _literal(text)
-                for line in inside:
-                    found = [n for n, span in enumerate(line.spans) if _contains(place, sum(span) / 2, line.middle)]
-                    if not found:
-                        continue
-                    first, last = found[0], found[-1]
-                    start, end = line.spans[first][0], line.spans[last][1]
-                    if end - start <= 2 * (place[2] - left):
-                        line.words[first:last + 1], line.spans[first:last + 1] = [sign], [(start, end)]
-                if top < 0 or place[3] > tile.height or any(
-                    top < line.middle < place[3] and start < place[2] and end > left
-                    for line in lines for start, end in line.spans
+            inside = [line for line in lines if rect[1] <= line.middle <= rect[3]]
+            rows = [_code_rect(box, number, rect, tile) for number in range(len(box.lines))]
+            _settle(inside, rect, rows, [_plain(text) for *_, text in box.lines])
+            whole: list[_CodeLine] = []
+            for number, (place, (*_, text)) in enumerate(zip(rows, box.lines, strict=True)):
+                key = id(box), number
+                if place[3] <= 0 or place[1] >= tile.height:
+                    continue
+                words = _words_at(inside, place)
+                read, page = _plain_words(line.words[n] for line, found in words for n in found), _plain(text)
+                if key in self._shown_code:
+                    if words:
+                        self.shared, self.placed = self.shared + 1, True
+                        _take_out(words)
+                elif place[1] > 2 and place[3] < tile.height - 2 or read and read == page:
+                    whole.append(_CodeLine(key, place, text, read, page))
+                elif words and after and (area := below.get(id(box))):
+                    there = _code_rect(box, number, area, after)
+                    if there[1] > 2 and there[3] < after.height - 2 and _words_at(below_lines, there):
+                        self._left = True
+                        _take_out(words)
+
+            # Letters of other scripts are read as any others, so they tell nothing.
+            told = [
+                (code, _same(code.read, code.page)) for code in whole
+                if code.read and not any(letter.isalpha() and not letter.isascii() for letter in code.text)
+            ]
+            if told:
+                total = sum(len(code.read) + min(len(code.read), len(code.page)) for code, _ in told)
+                self._confirmed[id(box)] = 2 * sum(same for _, same in told) >= 0.7 * total
+            elif not any(map(str.isalnum, "".join(text for *_, text in box.lines))):
+                self._confirmed[id(box)] = True  # There are only signs.
+            others = {
+                code.key for code, same in told
+                if len(code.read) >= 8 and code.page and 2 * same < min(len(code.read), len(code.page))
+                or _is_other(code.read, code.page)
+            }
+            for line in inside if self._confirmed.get(id(box)) else ():
+                # Short lines that were read as one, such as brackets, are taken from the page.
+                rows_in = [code for code in whole if line.top < (code.place[1] + code.place[3]) / 2 < line.bottom]
+                scraps = [n for n, span in enumerate(line.spans) if rect[0] <= sum(span) / 2 <= rect[2]]
+                if len(rows_in) > 1 and len(_plain_words(line.words[n] for n in scraps)) < 8:
+                    _take_out([(line, scraps)])
+            for code in whole:
+                place, words = code.place, _words_at(inside, code.place)
+                if not self._confirmed.get(id(box)) or code.key in others or not code.text or (
+                    # Something of it isn't to be seen, or was overlooked.
+                    words and len(code.page) > len(code.read) + 2 and not is_written(code, box)
                 ):
+                    shown += [(code.key, line) for line, _ in words]
                     continue
-                picture = picture or _require_pyvips().Image.new_from_buffer(tile.png_bytes, "")
-                if not _is_drawn(picture, place):
-                    continue
-                # It goes with the line above it, because it has none of its own.
-                near = min(inside or lines, key=lambda line: (line.middle > top, abs(line.middle - top)))
-                lines.append(_Piece(near.line, near.last, [sign], [(left, place[2])], top, place[3]))
+                if words:
+                    line = words[0][0]
+                    _take_out(words)
+                    if not line.words:
+                        line.top, line.bottom = place[1], place[3]
+                else:
+                    middle = (place[1] + place[3]) / 2
+                    if any(
+                        (place[1] < line.middle < place[3] or line.top < middle < line.bottom)
+                        and start < place[2] and end > place[0] for line in lines for start, end in line.spans
+                    ) or not is_written(code, box):
+                        continue
+                    # It goes with the line above it, because it has none of its own.
+                    near = min(inside or lines, key=lambda line: (line.middle > place[1], abs(line.middle - place[1])))
+                    line = _Piece(near.line, near.last, [], [], place[1], place[3])
+                    lines.append(line)
+                index = sum(left < place[0] for left, _ in line.spans)
+                line.words.insert(index, _literal_code(code.text))
+                line.spans.insert(index, (place[0], place[2]))
+                self._from_page.add(id(box))
+                shown.append((code.key, line))
+            if not self._confirmed.get(id(box), True):
+                continue
+            # What is on none of its lines isn't part of the code, such as the name of the language,
+            # the picture of a button or a bar beside the lines. A line can have a prompt in front.
+            for line in inside:
+                at = [row for row in rows if row[1] <= line.middle <= row[3]]
+                stray = [
+                    n for n, span in enumerate(line.spans) if (x := sum(span) / 2) and _contains(rect, x, line.middle)
+                    and next((other for area, other in blocks if _contains(area, x, line.middle)), None) is box
+                    and not any(row[0] <= x <= row[2] for row in at)
+                ]
+                before = [n for n in stray if at and sum(line.spans[n]) / 2 < min(row[0] for row in at)]
+                if before and re.search(r"[$#%>❯➜»]$", recognized_text(line.words[before[-1]])):
+                    stray = stray[len(before):]
+                self._beside_code += [line.words[n] for n in stray]
+                _take_out([(line, stray)])
+        return shown
 
     def _drop_repeated(
         self, lines: list[_Piece], blocks: list[tuple[_Rect, DomTextOverlay]], usual: float,
@@ -974,10 +1074,12 @@ class _TesseractLayout:
             continued = self._code is not None and self._code[0] is box
             for line in lines:
                 y = tile.source_y_offset + line.middle / scale_y
+                # The browser can have broken it into several where its box ends.
+                rest = max(0.0, (line.bottom - line.top) / scale_y - box.line_height) / 2
                 if self._code and self._code[0] is box and box.line_height > 0:
-                    rows += [""] * min(3, max(0, round((y - self._code[1]) / box.line_height) - 1))
+                    rows += [""] * min(3, max(0, round((y - rest - self._code[1]) / box.line_height) - 1))
                 rows.append(line.code)
-                self._code = box, y
+                self._code = box, y + rest
             longest = max((len(run) for row in rows for run in re.findall("`+", row)), default=0)
             fence = "`" * max(3, longest + 1)
             result.append(replace(
@@ -1032,7 +1134,7 @@ class _TesseractLayout:
                     indents[id(item)] += len(entry[0].partition("[")[0])
                 if piece.continued:
                     write([CODE_CONTINUED], blank=True)
-                write(rows, blank=True, reason="code")
+                write(rows, blank=True, reason="code-text" if id(piece.block) in self._from_page else "code")
             elif piece.rows is not None or piece.level:
                 if piece.rows:
                     continued = continued or (piece.continued and not output)
@@ -1073,6 +1175,8 @@ class _TesseractLayout:
             assists.append(DomAssistEntry(tile.index, 0, "columns", output[0] if output else "", ""))
         if repeated:
             assists.append(DomAssistEntry(tile.index, 0, "repeated", repeated[:500], repeated[:500]))
+        if beside := " ".join(self._beside_code)[:500]:
+            assists.append(DomAssistEntry(tile.index, 0, "beside-code", "", beside))
         return output, assists, continued
 
 
@@ -1204,6 +1308,102 @@ def _is_drawn(picture: Any, place: _Rect) -> bool:
     return any(colors(1, row)[0] - colors(0, row)[0] > 40 for row in range(1, colors.height))
 
 
+def _is_written(picture: Any, code: _CodeLine, box: DomTextOverlay, tile: TileSlice) -> bool:
+    """Whether something is drawn where each word of a line of code should be.
+
+    That isn't known for a wrapped line, or if the line has another width than its letters.
+    """
+    letter = box.letter_width * (tile.scale_x or tile.scale) * tile.device_scale_factor
+    left, top, right, bottom = code.place
+    if not letter > 0 or bottom - top > 1.5 * box.line_height * _scale_y(tile):
+        return False
+    # An emoji takes two columns, for example.
+    text = "".join(sign + "\0" * (unicodedata.east_asian_width(sign) in "WF") for sign in code.text)
+    for tab in (8, 4, 2, 3) if "\t" in text else (8,):
+        words = [word.span() for word in re.finditer(r"\S+", text.expandtabs(tab))]
+        places = [(left + (start - words[0][0]) * letter, left + (end - words[0][0]) * letter) for start, end in words]
+        if places[-1][1] > right - 1.5 * letter and all(
+            _is_drawn(picture, (start, top, min(end, right), bottom))
+            for start, end in places if start + letter <= right + 1  # A long line can be visible in part.
+        ):
+            return True
+    return False
+
+
+def _plain(text: str) -> str:
+    """Only the letters and digits of a text, because signs are often misread. Some of these look alike."""
+    return re.sub(r"[^a-z0-9]", "", text.lower()).translate(str.maketrans("il0", "11o"))
+
+
+def _plain_words(words: Iterable[str]) -> str:
+    """The same for words that were read. They are written as Markdown."""
+    from app.tesseract import recognized_text
+
+    return _plain(recognized_text(" ".join(words)))
+
+
+def _same(read: str, page: str) -> int:
+    """How many letters were read as they are on the page. A long line can be visible in part."""
+    found = difflib.SequenceMatcher(None, read, page[:len(read)], autojunk=False)
+    return sum(block.size for block in found.get_matching_blocks())
+
+
+def _is_other(read: str, page: str) -> bool:
+    """Whether another word was read than the page's text has. Misread letters seldom follow each other."""
+    page = page[:len(read)]
+    last_read = last_page = 0
+    for block in difflib.SequenceMatcher(None, read, page, autojunk=False).get_matching_blocks():
+        if block.size == 1:
+            continue  # Two words can have the same letter by chance.
+        if block.a - last_read >= 4 and block.b - last_page >= 4:
+            return True
+        last_read, last_page = block.a + block.size, block.b + block.size
+    return False
+
+
+def _settle(lines: list[_Piece], rect: _Rect, rows: list[_Rect], texts: list[str]) -> None:
+    """Put lines of code that were read too tall, such as two in one, where their words are."""
+    for line in lines:
+        over = [
+            n for n, row in enumerate(rows)
+            if line.top < (row[1] + row[3]) / 2 < line.bottom and line.bottom - line.top > 1.3 * (row[3] - row[1])
+        ]
+        read = _plain_words(
+            word for word, span in zip(line.words, line.spans, strict=True) if rect[0] <= sum(span) / 2 <= rect[2]
+        ) if over else ""
+        if read:
+            same, best = max((_same(read, texts[n]) / max(len(read), min(len(read), len(texts[n]))), -n) for n in over)
+            if same >= 0.7:
+                line.top, line.bottom = rows[-best][1], rows[-best][3]
+
+
+def _code_rect(box: DomTextOverlay, number: int, rect: _Rect, tile: TileSlice) -> _Rect:
+    """Where a line of code is in a tile that shows its box at ``rect``."""
+    x, y, width, height, _ = box.lines[number]
+    scale_x, scale_y = (tile.scale_x or tile.scale) * tile.device_scale_factor, _scale_y(tile)
+    left, top = rect[0] + x * scale_x, rect[1] + y * scale_y
+    return left, top, left + width * scale_x, top + height * scale_y
+
+
+def _words_at(lines: list[_Piece], place: _Rect) -> list[tuple[_Piece, list[int]]]:
+    """The recognized words whose middle is in one place, by line."""
+    found: list[tuple[_Piece, list[int]]] = []
+    for line in lines:
+        if words := [n for n, span in enumerate(line.spans) if _contains(place, sum(span) / 2, line.middle)]:
+            found.append((line, words))
+    # They are lines below each other, or parts of one line in any order.
+    middles = [line.middle for line, _ in found]
+    if found and max(middles) - min(middles) > min(line.bottom - line.top for line, _ in found) / 2:
+        return sorted(found, key=lambda entry: entry[0].middle)
+    return sorted(found, key=lambda entry: entry[0].spans[entry[1][0]][0])
+
+
+def _take_out(words: list[tuple[_Piece, list[int]]]) -> None:
+    for line, gone in words:
+        line.words = [word for n, word in enumerate(line.words) if n not in gone]
+        line.spans = [span for n, span in enumerate(line.spans) if n not in gone]
+
+
 def _scale_y(tile: TileSlice) -> float:
     return (tile.scale_y or tile.scale) * tile.device_scale_factor
 
@@ -1235,6 +1435,14 @@ def _literal(text: str) -> str:
     from app.tesseract import _literal_markdown
 
     return " ".join(_literal_markdown(text.encode("utf-8", errors="replace").replace(b"\0", b"")).split())
+
+
+def _literal_code(line: str) -> str:
+    """The same for a line of code, which keeps its spaces."""
+    from app.tesseract import _literal_markdown
+
+    text = line.lstrip()
+    return line[:len(line) - len(text)] + _literal_markdown(text.encode("utf-8", errors="replace"))
 
 
 def _agree(read: str, shown: str, least: float = 0.8) -> bool:
@@ -1288,10 +1496,10 @@ def _spaced(words: list[str], spans: list[tuple[float, float]], box: DomTextOver
 
 
 def _code_line(piece: _Piece, box: DomTextOverlay, rect: _Rect, tile: TileSlice) -> str:
-    """Return a line of code as it was read, with its indentation and the spaces inside."""
-    from app.tesseract import as_in_code, recognized_text
+    """Return a line of code with its indentation and the spaces inside."""
+    from app.tesseract import recognized_text
 
-    words = [as_in_code(recognized_text(word), box.characters) for word in piece.words]
+    words = [recognized_text(word) for word in piece.words]
     scale = (tile.scale_x or tile.scale) * tile.device_scale_factor
     letter = box.letter_width * scale
     if not letter > 0:
@@ -1299,7 +1507,9 @@ def _code_line(piece: _Piece, box: DomTextOverlay, rect: _Rect, tile: TileSlice)
 
     # The picture of a letter is narrower than its place, so spaces look a little wider.
     left = piece.spans[0][0] - rect[0] - box.code_left * scale
-    text = " " * min(200, max(0, round(left / letter - 0.15))) + words[0]
+    text = words[0]
+    if not text[:1].isspace():  # A line from the page can have its own.
+        text = " " * min(200, max(0, round(left / letter - 0.15))) + text
     for word, (_, end), (start, _) in zip(words[1:], piece.spans, piece.spans[1:], strict=False):
         text += " " * min(200, max(1, round((start - end) / letter - 0.35))) + word
     return text

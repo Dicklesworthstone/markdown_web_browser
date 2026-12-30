@@ -53,7 +53,7 @@ from app.tiler import (
 from app.worker_capacity import SharedResourceCapacity, async_capacity_slot
 
 LOGGER = logging.getLogger(__name__)
-CAPTURE_PIPELINE_VERSION = "dominant-scroll-capture-v21"
+CAPTURE_PIPELINE_VERSION = "dominant-scroll-capture-v22"
 
 # Do not spend one full network timeout per picture or per scroll step.
 _IMAGE_WAIT_PER_VIEWPORT_MS = 2000
@@ -2060,57 +2060,97 @@ async def _harvest_viewport_dom_overlay(
     }
     return left === null ? {} : { code_left: round(left), letter_width: round(width), line_height: round(height) };
   };
-  // How far the numbers reach if the page numbers its lines, and which characters but letters
-  // there are. Also lines that are only a few signs, like closing brackets, and where they stand
-  // in its box: OCR overlooks them or takes them for a digit.
-  const codeLines = (el, box) => {
-    const sign = /^[^\\p{L}\\p{N}\\s]{1,8}$/u;
-    const characters = new Set();
-    const texts = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  // The lines of code as the page has them and where they are drawn in its box: OCR misreads
+  // single characters and overlooks pale comments and lone brackets. Also how far the numbers
+  // of the lines reach if the page has some.
+  const codeLines = (el, box, space) => {
+    const inner = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
     const range = document.createRange();
-    const parts = [];
+    const wide = (gap) => space > 0 ? ' '.repeat(Math.min(200, Math.max(0, Math.round(gap / space)))) : '';
     let numbered = [...el.querySelectorAll('*')].slice(0, 50)
-      .some((inner) => /^(counter\\(|"\\s*\\d+\\s*"$)/.test(window.getComputedStyle(inner, '::before').content));
-    while (texts.nextNode()) {
-      if (numbersLine(el, texts.currentNode)) {
+      .some((inside) => /^(counter\\(|"\\s*\\d+\\s*"$)/.test(window.getComputedStyle(inside, '::before').content));
+    let numbers_until = box.width; // No code begins left of this. Numbers can have a box of their own.
+    const found = [];
+    let line = null, blank = '', block = null;
+    for (let count = 0; inner.nextNode();) {
+      const node = inner.currentNode;
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        if (node.localName === 'br') [line, blank] = [null, ''];
+        continue;
+      }
+      if (numbersLine(el, node)) {
         numbered = true;
         continue;
       }
-      for (const character of texts.currentNode.data.match(/[^\\p{L}\\s]/gu) || []) characters.add(character);
-      for (const found of texts.currentNode.data.matchAll(/\\S(?:[^\\n]*\\S)?/g)) {
-        if (parts.length >= 10000) return {};
-        range.setStart(texts.currentNode, found.index);
-        range.setEnd(texts.currentNode, found.index + found[0].length);
-        const area = range.getBoundingClientRect();
-        if (area.width > 0 && area.height > 0) {
-          parts.push({ area, text: found[0], inside: texts.currentNode.parentElement });
+      const inside = node.parentElement || el;
+      const style = window.getComputedStyle(inside);
+      if (style.visibility === 'hidden' || transparent(inside)
+          || /^rgba\\(.*, 0\\)$|\\/ 0\\)$/.test(style.webkitTextFillColor)) continue;
+      const button = inside.closest('button, [role="button"]');
+      if (button && button !== el && el.contains(button)) continue; // such as "Copy"
+      let outer = inside;
+      while (outer !== el && /^(inline|contents)/.test(window.getComputedStyle(outer).display)) outer = outer.parentElement;
+      if (outer !== block) [line, blank, block] = [null, '', outer];
+      const kept = /^(pre|break)/.test(style.whiteSpace);
+      for (const { 0: part, index } of node.data.matchAll(/\\n|[^\\S\\n]+|\\S(?:[^\\n]*\\S)?/g)) {
+        if (part === '\\n' && kept) {
+          [line, blank] = [null, ''];
+          continue;
         }
+        if (!part.trim()) {
+          blank = kept ? blank + part : ' ';
+          continue;
+        }
+        if (count++ >= 10000) return {};
+        range.setStart(node, index);
+        range.setEnd(node, index + part.length);
+        const { left, top, right, bottom, width, height } = range.getBoundingClientRect();
+        if (width <= 0 || height <= 0) continue;
+        numbers_until = Math.min(numbers_until, left - box.left);
+        if (line) {
+          line.text += blank || wide(left - line.end);
+          line.left = Math.min(line.left, left);
+          line.right = Math.max(line.right, right);
+          line.bottom = Math.max(line.bottom, bottom);
+        } else {
+          line = { left, top, right, bottom, inside, height: range.getClientRects()[0].height, text: kept ? blank : '' };
+          found.push(line);
+        }
+        line.text += kept ? part : part.replace(/\\s+/g, ' ');
+        line.end = right;
+        blank = '';
       }
     }
-    const signs = [];
-    for (const part of parts) {
-      if (signs.length >= 500) break;
-      if (!sign.test(part.text)) continue;
-      const middle = (part.area.top + part.area.bottom) / 2;
-      const { left: start, right: end } = part.area;
-      if (cutOff(part.inside, { left: start, right: end, top: middle - 1, bottom: middle + 1 })) continue;
-      const row = parts.filter(({ area }) => area.top < middle && area.bottom > middle)
-        .sort((a, b) => a.area.left - b.area.left);
-      while (row.length > 1 && /^\\d+$/.test(row[0].text)) row.shift(); // the number of the line
-      const text = row.map((other) => other.text).join('');
-      if (row[0] !== part || !sign.test(text)
-          || row.some(({ area }, index) => index && area.left - row[index - 1].area.right > 2)) continue;
-      const { left, top, height } = part.area;
-      signs.push([left - box.left, top - box.top, row.at(-1).area.right - left, height]
+    // Elements beside each other show one line.
+    const rows = [];
+    for (const each of found.sort((a, b) => a.top - b.top)) {
+      const row = rows.at(-1);
+      if (row && each.top + each.height / 2 < Math.max(...row.map((other) => other.bottom))) row.push(each);
+      else rows.push([each]);
+    }
+    const lines = [];
+    if (rows.length > 5000) return { ...(numbered && { numbers_until }) };
+    for (const row of rows) {
+      row.sort((a, b) => a.left - b.left);
+      const [{ left, top, height, inside }] = row;
+      const [ends, bottom] = ['right', 'bottom'].map((side) => Math.max(...row.map((each) => each[side])));
+      if (cutOff(inside, { left, right: ends, top, bottom })) continue;
+      const right = Math.min(ends, windowOf(inside)?.[2] ?? Infinity, window.innerWidth);
+      // Readers can scroll to the rest of a long line, but not to what is hidden.
+      let scroller = ends > right + 1 ? inside : null;
+      while (scroller && window.getComputedStyle(scroller).overflowX === 'visible') scroller = parentOf(scroller);
+      let text = row.map((each, index) => index ? wide(each.left - row[index - 1].right) + each.text.trimStart() : each.text)
+        .join('').replace(/[\\u200b\\u2060\\ufeff]/g, '').replace(/[\\u00a0\\u202f]/g, ' ');
+      // Without its text, a line only tells that there is code at this place.
+      if (scroller && !/^(auto|scroll)$/.test(window.getComputedStyle(scroller).overflowX)
+          || [top, bottom - height].some((y) => cutOff(inside, { left, right: ends, top: y + height / 2 - 1, bottom: y + height / 2 + 1 }))
+          // One of them goes on below, because its box is too narrow.
+          || row.length > 1 && row.some((each) => each.bottom - each.top > 1.5 * each.height)
+          || !text.trim() || text.length > 1000) text = '';
+      lines.push([left - box.left, top - box.top, right - left, bottom - top]
         .map((value) => Math.round(value * 10) / 10).concat(text));
     }
-    // No code begins left of this place. Some pages put the numbers into a box of their own.
-    const numbers_until = parts.reduce((least, { area }) => Math.min(least, area.left - box.left), box.width);
-    return {
-      characters: [...characters].slice(0, 200).join(''),
-      ...(numbered && { numbers_until }),
-      ...(signs.length && { signs }),
-    };
+    return { ...(numbered && { numbers_until }), ...(lines.length && { lines }) };
   };
   // Lines that end where the page says so, measured from the top of the box: all others
   // only end because the box is full. Without an answer, no lines may be joined.
@@ -2181,6 +2221,7 @@ async def _harvest_viewport_dom_overlay(
     const rect = el.getBoundingClientRect();
     if (!inPicture(el, rect)) continue;
     const tag = (el.tagName || '').toLowerCase();
+    const grid = tag === 'pre' ? codeGrid(el, rect) : {};
     const href = tag === 'a' ? (el.getAttribute('href') || null) : null;
     const shownText = el.innerText || el.textContent || '';
     const text = shownText.replace(/\\s+/g, ' ').trim();
@@ -2229,7 +2270,7 @@ async def _harvest_viewport_dom_overlay(
       order,
       ...(marker && { marker }),
       ...(repeated && { repeated }),
-      ...(tag === 'pre' && { ...codeGrid(el, rect), ...codeLines(el, rect), language: language(el) }),
+      ...(tag === 'pre' && { ...grid, ...codeLines(el, rect, grid.letter_width), language: language(el) }),
       ...(/^(p|li|figcaption|caption|td|th|block)$/.test(source) && {
         ...forcedBreaks(el, rect, shownText), ...hyphenated(style, shownText),
       }),

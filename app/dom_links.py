@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from datetime import date, datetime
 from dataclasses import dataclass
@@ -75,9 +76,9 @@ class DomTextOverlay:
     line_height: float = 0
     language: str = ""
     numbers_until: float = 0  # the numbers of its lines are left of this, 0 if it shows none
-    characters: str = ""  # all that occur in the code but letters and spaces, empty if unknown
-    # Lines of code that are only a few signs: left, top, width and height inside the box, text.
-    signs: tuple[tuple[float, float, float, float, str], ...] = ()
+    # Its lines as the page has them: left, top, width and height inside the box, and the text,
+    # which is empty if it can't be compared with the picture.
+    lines: tuple[tuple[float, float, float, float, str], ...] = ()
     # Of text: where the page itself ends lines, in CSS pixels from the top, None if unknown;
     # and if the browser hyphenates its words, those that have a hyphen of their own.
     breaks: tuple[float, ...] | None = None
@@ -173,6 +174,17 @@ def extract_dom_text_overlays(html: bytes | str) -> Sequence[DomTextOverlay]:
     return overlays
 
 
+def code_lines(value: Any) -> tuple[tuple[float, float, float, float, str], ...]:
+    """Read the lines of captured code, see ``DomTextOverlay.lines``."""
+    return tuple(
+        (float(line[0]), float(line[1]), float(line[2]), float(line[3]), line[4])
+        for line in (value if isinstance(value, list) else ())
+        if isinstance(line, list) and len(line) == 5 and isinstance(line[4], str)
+        and len(line[4].splitlines()) <= 1 and "\0" not in line[4]
+        and all(type(number) in (int, float) and math.isfinite(number) for number in line[:4])
+    )
+
+
 def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextOverlay]:
     """Convert viewport-harvested DOM bounding boxes into DomTextOverlay items."""
 
@@ -199,7 +211,7 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
             item.get(name) for name in ("code_left", "letter_width", "line_height", "language")
         )
         order, breaks, hyphenated = item.get("order"), item.get("breaks"), item.get("hyphenated")
-        numbers, characters, signs = (item.get(name) for name in ("numbers_until", "characters", "signs"))
+        numbers = item.get("numbers_until")
         result.append(
             DomTextOverlay(
                 text=text,
@@ -224,12 +236,7 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
                 line_height=float(height) if isinstance(height, (int, float)) else 0,
                 language=language if isinstance(language, str) and re.fullmatch(r"[a-z0-9+#]{1,20}", language) else "",
                 numbers_until=float(numbers) if isinstance(numbers, (int, float)) else 0,
-                characters=characters if isinstance(characters, str) else "",
-                signs=tuple(
-                    (float(sign[0]), float(sign[1]), float(sign[2]), float(sign[3]), str(sign[4])) for sign in signs
-                    if isinstance(sign, list) and len(sign) == 5 and str(sign[4]).strip()
-                    and all(isinstance(value, (int, float)) for value in sign[:4])
-                ) if isinstance(signs, list) else (),
+                lines=code_lines(item.get("lines")),
                 breaks=tuple(map(float, breaks))
                 if isinstance(breaks, list) and all(isinstance(value, (int, float)) for value in breaks) else None,
                 hyphenated=tuple(map(str, hyphenated)) if isinstance(hyphenated, list) else None,

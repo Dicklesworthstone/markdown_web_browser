@@ -1042,6 +1042,35 @@ def _check_source_geometry(marker: str, tile: dict[str, Any]) -> None:
             )
 
 
+def _code_band(span: str, tile: dict[str, Any], overlays: list[dict[str, Any]]) -> tuple[int, int] | None:
+    """Find the lines of the page's code that hold a quotation, if only one place in the tile has it."""
+    from app.dom_links import code_lines
+
+    top, height, scale, dpr, viewport = (_coordinate(tile.get(key)) for key in (
+        "source_y_offset", "height", "scale_y", "device_scale_factor", "viewport_y_offset",
+    ))
+    quoted = "".join(span.split())
+    bands: set[tuple[int, int]] = set()
+    for overlay in overlays:
+        lines, box = code_lines(overlay.get("lines")), overlay.get("css_box")
+        first = _coordinate(overlay.get("viewport_y_offset"))
+        last = _coordinate(overlay.get("last_viewport_y_offset", first))
+        if not lines or not isinstance(box, dict) or not first <= viewport <= last:
+            continue
+        parts = ["".join(text.split()) for *_, text in lines]
+        whole, ends = "".join(parts), list(accumulate(map(len, parts)))
+        start = whole.find(quoted)
+        while start >= 0:
+            found = lines[bisect.bisect_right(ends, start):bisect.bisect_left(ends, start + len(quoted)) + 1]
+            y0, y1 = (
+                (_coordinate(box.get("y")) + y - top) * dpr * scale for y in (found[0][1], found[-1][1] + found[-1][3])
+            )
+            if 0 <= y0 < y1 <= height:
+                bands.add((math.floor(y0), math.ceil(y1)))
+            start = whole.find(quoted, start + 1)
+    return bands.pop() if len(bands) == 1 else None
+
+
 def _element_band(
     span: str, tile: dict[str, Any], overlays: list[dict[str, Any]]
 ) -> tuple[int, int] | None:
@@ -1132,10 +1161,6 @@ def _literal_span_bounds(text: str, start: int, end: int) -> bool:
     return True
 
 
-# Characters that code can have in place of the recognized ones, see ``LOOKALIKES``.
-_SAME_IN_CODE = str.maketrans("“”‘’~°\"`¢£—–@", "''''''''{{--0")
-
-
 def _ocr_line_band(
     span: str, tile: dict[str, Any], layouts: list[dict[str, Any]], *, code: bool = False,
 ) -> tuple[int, int] | None:
@@ -1167,10 +1192,10 @@ def _ocr_line_band(
         validate_layout(layout, "\n".join(line.get("text", "") for line in lines))
     except (TesseractError, TypeError) as exc:
         raise invalid from exc
-    # The Markdown can have other spaces than the recognized line, joining wrapped lines can
-    # remove the hyphen of a divided word, and code has the look-alike the page uses.
+    # The Markdown can have other spaces than the recognized line, and joining wrapped lines
+    # can remove the hyphen of a divided word.
     quoted, *parts = (
-        re.sub(r"[\s-]+", "", text.translate(_SAME_IN_CODE) if code else text)
+        re.sub(r"[\s-]+", "", text)
         for text in (span, *(recognized_text(line["text"]) if code else line["text"] for line in lines))
     )
     whole = "".join(parts)
@@ -1290,7 +1315,7 @@ def cite_span(
     band = _ocr_line_band(span, tile, layouts, code=code) if literal else None
     support: Literal["tile", "dom_element", "ocr_line"] = "ocr_line" if band else "tile"
     if band is None and literal:
-        band = _element_band(span, tile, overlays)
+        band = (_code_band(span, tile, overlays) if code else None) or _element_band(span, tile, overlays)
         if band:
             support = "dom_element"
     if band is None:
