@@ -1844,6 +1844,15 @@ async def _harvest_viewport_dom_overlay(
     }
     return lists.get(list).get(item);
   };
+  // The checkbox a task begins with. Those that filter a list of products can be clicked.
+  const taskBox = (item) => {
+    const box = [...item.querySelectorAll('input[type="checkbox"]')].find((el) => el.closest('li') === item);
+    if (!box || !(box.disabled || /task|to-?do|check-?list/i.test(`${box.className} ${item.className}`))) return null;
+    const before = document.createRange();
+    before.setStart(item, 0);
+    before.setEndBefore(box);
+    return before.toString().trim() || box.getBoundingClientRect().width <= 0 ? null : box;
+  };
   // A menu that stays on screen is in every screenshot. Remember what was already shown whole.
   const memory = Symbol.for('mdwb.shown');
   if (yOffset === 0 || !(window[memory] instanceof WeakMap)) window[memory] = new WeakMap();
@@ -2024,7 +2033,10 @@ async def _harvest_viewport_dom_overlay(
       } catch (_e) {}
     }
     let marker = null;
-    if (tag === 'li' && style.display === 'list-item') {
+    const task = tag === 'li' ? taskBox(el) : null;
+    if (task) {
+      marker = task.checked ? '[x]' : '[ ]';
+    } else if (tag === 'li' && style.display === 'list-item') {
       const own = window.getComputedStyle(el, '::marker').content;
       marker = own && own !== 'normal' ? 'none'
         : style.listStyleImage !== 'none' ? 'image'

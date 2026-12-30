@@ -59,8 +59,8 @@ class DomTextOverlay:
     width: float | None = None
     href: str | None = None
     coordinate_space: Literal["css_document", "screenshot_document"] = "css_document"
-    # The number ("3.") or list-style-type of a list item, "none" when no sign is
-    # drawn; and row, column, colspan and rowspan of a table cell.
+    # The number ("3."), checkbox ("[ ]", "[x]") or list-style-type of a list item, "none"
+    # when no sign is drawn; and row, column, colspan and rowspan of a table cell.
     marker: str | None = None
     cell: tuple[int, int, int, int] | None = None
     # Its number among all elements of the page.

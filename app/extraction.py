@@ -45,7 +45,22 @@ _HEADING = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 _LIST_PREFIX = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 _QUOTE_PREFIX = re.compile(r"^ {0,3}(?:>\s*)+")
 _TASK_PREFIX = re.compile(r"^(?:todo|to-do|task|next|action(?: item)?):\s*", re.I)
-_SENTENCE_END = re.compile(r"[.!?][\"'”’)\]*_~`]*(?=\s|$)")
+_SENTENCE_END = re.compile(r"(?<!\.)[.!?][\"'”’)\]*_~`]*(?=\s|$)|[。！？][」』”’）]*")
+_ABBREVIATION = re.compile(r"(?<!\w)(?:(?:[A-Z]\.)*[A-Z]|e\.g|i\.e|Dr|Mrs?|Ms|Prof|St|vs|cf|al)$")
+_NUMBERED = re.compile(r"(?<!\w)(?:No|Fig|Vol|Sec|Ch|pp?)$", re.I)
+_WORD = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]|\w+")
+# Headings that announce tasks. Many others only mention them: "GitHub Actions",
+# "Task tracking", "Next article", "Build a todo app".
+_TASK_HEADING = re.compile(
+    r"(?<!\w)(?:to-?dos?(?!\w)(?! (?:app|application|api|component|example|mvc)s?(?!\w))"
+    r"|next (?:steps?|actions?|tasks?)(?!\w)|action (?:items?|points?)(?!\w)"
+    r"|(?:open|remaining|outstanding|pending|upcoming|unfinished|follow-?up|required|recommended|immediate)"
+    r" (?:tasks?|actions?)(?!\w))"
+    r"|^[\W\d_]*(?:next|what(?:['’]?s| is) next(?: for .+)?"
+    r"|(?:(?:our|my|your|the|team|current|today['’]s) )?(?:tasks?|actions?|task list|action plan)"
+    r"(?: (?:for|from|by|before|until|this|left|required|needed|to) .+| (?:left|required|needed))?)\W*$",
+    re.I,
+)
 _MAX_EXCERPT_CHARS = 8192
 
 
@@ -171,6 +186,43 @@ class _ArticleSource:
         )
 
 
+def _sentence_ends(source: _ArticleSource, start: int, end: int) -> list[int]:
+    ends = []
+    for match in _SENTENCE_END.finditer(source.control, start, end):
+        before = source.visible[max(start, match.start() - 12):match.start()]
+        after = source.visible[match.end():min(end, match.end() + 80)].lstrip()[:1]
+        if after.islower() or (after and match[0] == "." and (
+            _ABBREVIATION.search(before) or (after.isdigit() and _NUMBERED.search(before))
+        )):
+            continue
+        ends.append(match.end())
+    return ends
+
+
+def _article_blocks(
+    source: _ArticleSource, blocks: list[tuple[int, int]], titles: list[int],
+) -> list[tuple[int, int, list[int]]]:
+    """Select the paragraphs that hold whole sentences, and where these end.
+
+    A captured page begins with menus, buttons and banners. If its only top heading
+    has most of the prose below it, what stands above isn't part of the article.
+    Without any prose, every line counts.
+    """
+    everything = [(start, end, _sentence_ends(source, start, end)) for start, end in blocks]
+    prose = [
+        # Two words with a full stop are a sentence. Without one at the end it takes more.
+        (start, end, ends) for start, end, ends in everything if ends and (
+            len(_WORD.findall(source.visible, start, end))
+            >= (2 * len(ends) if ends[-1] == end else max(5, 3 * len(ends)))
+        )
+    ]
+    if len(titles) == 1:
+        below = [block for block in prose if block[0] > titles[0]]
+        if 2 * sum(end - start for start, end, _ in below) >= sum(end - start for start, end, _ in prose):
+            prose = below
+    return prose or everything
+
+
 def summarize_source(
     markdown: str, *, sentences: int = 5, known_sources: set[tuple[int, str]] | None = None,
 ) -> TextExtraction:
@@ -184,6 +236,7 @@ def summarize_source(
     if sentences <= 0:
         return result
     blocks: list[tuple[int, int]] = []
+    titles: list[int] = []
     paragraph_start: int | None = None
     paragraph_end = 0
     lines = list(source.lines())
@@ -199,9 +252,12 @@ def summarize_source(
             index + 1 < len(lines)
             and re.fullmatch(r" {0,3}(?:=+|-+)\s*", lines[index + 1][3]) is not None
         )
+        heading = _HEADING.match(control)
+        if (heading and heading[1] == "#") or (setext and control.strip() and "=" in lines[index + 1][3]):
+            titles.append(start)
         if (
             not control.strip()
-            or _HEADING.match(control)
+            or heading
             or setext
             or re.fullmatch(r"\s*[-=_*]{3,}\s*", control)
             or "|" in control
@@ -221,9 +277,8 @@ def summarize_source(
         if bullet:
             flush()
     flush()
-    for start, end in blocks:
+    for start, end, boundaries in _article_blocks(source, blocks, titles):
         cursor = start
-        boundaries = [start + match.end() for match in _SENTENCE_END.finditer(source.control[start:end])]
         if not boundaries or boundaries[-1] != end:
             boundaries.append(end)
         for boundary in boundaries:
@@ -260,7 +315,6 @@ def extract_source_todos(
     result = source.result()
     if max_tasks <= 0:
         return result
-    keywords = tuple(heading_keywords or ("todo", "to-do", "task", "next", "action", "action-item"))
     headings: list[tuple[int, bool]] = []
     candidates: list[tuple[int, int]] = []
     pending: tuple[int, int] | None = None
@@ -280,8 +334,8 @@ def extract_source_todos(
                 headings.pop()
             actionable = any(
                 re.search(rf"(?<!\w){re.escape(keyword)}s?(?!\w)", heading[2], re.I)
-                for keyword in keywords if keyword
-            )
+                for keyword in heading_keywords if keyword
+            ) if heading_keywords else bool(_TASK_HEADING.search(_plain_text(heading[2])))
             headings.append((depth, actionable))
             continue
         bullet = _LIST_PREFIX.match(control)

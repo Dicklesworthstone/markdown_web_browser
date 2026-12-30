@@ -777,7 +777,7 @@ class _TesseractLayout:
                     rows = [rows[0][:indent] + entry[0] + rows[0][indent:], *(
                         " " * len(entry[0]) + row if row else "" for row in rows[1:]
                     )]
-                    indents[id(item)] += len(entry[0])
+                    indents[id(item)] += len(entry[0].partition("[")[0])
                 write(rows, blank=True, reason="code")
             elif piece.rows is not None or piece.level:
                 if piece.rows:
@@ -792,7 +792,7 @@ class _TesseractLayout:
                     [" " * indent + entry[0] + escape_line_starts(entry[1])],
                     blank=not in_list, reason="" if in_list else "list",
                 )
-                indents[id(item)] = indent + len(entry[0])
+                indents[id(item)] = indent + len(entry[0].partition("[")[0])  # a checkbox is already content
                 items.append(item)
             elif (
                 previous and output and previous.rows is None and not previous.level
@@ -833,7 +833,7 @@ def _split_line(line: _Piece, blocks: list[tuple[_Rect, DomTextOverlay]], usual:
         next((e for e in around if e[1].source == "li" and e[0][0] <= x <= e[0][2]), None) for x in centers
     ]
 
-    def separate(first: Owner, second: Owner) -> bool:
+    def separate(first: Owner, second: Owner, gap: float) -> bool:
         if first is second or (first and second and first[1] is second[1]):
             return False
         if any(owner and owner[1].source[0] == "h" for owner in (first, second)):
@@ -844,8 +844,15 @@ def _split_line(line: _Piece, blocks: list[tuple[_Rect, DomTextOverlay]], usual:
             return True
         if not first or not second or (first[0][2] > second[0][0] + 2 and second[0][2] > first[0][0] + 2):
             return False
-        # Short entries of a menu or a row of facts read well in one line.
-        return max(first[0][3] - first[0][1], second[0][3] - second[0][1]) > 2.8 * size
+        # Short entries of a menu, a row of facts or a footnote and its number read well in
+        # one line. Two paragraphs don't, nor does a menu beside an article: these are far
+        # apart in the page as well.
+        apart = abs((first[1].order or 0) - (second[1].order or 0))
+        shorter, longer = sorted((len(first[1].text), len(second[1].text)))
+        return (
+            max(first[0][3] - first[0][1], second[0][3] - second[0][1]) > 2.8 * size
+            or shorter > 60 or (longer > 60 and apart > 4) or (gap > 3 * usual and apart > 40)
+        )
 
     pieces: list[_Piece] = []
     owner: Owner = None
@@ -858,7 +865,9 @@ def _split_line(line: _Piece, blocks: list[tuple[_Rect, DomTextOverlay]], usual:
         ):
             mark = word
             continue
-        if not pieces or mark or separate(owner, owners[index]):
+        if not pieces or mark or separate(
+            owner, owners[index], line.spans[index][0] - (pieces[-1].spans or line.spans[:1])[-1][1],
+        ):
             pieces.append(replace(line, words=[], spans=[], mark=mark))
             mark, owner = "", None
         piece = pieces[-1]
@@ -999,6 +1008,8 @@ def _list_item(piece: _Piece) -> tuple[str, str] | None:
         return None
     if re.fullmatch(r"\d{1,9}\.", kind):
         return f"{kind} ", text
+    if kind in {"[ ]", "[x]"}:
+        return f"- {kind} ", text
     if kind in {"disc", "circle", "square", "image"} or not re.fullmatch(r"[a-z-]+", kind):
         return "- ", text
     # Markdown has no letters or Roman numerals, so those stay part of the text.
