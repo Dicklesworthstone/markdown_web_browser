@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -78,7 +77,10 @@ def test_manifests_select_the_actual_redis_queue_backend(resources, monkeypatch,
         with monkeypatch.context() as scoped:
             for name, value in values.items():
                 scoped.setenv(name, value)
-            settings = replace(get_settings(), env_path=tmp_path / "absent.env")
+            # Past the cache, which holds the settings of the test environment.
+            settings = get_settings.__wrapped__(str(tmp_path / "absent.env"))
+            assert settings.ocr.backend == "tesseract", "The image needs no OCR account"
+            assert not values["WEBHOOK_SECRET"], "deploy.sh must refuse an unfilled template"
             queue = JobQueue.for_api(settings)
             assert queue is not None, "The API must dispatch work to Arq, not local tasks"
             config = QueueConfig.from_env(settings)

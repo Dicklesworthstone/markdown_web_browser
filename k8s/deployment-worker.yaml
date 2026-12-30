@@ -46,22 +46,23 @@ spec:
             limits:
               cpu: 4000m
               memory: 8Gi
+          # Each check starts Python, which takes seconds while captures use the CPU.
           startupProbe:
             exec:
               command: ["python", "-m", "scripts.run_worker", "--check"]
             periodSeconds: 5
-            timeoutSeconds: 5
+            timeoutSeconds: 30
             failureThreshold: 24
           livenessProbe:
             exec:
               command: ["python", "-m", "scripts.run_worker", "--check"]
-            periodSeconds: 30
-            timeoutSeconds: 5
+            periodSeconds: 60
+            timeoutSeconds: 30
           readinessProbe:
             exec:
               command: ["python", "-m", "scripts.run_worker", "--check"]
-            periodSeconds: 10
-            timeoutSeconds: 5
+            periodSeconds: 60
+            timeoutSeconds: 30
           volumeMounts:
             - name: state
               mountPath: /app/data

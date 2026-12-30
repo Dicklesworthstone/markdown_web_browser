@@ -26,7 +26,7 @@ DRY_RUN=false
 print_color() {
     local color=$1
     shift
-    echo -e "${color}$@${NC}"
+    echo -e "${color}$*${NC}"
 }
 
 # Print usage
@@ -218,7 +218,7 @@ check_kubernetes() {
     [ "$node_os" = linux ] && [ "$node_arch" = amd64 ] || \
         fail "Storage node $node_name must be Linux amd64 for the pinned browser image."
     missing=$(kubectl get secret mdwb-secrets -n "$NAMESPACE" -o \
-        'go-template={{if not .data.OLMOCR_API_KEY}}OLMOCR_API_KEY {{end}}{{if not .data.OLMOCR_SERVER}}OLMOCR_SERVER {{end}}{{if not .data.WEBHOOK_SECRET}}WEBHOOK_SECRET {{end}}') || \
+        'go-template={{if not .data.WEBHOOK_SECRET}}WEBHOOK_SECRET {{end}}') || \
         fail "Create namespace $NAMESPACE and its mdwb-secrets first; see k8s/README.md."
     [ -z "$missing" ] || fail "mdwb-secrets is missing required values: $missing"
     mode=$(kubectl get pvc mdwb-data -n "$NAMESPACE" --ignore-not-found -o \

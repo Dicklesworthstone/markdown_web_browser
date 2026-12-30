@@ -31,6 +31,8 @@ data:
   CAPTURE_DEVICE_SCALE_FACTOR: "2"
   CAPTURE_COLOR_SCHEME: "light"
   CAPTURE_LONG_SIDE_PX: "1288"
+  # Tesseract is in the image. For hosted olmOCR set "auto" and OLMOCR_API_KEY in the Secret.
+  MDWB_OCR_BACKEND: "tesseract"
   OLMOCR_MODEL: "olmOCR-2-7B-1025-FP8"
   OCR_USE_FP8: "true"
   OCR_MIN_CONCURRENCY: "2"

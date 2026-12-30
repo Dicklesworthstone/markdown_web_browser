@@ -27,6 +27,7 @@ in both. The selected settings are:
 | CACHE_ROOT | /app/data/cache |
 | WARNING_LOG_PATH | /app/data/ops/warnings.jsonl |
 | QUEUE_MAX_JOBS / MAX_CONCURRENT_BROWSERS | 4 / 4 |
+| MDWB_OCR_BACKEND | tesseract, which is in the image and needs no account |
 
 The mdwb-data PVC contains the database, WAL files, durable event/crawl state,
 runs.db.worker-capacity lock directory, artifacts, and warning logs. API and worker
@@ -85,7 +86,7 @@ mount a real ConfigMap containing blocklist.json into both application pods.
    ~~~bash
    kubectl apply -f k8s/namespace.yaml
    test -e k8s/secret.yaml || cp k8s/secret.yaml.template k8s/secret.yaml
-   # Set OCR credentials and WEBHOOK_SECRET in k8s/secret.yaml.
+   # Set WEBHOOK_SECRET in k8s/secret.yaml to the output of: openssl rand -hex 32
    kubectl apply -f k8s/secret.yaml
    kubectl apply -f k8s/configmap.yaml
    ~~~

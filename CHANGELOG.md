@@ -18,6 +18,9 @@ All notable changes to [Markdown Web Browser](https://github.com/Dicklesworthsto
 
 ### Docker and workers
 - **Docker reads pages without an account**: `.env.example` and `docker-compose.yml` select Tesseract, which the image contains. They pointed at the hosted olmOCR service, so without its key every capture failed. To use olmOCR, set its key and `MDWB_OCR_BACKEND=auto`.
+- **Kubernetes needs no OCR account either.** The manifests select Tesseract, and `deploy.sh` no longer demands an olmOCR key. The secret template leaves `WEBHOOK_SECRET` empty, which `deploy.sh` refuses; it contained a public value. Git ignores the completed `k8s/secret.yaml`.
+- **Kubernetes publishes nothing by itself.** `k8s/service.yaml` also created a load balancer that offered the API on ports 80 and 443, both without encryption. Use `k8s/ingress.yaml` for access from outside. An existing `mdwb-web-lb` service stays until you remove it: `kubectl delete service mdwb-web-lb -n mdwb`.
+- **A busy worker isn't taken for a dead one.** Its health check had 5 seconds and needed up to 4.6 with four captures running; Kubernetes would then restart the worker. It now has 30 and runs less often, because every check costs almost 2 seconds of CPU time. `compose.workers.yaml` needs Docker Engine 25 or later for this.
 - **Waiting captures survive a settings change or an upgrade.** They run with the new settings. Until now all of them failed with "Capture cache key disagrees with the request configuration". A capture whose page was already loaded under the old settings still fails, and the message now says to submit it again.
 - **`GET /jobs` and `mdwb jobs list` say why a capture failed.** The `error` field was always empty.
 - **`manage_api_keys` shows the real rate limit.** It called keys without their own limit "Unlimited", but the server allows them `RATE_LIMIT_PER_MINUTE`, 60 by default.
@@ -30,6 +33,7 @@ All notable changes to [Markdown Web Browser](https://github.com/Dicklesworthsto
 - **Refused and nonexistent addresses look alike** in capture errors and manifests, so a tenant can't list private names. Manifests count `connections_refused_or_failed`; the reasons are in the server log. That log no longer contains the query strings of page URLs.
 
 ### Tesseract
+- **A page captured before is reused**, as with the other engines, if the Tesseract program and language files are still the same. Until now every capture with Tesseract was made anew.
 - **Reads pages at full resolution**: tiles were shrunk to half size for vision models first. On jeffreysprompts.com it now finds 96% of the page's words instead of 89%.
 - **Works with Tesseract 4.1.1**, the version of Ubuntu 22.04 and Enterprise Linux 9. Every capture there failed with "Unrecognized Tesseract language inventory".
 
