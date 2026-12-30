@@ -37,7 +37,7 @@ class DeduplicationResult:
     """Result of overlap deduplication attempt."""
 
     lines_removed: int
-    method: str  # "disabled", "no_overlap", "exact", "sequence", "fuzzy", "no_match", etc.
+    method: str  # "disabled", "no_overlap", "exact", "sequence", "fuzzy", "position", "no_match", etc.
     similarity: float | None
     prev_tile_index: int
     curr_tile_index: int
@@ -66,6 +66,7 @@ def summarize_dedup_events(events: Sequence[DeduplicationResult]) -> dict[str, A
     exact_matches = sum(1 for e in events if e.method == "exact")
     sequence_matches = sum(1 for e in events if e.method == "sequence")
     fuzzy_matches = sum(1 for e in events if e.method == "fuzzy")
+    position_matches = sum(1 for e in events if e.method == "position")
     no_matches = sum(
         1 for e in events if e.method in ("no_match", "insufficient_content")
     )
@@ -83,6 +84,7 @@ def summarize_dedup_events(events: Sequence[DeduplicationResult]) -> dict[str, A
         "exact_matches": exact_matches,
         "sequence_matches": sequence_matches,
         "fuzzy_matches": fuzzy_matches,
+        "position_matches": position_matches,
         "no_matches": no_matches,
         "avg_similarity": avg_similarity,
     }

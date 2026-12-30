@@ -258,6 +258,7 @@ async def test_real_web_page_gives_agents_its_tasks_table_and_section_links(loca
       <tr><td>Adult</td><td>13 dollars</td><td>13 dollars</td></tr></table>
       <p>See the <a href="/groups">group prices</a> and the <a href="#top">top</a>.</p>
       <h2>Safety</h2><div>The <a href="/crew">boat crew</a> hands out life jackets.</div>
+      <pre style="font-size: 26px">if fog &gt; 3:\n    stay_ashore()</pre>
       <div style="height: 1500px"></div><p>Thank you for reading.</p>"""
 
     async def serve(reader, writer):
@@ -294,7 +295,9 @@ async def test_real_web_page_gives_agents_its_tasks_table_and_section_links(loca
             await manager.wait_for_job_cleanup(job)
             todos = (await client.get(f"/jobs/{job}/todos")).json()
             assert todos["todos"] == ["Renew the pier lease", "Order red paint"], store.read_markdown(job)
-            [table] = (await client.get(f"/jobs/{job}/extract")).json()["tables"]
+            extracted = (await client.get(f"/jobs/{job}/extract")).json()
+            assert [code["content"] for code in extracted["code_blocks"]] == ["if fog > 3:\n    stay_ashore()\n"], extracted
+            [table] = extracted["tables"]
             assert (table["headers"], table["rows"]) == (
                 ["Ticket", "Weekday", "Sunday"], [["Adult", "13 dollars", "13 dollars"]],
             )
@@ -308,8 +311,9 @@ async def test_real_web_page_gives_agents_its_tasks_table_and_section_links(loca
             assert {box["source"] for box in store.read_dom_overlay(job)} >= {"h1", "li", "td", "a"}
             assert all(box["source"] != "block" for box in store.read_dom_overlay(job))
             assert b'"words"' not in store.resolve_artifact(job, "artifact/ocr_layout.json").read_bytes()
-            cite = await client.post(f"/jobs/{job}/cite", json={"span": "Renew the pier lease"})
-            assert cite.is_success and cite.json()["support"] == "ocr_line", cite.text
+            for span in ("Renew the pier lease", "if fog > 3:", "    stay_ashore()"):
+                cite = await client.post(f"/jobs/{job}/cite", json={"span": span})
+                assert cite.is_success and cite.json()["support"] == "ocr_line", cite.text
     finally:
         await manager.shutdown()
         await store.aclose()

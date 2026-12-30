@@ -193,6 +193,34 @@ async def test_pinned_browser_refuses_font_configuration_without_glyphs(tmp_path
     assert fontconfig.is_file(), "Negative-control artifacts must be preserved"
 
 
+async def test_captured_pages_are_drawn_with_the_fonts_they_name():
+    """Without names for them, code, headings and text all came out in one and the same font."""
+    from playwright.async_api import async_playwright
+
+    settings = get_settings().browser
+    if capture_module.sys.platform != "linux":
+        pytest.skip("Only Linux needs its own font configuration")
+    async with async_playwright() as playwright:
+        browser, _, _ = await capture_module._launch_browser(
+            playwright, "cft", expected_build=settings.cft_version, executable=settings.cft_executable, fontconfig_file=None,
+        )
+        try:
+            page = await browser.new_page()
+            widths = await page.evaluate("""() => {
+              const context = document.createElement('canvas').getContext('2d');
+              const width = (font, text) => { context.font = `40px ${font}`; return context.measureText(text).width; };
+              return Object.fromEntries(['monospace', 'Menlo, monospace', 'Courier New', 'serif', 'Times', 'sans-serif', 'system-ui', 'Helvetica']
+                .map((font) => [font, [width(font, 'iiiiiiii'), width(font, 'MMMMMMMM')]]));
+            }""")
+        finally:
+            await browser.close()
+    for font in ("monospace", "Menlo, monospace", "Courier New"):
+        assert widths[font][0] == pytest.approx(widths[font][1]), widths
+    assert widths["serif"] == widths["Times"], widths
+    assert widths["sans-serif"] == widths["system-ui"] == widths["Helvetica"], widths
+    assert widths["serif"] != widths["sans-serif"] and widths["serif"][0] < widths["serif"][1] / 2, widths
+
+
 def test_effective_style_hash_binds_font_configuration(tmp_path):
     settings = get_settings()
     if capture_module.sys.platform != "linux":

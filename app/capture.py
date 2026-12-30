@@ -1488,12 +1488,47 @@ def effective_screenshot_hash(config: CaptureConfig, browser: BrowserSettings) -
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
+# Without these names every page that brings no fonts is drawn with one and the same font.
+# Tesseract reads code in Liberation Mono better than in DejaVu Sans Mono.
+_GENERIC_FONTS = {
+    "sans-serif": ("Liberation Sans", "Arimo", "DejaVu Sans", "Noto Sans", "FreeSans"),
+    "serif": ("Liberation Serif", "Tinos", "DejaVu Serif", "Noto Serif", "FreeSerif"),
+    "monospace": ("Liberation Mono", "Cousine", "FreeMono", "DejaVu Sans Mono", "Noto Sans Mono"),
+}
+# Fonts with letters of the same width, which Chrome accepts in place of the others.
+_REPLACEMENT_FONTS = {
+    "Arial": ("Liberation Sans", "Arimo"),
+    "Helvetica": ("Liberation Sans", "Arimo"),
+    "Arial Narrow": ("Liberation Sans Narrow",),
+    "Times New Roman": ("Liberation Serif", "Tinos"),
+    "Times": ("Liberation Serif", "Tinos"),
+    "Courier New": ("Liberation Mono", "Cousine"),
+    "Courier": ("Liberation Mono", "Cousine"),
+    "Calibri": ("Carlito",),
+    "Cambria": ("Caladea",),
+    "Georgia": ("Gelasio",),
+}
+
+
 def _system_fontconfig_bytes() -> bytes:
     cache = escape(str(Path.home() / ".cache/mdwb/fontcache"), quote=False)
+
+    def aliases(fonts: Mapping[str, Sequence[str]], attribute: str, kind: str) -> str:
+        return "".join(
+            f"<alias{attribute}><family>{name}</family><{kind}>"
+            + "".join(f"<family>{font}</family>" for font in choices) + f"</{kind}></alias>"
+            for name, choices in fonts.items()
+        )
+
+    # Whatever names none of the generic families, like the font for system-ui, is sans-serif.
+    others = '<match target="pattern">' + "".join(
+        f'<test qual="all" name="family" compare="not_eq"><string>{name}</string></test>' for name in _GENERIC_FONTS
+    ) + '<edit name="family" mode="append_last"><string>sans-serif</string></edit></match>'
     return (
         '<?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">'
         "<fontconfig><dir>/usr/share/fonts</dir><dir>/usr/local/share/fonts</dir>"
-        f"<cachedir>{cache}</cachedir></fontconfig>"
+        + aliases(_REPLACEMENT_FONTS, ' binding="same"', "accept") + others + aliases(_GENERIC_FONTS, "", "prefer")
+        + f"<cachedir>{cache}</cachedir></fontconfig>"
     ).encode()
 
 
@@ -1773,23 +1808,31 @@ async def _harvest_viewport_dom_overlay(
         """
 ({ yOffset, sweepIndex, dpr, pane, left, top, right, bottom, atBottom }) => {
   const selectors = 'h1,h2,h3,h4,h5,h6,p,li,figcaption,caption,pre,code,table,th,td,a,[role="heading"]';
+  // All elements in page order, also those inside of web components.
+  const elements = [];
+  const collect = (root, depth) => {
+    for (const el of root.querySelectorAll('*')) {
+      elements.push(el);
+      if (el.shadowRoot && depth < 50) collect(el.shadowRoot, depth + 1);
+    }
+  };
+  collect(document, 0);
+  const parentOf = (el) => el.parentElement || el.getRootNode().host || null;
   // Other text stands in blocks too, mostly a div. Their boxes keep columns apart.
   const blocks = new Set();
-  const parents = new Set();
-  const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
-  while (walker.nextNode()) {
-    let el = walker.currentNode.parentElement;
-    if (!el || parents.has(el) || !walker.currentNode.data.trim()) continue;
-    parents.add(el);
-    if (el.closest('h1,h2,h3,h4,h5,h6,p,figcaption,caption,pre,[role="heading"],script,style,noscript')) continue;
-    while (el && /^(inline|contents)/.test(window.getComputedStyle(el).display)) el = el.parentElement;
+  for (const element of elements) {
+    if (![...element.childNodes].some((node) => node.nodeType === Node.TEXT_NODE && node.data.trim())) continue;
+    if (element.closest('h1,h2,h3,h4,h5,h6,p,figcaption,caption,pre,[role="heading"],script,style,noscript')) continue;
+    let el = element;
+    while (el && /^(inline|contents)/.test(window.getComputedStyle(el).display)) el = parentOf(el);
     if (el && !el.matches(selectors)) blocks.add(el);
   }
-  const nodes = [...document.querySelectorAll('*')].filter((el) => blocks.has(el) || el.matches(selectors));
+  const nodes = elements.filter((el) => blocks.has(el) || el.matches(selectors));
   // The numbers of a list's items, as the browser counts them.
   const lists = new Map();
   const ordinal = (item) => {
     const list = item.parentElement;
+    if (!list) return 1;
     if (!lists.has(list)) {
       const items = [...list.children].filter((el) => el.localName === 'li' && window.getComputedStyle(el).display === 'list-item');
       let next = list.reversed && !list.hasAttribute('start') ? items.length : (list.start ?? 1);
@@ -1800,6 +1843,64 @@ async def _harvest_viewport_dom_overlay(
       })));
     }
     return lists.get(list).get(item);
+  };
+  // A menu that stays on screen is in every screenshot. Remember what was already shown whole.
+  const memory = Symbol.for('mdwb.shown');
+  if (yOffset === 0 || !(window[memory] instanceof WeakMap)) window[memory] = new WeakMap();
+  const shown = window[memory];
+  const pinned = new Map();
+  const staysOnScreen = (element) => {
+    const path = [];
+    let el = element;
+    while (el && !pinned.has(el) && !/^(fixed|sticky)$/.test(window.getComputedStyle(el).position)) {
+      path.push(el);
+      el = parentOf(el);
+    }
+    const found = Boolean(el) && (pinned.get(el) ?? true);
+    for (const inner of [...path, element]) pinned.set(inner, found);
+    return found;
+  };
+  // Where lines of code begin inside its box, how wide a space is and how high a line:
+  // these tell indentation and blank lines.
+  const codeGrid = (el, box) => {
+    const texts = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    const round = (value) => Math.round(value * 1000) / 1000;
+    const range = document.createRange();
+    let left = null, width = 0, height = 0;
+    for (let count = 0; count < 200 && texts.nextNode(); count++) {
+      const node = texts.currentNode;
+      const measure = (found) => {
+        if (!found) return null;
+        range.setStart(node, found.index);
+        range.setEnd(node, found.index + found[0].length);
+        const area = range.getBoundingClientRect();
+        return area.width > 0 ? area : null;
+      };
+      const style = window.getComputedStyle(node.parentElement || el);
+      const start = left === null && measure(/[^\\r\\n]/.exec(node.data));
+      if (start) {
+        left = start.left - box.left;
+        height = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2 || 0;
+      }
+      const gap = /^(pre|break)/.test(style.whiteSpace) && / +/.exec(node.data);
+      const space = measure(gap);
+      if (space) {
+        width = space.width / gap[0].length;
+        break;
+      }
+      const word = !width && /[!-~]+/.exec(node.data);
+      width ||= (measure(word)?.width ?? 0) / (word ? word[0].length : 1);
+    }
+    return left === null ? {} : { code_left: round(left), letter_width: round(width), line_height: round(height) };
+  };
+  // Syntax highlighters keep the language in a class of the code or of what surrounds it.
+  const language = (el) => {
+    for (const place of [el.querySelector('code'), el, el.parentElement, el.parentElement?.parentElement]) {
+      const name = /(?:^| )(?:language|lang|highlight-source|mw-highlight-lang|highlight)-([a-z0-9+#]{1,20})(?= |$)/i
+        .exec(place?.getAttribute('class') || '');
+      if (name && !/^(default|none|text|plain|plaintext|notranslate)$/i.test(name[1])) return name[1].toLowerCase();
+    }
+    return '';
   };
   const vh = window.innerHeight || 2000;
   const vw = window.innerWidth || 1280;
@@ -1857,10 +1958,17 @@ async def _harvest_viewport_dom_overlay(
         : style.listStyleImage !== 'none' ? 'image'
         : /^decimal/.test(style.listStyleType) ? `${ordinal(el)}.` : style.listStyleType;
     }
+    const before = shown.get(el);
+    const repeated = Boolean(before) && before.text === text && before.y !== yOffset && staysOnScreen(el);
+    if (!before && rect.top >= 0 && rect.bottom <= vh && rect.left >= 0 && rect.right <= vw) {
+      shown.set(el, { text, y: yOffset });
+    }
     results.push({
       tag,
       source,
       ...(marker && { marker }),
+      ...(repeated && { repeated }),
+      ...(tag === 'pre' && { ...codeGrid(el, rect), language: language(el) }),
       ...(row && { cell: [row.rowIndex, el.cellIndex, el.colSpan, el.rowSpan] }),
       text: text.slice(0, source === 'block' ? 80 : 500),
       href,

@@ -65,6 +65,13 @@ class DomTextOverlay:
     cell: tuple[int, int, int, int] | None = None
     # Scroll positions of the first and last screenshot that showed it at this place.
     seen: tuple[float, float] | None = None
+    # It stays on screen, and an earlier screenshot showed all of it.
+    repeated: bool = False
+    # Of code: where its lines begin inside the box, its spaces and lines in CSS pixels, its language.
+    code_left: float = 0
+    letter_width: float = 0
+    line_height: float = 0
+    language: str = ""
 
 
 def extract_headings_from_html(html: bytes | str) -> Sequence[DomHeading]:
@@ -178,6 +185,9 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
         marker, cell = item.get("marker"), item.get("cell")
         first = item.get("viewport_y_offset")
         last = item.get("last_viewport_y_offset", first)
+        left, letter, height, language = (
+            item.get(name) for name in ("code_left", "letter_width", "line_height", "language")
+        )
         result.append(
             DomTextOverlay(
                 text=text,
@@ -195,6 +205,11 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
                 and all(type(value) is int and value >= 0 for value in cell) else None,
                 seen=(float(first), float(last))
                 if isinstance(first, (int, float)) and isinstance(last, (int, float)) else None,
+                repeated=item.get("repeated") is True,
+                code_left=float(left) if isinstance(left, (int, float)) else 0,
+                letter_width=float(letter) if isinstance(letter, (int, float)) else 0,
+                line_height=float(height) if isinstance(height, (int, float)) else 0,
+                language=language if isinstance(language, str) and re.fullmatch(r"[a-z0-9+#]{1,20}", language) else "",
             )
         )
     return result

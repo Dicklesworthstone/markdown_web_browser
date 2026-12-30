@@ -47,7 +47,7 @@ class AgentEnvelope(BaseModel):
     verb: Literal[
         "capture", "watch", "search", "reindex", "find", "read", "links", "follow",
         "summarize", "todos", "extract", "cite", "heading", "diff",
-        "import-bundle",
+        "import-bundle", "doctor",
     ]
     ok: bool
     status: Literal["complete", "partial", "error"]
@@ -429,6 +429,9 @@ class ManifestDeduplicationStats(BaseModel):
     exact_matches: int = Field(ge=0, description="Deduplication via exact matching")
     sequence_matches: int = Field(ge=0, description="Deduplication via sequence matching")
     fuzzy_matches: int = Field(ge=0, description="Deduplication via fuzzy matching")
+    position_matches: int = Field(
+        default=0, ge=0, description="Deduplication by where Tesseract read the lines",
+    )
     no_matches: int = Field(ge=0, description="Tiles with overlap but no confident match")
     avg_similarity: float | None = Field(
         default=None,

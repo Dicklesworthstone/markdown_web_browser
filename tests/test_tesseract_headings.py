@@ -283,13 +283,13 @@ def _element(source, text, x, y, width, height, **more):
     return {"source": source, "text": text, "css_box": {"x": x, "y": y, "width": width, "height": height}, **more}
 
 
-def _assemble(boxes, *tiles):
+def _assemble(boxes, *tiles, **options):
     """Return the Markdown without comments, for one or more tiles of (top, lines)."""
     read = [_read(*lines) for _, lines in tiles]
     result = stitch_markdown(
         [text for text, _ in read], [_tile(index, y) for index, (y, _) in enumerate(tiles)],
         dom_overlays=overlays_from_dom_boxes(boxes), ocr_layouts=[layout for _, layout in read],
-        tesseract_text=True,
+        tesseract_text=True, **options,
     )
     return re.sub(r"<!--.*?-->\n*", "", result.markdown).strip(), result
 
@@ -450,6 +450,118 @@ def test_paragraph_breaks_follow_the_page():
     )
 
 
+def _code(left, *lines):
+    """Lines as _read takes them; its letters are 10 pixels wide with 10 between words."""
+    return [(re.sub(r"^ +", "", text), left + 10 * (len(text) - len(text.lstrip())), top) for text, top in lines]
+
+
+def test_code_is_fenced_with_its_indentation_blank_lines_and_signs():
+    grid = {"letter_width": 10, "line_height": 30, "code_left": 10}
+    pre = _element("pre", "def find(rows): ...", 50, 100, 600, 200, language="python", **grid)
+    boxes = [
+        _element("p", "For example:", 50, 60, 600, 30), pre,
+        _element("block", "Copy", 700, 100, 60, 30), _element("p", "And more.", 50, 320, 600, 30),
+    ]
+    text, result = _assemble(boxes, (0, [
+        ("For example:", 50, 62),
+        *_code(60, ("def find(rows): >700 Copy", 102), ("    if rows[0] >= 7: >320 # `all` of a_b", 132),
+               ("        return <rows>", 162), ("", 0), ("print(1)", 222))[:3],
+        *_code(60, ("print(1)", 222)), ("And more.", 50, 322),
+    ]))
+    assert text == (
+        "For example:\n\n```python\ndef find(rows):\n    if rows[0] >= 7:      # `all` of a_b\n"
+        "        return <rows>\n\nprint(1)\n```\n\nCopy\n\nAnd more."
+    )
+    assert "code" in [assist.reason for assist in result.dom_assists]
+
+
+def test_code_in_a_list_and_with_fences_of_its_own():
+    boxes = [
+        _element("li", "Start it: mdwb serve", 80, 100, 600, 100, marker="1."),
+        _element("pre", "mdwb serve", 80, 140, 600, 30, letter_width=10, code_left=10),
+        _element("li", "```sh ls", 80, 210, 600, 60, marker="2."),
+        _element("pre", "```sh ls", 80, 210, 600, 60, letter_width=10, code_left=10),
+        _element("li", "Stop it", 80, 280, 600, 30, marker="3."),
+    ]
+    text, _ = _assemble(boxes, (0, [
+        ("1. >80 Start it:", 50, 102), ("mdwb serve", 90, 142), ("then wait", 80, 172),
+        ("```sh", 90, 212), ("ls", 90, 242), ("3. >80 Stop it", 50, 282),
+    ]))
+    assert text == (
+        "1. Start it:\n\n   ```\n   mdwb serve\n   ```\n\n   then wait\n2. ````\n   ```sh\n   ls\n   ````\n3. Stop it"
+    ).replace("wait\n2.", "wait\n\n2.")
+
+
+def test_code_continues_in_the_next_tile_with_the_same_indentation():
+    boxes = [_element("pre", "for x in y: a(x)", 50, 400, 600, 300, letter_width=10, code_left=10)]
+    text, _ = _assemble(
+        boxes, (0, _code(60, ("for x in y:", 490), ("    a(x)", 520), ("    b(x)", 550))),
+        (480, _code(60, ("    a(x)", 40), ("    b(x)", 70), ("    c(x)", 100), ("    d(x)", 130))),
+    )
+    assert text == "```\nfor x in y:\n    a(x)\n    b(x)\n```\n\n```\n    c(x)\n    d(x)\n```"
+
+
+def test_lines_two_tiles_share_are_written_once():
+    boxes = [
+        _element("p", "The ferry leaves at noon", 50, 400, 300, 300),
+        _element("p", "Dogs stay on deck.", 500, 400, 300, 300),
+    ]
+    # The edges cut the letters of a line in both tiles, and a bar stays on top of the page.
+    first = (0, [
+        ("The ferry leaves >500 Dogs stay", 60, 490), ("at noon from >500 on deck.", 60, 520),
+        ("tnc piei un tne >500 Iickets aie", 60, 560),
+    ])
+    second = (480, [
+        ("Tne terry ieaves", 60, 0), ("Harbour news", 60, 14),
+        ("at n00n from >500 on deck.", 60, 40), ("the pier on the >500 Tickets are", 60, 83),
+        ("east side. >500 on board.", 60, 113),
+    ])
+    text, result = _assemble(boxes, first, second)
+    assert " ".join(text.split()) == (
+        "The ferry leaves at noon from Dogs stay on deck. Harbour news the pier on the east side. "
+        "Tickets are on board."
+    ), text
+    [event] = result.dedup_events
+    assert (event.method, event.lines_removed) == ("position", 2)
+    # Other words at the same place are no repetition: the page changed in between.
+    changed = (480, [("Sold out today >500 Sorry", 60, 40), *second[1][3:]])
+    text, _ = _assemble(boxes, first, changed)
+    assert "at noon from" in text and "Sold out today" in text and "Sorry" in text
+    # A line that ends just above the edge is whole in both.
+    text, _ = _assemble(
+        boxes, (0, [("at noon from", 60, 520), ("the pier on the", 60, 559)]),
+        (480, [("at noon from", 60, 40), ("the pier on the >500 °", 60, 79), ("east side.", 60, 113)]),
+    )
+    assert " ".join(text.split()) == "at noon from the pier on the ° east side.", text
+    # Repetitions stay if someone wants them.
+    text, result = _assemble(boxes, first, second, deduplicate_overlaps=False)
+    assert "at noon from" in text and "at n00n from" in text and "tnc piei" in text and not result.dedup_events
+
+
+def test_what_stays_on_screen_is_written_once():
+    def menu(y, **more):
+        return [
+            _element("li", "Return to the start", 60, y, 200, 25, marker="disc", **more),
+            _element("li", "Fares", 60, y + 30, 200, 25, marker="disc", **more),
+        ]
+
+    article = [
+        *menu(100, viewport_y_offset=0), *menu(600, viewport_y_offset=500, repeated=True),
+        _element("p", "The ferry leaves at noon and returns before dark.", 400, 60, 450, 900),
+    ]
+    first = (0, [("e Return to the start >400 The ferry leaves", 40, 102), ("e Fares >400 at noon", 40, 132)])
+    text, result = _assemble(article, first, (500, [
+        ("e Return t0 the start >400 and returns", 40, 102), ("¢ Fares >400 before dark.", 40, 132),
+    ]))
+    assert text == "- Return to the start\n- Fares\n\nThe ferry leaves\nat noon\n\nand returns\nbefore dark."
+    assert [a.dom_text for a in result.dom_assists if a.reason == "repeated"] == ["Return t0 the start Fares"]
+    # Other text at that place stays, and so does a menu the first screenshot hid.
+    text, _ = _assemble(article, first, (500, [("Lunch >400 and returns", 60, 102)]))
+    assert "Lunch" in text
+    text, _ = _assemble(article, (0, [("The ferry leaves", 400, 102)]), (500, [("e Return to the start", 40, 102)]))
+    assert "- Return to the start" in text
+
+
 async def test_real_page_keeps_its_structure():
     """Chrome draws a page and Tesseract reads the picture."""
     if not shutil.which("tesseract"):
@@ -457,7 +569,7 @@ async def test_real_page_keeps_its_structure():
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(channel="chromium", headless=True)
         try:
-            page = await browser.new_page(viewport={"width": 900, "height": 1000})
+            page = await browser.new_page(viewport={"width": 900, "height": 1300})
             await page.set_content("""
               <style>body { font: 22px/1.5 sans-serif; margin: 30px } td, th { border: 1px solid; padding: 8px 14px }
                 .cards { display: flex; gap: 60px } .cards > div { width: 320px } table { border-collapse: collapse }</style>
@@ -467,13 +579,21 @@ async def test_real_page_keeps_its_structure():
                 <tr><td>Bicycle</td><td></td><td>4 dollars</td></tr></table>
               <div class="cards"><div>Every boat leaves on time unless the harbour master closes the port.</div>
                 <div>Tickets stay valid for one year and can be used on any of our boats.</div></div>
-              <ul style="list-style: none; display: flex; gap: 20px; padding: 0"><li>Home</li><li>Contact</li></ul>""")
+              <ul style="list-style: none; display: flex; gap: 20px; padding: 0"><li>Home</li><li>Contact</li></ul>
+              <div class="highlight-python notranslate"><pre style="padding: 14px; background: #eee">"""
+              "def fare(age):\n    if not age:\n        return 0\n\n    return 13\n</pre></div><my-notes></my-notes>")
+            # Text inside of a web component is out of reach for ordinary selectors.
+            await page.evaluate("""() => {
+              const root = document.querySelector('my-notes').attachShadow({ mode: 'open' });
+              root.innerHTML = '<ol start="3"><li>Lower the flag</li></ol>' +
+                '<pre style="font: 22px/1.5 serif"><code style="padding: 20px">    let  boat = 1</code></pre>';
+            }""")
             boxes = await _harvest_viewport_dom_overlay(page, y_offset=0, sweep_index=1, dpr=1)
             picture = await page.screenshot()
         finally:
             await browser.close()
     read = await recognize_tile(picture, executable="tesseract", language="eng", timeout_seconds=30, include_layout=True)
-    tile = replace(_tile(data=picture), width=900, height=1000)
+    tile = replace(_tile(data=picture), width=900, height=1300)
     capture = _capture(tile, boxes)
     capture.ocr_layout = [{"tile_index": 0, "tile_sha256": tile.sha256, **read.layout}]
     text = _stitch_capture_markdown(capture_result=capture, chunks=[read.markdown], job_id="demo").markdown
@@ -483,3 +603,5 @@ async def test_real_page_keeps_its_structure():
     assert "Every boat leaves on time unless the harbour master closes the port." in flat
     assert "Tickets stay valid for one year and can be used on any of our boats." in flat
     assert re.search(r"^Home Contact$", text, re.M)
+    assert "```python\ndef fare(age):\n    if not age:\n        return 0\n\n    return 13\n```" in text
+    assert "3. Lower the flag\n" in text and "```\n    let  boat = 1\n```" in text, text

@@ -365,6 +365,15 @@ def escape_line_starts(text: str) -> str:
     return re.sub(r"^(\d{1,9})([.)])(?=\s|$)", r"\1\\\2", text, flags=re.M)
 
 
+def recognized_text(markdown: str) -> str:
+    """Undo ``_literal_markdown``, for text that goes into a code block."""
+    text = re.sub(r"&(amp|lt|gt|#46|#58|#64);", lambda match: _LITERAL_ENTITIES[match[1]], markdown)
+    return re.sub(r"\\(.)", r"\1", text)
+
+
+_LITERAL_ENTITIES = {"amp": "&", "lt": "<", "gt": ">", "#46": ".", "#58": ":", "#64": "@"}
+
+
 def _literal_markdown(output: bytes) -> str:
     """Keep text paragraphs without inventing source markers, links or headings."""
     text = output.decode("utf-8")

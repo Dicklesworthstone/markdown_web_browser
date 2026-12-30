@@ -1031,9 +1031,12 @@ def _literal_span_bounds(text: str, start: int, end: int) -> bool:
 
 
 def _ocr_line_band(
-    span: str, tile: dict[str, Any], layouts: list[dict[str, Any]],
+    span: str, tile: dict[str, Any], layouts: list[dict[str, Any]], *, code: bool = False,
 ) -> tuple[int, int] | None:
-    """Highlight only an exact, unambiguous recognized line on this verified PNG."""
+    """Highlight only an exact, unambiguous recognized line on this verified PNG.
+
+    A code block has the recognized text without escapes and with its spaces restored.
+    """
     rows = [row for row in layouts if row.get("tile_index") == tile["index"]]
     if not rows:
         return None
@@ -1047,7 +1050,7 @@ def _ocr_line_band(
         or set(row) != {"tile_index", "tile_sha256", "schema", "width", "height", "lines"}
     ):
         raise invalid
-    from app.tesseract import TesseractError, validate_layout
+    from app.tesseract import TesseractError, recognized_text, validate_layout
 
     layout = {key: value for key, value in row.items() if key not in {"tile_index", "tile_sha256"}}
     try:
@@ -1060,7 +1063,11 @@ def _ocr_line_band(
     # Do not guess across line breaks or pick the first repeated occurrence.
     # A line band deliberately makes no claim about individual word boxes.
     matches = []
-    for line in lines:
+    if code:
+        words = " ".join(span.split())
+        if words and "\n" not in span and "\r" not in span:
+            matches = [line for line in lines if words in " ".join(recognized_text(line["text"]).split())]
+    for line in lines if not code else ():
         start = line["text"].find(span)
         while start >= 0:
             if _literal_span_bounds(line["text"], start, start + len(span)):
@@ -1164,8 +1171,12 @@ def cite_span(
         _published_rows(store, job_id, layout_path, hashes, publication=publication)
         if hashes and layout_path in hashes else []
     )
-    literal = _literal_span_bounds(markdown, position, position + len(span))
-    band = _ocr_line_band(span, tile, layouts) if literal else None
+    blocks: list[tuple[int, int]] = []
+    if layouts:
+        _parse_link_evidence(markdown, block_code=blocks)
+    code = any(start <= position and position + len(span) <= end for start, end in blocks)
+    literal = code or _literal_span_bounds(markdown, position, position + len(span))
+    band = _ocr_line_band(span, tile, layouts, code=code) if literal else None
     support: Literal["tile", "dom_element", "ocr_line"] = "ocr_line" if band else "tile"
     if band is None and literal:
         band = _element_band(span, tile, overlays)

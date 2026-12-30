@@ -113,7 +113,7 @@ Set `MDWB_TESSERACT_LANGUAGE=eng+deu` for installed English and German packs.
 Set `MDWB_OCR_BACKEND=tesseract` on the API and workers to require this engine.
 Local OCR sends no tiles to a hosted provider. Fetching the original URL still uses
 the network. Tesseract returns plain text. On web pages, headings, lists, tables,
-paragraphs and columns come back from where the browser drew them. PDFs and scans
+code, paragraphs and columns come back from where the browser drew them. PDFs and scans
 stay plain text, and images aren't described. A restarted job can reuse completed tiles when the pixels,
 executable and language data match, and a new job for the same page reuses a finished
 capture under the same condition. `focr` captures are always made anew.
@@ -143,9 +143,10 @@ versions of the same URL and can show the screenshot behind a passage.
    commands for reading, citing and paging through changes.
 
 On web captures with Tesseract, each recognized word is matched with the page element
-drawn around it, which gives headings, lists, tables and paragraphs. The words
+drawn around it, which gives headings, lists, tables, code blocks and paragraphs. The words
 themselves stay as Tesseract read them, mistakes included. A `dom-assist` comment
-names each heading, list and table formed this way. Text that doesn't fit the page's
+names each heading, list, table and code block formed this way. A menu or bar that stays
+on screen while the page scrolls is written once. Text that doesn't fit the page's
 elements is left as it was read. Scanned PDFs and offline replay skip this step.
 
 ### Access the Browser

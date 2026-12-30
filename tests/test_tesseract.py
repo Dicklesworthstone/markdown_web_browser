@@ -6,6 +6,7 @@ import asyncio
 from io import BytesIO
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import sys
@@ -20,10 +21,12 @@ from app.citations import CitationError, _literal_span_bounds, _ocr_line_band, i
 from app.stitch import stitch_markdown
 from app.tesseract import (
     TesseractError,
+    _literal_markdown,
     _parse_tsv,
     probe_identity,
     probe_version,
     recognize_tile,
+    recognized_text,
     validate_language,
     validate_layout,
 )
@@ -136,6 +139,15 @@ def test_tsv_refuses_conflicting_pages_and_reused_line_identifiers():
         ), 720, 340)
 
 
+def test_code_gets_back_every_character_that_was_escaped():
+    chosen = random.Random(7)
+    parts = [*r"\`*_[]~|#+-=.):;&<>@$!(){}'" + '"', "&lt;", "&#46;", "$$", "http://", "www.", "1.", "2)", "a", " ", "\n"]
+    for _ in range(3000):
+        text = "".join(chosen.choices(parts, k=chosen.randint(1, 12)))
+        markdown = _literal_markdown(text.encode())
+        assert recognized_text(markdown).split() == text.split(), (text, markdown)
+
+
 def test_ocr_line_citation_requires_unique_literal_text_and_verified_geometry():
     result = _parse_tsv(tsv(
         "5\t1\t1\t1\t1\t1\t32\t19\t360\t30\t95\thttps://example.test",
@@ -157,6 +169,18 @@ def test_ocr_line_citation_requires_unique_literal_text_and_verified_geometry():
     with pytest.raises(CitationError) as mismatch:
         _ocr_line_band("example.test", tile, [{**layout, "tile_sha256": "b" * 64}])
     assert mismatch.value.code == "source_mismatch"
+    # Code is written without escapes and with its indentation.
+    code = _parse_tsv(tsv(
+        "5\t1\t1\t1\t1\t1\t32\t19\t100\t30\t95\trow_ids[0]",
+        "5\t1\t1\t1\t1\t2\t200\t19\t100\t30\t95\t=",
+        "5\t1\t1\t1\t1\t3\t320\t19\t100\t30\t95\t<none>",
+        "5\t1\t1\t1\t2\t1\t32\t70\t180\t30\t90\treturn",
+    ), 720, 340)
+    layout = {"tile_index": 0, "tile_sha256": tile["sha256"], **code.layout}
+    assert _ocr_line_band("    row_ids[0]   = <none>", tile, [layout], code=True) == (19, 49)
+    assert _ocr_line_band("row_ids[0] = <none>", tile, [layout]) is None
+    assert _ocr_line_band("<none>\nreturn", tile, [layout], code=True) is None
+    assert _ocr_line_band("&lt;none", tile, [layout], code=True) is None
     malformed = {**layout, "lines": [{**layout["lines"][0], "top": 339}]}
     with pytest.raises(CitationError):
         _ocr_line_band("example.test", tile, [malformed])

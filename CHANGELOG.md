@@ -33,7 +33,14 @@ All notable changes to [Markdown Web Browser](https://github.com/Dicklesworthsto
 - **`docker-compose.yml` publishes its ports on `127.0.0.1` only.** Docker's published ports bypass `ufw`, so the API without keys, Redis without a password and Grafana with its default password were open to the internet. To reach the API from other machines, set `MDWB_PUBLISH_ADDRESS=0.0.0.0` and `REQUIRE_API_KEY=true`.
 - **Refused and nonexistent addresses look alike** in capture errors and manifests, so a tenant can't list private names. Manifests count `connections_refused_or_failed`; the reasons are in the server log. That log no longer contains the query strings of page URLs.
 
+### Captures
+- **Pages on Linux are drawn with the fonts they ask for.** The browser's private font settings named no replacements, so Arial, Times, Courier, `serif` and `monospace` all became one font: a typewriter font in the Docker image, a serif font on a new Ubuntu install. Pages that bring their own fonts were fine. Captures saved before this look different from new ones. On Fedora, RHEL and Arch, `install.sh` now also installs the Liberation fonts; an existing install gets them by running it again.
+
 ### Tesseract
+- **Code is a code block** with its indentation, blank lines and, if the page names it, its language. Its lines were ordinary text with escapes, so nobody could copy them and `/extract` found no code. Lines of code can be cited like other lines.
+- **A sidebar or banner that stays on screen is written once** instead of once per screenshot. It made up 39% of the text of FastAPI's tutorial.
+- **Lines at the edge of two tiles are no longer doubled or cut in half.** Twelve test pages had 145 doubled lines; 6 are left, most of which the pages themselves repeat.
+- **Text inside web components** gets its structure too, such as the code on MDN.
 - **Web pages keep their lists, tables, headings and paragraphs.** Bullets came out as "¢" or "e", table rows as loose lines, and wrapped sentences as two paragraphs, so `/todos` found no tasks and `/extract` no tables. Each recognized word is now matched with the page element drawn around it. Wikipedia's article on ferries has 67 headings instead of 1, and GitHub's file list is a table.
 - **Text standing side by side is no longer mixed up.** Tesseract often reads straight across two cards or columns; each is now finished before the next begins.
 - **`/headings/{heading}` lists the links of its section** for these captures too. The list was always empty.

@@ -5365,6 +5365,8 @@ def _add_observed_links(
         css, raw = box.get("css_box"), box.get("href")
         if box.get("tag") != "a" or not isinstance(css, Mapping) or not isinstance(raw, str):
             continue
+        if box.get("repeated"):  # It stays on screen and is written once.
+            continue
         label = _literal(str(box.get("text") or ""))
         if not any(char.isalnum() for char in label):
             continue

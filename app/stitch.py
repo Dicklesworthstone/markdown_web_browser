@@ -292,6 +292,7 @@ class _Piece:
     continued: bool = False  # the table began in an earlier tile
     beside: bool = False  # another block was read in the same line
     kept: bool = False  # an earlier tile left these words to this one
+    code: str = ""  # a line of code with its indentation
 
     @property
     def text(self) -> str:
@@ -302,16 +303,49 @@ class _Piece:
         return (self.top + self.bottom) / 2
 
 
+@dataclass(frozen=True, slots=True)
+class _Place:
+    """A recognized line in CSS pixels of the page."""
+
+    top: float
+    bottom: float
+    spans: list[tuple[float, float]]
+    words: list[str]
+
+
+def _layout_lines(layout: dict[str, Any]) -> list[_Piece]:
+    lines = []
+    for number, row in enumerate(layout["lines"]):
+        spans = row.get("words")
+        lines.append(_Piece(
+            number, number, row["text"].split() if spans else [row["text"]],
+            [(left, left + width) for left, width in spans or [[row["left"], row["width"]]]],
+            row["top"], row["top"] + row["height"],
+        ))
+    return lines
+
+
+def _page_place(line: _Piece, tile: TileSlice) -> _Place:
+    dpr = tile.device_scale_factor
+    x, scale_x = tile.source_crop_x / dpr, (tile.scale_x or tile.scale) * dpr
+    y, scale_y = tile.source_y_offset, _scale_y(tile)
+    return _Place(
+        y + line.top / scale_y, y + line.bottom / scale_y,
+        [(x + left / scale_x, x + right / scale_x) for left, right in line.spans], list(line.words),
+    )
+
+
 class _TesseractLayout:
-    """Recover headings, lists, tables and paragraphs from where the recognized words are.
+    """Recover headings, lists, tables, code and paragraphs from where the recognized words are.
 
     A word belongs to the smallest captured element around it. The words stay as they
     were read. Only a list's bullet, for which Tesseract returns some similar sign, is
-    replaced, and a table row cut by the edge of a tile is left to the tile that shows
-    all of it.
+    replaced, a table row cut by the edge of a tile is left to the tile that shows all
+    of it, and a menu that stays on screen is written once.
     """
 
-    def __init__(self, overlays: Sequence[DomTextOverlay] | None) -> None:
+    def __init__(self, overlays: Sequence[DomTextOverlay] | None, *, once: bool) -> None:
+        self._once = once  # whether lines two tiles share are written once
         elements = [box for box in overlays or () if _page_rect(box)]
         self._blocks = [
             box for box in elements if re.fullmatch(r"h[1-6]|p|li|pre|caption|figcaption|block", box.source)
@@ -323,38 +357,155 @@ class _TesseractLayout:
         self._written: dict[int, tuple[int, list[str], set[int]]] = {}
         self._owed: dict[int, float] = {}  # table: where the rows left to the next tile begin
         self._plain: set[int] = set()  # tables that stay as they were read
+        self._read: Counter[tuple[str, str]] = Counter()  # element: how many of its words were read
+        self._last: list[_Place] = []  # where the lines are that the last tile showed whole
+        self._left = False  # whether the last tile left lines to this one
+        self.shared = 0  # number of lines left out of this tile because the last one has them
+        self.placed = False  # whether positions told which lines two tiles share
 
     def plan(
         self, texts: list[str], layout: dict[str, Any], tile: TileSlice,
-        before: TileSlice | None, after: TileSlice | None,
-    ) -> list[_Piece] | None:
-        """Divide the recognized lines of one tile among the elements of the page."""
+        before: TileSlice | None, after: TileSlice | None, following: dict[str, Any] | None = None,
+    ) -> tuple[list[_Piece], str] | None:
+        """Divide the recognized lines of one tile among the elements of the page.
+
+        ``following`` is the layout of the next tile. Also returns the text left out
+        because it stays on screen and an earlier screenshot already had it.
+        """
+        self.shared, self.placed = 0, False
         rows = layout["lines"]
         if not rows or [row["text"] for row in rows] != texts:
             return None
-        lines = []
-        for number, row in enumerate(rows):
-            spans = row.get("words")
-            lines.append(_Piece(
-                number, number, row["text"].split() if spans else [row["text"]],
-                [(left, left + width) for left, width in spans or [[row["left"], row["width"]]]],
-                row["top"], row["top"] + row["height"],
-            ))
+        lines = _layout_lines(layout)
         usual = sorted(row["height"] for row in rows)[len(rows) // 2]
-        blocks = [
-            (rect, box) for box in self._blocks
-            if (rect := _tile_rect(box, tile)) and rect[3] > 0 and rect[1] < tile.height
-            # A menu that stays on screen is elsewhere in every screenshot.
-            and (box.seen is None or box.seen[0] <= tile.viewport_y_offset <= box.seen[1])
-        ]
+        blocks = self._blocks_in(tile)
+        repeated = self._drop_repeated(lines, blocks, usual)
+        places = [_page_place(line, tile) for line in lines]
         tables, whole = self._read_tables(lines, blocks, tile, before, after)
+        self._drop_shared(lines, places, blocks, tile, after, following)
         pieces: list[_Piece] = []
         for line in lines:
             if line.line in tables:
                 pieces.append(tables[line.line])
             if line.words:
                 pieces.extend([line] if line.line in whole else _split_line(line, blocks, usual))
-        return self._join_headings(self._in_page_order(_attach_marks(pieces, blocks, usual)), tile)
+        pieces = self._join_headings(self._in_page_order(_attach_marks(pieces, blocks, usual)), tile)
+        rects = {id(box): rect for rect, box in blocks}
+        for piece in pieces:
+            if piece.block and piece.block.source == "pre" and piece.rows is None:
+                piece.code = _code_line(piece, piece.block, rects[id(piece.block)], tile)
+        return pieces, repeated
+
+    def _blocks_in(self, tile: TileSlice) -> list[tuple[_Rect, DomTextOverlay]]:
+        """The elements a tile shows, the smallest first and of two with the same size the inner one."""
+        blocks = [
+            (rect, box) for box in self._blocks
+            if (rect := _tile_rect(box, tile)) and rect[3] > 0 and rect[1] < tile.height
+            # A menu that stays on screen is elsewhere in every screenshot.
+            and (box.seen is None or box.seen[0] <= tile.viewport_y_offset <= box.seen[1])
+        ]
+        return sorted(blocks, key=lambda entry: (
+            (entry[0][2] - entry[0][0]) * (entry[0][3] - entry[0][1]), -self._order[id(entry[1])],
+        ))
+
+    def _drop_shared(
+        self, lines: list[_Piece], places: list[_Place], blocks: list[tuple[_Rect, DomTextOverlay]],
+        tile: TileSlice, after: TileSlice | None, following: dict[str, Any] | None,
+    ) -> None:
+        """Write the lines two tiles share once, from the tile that shows them whole."""
+        if not self._once:
+            return
+        end = tile.source_y_offset + tile.height / _scale_y(tile)
+        later: list[_Place] = []
+        titles: list[_Rect] = []
+        if after and following and after.source_y_offset < end:
+            covered = [rect for rect, box in self._blocks_in(after) if box.repeated]
+            later = [
+                _page_place(line, after) for line in _layout_lines(following)
+                if line.top > 2 and not any(_contains(rect, line.spans[0][0], line.middle) for rect in covered)
+            ]
+            titles = [
+                rect for rect, box in blocks
+                if box.source[0] == "h" and rect[3] > tile.height and _heading_inside_tile(box, after)
+            ]
+        last, self._last = self._last, []
+        self.placed, self._left = self._left, False
+        for line, place in zip(lines, places, strict=True):
+            left, right = place.spans[0][0] if place.spans else 0, place.spans[-1][1] if place.spans else 0
+            cut = line.bottom >= tile.height - 2
+            title = any(_contains(rect, sum(line.spans[0]) / 2, line.middle) for rect in titles if line.spans)
+            if (cut or title) and any(
+                other.top < place.bottom and other.bottom > (place.top if title else end)
+                and 2 * (min(other.spans[-1][1], right) - max(other.spans[0][0], left)) >= right - left
+                for other in later
+            ):
+                self._left = True
+                line.words, line.spans = [], []
+                continue
+            self._last.append(place)
+            if not line.words or line.kept:
+                continue
+            centers = [(start + stop) / 2 for start, stop in _page_place(line, tile).spans]
+            for other in last:
+                overlap = min(other.bottom, place.bottom) - max(other.top, place.top)
+                if not other.words or 2 * overlap < min(other.bottom - other.top, place.bottom - place.top):
+                    continue
+                if line.top <= 2:  # Only the lower half of the letters is left of it.
+                    same = {n for n, x in enumerate(centers) if other.spans[0][0] - 2 <= x <= other.spans[-1][1] + 2}
+                else:
+                    pairs = {
+                        n: next((k for k, span in enumerate(other.spans) if span[0] - 2 <= x <= span[1] + 2), None)
+                        for n, x in enumerate(centers)
+                    }
+                    same = {n for n, k in pairs.items() if k is not None}
+                    known = dict.fromkeys(k for k in pairs.values() if k is not None)
+                    if not same or not _agree(
+                        " ".join(line.words[n] for n in sorted(same)), " ".join(other.words[k] for k in known), 0.6,
+                    ):
+                        continue
+                line.words = [word for n, word in enumerate(line.words) if n not in same]
+                line.spans = [span for n, span in enumerate(line.spans) if n not in same]
+                centers = [x for n, x in enumerate(centers) if n not in same]
+                self.placed = True
+            self.shared += not line.words
+
+    def _drop_repeated(
+        self, lines: list[_Piece], blocks: list[tuple[_Rect, DomTextOverlay]], usual: float,
+    ) -> str:
+        """Take out what stays on screen and was read in an earlier screenshot. Return its text."""
+        found: dict[int, tuple[_Rect, DomTextOverlay, list[tuple[_Piece, int]]]] = {}
+        for line in lines:
+            around = [entry for entry in blocks if entry[0][1] <= line.middle <= entry[0][3]]
+            for index, (left, right) in enumerate(line.spans):
+                owner = next((entry for entry in around if entry[0][0] <= (left + right) / 2 <= entry[0][2]), None)
+                if owner:
+                    found.setdefault(id(owner[1]), (*owner, []))[2].append((line, index))
+        dropped: list[str] = []
+        gone: dict[int, set[int]] = {}
+        for rect, box, places in found.values():
+            words = [line.words[index] for line, index in places]
+            key = (box.source, box.text)
+            if not box.repeated:
+                self._read[key] += len(words)
+                continue
+            read, shown = " ".join(words), _literal(box.text)
+            size = min(len(read), len(shown))
+            if 2 * self._read[key] < len(words) or not _agree(read[:size], shown[:size], 0.6):
+                continue
+            dropped.append(read)
+            for line, index in places:
+                gone.setdefault(line.line, set()).add(index)
+                # The sign in front of a list item goes with it.
+                if (
+                    index and box.marker not in (None, "none") and _is_mark(line.words[index - 1])
+                    and rect[0] - 4 * usual <= line.spans[index - 1][0] and line.spans[index - 1][1] <= rect[0] + 2
+                ):
+                    gone[line.line].add(index - 1)
+        for line in lines:
+            if places_gone := gone.get(line.line):
+                line.words = [word for index, word in enumerate(line.words) if index not in places_gone]
+                line.spans = [span for index, span in enumerate(line.spans) if index not in places_gone]
+        return " ".join(dropped)
 
     def _in_page_order(self, pieces: list[_Piece]) -> list[_Piece]:
         """Where blocks stand side by side, finish one before the next begins."""
@@ -516,12 +667,38 @@ class _TesseractLayout:
             lines[0], last=lines[-1].line, rows=[*header, *result] if new else [], continued=continued, kept=new,
         )
 
+    def _join_code(self, pieces: list[_Piece], scale_y: float) -> list[_Piece]:
+        """Make one fenced block of the lines of the same code."""
+        result: list[_Piece] = []
+        index = 0
+        while index < len(pieces):
+            piece = pieces[index]
+            box = piece.block
+            index += 1
+            if not piece.code or box is None:
+                result.append(piece)
+                continue
+            lines = [piece]
+            while index < len(pieces) and pieces[index].block is box and pieces[index].code:
+                lines.append(pieces[index])
+                index += 1
+            rows: list[str] = []
+            for last, line in zip([piece, *lines], lines, strict=False):
+                if box.line_height > 0:
+                    rows += [""] * min(3, max(0, round((line.middle - last.middle) / scale_y / box.line_height) - 1))
+                rows.append(line.code)
+            longest = max((len(run) for row in rows for run in re.findall("`+", row)), default=0)
+            fence = "`" * max(3, longest + 1)
+            result.append(replace(piece, last=lines[-1].last, rows=[fence + box.language, *rows, fence]))
+        return result
+
     def render(
-        self, pieces: list[_Piece], numbers: list[int], removed: int, tile_index: int,
+        self, pieces: list[_Piece], numbers: list[int], removed: int, tile: TileSlice, repeated: str = "",
     ) -> tuple[list[str], list[DomAssistEntry], bool]:
         """Write the pieces as Markdown without the first ``removed`` lines, which the last tile has.
 
-        ``numbers`` tells where each recognized line is in the raw text with its blank lines.
+        ``numbers`` tells where each recognized line is in the raw text with its blank lines,
+        and ``repeated`` is the text an earlier screenshot already had.
         """
         from app.tesseract import escape_line_starts
 
@@ -536,17 +713,30 @@ class _TesseractLayout:
             if blank and output:
                 output.append("")
             if reason:
-                assists.append(DomAssistEntry(tile_index, len(output), reason, lines[0], piece.text))
+                assists.append(DomAssistEntry(tile.index, len(output), reason, lines[0], piece.text))
             output.extend(lines)
 
-        for piece in pieces:
-            if numbers[piece.last] < removed and not piece.kept:
-                continue
+        rest = [piece for piece in pieces if piece.kept or numbers[piece.last] >= removed]
+        for piece in self._join_code(rest, _scale_y(tile)):
             item, in_list = piece.item, bool(items)
             step = numbers[piece.line] - numbers[previous.last] if previous else 1
             gap = not 0 <= step <= 1 and not (previous and _same_paragraph(previous, piece))
             entry = _list_item(piece) if item and id(item) not in indents else None
-            if piece.rows is not None or piece.level:
+            if piece.code and piece.rows:
+                if item and entry:
+                    indents[id(item)] = max((indents[id(box)] for box in items if _surrounds(box, item)), default=0)
+                    items.append(item)
+                elif not item or id(item) not in indents:
+                    indents, items = {}, []
+                indent = indents.get(id(item), 0)
+                rows = [" " * indent + row if row else "" for row in piece.rows]
+                if item and entry:
+                    rows = [rows[0][:indent] + entry[0] + rows[0][indent:], *(
+                        " " * len(entry[0]) + row if row else "" for row in rows[1:]
+                    )]
+                    indents[id(item)] += len(entry[0])
+                write(rows, blank=True, reason="code")
+            elif piece.rows is not None or piece.level:
                 if piece.rows:
                     continued = continued or (piece.continued and not output)
                     write(piece.rows, blank=True, reason="table")
@@ -565,7 +755,9 @@ class _TesseractLayout:
                 text = escape_line_starts(f"{piece.mark} {piece.text}".strip())
                 same = previous is not None and previous.block is piece.block
                 if item and id(item) in indents:
-                    write([" " * indents[id(item)] + text], blank=gap or bool(previous and previous.item is not item))
+                    write([" " * indents[id(item)] + text], blank=gap or bool(
+                        previous and (previous.item is not item or previous.rows)
+                    ))
                 else:
                     blocks = {box.source for box in (piece.block, previous.block if previous else None) if box}
                     beside = piece.beside or bool(previous and previous.beside)
@@ -576,17 +768,16 @@ class _TesseractLayout:
                     indents, items = {}, []
             previous = piece
         if any(piece.beside for piece in pieces):
-            assists.append(DomAssistEntry(tile_index, 0, "columns", output[0] if output else "", ""))
+            assists.append(DomAssistEntry(tile.index, 0, "columns", output[0] if output else "", ""))
+        if repeated:
+            assists.append(DomAssistEntry(tile.index, 0, "repeated", repeated[:500], repeated[:500]))
         return output, assists, continued
 
 
 def _split_line(line: _Piece, blocks: list[tuple[_Rect, DomTextOverlay]], usual: float) -> list[_Piece]:
     """Divide a recognized line where another block of the page begins."""
     size = max(usual, line.bottom - line.top)
-    around = sorted(
-        ((rect, box) for rect, box in blocks if rect[1] <= line.middle <= rect[3]),
-        key=lambda entry: (entry[0][2] - entry[0][0]) * (entry[0][3] - entry[0][1]),
-    )
+    around = [entry for entry in blocks if entry[0][1] <= line.middle <= entry[0][3]]
     Owner = tuple[_Rect, DomTextOverlay] | None
     centers = [(left + right) / 2 for left, right in line.spans]
     owners: list[Owner] = [next((e for e in around if e[0][0] <= x <= e[0][2]), None) for x in centers]
@@ -598,6 +789,10 @@ def _split_line(line: _Piece, blocks: list[tuple[_Rect, DomTextOverlay]], usual:
         if first is second or (first and second and first[1] is second[1]):
             return False
         if any(owner and owner[1].source[0] == "h" for owner in (first, second)):
+            return True
+        if second is None and first and first[1].source == "pre":
+            return False  # A long line of code can leave its box.
+        if any(owner and owner[1].source == "pre" for owner in (first, second)):
             return True
         if not first or not second or (first[0][2] > second[0][0] + 2 and second[0][2] > first[0][0] + 2):
             return False
@@ -626,7 +821,11 @@ def _split_line(line: _Piece, blocks: list[tuple[_Rect, DomTextOverlay]], usual:
             piece.block = owner[1] if owner else None
         if piece.item is None and (entry := items[index]):
             piece.item = entry[1]
-    beside = len({id(piece.block) for piece in pieces if piece.block and not piece.mark}) > 1
+    others = {id(piece.block): piece.block for piece in pieces if piece.block and not piece.mark}
+    # Several marked items in a line are one list, but an item next to an article isn't part of it.
+    beside = len(others) > 1 or (
+        any(piece.mark for piece in pieces) and any(block.source != "li" for block in others.values())
+    )
     for piece in pieces:
         piece.beside = beside
     return pieces
@@ -710,9 +909,27 @@ def _literal(text: str) -> str:
     return " ".join(_literal_markdown(text.encode("utf-8", errors="replace").replace(b"\0", b"")).split())
 
 
-def _agree(read: str, shown: str) -> bool:
+def _agree(read: str, shown: str, least: float = 0.8) -> bool:
     """Whether two texts are the same but for a few misread characters."""
-    return difflib.SequenceMatcher(None, read, shown, autojunk=False).ratio() >= 0.8
+    return difflib.SequenceMatcher(None, read, shown, autojunk=False).ratio() >= least
+
+
+def _code_line(piece: _Piece, box: DomTextOverlay, rect: _Rect, tile: TileSlice) -> str:
+    """Return a line of code as it was read, with its indentation and the spaces inside."""
+    from app.tesseract import recognized_text
+
+    words = [recognized_text(word) for word in piece.words]
+    scale = (tile.scale_x or tile.scale) * tile.device_scale_factor
+    letter = box.letter_width * scale
+    if not letter > 0:
+        return " ".join(words)
+
+    # The picture of a letter is narrower than its place, so spaces look a little wider.
+    left = piece.spans[0][0] - rect[0] - box.code_left * scale
+    text = " " * min(200, max(0, round(left / letter - 0.15))) + words[0]
+    for word, (_, end), (start, _) in zip(words[1:], piece.spans, piece.spans[1:], strict=False):
+        text += " " * min(200, max(1, round((start - end) / letter - 0.35))) + word
+    return text
 
 
 def _list_item(piece: _Piece) -> tuple[str, str] | None:
@@ -1054,7 +1271,9 @@ def stitch_markdown(
     fence: _Fence | None = None
     math_delimiter: str | None = None
     captured_headings = _TesseractHeadings(dom_overlays) if tesseract_text else None
-    captured_layout = _TesseractLayout(dom_overlays) if tesseract_text and dom_overlays and ocr_layouts else None
+    captured_layout = None
+    if tesseract_text and dom_overlays and ocr_layouts:
+        captured_layout = _TesseractLayout(dom_overlays, once=dedup_enabled)
     heading_guide = HeadingGuide(dom_headings) if dom_headings and not tesseract_text else None
     overlay_index = DomOverlayIndex(dom_overlays) if dom_overlays and not tesseract_text else None
     dom_assists: list[DomAssistEntry] = []
@@ -1078,14 +1297,16 @@ def stitch_markdown(
         )
         layout = ocr_layouts[idx] if ocr_layouts and idx < len(ocr_layouts) else None
         numbers = [number for number, line in enumerate(lines) if line.strip()]
-        pieces = None
+        planned = None
         titles: dict[int, int] = {}
         if captured_layout and layout and tile and tiles:
-            pieces = captured_layout.plan(
+            planned = captured_layout.plan(
                 [lines[number] for number in numbers], layout, tile, previous_tile,
                 tiles[idx + 1] if idx + 1 < len(tiles) else None,
+                ocr_layouts[idx + 1] if ocr_layouts and idx + 1 < len(ocr_layouts) else None,
             )
-        if pieces:
+        pieces, repeated = planned or (None, "")
+        if pieces is not None:
             titles = {
                 numbers[line]: piece.level for piece in pieces if piece.level
                 for line in range(piece.line, piece.last + 1)
@@ -1108,7 +1329,15 @@ def stitch_markdown(
             leading_table and last_table_signature and overlap_match
             and _same_table_columns(leading_table[0], last_table_signature)
         )
-        if (
+        if dedup_enabled and tile and previous_tile and captured_layout and captured_layout.placed:
+            if captured_layout.shared:
+                dedup_events.append(DeduplicationResult(
+                    captured_layout.shared, "position", None, previous_tile.index, tile.index,
+                    previous_tile.bottom_overlap_sha256 or tile.top_overlap_sha256,
+                ))
+                if settings.deduplication.log_events:
+                    markers.append(_format_dedup_comment(dedup_events[-1]))
+        elif (
             dedup_enabled and tile and previous_tile and previous_lines
             and (leading_table is None or continuation)
         ):
@@ -1163,8 +1392,8 @@ def stitch_markdown(
         heading_changes: list[str] = []
         assists: list[DomAssistEntry] = []
         removed = len(raw_lines) - len(lines)
-        if pieces and tile and captured_layout:
-            lines, assists, continues = captured_layout.render(pieces, numbers, removed, tile.index)
+        if pieces is not None and tile and captured_layout:
+            lines, assists, continues = captured_layout.render(pieces, numbers, removed, tile, repeated)
             continuation = continuation or continues
         elif titles and tile:
             lines = lines.copy()

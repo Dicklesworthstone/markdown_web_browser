@@ -463,12 +463,14 @@ print_browser_dep_notice() {
             print_color "$YELLOW" "  Install Chromium runtime libraries with: sudo yum install -y \\"
             print_color "$YELLOW" "    nss nspr atk at-spi2-atk cups-libs libdrm libXcomposite \\"
             print_color "$YELLOW" "    libXdamage libXfixes libXrandr mesa-libgbm libxkbcommon alsa-lib \\"
-            print_color "$YELLOW" "    pango cairo dejavu-sans-fonts"
+            print_color "$YELLOW" "    pango cairo liberation-sans-fonts liberation-serif-fonts \\"
+            print_color "$YELLOW" "    liberation-mono-fonts dejavu-sans-fonts"
             ;;
         arch)
             print_color "$YELLOW" "  Install Chromium runtime libraries with: sudo pacman -S \\"
             print_color "$YELLOW" "    nss nspr at-spi2-core cups libdrm libxcomposite libxdamage \\"
-            print_color "$YELLOW" "    libxfixes libxrandr mesa libxkbcommon alsa-lib pango cairo ttf-dejavu"
+            print_color "$YELLOW" "    libxfixes libxrandr mesa libxkbcommon alsa-lib pango cairo \\"
+            print_color "$YELLOW" "    ttf-liberation ttf-dejavu"
             ;;
         macos)
             print_color "$YELLOW" "  No extra system packages are typically required on macOS."
@@ -487,17 +489,18 @@ print_browser_dep_notice() {
 }
 
 # Playwright's --with-deps only knows apt, so other Linux systems get the libraries
-# (and a font) that Chrome needs from here. Returns 1 where Playwright does it.
+# (and fonts) that Chrome needs from here. Returns 1 where Playwright does it.
 install_browser_libraries() {
     case "$(detect_os)" in
         redhat)
             as_root yum install -y nss nspr atk at-spi2-atk cups-libs libdrm libXcomposite \
                 libXdamage libXfixes libXrandr mesa-libgbm libxkbcommon alsa-lib pango cairo \
-                dejavu-sans-fonts
+                liberation-sans-fonts liberation-serif-fonts liberation-mono-fonts dejavu-sans-fonts
             ;;
         arch)
             as_root pacman -S --needed --noconfirm nss nspr at-spi2-core cups libdrm libxcomposite \
-                libxdamage libxfixes libxrandr mesa libxkbcommon alsa-lib pango cairo ttf-dejavu
+                libxdamage libxfixes libxrandr mesa libxkbcommon alsa-lib pango cairo \
+                ttf-liberation ttf-dejavu
             ;;
         *) return 1 ;;
     esac
