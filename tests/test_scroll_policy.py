@@ -216,6 +216,80 @@ async def test_sweeps_retain_observed_link_targets_after_base_and_dom_change(
     assert artifacts["document_url"] == fixture.as_uri()
 
 
+HEADER = "left:0;right:0;top:0;height:110px;background:rgb(0,0,255)"
+NOTICE = "left:0;right:0;bottom:0;height:150px;background:rgb(0,0,255)"
+FROM_100 = "<script>onscroll = () => { bar.hidden = scrollY <= 100 }</script>"
+BARS = {
+    "header": f'<div style="position:fixed;{HEADER}">Harbour</div>',
+    "sticky": f'<div style="position:sticky;{HEADER}">Harbour</div>',
+    "notice": f'<div style="position:fixed;{NOTICE}">We value your privacy</div>',
+    "short": f'<div style="position:fixed;{NOTICE}">We value your privacy</div>',
+    "corner": f'<div style="position:fixed;{NOTICE};right:200px">We value your privacy</div>',
+    "holder": f'<div style="position:fixed;inset:0;pointer-events:none"><p style="position:absolute;margin:0;{NOTICE}">Hi</p></div>',
+    "late header": f'<div id="bar" hidden style="position:fixed;{HEADER}">Harbour</div>{FROM_100}',
+    "late notice": f'<div id="bar" hidden style="position:fixed;{NOTICE}">We value your privacy</div>{FROM_100}',
+    "component": f'<site-bar><template shadowrootmode="open"><div style="position:fixed;{NOTICE}">Privacy</div></template></site-bar>',
+    "changing": f'<div id="bar" style="position:fixed;{HEADER}">0</div>'
+                "<script>onscroll = () => { bar.textContent = scrollY }</script>",
+}
+
+
+async def _capture_rows(context: BrowserContext, fixture: Path, bar: str, count: int):
+    """Colored rows with a line of text each, and something that stays on screen."""
+    rows = "".join(
+        f'<p style="margin:0;height:40px;background:rgb({250 - 5 * n},{5 * n},90)">Row {n}</p>' for n in range(count)
+    )
+    fixture.write_text(
+        f'<!doctype html><body style="margin:0;font:20px/40px sans-serif;color:transparent">{bar}{rows}', encoding="utf-8",
+    )
+    artifacts: dict = {}
+    assert context.browser
+    async with await context.browser.new_context(viewport={"width": 320, "height": 400}) as larger:
+        result = await _perform_viewport_sweeps(
+            larger,
+            CaptureConfig(url=fixture.as_uri(), viewport_width=320, viewport_height=400, device_scale_factor=1),
+            viewport_overlap_px=60, tile_overlap_px=60, target_long_side_px=1288, settle_ms=10, max_steps=20,
+            mask_selectors=[], shrink_retry_limit=1, blocklist_config=BlocklistConfig("fixture-v1", (), {}),
+            warning_settings=WarningSettings(2, 2, 1, 0.5, 0.95, 99), _artifacts_out=artifacts,
+        )
+    columns = [
+        [tuple(image.getpoint(40, y)[:3]) for y in range(image.height)]
+        for image in (pyvips.Image.new_from_buffer(tile.png_bytes, "").copy_memory() for tile in result[0])
+    ]
+    return result, columns, artifacts
+
+
+@pytest.mark.parametrize("kind", BARS)
+async def test_no_line_stays_hidden_behind_a_bar(browser_context: BrowserContext, tmp_path: Path, kind: str) -> None:
+    count = 10 if kind == "short" else 40
+    result, columns, artifacts = await _capture_rows(browser_context, tmp_path / "bars.html", BARS[kind], count)
+    # At the top of the page, nobody can see what a fixed header covers.
+    first = 3 if kind in {"header", "changing"} else 0
+    for n in range(first, count):
+        line = [(250 - 5 * n, 5 * n, 90)] * 20
+        assert any(column[y:y + 20] == line for column in columns for y in range(len(column))), f"Row {n}"
+    size = 150 if BARS[kind].count("bottom:0") else 110
+    shown = [column.count((0, 0, 255)) for column in columns]
+    if kind == "changing":  # The last screenshot only gives the rows that are still missing.
+        assert shown == [size] * (len(columns) - 1) + [0]
+    else:
+        assert [part for part in shown if part] == [size], shown
+    warnings, markup = result[4], result[5]
+    assert "text-covered" not in {warning.code for warning in warnings}
+    assert markup and b"data-mdwb-shown" not in markup
+    # What was hidden isn't found at its later places either.
+    bars = [box for box in artifacts["dom_overlay"] if "privacy" in str(box["text"]).lower() or box["text"] == "Harbour"]
+    assert len({box["viewport_y_offset"] for box in bars}) == (kind not in {"holder", "changing"})
+
+
+async def test_what_is_behind_a_dialog_stays_hidden_and_is_reported(browser_context: BrowserContext, tmp_path: Path) -> None:
+    dialog = '<div style="position:fixed;inset:0 0 100px 0;background:rgb(0,0,255)">Sign in</div>'
+    result, columns, _artifacts = await _capture_rows(browser_context, tmp_path / "dialog.html", dialog, 20)
+    assert all(column.count((0, 0, 255)) for column in columns)
+    [warning] = [warning for warning in result[4] if warning.code == "text-covered"]
+    assert warning.count == result[1].sweep_count == 3
+
+
 @pytest.mark.parametrize("masked", [False, True])
 async def test_screenshot_mask_changes_pixels_without_hiding_surrounding_content(
     browser_context: BrowserContext, tmp_path: Path, masked: bool

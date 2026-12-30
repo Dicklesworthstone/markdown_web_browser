@@ -37,6 +37,7 @@ guarded hyphenation, table seam rules)
   - Use **viewport sweeps** with settle checks; avoid `full_page=True` on very tall pages to sidestep Chrome raster limits that cause truncation/OOM. Start chunking around **~12k px** total height. 
 - **Overlay minimization**:
   - Combine a request‑level adblock engine (EasyList/EasyPrivacy + cookie filters) with CSS selector hides for sticky/fixed elements. (See `docs/blocklist.md`.) 
+  - Fixed and sticky elements lower than half of the viewport are shown once: after a screenshot had them whole, later ones hide them (`visibility: hidden`, so nothing moves). One with new words or link targets is shown again. If such a bar hides lines of the page, the next screenshot begins with the first hidden line. Taller elements stay, and text behind them is reported as `text-covered`.
 
 ### Tiling & Imaging
 - **pyvips** for crop/resize/encode — fastest/lowest memory at large sizes; PNG lossless for OCR (non‑interlaced). 

@@ -53,7 +53,7 @@ from app.tiler import (
 from app.worker_capacity import SharedResourceCapacity, async_capacity_slot
 
 LOGGER = logging.getLogger(__name__)
-CAPTURE_PIPELINE_VERSION = "dominant-scroll-capture-v17"
+CAPTURE_PIPELINE_VERSION = "dominant-scroll-capture-v18"
 
 # Do not spend one full network timeout per picture or per scroll step.
 _IMAGE_WAIT_PER_VIEWPORT_MS = 2000
@@ -1143,11 +1143,17 @@ async def _sweep_document(
     y_offset = 0.0
     previous_tile: TileSlice | None = None
     reached_bottom = False
+    shown_until = 0.0  # the row up to which nothing hides text in the screenshots so far
+    end_covered = False  # whether a bar hides text at the end of the last screenshot
+    again = False  # the last screenshot is taken once more, without the bar that hid its end
+    went_back = 0  # how often this screenshot was moved up, to show what a new bar hides
+    covered_sweeps = 0
 
     async def restart_shrunk_attempt(new_height: int) -> None:
         nonlocal shrink_events, retry_attempts, attempt_count, tile_index, sweep_count
         nonlocal overlap_pairs, overlap_matches, previous_tile, y_offset, scroll_height
-        nonlocal busy_timeout_count
+        nonlocal busy_timeout_count, again, went_back, covered_sweeps
+        again, went_back, covered_sweeps = False, 0, 0
         nonlocal unsettled_sweeps
         shrink_events += 1
         if retry_attempts >= shrink_retry_limit:
@@ -1246,16 +1252,28 @@ async def _sweep_document(
                     "refusing an incomplete capture"
                 )
         else:
-            previous_end = previous_tile.viewport_y_offset + pane_bottom
-            if y_offset <= previous_tile.viewport_y_offset:
+            if y_offset <= previous_tile.viewport_y_offset and not again:
                 raise RuntimeError(
                     f"Viewport scrolling stalled at y={y_offset} before the document bottom"
                 )
-            if y_offset + pane_top > previous_end:
+            if y_offset + pane_top > shown_until:
                 raise RuntimeError(
-                    f"Viewport scrolling skipped document rows {previous_end}..{y_offset + pane_top}; "
+                    f"Viewport scrolling skipped document rows {shown_until}..{y_offset + pane_top}; "
                     "refusing an incomplete capture"
                 )
+        covered = await _uncover_viewport(
+            page, (pane_left, pane_top, pane_right, pane_bottom), pane,
+            y_offset=y_offset, first=previous_tile is None, again=again,
+        )
+        if previous_tile is not None and y_offset + covered.above > shown_until:
+            # A bar that wasn't there before hides rows that the last screenshot didn't have.
+            back = max(previous_tile.viewport_y_offset + 1, shown_until - covered.above)
+            if went_back < 3 and back < y_offset:
+                went_back += 1
+                await (pane.scroll_to(back) if pane else page.evaluate(f"window.scrollTo(0, {back})"))
+                await _stabilize_viewport(page, settle_ms=settle_ms)
+                continue
+            covered.behind += 1
         at_bottom = y_offset + config.viewport_height >= scroll_height
         capture_bottom = config.viewport_height if at_bottom else pane_bottom
         bottom_reference = min(y_offset + capture_bottom, scroll_height)
@@ -1324,9 +1342,13 @@ async def _sweep_document(
         # configured seam, but do not OCR the entire old viewport a second time.
         skip_top_css = 0.0
         if previous_tile is not None:
-            previous_end = previous_tile.viewport_y_offset + pane_bottom
-            first_needed = max(previous_tile.source_y_offset, previous_end - viewport_overlap_px)
-            skip_top_css = max(float(pane_top), first_needed - y_offset)
+            # Under a bar the two screenshots have no pixels in common, by which a line
+            # that both show could be left out. So begin with the first hidden line.
+            first_needed = max(
+                previous_tile.source_y_offset, shown_until - (2 if end_covered else viewport_overlap_px)
+            )
+            # The bar for which this screenshot was moved up has to be in it as a whole.
+            skip_top_css = float(pane_top) if went_back else max(float(pane_top), first_needed - y_offset)
         new_tiles = await slice_into_tiles(
             screenshot,
             overlap_px=tile_overlap_px,
@@ -1375,7 +1397,8 @@ async def _sweep_document(
                 await asyncio.to_thread(set_tile_overlap, previous_tile, tile)
                 # Does not rehash when set_tile_overlap already stored strip evidence.
                 align_cross_sweep_overlap(previous_tile, tile)
-                match = _overlap_match(previous_tile, tile)
+                # Where a bar lies in only one of two screenshots, a difference isn't a fault.
+                match = None if end_covered and tile is new_tiles[0] else _overlap_match(previous_tile, tile)
                 if match is not None:
                     overlap_pairs += 1
                     if match:
@@ -1394,14 +1417,27 @@ async def _sweep_document(
             continue
         scroll_height = new_height
 
+        await _remember_bars(page)
+        covered_sweeps += covered.behind > 0
+        was_again, again, went_back = again, False, 0
+        end_covered = covered.below is not None
+        free_end = pane_bottom if covered.below is None else covered.below
+        shown_until = y_offset + free_end
         if y_offset + config.viewport_height >= scroll_height:
+            if end_covered and not was_again and sweep_count < max_steps:
+                again = True
+                continue
+            covered_sweeps += end_covered
             reached_bottom = True
             break
         if sweep_count == max_steps:
             break
 
+        step = viewport_step
+        if end_covered:
+            step = max(1.0, free_end - pane_top - min(viewport_overlap_px, (free_end - pane_top) // 2))
         next_offset = min(
-            y_offset + viewport_step,
+            y_offset + step,
             max(0, scroll_height - config.viewport_height),
         )
         if next_offset <= y_offset:
@@ -1444,6 +1480,13 @@ async def _sweep_document(
             count=float(unsettled_sweeps),
             threshold=0.0,
         ))
+    if covered_sweeps:
+        warning_entries.append(CaptureWarningEntry(
+            code="text-covered",
+            message="Something that stays on screen, such as a dialog, lies over text that no screenshot shows without it.",
+            count=float(covered_sweeps),
+            threshold=0.0,
+        ))
     status = navigation.get("status")
     if isinstance(status, int) and status >= 400:
         failure = f"Main document navigation returned HTTP {status}"
@@ -1477,6 +1520,7 @@ async def _sweep_document(
     )
 
     user_agent = await page.evaluate("navigator.userAgent")
+    await _show_bars(page)
     dom_html = await page.content()
     document_url = page.url
 
@@ -2151,6 +2195,192 @@ async def _harvest_viewport_dom_overlay(
     if isinstance(raw, list):
         return [dict(item) for item in raw if isinstance(item, dict)]
     return []
+
+
+@dataclass(slots=True)
+class _Covered:
+    """Text of the page that lies behind something that stays on screen."""
+
+    above: float = 0.0  # the lowest edge of a line that a bar in the upper half hides
+    below: float | None = None  # the highest edge of a line that a bar in the lower half hides
+    behind: int = 0  # lines behind something too tall to scroll past
+
+
+async def _uncover_viewport(
+    page: Page, area: tuple[int, int, int, int], pane: _InnerScrollport | None,
+    *, y_offset: float, first: bool, again: bool,
+) -> _Covered:
+    """Hide the bars that earlier screenshots showed whole, and find the text behind all others.
+
+    Headers and cookie notices are in one screenshot. After that they would only hide the
+    text they lie over. Nothing that takes half of the screen is hidden: what is behind a
+    dialog can't be reached by scrolling, so it isn't revealed either.
+
+    ``again`` means that the last screenshot was taken at the same place.
+    """
+    left, top, right, bottom = area
+    raw = await page.evaluate(
+        """
+({ pane, left, top, right, bottom, yOffset, first, again }) => {
+  const memory = Symbol.for('mdwb.bars');
+  if (!window[memory]) {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync('[data-mdwb-shown], [data-mdwb-shown] * { visibility: hidden !important }');
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+    window[memory] = { sheet, hidden: [] };
+  }
+  const { sheet, hidden } = window[memory];
+  // Look at the page as it is without what was hidden before: a bar can have new text.
+  for (const el of hidden.splice(0)) el.removeAttribute('data-mdwb-shown');
+  if (first) window[memory].shown = new WeakMap();
+  const shown = window[memory].shown;
+  const parentOf = (el) => el.parentElement || el.getRootNode().host || null;
+  const within = (el, outer) => {
+    while (el && el !== outer) el = parentOf(el);
+    return Boolean(el);
+  };
+  const elements = [];
+  const collect = (root, depth) => {
+    for (const el of root.querySelectorAll('*')) {
+      elements.push(el);
+      if (el.shadowRoot && depth < 50) collect(el.shadowRoot, depth + 1);
+    }
+  };
+  collect(pane || document, 0);
+  const visible = (el) => el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+  const hasColor = (style) => style.backgroundImage !== 'none' || style.backdropFilter !== 'none'
+    || !/^rgba\\(.*, 0\\)$|\\/ 0\\)$|^transparent$/.test(style.backgroundColor);
+  const range = document.createRange();
+  // Where an element draws something: often the bar itself is an empty box over the whole screen.
+  const drawn = (el, found) => {
+    if (found.length > 200) return found;
+    const add = (area) => {
+      // A closed menu waits beside or above the screen.
+      if (area.width <= 0 || area.height <= 0 || area.right <= left || area.left >= right || area.bottom <= top) return;
+      found.push({
+        left: Math.max(left, area.left), top: Math.max(top, area.top),
+        right: Math.min(right, area.right), bottom: Math.min(bottom, area.bottom),
+        whole: area.left >= left - 1 && area.top >= top - 1 && area.right <= right + 1 && area.bottom <= bottom + 1,
+      });
+    };
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || parseFloat(style.opacity) === 0) return found;
+    // A list that scrolls on its own shows only a part of its entries.
+    if (/^(auto|scroll)$/.test(style.overflowY) && el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 1) {
+      add(el.getBoundingClientRect());
+      if (found.length) found.at(-1).whole = false;
+      return found;
+    }
+    const filled = hasColor(style) || /^(img|svg|canvas|video|iframe|input|button|select|textarea)$/.test(el.localName)
+      || ['::before', '::after'].some((name) => {
+        const inner = window.getComputedStyle(el, name);
+        return inner.content !== 'none' && inner.position === 'absolute' && hasColor(inner);
+      });
+    if (filled && style.visibility === 'visible') {
+      add(el.getBoundingClientRect());
+      return found;
+    }
+    for (const node of (el.shadowRoot || el).childNodes) {
+      if (node.nodeType === Node.ELEMENT_NODE) drawn(node, found);
+      else if (node.nodeType === Node.TEXT_NODE && node.data.trim() && style.visibility === 'visible') {
+        range.selectNodeContents(node);
+        for (const area of range.getClientRects()) add(area);
+      }
+    }
+    return found;
+  };
+  const bars = [];
+  const half = (bottom - top) / 2;
+  for (const el of elements) {
+    const { position } = window.getComputedStyle(el);
+    if (!/^(fixed|sticky)$/.test(position) || !visible(el)) continue;
+    const boxes = drawn(el, []);
+    if (!boxes.some((box) => box.bottom > box.top)) continue;
+    const place = el.getBoundingClientRect().top + yOffset;
+    const words = [
+      ...(el.innerText || '').split(/\\s+/),
+      ...[el, ...el.querySelectorAll('a[href]')].map((link) => String(link.href || '')),
+    ];
+    const before = shown.get(el);
+    // A sticky element that stands where it was is a part of the text.
+    const stays = again || position === 'fixed' || (before && Math.abs(before.place - place) > 1);
+    if (before && stays && boxes.every((box) => box.bottom - box.top < half)
+        && words.every((word) => before.words.has(word))) {
+      hidden.push(el);
+      const root = el.getRootNode();
+      if (!root.adoptedStyleSheets.includes(sheet)) root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
+    } else {
+      bars.push({ el, boxes, words, place });
+    }
+  }
+  for (const el of hidden) el.setAttribute('data-mdwb-shown', '');
+  window[memory].visible = bars.filter(({ boxes }) => boxes.every((box) => box.whole));
+  const result = { above: 0, below: null, behind: 0 };
+  const covering = bars.filter(({ el }) => visible(el));
+  if (!covering.length) return result;
+  const outside = new Set(covering.map(({ el }) => el));
+  const inBar = new Map();
+  const partOfBar = (el) => {
+    if (!el) return false;
+    if (!inBar.has(el)) inBar.set(el, outside.has(el) || partOfBar(parentOf(el)));
+    return inBar.get(el);
+  };
+  // Whether a bar is drawn over an element at a point: some lie behind the page's text.
+  const over = (bar, el, x, y) => {
+    const stack = document.elementsFromPoint(x, y);
+    const place = stack.findIndex((other) => within(other, bar) || (other.shadowRoot && within(bar, other)));
+    if (place < 0) {
+      const style = window.getComputedStyle(bar);
+      return style.pointerEvents === 'none' && !(parseInt(style.zIndex) < 0);
+    }
+    const own = stack.findIndex((other) => other === el || within(el, other));
+    return own < 0 || place < own;
+  };
+  for (const el of elements) {
+    if (partOfBar(el)) continue;
+    const texts = [...el.childNodes].filter((node) => node.nodeType === Node.TEXT_NODE && node.data.trim());
+    if (!texts.length) continue;
+    const area = el.getBoundingClientRect();
+    if (area.bottom <= top || area.top >= bottom || !visible(el)) continue;
+    for (const node of texts) {
+      range.selectNodeContents(node);
+      for (const line of range.getClientRects()) {
+        for (const { el: bar, boxes } of covering) for (const box of boxes) {
+          const x = [Math.max(line.left, box.left), Math.min(line.right, box.right)];
+          const y = [Math.max(line.top, box.top), Math.min(line.bottom, box.bottom)];
+          if (x[1] - x[0] < 2 || y[1] - y[0] < 2 || !over(bar, el, (x[0] + x[1]) / 2, (y[0] + y[1]) / 2)) continue;
+          if (box.bottom - box.top >= half) result.behind += 1;
+          else if (box.top + box.bottom < top + bottom) result.above = Math.max(result.above, line.bottom);
+          else result.below = Math.min(result.below ?? line.top, line.top);
+        }
+      }
+    }
+  }
+  return result;
+}
+        """,
+        {"pane": pane.element if pane else None, "left": left, "top": top, "right": right, "bottom": bottom,
+         "yOffset": y_offset, "first": first, "again": again},
+    )
+    return _Covered(**raw) if isinstance(raw, dict) else _Covered()
+
+
+async def _remember_bars(page: Page) -> None:
+    """The last screenshot is kept, so the bars it showed whole can be hidden from now on."""
+    await page.evaluate("""() => {
+      const memory = window[Symbol.for('mdwb.bars')];
+      for (const { el, words, place } of memory?.visible ?? []) {
+        const before = memory.shown.get(el);
+        memory.shown.set(el, { place, words: new Set([...(before?.words ?? []), ...words]) });
+      }
+    }""")
+
+
+async def _show_bars(page: Page) -> None:
+    """Take the marks of hidden bars out of the page before its markup is saved."""
+    await page.evaluate("""() => {
+      for (const el of window[Symbol.for('mdwb.bars')]?.hidden.splice(0) ?? []) el.removeAttribute('data-mdwb-shown');
+    }""")
 
 
 def _seam_hash(value: float) -> str:

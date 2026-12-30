@@ -6,6 +6,7 @@ const WARNING_LABELS = {
   'canvas-heavy': 'Canvas Heavy',
   'video-heavy': 'Video Heavy',
   'sticky-chrome': 'Sticky Overlay',
+  'text-covered': 'Covered Text',
   'ocr-quota': 'OCR Quota',
 };
 const LOCAL_STORAGE_CRAWLED_KEY = 'mdwb:crawled-links';

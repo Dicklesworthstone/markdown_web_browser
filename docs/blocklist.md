@@ -30,7 +30,7 @@ Structure:
 2. `app.capture` calls `apply_blocklist(page, url=..., config=...)` after navigation, which:
    - Injects CSS via `page.add_style_tag` to hide selectors.
    - Returns per-selector hit counts by running `document.querySelectorAll()`.
-3. Capture manifests record `blocklist_hits` plus structured warnings (`canvas-heavy`, `video-heavy`, `sticky-chrome`, `scroll-shrink`, `overlap-low`) emitted by `app.capture_warnings` + sweep heuristics.
+3. Capture manifests record `blocklist_hits` plus structured warnings (`canvas-heavy`, `video-heavy`, `sticky-chrome`, `scroll-shrink`, `overlap-low`, `text-covered`) emitted by `app.capture_warnings` + sweep heuristics. Headers and notices need no selector: they are in one screenshot and hidden in later ones. A selector is for what fills the screen or shouldn't be captured at all.
 4. SSE streams broadcast `event:warnings` so UI/ops panels can highlight when overlays were removed or heuristics tripped.
 5. Every run with warnings/blocklist hits appends a JSONL entry to `ops/warnings.jsonl` (path configurable via `WARNING_LOG_PATH`) for incident triage.
 
@@ -51,5 +51,4 @@ Structure:
 ## Future Work
 
 - Layer network-level filtering (python-adblock) ahead of CSS injection for domains with hostile CMP scripts.
-- Extend heuristics to auto-hide `position:fixed` elements taller than 25% viewport and record them in manifests for review.
 - Expose a CLI (`mdwb blocklist add <domain> <selector>`) once Admin UI lands, writing through to the JSON + docs.
