@@ -13,12 +13,12 @@ import time
 
 import httpx
 
-from app.citations import _source_evidence
+from app.citations import _source_evidence, write_inline
 
 
 MAX_SEMANTIC_RESPONSE_BYTES = 20 * 1024 * 1024
 _PRODUCER_COMMENT = re.compile(
-    r"<!--[ \t]*(?:(?:source|seam-marker|dom-assist|normalized-heading|overlap-dedup|dedup):"
+    r"<!--[ \t]*(?:(?:source|seam-marker|dom-assist|normalized-heading|overlap-dedup|dedup|inline):"
     r"|(?:table-header-trimmed|code-continued)\b)[\s\S]*?(?:-->|\Z)"
 )
 _TOKEN_COUNTERS = frozenset({
@@ -226,7 +226,9 @@ async def apply_semantic_post(
     start = time.perf_counter()
     provider = _provider_label(settings.endpoint)
     try:
-        source = await _semantic_work(lambda: _source_contract(markdown))
+        # Places of links and code would no longer be right after a change of the text.
+        sent = await _semantic_work(lambda: write_inline(markdown))
+        source = await _semantic_work(lambda: _source_contract(sent))
     except _SemanticPostRejected as exc:
         oversize = exc.code == "response_too_large"
         return _preserved_result(
@@ -255,7 +257,7 @@ async def apply_semantic_post(
                 "cleaned Markdown."
             ),
         },
-        {"role": "user", "content": markdown},
+        {"role": "user", "content": sent},
     ]
     if is_openai_chat:
         payload: dict[str, Any] = {
@@ -266,7 +268,7 @@ async def apply_semantic_post(
     else:
         payload = {
             "job_id": job_id,
-            "markdown": markdown,
+            "markdown": sent,
             "model": settings.model,
             "manifest": _manifest_excerpt(manifest),
             "messages": messages,
@@ -310,7 +312,9 @@ async def apply_semantic_post(
             markdown, settings=settings, provider=provider, start=start, reason="invalid_response",
         )
 
-    applied = new_markdown != markdown
+    applied = new_markdown != sent
+    if not applied:
+        new_markdown = markdown
     summary = _build_summary(
         status="success",
         settings=settings,

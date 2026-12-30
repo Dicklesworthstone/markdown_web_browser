@@ -77,8 +77,11 @@ class DomTextOverlay:
     language: str = ""
     numbers_until: float = 0  # the numbers of its lines are left of this, 0 if it shows none
     # Its lines as the page has them: left, top, width and height inside the box, and the text,
-    # which is empty if it can't be compared with the picture.
+    # which is empty if it can't be compared with the picture. Also of links and of code in text.
     lines: tuple[tuple[float, float, float, float, str], ...] = ()
+    # Of a link: where it leads, the way Markdown has it. Empty if that isn't a page or a mail address.
+    destination: str = ""
+    ticks: bool = False  # of code: the page draws the signs around it that Markdown has too
     # Of text: where the page itself ends lines, in CSS pixels from the top, None if unknown;
     # and if the browser hyphenates its words, those that have a hyphen of their own.
     breaks: tuple[float, ...] | None = None
@@ -211,7 +214,7 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
             item.get(name) for name in ("code_left", "letter_width", "line_height", "language")
         )
         order, breaks, hyphenated = item.get("order"), item.get("breaks"), item.get("hyphenated")
-        numbers = item.get("numbers_until")
+        numbers, target = item.get("numbers_until"), item.get("resolved_href")
         result.append(
             DomTextOverlay(
                 text=text,
@@ -237,6 +240,9 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
                 language=language if isinstance(language, str) and re.fullmatch(r"[a-z0-9+#]{1,20}", language) else "",
                 numbers_until=float(numbers) if isinstance(numbers, (int, float)) else 0,
                 lines=code_lines(item.get("lines")),
+                destination=_markdown_destination(target, angled=True)
+                if isinstance(target, str) and re.match(r"(?i)https?://.|mailto:.", target) else "",
+                ticks=item.get("ticks") is True,
                 breaks=tuple(map(float, breaks))
                 if isinstance(breaks, list) and all(isinstance(value, (int, float)) for value in breaks) else None,
                 hyphenated=tuple(map(str, hyphenated)) if isinstance(hyphenated, list) else None,

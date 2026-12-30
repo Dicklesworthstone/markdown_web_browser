@@ -27,7 +27,7 @@ from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.citations import _source_evidence, join_continued_code
+from app.citations import _source_evidence, join_continued_code, write_inline
 
 if TYPE_CHECKING:
     from app.settings import RenderingSettings
@@ -388,7 +388,7 @@ def _readable(markdown: str) -> str:
     The Markdown gives every link a line that says how it was found. In a PDF that was 26 of
     31 pages for a page of documentation. Links within the original page lead nowhere here.
     """
-    markdown = join_continued_code(markdown)
+    markdown = join_continued_code(write_inline(markdown))
     end = _source_evidence(markdown).regions[-1][1]
     heading, *lines = markdown[end:].strip().splitlines() or [""]
     links = [_LISTED_LINK.fullmatch(line) for line in lines[1:]]

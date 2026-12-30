@@ -4272,8 +4272,10 @@ def _persist_capture_source_artifacts(
                 parse_dom_snapshot(retained), retained, manifest.source_metadata,
             )
     storage.write_dom_overlay(job_id=job_id, overlay=[
-        # Plain blocks and icons only helped with reading. Citations need the elements with a meaning.
-        box for box in capture_result.dom_overlay if box.get("source") not in ("block", "icon")
+        # Plain blocks, icons and the lines of links only helped with reading. Citations need the
+        # elements with a meaning.
+        {key: value for key, value in box.items() if key != "lines"} if box.get("source") in ("a", "code") else box
+        for box in capture_result.dom_overlay if box.get("source") not in ("block", "icon")
     ])
     if capture_result.abandoned_tiles:
         artifacts = storage.write_tiles(
@@ -4615,6 +4617,7 @@ async def _run_ocr_pipeline(
         timeout_ms=sem_cfg.timeout_ms,
         max_chars=sem_cfg.max_chars,
     )
+    stitched = markdown
     if semantic_settings.enabled:
         sem_start = time.perf_counter()
         sem_result = await apply_semantic_post(
@@ -4628,9 +4631,11 @@ async def _run_ocr_pipeline(
         capture_result.manifest.semantic_post_ms = int((time.perf_counter() - sem_start) * 1000)
 
     base_url = getattr(capture_result.manifest, "url", None)
+    # Links that the page itself gave to recognized text weren't read from its picture.
+    read = stitched if "<!-- inline: " in stitched else markdown
     ocr_links = await _await_admitted_task(
         asyncio.create_task(
-            asyncio.to_thread(extract_links_from_markdown, markdown, base_url=base_url)
+            asyncio.to_thread(extract_links_from_markdown, read, base_url=base_url)
         )
     )
     return markdown, ocr_ms, stitch_ms, ocr_links

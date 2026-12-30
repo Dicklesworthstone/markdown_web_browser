@@ -360,6 +360,9 @@ _SOURCE_COMMENT = re.compile(r"<!-- source:[\s\S]*?-->")
 CODE_CONTINUED = "<!-- code-continued -->"
 _CODE_JOINT = re.compile(r"^ {0,3}(" + re.escape(CODE_CONTINUED) + r")\s*\Z", re.MULTILINE)
 _FENCE = re.compile(r"[ \t]*(`{3,}|~{3,})([^\r\n]*)(?:\r\n|\r|\n|\Z)")
+# Links and code in the text that follows: where each begins and how long it is, see write_inline.
+_INLINE_COMMENT = re.compile(r"<!-- inline: ([^<>\r\n]*) -->")
+_INLINE_ENTRY = re.compile(r"(?i)(?<!\S)(\d{1,9})\+(\d{1,9})=(code|https?://\S+|mailto:\S+)(?!\S)")
 _COMMENT_LINE_END = re.compile(r"[ \t]*(?:\r\n|\n|\r|\Z)")
 _MARKDOWN_CONTROL = re.compile(
     r"(?P<appendix>^## Links Appendix\r?\n<!-- links-appendix:)"
@@ -846,11 +849,70 @@ def join_continued_code(markdown: str) -> str:
     return "".join(pieces)
 
 
+def write_inline(markdown: str) -> str:
+    """Write the links and the code that comments of recognized text tell of instead of these.
+
+    The captured text stands without them, so that its sentences can be found and quoted whole.
+    ``writeInline`` in web/client.js does the same.
+    """
+    if "<!-- inline: " not in markdown:
+        return markdown
+    from app.dom_links import _markdown_destination
+    from app.tesseract import recognized_text
+
+    _, code = _parse_link_evidence(markdown)
+    comments = [
+        match for match in _INLINE_COMMENT.finditer(markdown)
+        if not any(start <= match.start() < end for start, end in code)  # an example of one
+    ]
+    pieces: list[str] = []
+    cursor = 0
+
+    def write(until: int) -> None:
+        nonlocal cursor
+        pieces.append(markdown[cursor:until])
+        cursor = until
+
+    for match in comments:
+        write(match.start())
+        cursor = match.end() + 2 * markdown.startswith("\n\n", match.end())
+        link_end, rest = -1, ""  # of a link that has begun, and what follows on its text
+        for entry in _INLINE_ENTRY.finditer(match[1]):
+            start, target = match.end() + int(entry[1]), entry[3]
+            end = start + int(entry[2])
+            if 0 <= link_end <= start:
+                write(link_end)
+                pieces.append(rest)
+                link_end = -1
+            text = markdown[start:end]
+            if start < cursor or end > len(markdown) or not text.strip() or "\n" in text or "<!--" in text:
+                continue
+            if target != "code":
+                if link_end < 0:
+                    write(start)
+                    pieces.append("[")
+                    link_end, rest = end, f"]({_markdown_destination(target)})"
+            elif link_end < 0 or end <= link_end:
+                write(start)
+                text = recognized_text(text)
+                if markdown.startswith("|", markdown.rfind("\n", 0, start) + 1):
+                    text = text.replace("|", r"\|")  # A table divides its cells before anything else.
+                ticks = "`" * (1 + max((len(run) for run in re.findall("`+", text)), default=0))
+                space = " " if text[0] == "`" or text[-1] == "`" else ""
+                pieces.append(ticks + space + text + space + ticks)
+                cursor = end
+        if link_end >= 0:
+            write(link_end)
+            pieces.append(rest)
+    write(len(markdown))
+    return "".join(pieces)
+
+
 def strip_markdown_comments(markdown: str) -> str:
     """Remove HTML comments while preserving literal code and link destinations."""
     if "<!--" not in markdown:
         return markdown
-    markdown = join_continued_code(markdown)
+    markdown = join_continued_code(write_inline(markdown))
     hidden, code = _parse_link_evidence(markdown)
     protected = iter(sorted([*hidden, *code]))
     span = next(protected, None)

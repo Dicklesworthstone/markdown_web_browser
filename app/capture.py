@@ -53,7 +53,7 @@ from app.tiler import (
 from app.worker_capacity import SharedResourceCapacity, async_capacity_slot
 
 LOGGER = logging.getLogger(__name__)
-CAPTURE_PIPELINE_VERSION = "dominant-scroll-capture-v22"
+CAPTURE_PIPELINE_VERSION = "dominant-scroll-capture-v23"
 
 # Do not spend one full network timeout per picture or per scroll step.
 _IMAGE_WAIT_PER_VIEWPORT_MS = 2000
@@ -1950,7 +1950,9 @@ async def _harvest_viewport_dom_overlay(
       if (!before.toString().trim()) tasks.set(entry, box);
     }
   }
-  const nodes = [...elements.entries()].filter(([, el]) => blocks.has(el) || tasks.has(el) || el.matches(selectors));
+  const typed = 'kbd,samp,tt'; // written like code
+  const nodes = [...elements.entries()].filter(([, el]) => blocks.has(el) || tasks.has(el) || el.matches(selectors)
+    || el.matches(typed) && !el.closest('pre'));
   // The numbers of a list's items, as the browser counts them.
   const lists = new Map();
   const ordinal = (item) => {
@@ -2012,10 +2014,10 @@ async def _harvest_viewport_dom_overlay(
     windows.set(el, area);
     return area;
   };
-  const cutOff = (el, rect) => {
+  const cutOff = (el, rect, least = 0) => {
     const area = windowOf(el);
-    return Boolean(area) && (Math.min(rect.right, area[2]) - Math.max(rect.left, area[0]) <= 0
-      || Math.min(rect.bottom, area[3]) - Math.max(rect.top, area[1]) <= 0);
+    return Boolean(area) && (Math.min(rect.right, area[2]) - Math.max(rect.left, area[0]) <= least
+      || Math.min(rect.bottom, area[3]) - Math.max(rect.top, area[1]) <= least);
   };
   // The number of a line is no code: the page marks it as such or leaves it out of a copy.
   const numbersLine = (el, node) => {
@@ -2152,6 +2154,57 @@ async def _harvest_viewport_dom_overlay(
     }
     return { ...(numbered && { numbers_until }), ...(lines.length && { lines }) };
   };
+  // The lines of a link, or of code within text, in its box: the words that are read there
+  // belong to it. Text that only a screen reader finds isn't one of them.
+  const inlineLines = (el, box) => {
+    if (el.closest('pre')) return {};
+    const texts = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    const found = [];
+    let blank = '';
+    for (let count = 0; texts.nextNode();) {
+      const node = texts.currentNode;
+      const inside = node.parentElement || el;
+      if (!node.data.trim() || inside !== el && !inPicture(inside, inside.getBoundingClientRect())) {
+        blank = ' ';
+        continue;
+      }
+      range.selectNodeContents(node);
+      const parts = range.getClientRects().length === 1 ? /\\S(?:[^]*\\S)?/g : /\\S+/g;
+      let end = 0;
+      for (const { 0: part, index } of node.data.matchAll(parts)) {
+        if (index > end) blank = ' ';
+        range.setStart(node, index);
+        range.setEnd(node, index + part.length);
+        end = index;
+        // A long address or name can be broken anywhere.
+        for (const letters of range.getClientRects().length > 1 ? part : [part]) {
+          if (count++ >= 2000) return {};
+          range.setStart(node, end);
+          range.setEnd(node, end + letters.length);
+          end += letters.length;
+          const { left, top, right, bottom, width, height } = range.getBoundingClientRect();
+          // What only a screen reader should find often has a window of one pixel.
+          if (width <= 0 || height <= 0 || cutOff(inside, { left, top, right, bottom }, 1)) continue;
+          const line = found.at(-1);
+          if (line && left >= line.right - 2 && Math.abs(top + bottom - line.top - line.bottom) < Math.min(height, line.bottom - line.top)) {
+            line.text += blank + letters;
+            [line.right, line.top, line.bottom] = [right, Math.min(line.top, top), Math.max(line.bottom, bottom)];
+          } else {
+            found.push({ left, top, right, bottom, text: letters });
+          }
+          blank = '';
+        }
+      }
+      if (end < node.data.length) blank = ' ';
+    }
+    const lines = found.map(({ left, top, right, bottom, text }) => [left - box.left, top - box.top, right - left, bottom - top]
+      .map((value) => Math.round(value * 10) / 10)
+      .concat(text.replace(/[\\u00ad\\u200b\\u2060\\ufeff]/g, '').replace(/\\s+/g, ' ')))
+      .filter((line) => line[4].trim() && line[4].length <= 1000);
+    const ticks = el.localName !== 'a' && window.getComputedStyle(el, '::before').content.includes('`');
+    return lines.length ? { lines, ...(ticks && { ticks }) } : {};
+  };
   // Lines that end where the page says so, measured from the top of the box: all others
   // only end because the box is full. Without an answer, no lines may be joined.
   const forcedBreaks = (el, box, shownText) => {
@@ -2242,7 +2295,8 @@ async def _harvest_viewport_dom_overlay(
       el.setAttribute('data-mdwb-src-h', String(srcH));
     } catch (_e) {}
     const role = el.getAttribute('role');
-    const source = role === 'heading' ? "[role='heading']" : tasks.has(el) ? 'li' : blocks.has(el) ? 'block' : tag;
+    const source = role === 'heading' ? "[role='heading']" : tasks.has(el) ? 'li' : blocks.has(el) ? 'block'
+      : el.matches(typed) ? 'code' : tag;
     let resolvedHref = null;
     if (href) {
       try {
@@ -2271,6 +2325,7 @@ async def _harvest_viewport_dom_overlay(
       ...(marker && { marker }),
       ...(repeated && { repeated }),
       ...(tag === 'pre' && { ...grid, ...codeLines(el, rect, grid.letter_width), language: language(el) }),
+      ...((source === 'code' || source === 'a' && href) && inlineLines(el, rect)),
       ...(/^(p|li|figcaption|caption|td|th|block)$/.test(source) && {
         ...forcedBreaks(el, rect, shownText), ...hyphenated(style, shownText),
       }),
