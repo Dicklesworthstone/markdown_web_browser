@@ -19,7 +19,7 @@ Install the v0.10.0 binary and the desired model and tokenizer on each worker. T
 
 Set `MDWB_FOCR_MODEL` on the API and worker, then submit `{"url": "https://example.com", "ocr_policy": "focr"}` to `POST /jobs`. Set `MDWB_OCR_BACKEND=focr` to make local OCR mandatory for the service. The pipeline sends pending tiles to one `ocr-batch` invocation per attempt. A local batch failure still fails that attempt, but fully decoded, uniquely identified rows are saved before progress or provisional Markdown is published. When the same interrupted capture resumes, it reuses those rows and submits only missing tiles. Failed or token-limited rows never become reusable output; malformed or ambiguous reports save no rows. A process killed before producing its final JSON report has no newly reported rows to save.
 
-Run `mdwb ocr-doctor --ocr-policy focr` on the worker to verify the CLI version. Add `--inference` to load the model and run a generated image through the same batch adapter. This second check can take as long as the batch timeout.
+Run `mdwb doctor --ocr-policy focr` on the worker to verify the CLI version, load the model and run a generated image through the same batch adapter. This can take as long as the batch timeout.
 
 The manifest records the requested model, CLI version, decode mode, tile IDs, and batch diagnostics. Capture recovery first uses `focr ocr --check --json` to resolve the installed artifact without inference, then hashes the executable, model weights, all indexed shards, and supported tokenizer/configuration sidecars. It also binds focr runtime switches and checks file identities around inference. The checksum and preflight model ID appear as `ocr_local_service.recognizer_sha256` and `resolved_model_id`; neither is an accuracy measurement. This check reads model contents, has the configured local timeout, and refuses installations over 64 GiB, shard indexes over 16 MiB, or indexes with more than 256 shards.
 
@@ -27,7 +27,7 @@ Saved local rows use `ocr_batches[].status_code=0` to identify complete OCR outp
 
 ## Local Tesseract on CPU
 
-The worker image includes Tesseract and the English language pack. On a host installation, install the Tesseract CLI and the language packs you need in its standard data directory. Run `mdwb ocr-doctor --ocr-policy tesseract --inference` on the worker to verify the installation and read a generated test image.
+The worker image and `install.sh` include Tesseract and the English language pack. Install any other language packs you need in its standard data directory. Run `mdwb doctor --ocr-policy tesseract` on the worker to verify the installation and read a generated test image.
 
 Submit `{"url": "https://example.com", "ocr_policy": "tesseract"}` to `POST /jobs` or set `MDWB_OCR_BACKEND=tesseract` to require local CPU transcription for every capture. Each process reads a single PNG tile up to 4096 pixels per side. Tesseract preserves text lines and paragraphs. It escapes Markdown syntax in recognized text so that printed links, headings and source markers remain literal.
 
@@ -134,12 +134,13 @@ reader has more content than the configured sweep budget permits.
 | `GEMINI_API_KEY` | *(empty)* | Credential used only for native Gemini OCR; falls back to `GOOGLE_API_KEY` when empty. |
 | `GOOGLE_API_KEY` | *(empty)* | Fallback Gemini API credential. |
 | `API_BASE_URL` | `http://localhost:8007` | FastAPI base URL consumed by the CLI + automation; the CLI fails fast if unset. |
+| `MDWB_HOME` | *(working directory)* | Folder that holds `.env` and that its relative paths start from. The installed `mdwb` launcher sets it to the checkout; it can't be set in `.env` itself. |
 | `MDWB_API_KEY` | *(unset)* | Optional bearer/API key token for `/jobs` HTTP calls (CLI + automation). |
 | `REQUIRE_API_KEY` | `false` | Require API key authentication on protected API endpoints. |
 | `API_KEY_HEADER` | `X-API-Key` | HTTP header inspected for API keys alongside `Authorization: Bearer`. |
 | `RATE_LIMIT_PER_MINUTE` | `60` | Token-bucket rate limit per minute per identity/IP. |
 | `OCR_LOCAL_URL` | *(unset)* | Optional self-hosted olmOCR endpoint; overrides `OLMOCR_SERVER` when set. |
-| `MDWB_OCR_BACKEND` | `auto` | Select `focr` or `tesseract` to require that local backend for all jobs. `auto` uses the HTTP policy unless a job explicitly requests a local engine. |
+| `MDWB_OCR_BACKEND` | `auto` | Select `focr` or `tesseract` to require that local backend for all jobs. `auto` uses the HTTP policy unless a job explicitly requests a local engine. `install.sh` writes `tesseract` unless you give it an OCR key. |
 | `MDWB_TESSERACT_EXECUTABLE` | `tesseract` | Local Tesseract CLI executable name or path. |
 | `MDWB_TESSERACT_LANGUAGE` | `eng` | Ordered list of up to eight installed language IDs separated by `+`. |
 | `MDWB_TESSERACT_TIMEOUT_SECONDS` | `60` | Per-tile wall-clock limit in seconds, from 1 to 600. |
@@ -183,7 +184,7 @@ reader has more content than the configured sweep budget permits.
 | `MDWB_RUN_E2E_GENERATED` | `false` | Enable fresh authored-fixture capture/OCR/stitch/persistence tests. Disabled mode is explicitly skipped and supplies no quality qualification. Enabled runs fail on missing/empty/invalid cases or absent evidence. |
 | `MDWB_GENERATED_E2E_CASES` | `tests/fixtures/e2e_generated/cases.json` | Hash-bound case list for the generated guardrail. Paths resolve relative to this file. No saved candidate is accepted; the suite creates fresh retained candidates with cache disabled. |
 | `VIEWPORT_OVERLAP_PX` | `120` | Pixels of overlap between viewport sweeps (Plan §19.2). |
-| `CAPTURE_LONG_SIDE_PX` | `1288` | Tile longest side enforced by pyvips tiler + CLI defaults. |
+| `CAPTURE_LONG_SIDE_PX` | `1288` | Tile longest side enforced by pyvips tiler + CLI defaults. Tesseract gets the captured resolution instead (2560 for the default viewport), because it misreads text shrunk for vision models; a job's `long_side_px` overrides both. |
 | `TILE_OVERLAP_PX` | `120` | Overlap inside the pyvips tiler; must match SSIM stitching heuristics. |
 | `SCROLL_SETTLE_MS` | `350` | Wait time between scrolls so lazy-loaded content settles. |
 | `MAX_VIEWPORT_SWEEPS` | `200` | Guardrail to prevent infinite scroll loops. |
@@ -548,7 +549,7 @@ in `app/schemas.py` (see `ManifestEnvironment`, `ManifestTimings`, and
   is deterministic. The shared `playwright.config.mjs` (used by `scripts/run_checks.sh`
   and `npx playwright test`) encodes these defaults and respects
   `PLAYWRIGHT_TRANSPORT` (cdp/bidi) plus mask selectors from env.
-* Tiling policy: longest side ≤1288 px with ≈120 px overlap (Plan §§3, 19.3).
+* Tiling policy: longest side ≤1288 px (2560 px for Tesseract) with ≈120 px overlap (Plan §§3, 19.3).
 * Use HTTP/2 (`httpx.AsyncClient(http2=True)`) when sending many OCR tiles to
   the same host; document rate limits + concurrency in manifests so Ops can
   correlate spikes.

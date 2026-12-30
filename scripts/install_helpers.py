@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import io
 import os
 import re
+import shutil
+import socket
 import stat
 import sys
 import tempfile
@@ -24,6 +27,7 @@ CFT_URL = (
     "https://storage.googleapis.com/chrome-for-testing-public/"
     "{build}/{platform}/chrome-{platform}.zip"
 )
+HOSTED_OCR = "https://ai2endpoints.cirrascale.ai/api"
 ESC = "\x1b["
 BARE_BUILD = re.compile(r"chrome-\d+\.\d+\.\d+\.\d+")
 
@@ -51,18 +55,80 @@ def repair_legacy_env(path: Path, build: str) -> tuple[Path, int] | None:
         if body.startswith("CFT_VERSION=" + ESC):
             line = f"CFT_VERSION=chrome-{build}\n"
         kept.append(line)
+    backup = _replace_env(path, original, "".join(kept), "legacy-cft")
+    return backup, len(lines) - len(kept)
+
+
+def _replace_env(path: Path, original: bytes, content: str, reason: str) -> Path:
+    """Swap in new settings in one step and return the backup of the old ones."""
     mode = stat.S_IMODE(path.stat().st_mode)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    backup = path.with_name(f"{path.name}.bak-legacy-cft-{stamp}")
+    backup = path.with_name(f"{path.name}.bak-{reason}-{stamp}")
     with backup.open("xb") as stream:
         stream.write(original)
     backup.chmod(mode)
     fd, staged = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     with os.fdopen(fd, "wb") as stream:
-        stream.write("".join(kept).encode("utf-8"))
+        stream.write(content.encode("utf-8"))
     os.chmod(staged, mode)
     os.replace(staged, path)
-    return backup, len(lines) - len(kept)
+    return backup
+
+
+def local_ocr_server_available() -> bool:
+    """Whether the server that old settings point at runs, or can be started by the app."""
+    if importlib.util.find_spec("vllm") is not None:
+        return True
+    try:
+        socket.create_connection(("localhost", 8001), timeout=2).close()
+    except OSError:
+        return False
+    return True
+
+
+def repair_ocr_defaults(
+    path: Path, *, tesseract: bool, server_available: Callable[[], bool] = local_ocr_server_available
+) -> tuple[Path, bool] | None:
+    """Let a capture finish with the OCR settings that installers wrote before 2026-12-30.
+
+    Those pointed at http://localhost:8001, where nobody runs a server, next to a placeholder
+    key. The address is cleared when no such server exists. If that leaves no OCR at all,
+    Tesseract is selected. Settings that somebody chose are never changed. Returns the backup
+    path and whether Tesseract was selected, or None when nothing changed.
+    """
+    original = path.read_bytes()
+    lines = original.decode("utf-8").splitlines(keepends=True)
+    values: dict[str, str] = {}
+    for line in lines:
+        name, separator, value = line.partition("=")
+        if separator and not name.lstrip().startswith("#"):
+            values[name.strip()] = value.strip()
+    if values.get("OCR_LOCAL_URL") != "http://localhost:8001" or server_available():
+        return None
+    if path.is_symlink():
+        raise RuntimeError(f"{path} is a symlink; clear OCR_LOCAL_URL there by hand")
+    unconfigured = (
+        all(values.get(name, "") in {"", "sk-***"} for name in ("OLMOCR_API_KEY", "OCR_API_KEY"))
+        and all(
+            values.get(name, HOSTED_OCR) in {"", HOSTED_OCR} for name in ("OLMOCR_SERVER", "OCR_SERVER")
+        )
+        and not values.get("OCR_REMOTE_PROVIDER")
+        and values.get("MDWB_OCR_BACKEND", "auto").lower() == "auto"
+    )
+    select = tesseract and unconfigured
+    kept = []
+    for line in lines:
+        name = line.split("=", 1)[0].strip()
+        if name == "OCR_LOCAL_URL":
+            line = "OCR_LOCAL_URL=\n"
+        elif name == "MDWB_OCR_BACKEND" and select:
+            continue
+        kept.append(line)
+    if select:
+        if not kept[-1].endswith("\n"):
+            kept[-1] += "\n"
+        kept.append("MDWB_OCR_BACKEND=tesseract\n")
+    return _replace_env(path, original, "".join(kept), "ocr"), select
 
 
 def download(url: str) -> bytes:
@@ -121,6 +187,8 @@ def main(argv: list[str] | None = None) -> int:
     repair = commands.add_parser("repair-legacy-env", help="remove pre-a4585d6 installer residue")
     repair.add_argument("--env", type=Path, default=Path(".env"))
     repair.add_argument("--build", required=True)
+    ocr = commands.add_parser("repair-ocr-defaults", help="replace the OCR defaults that never worked")
+    ocr.add_argument("--env", type=Path, default=Path(".env"))
     fetch = commands.add_parser("install-cft", help="fetch the pinned Linux CfT archive")
     fetch.add_argument("--build", required=True)
     fetch.add_argument("--sha256", required=True)
@@ -134,6 +202,15 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     f"Repaired {args.env}: removed {removed} installer log lines and set "
                     f"CFT_VERSION=chrome-{args.build}; original kept at {backup}"
+                )
+        elif args.command == "repair-ocr-defaults":
+            changed = repair_ocr_defaults(args.env, tesseract=shutil.which("tesseract") is not None)
+            if changed is not None:
+                backup, selected = changed
+                print(
+                    f"Repaired {args.env}: no OCR server runs at http://localhost:8001"
+                    + ("; pages are now read with Tesseract" if selected else "")
+                    + f". Original kept at {backup}"
                 )
         else:
             executable = install_cft(args.build, args.sha256, args.root)

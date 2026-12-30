@@ -4791,6 +4791,9 @@ def _build_capture_config(request: JobCreateRequest, settings: Settings) -> Capt
     policy = resolve_model_policy(policy_name) if policy_name else None
     limit = policy.long_side_px if policy else settings.browser.long_side_px
     default_size = min(settings.browser.long_side_px, limit) if settings.ocr.local_engine else limit
+    if settings.ocr.backend == "tesseract":
+        # Vision models want tiles shrunk to their input size; Tesseract misreads shrunken text.
+        default_size = min(max(default_size, viewport_width * device_scale_factor), limit)
     if pdf or (request.capture_mode == "auto" and not request.profile_id):
         from app.pdf_raster import MAX_PDF_LONG_SIDE
 

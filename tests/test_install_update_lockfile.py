@@ -83,3 +83,25 @@ def test_every_uv_run_in_the_installer_is_frozen():
     runs = [line for line in text.splitlines() if "uv run " in line]
     assert runs, "expected uv run calls in install.sh"
     assert all("uv run --frozen " in line for line in runs), [line for line in runs if "--frozen" not in line]
+
+
+def test_launcher_runs_in_the_callers_folder_with_the_checkouts_environment(tmp_path):
+    """`mdwb export JOB --out page.pdf` must save the page where it was typed, also through a symlink."""
+    checkout, elsewhere, tools = (tmp_path / name for name in ("checkout", "elsewhere", "tools"))
+    for folder in (checkout, elsewhere, tools):
+        folder.mkdir()
+    (tools / "uv").write_text('#!/bin/sh\npwd\nprintf "%s\\n" "$MDWB_HOME" "$@"\n')
+    (tools / "uv").chmod(0o755)
+    env = os.environ | {"PATH": f"{tools}:{os.environ['PATH']}", "HOME": str(tmp_path / "home"),
+                        "T_INSTALL_SH": str(INSTALL_SH)}
+    (tmp_path / "home").mkdir()
+    subprocess.run(["bash", "-c", 'set --; source "$T_INSTALL_SH"; create_launcher'], cwd=checkout, env=env,
+                   check=True, capture_output=True, text=True, timeout=60)
+    (tools / "linked").symlink_to(checkout / "mdwb")
+    for command in (checkout / "mdwb", tools / "linked", tmp_path / "home/.local/bin/mdwb"):
+        result = subprocess.run([command, "export", "job 1", "--out", "page.pdf"], cwd=elsewhere, env=env,
+                                check=True, capture_output=True, text=True, timeout=60)
+        assert result.stdout.splitlines() == [
+            str(elsewhere.resolve()), str(checkout.resolve()), "run", "--frozen", "--project", str(checkout.resolve()),
+            "mdwb", "export", "job 1", "--out", "page.pdf",
+        ]

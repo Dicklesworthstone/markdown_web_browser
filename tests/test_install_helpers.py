@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from app import cft_executable_path
-from scripts.install_helpers import install_cft, repair_legacy_env
+from scripts.install_helpers import install_cft, repair_legacy_env, repair_ocr_defaults
 
 BUILD = "130.0.6723.69"
 DETECTING = "\x1b[0;34mDetecting Playwright Chromium version...\x1b[0m"
@@ -75,6 +75,66 @@ def test_repair_legacy_env_refuses_symlinked_env(tmp_path: Path):
         repair_legacy_env(env, BUILD)
     assert env.is_symlink()
     assert target.read_text(encoding="utf-8") == _legacy_env()
+
+
+SHIPPED_OCR = (
+    "OLMOCR_SERVER=https://ai2endpoints.cirrascale.ai/api\n"
+    "OLMOCR_API_KEY=sk-***\n"
+    "OCR_LOCAL_URL=http://localhost:8001\n"
+    "MDWB_OCR_BACKEND=auto\n"
+    "RUNS_DB_PATH=runs.db\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "tesseract", "selected"),
+    [
+        ("", "", True, True),
+        ("", "", False, False),
+        ("sk-***", "sk-real", True, False),
+        ("https://ai2endpoints.cirrascale.ai/api", "http://gpu-box:9000", True, False),
+        ("MDWB_OCR_BACKEND=auto", "MDWB_OCR_BACKEND=focr", True, False),
+        ("RUNS_DB_PATH", "OCR_REMOTE_PROVIDER=gemini\nRUNS_DB_PATH", True, False),
+    ],
+)
+def test_repair_ocr_defaults_picks_tesseract_only_when_nobody_configured_ocr(
+    tmp_path: Path, old: str, new: str, tesseract: bool, selected: bool
+):
+    env = tmp_path / ".env"
+    original = SHIPPED_OCR.replace(old, new) if old else SHIPPED_OCR
+    env.write_text(original, encoding="utf-8")
+    env.chmod(0o600)
+
+    result = repair_ocr_defaults(env, tesseract=tesseract, server_available=lambda: False)
+
+    assert result is not None
+    backup, chosen = result
+    assert chosen is selected
+    assert backup.read_text(encoding="utf-8") == original
+    expected = original.replace("OCR_LOCAL_URL=http://localhost:8001", "OCR_LOCAL_URL=")
+    if selected:
+        expected = expected.replace("MDWB_OCR_BACKEND=auto\n", "") + "MDWB_OCR_BACKEND=tesseract\n"
+    assert env.read_text(encoding="utf-8") == expected
+    assert stat.S_IMODE(env.stat().st_mode) == stat.S_IMODE(backup.stat().st_mode) == 0o600
+    assert repair_ocr_defaults(env, tesseract=tesseract, server_available=lambda: False) is None
+
+
+@pytest.mark.parametrize(
+    ("content", "available"),
+    [
+        (SHIPPED_OCR, True),
+        (SHIPPED_OCR.replace("8001", "9001"), False),
+        ("MDWB_OCR_BACKEND=auto\n", False),
+    ],
+)
+def test_repair_ocr_defaults_leaves_a_working_or_chosen_server_alone(
+    tmp_path: Path, content: str, available: bool
+):
+    env = tmp_path / ".env"
+    env.write_text(content, encoding="utf-8")
+    assert repair_ocr_defaults(env, tesseract=True, server_available=lambda: available) is None
+    assert env.read_text(encoding="utf-8") == content
+    assert sorted(path.name for path in tmp_path.iterdir()) == [".env"]
 
 
 def _cft_archive(folder: str = "chrome-linux64") -> bytes:

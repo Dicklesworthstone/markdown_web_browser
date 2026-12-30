@@ -20,10 +20,11 @@ import time
 from collections import Counter, deque
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from uuid import uuid4
 from typing import (
+    TYPE_CHECKING,
     Any,
     Callable,
     ContextManager,
@@ -47,7 +48,12 @@ from rich.table import Table
 import zstandard as zstd
 
 from scripts.run_server import app as server_cli
+from app import config_root
 from app.schemas import CaptureMode, CapturePriority, uses_pdf_capture
+
+if TYPE_CHECKING:
+    from app.settings import Settings
+
 
 class _DefaultTimeout:
     """Distinguish an omitted timeout from explicitly disabling timeouts."""
@@ -234,33 +240,156 @@ def profiles_import(
     _print_profile_metadata(result, json_output)
 
 
-@cli.command("ocr-doctor")
-def ocr_doctor(
-    ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy", help="Inspect a named OCR policy."),
-    inference: bool = typer.Option(False, "--inference", help="Run a local focr or Tesseract inference check."),
-) -> None:
-    """Check the OCR backend configured on this machine."""
-    import asyncio
-    from dataclasses import asdict
+@dataclass(frozen=True)
+class _Check:
+    """One doctor result. ``ok`` is None for something optional that isn't there."""
 
-    from app.ocr_client import healthcheck_ocr_backend, probe_ocr_backend
-    from app.ocr_policy import settings_for_policy
-    from app.settings import get_settings
+    name: str
+    ok: bool | None
+    detail: str
+    fix: str | None = None
+
+
+async def _check_browser(settings: Settings) -> _Check:
+    from playwright.async_api import Error as PlaywrightError, async_playwright
+
+    from app.capture import _launch_browser
+
+    browser_settings = settings.browser
+    try:
+        async with async_playwright() as playwright:
+            browser, channel, _ = await _launch_browser(
+                playwright, browser_settings.playwright_channel,
+                expected_build=browser_settings.cft_version,
+                transport=browser_settings.browser_transport,
+                executable=browser_settings.cft_executable,
+                fontconfig_file=browser_settings.fontconfig_file,
+            )
+            version = browser.version
+            await browser.close()
+    except (PlaywrightError, OSError, RuntimeError, ValueError) as exc:
+        return _Check(
+            "Browser", False, str(exc).strip().splitlines()[0],
+            "Run the installer again, or set CFT_EXECUTABLE to this Chrome for Testing build.",
+        )
+    return _Check("Browser", True, f"{channel} {version} starts and draws text")
+
+
+async def _check_ocr(settings: Settings) -> _Check:
+    """Read a generated image the way a capture does, including any provider request."""
+    from io import BytesIO
+
+    from PIL import Image, ImageDraw, ImageFont
+
+    from app.ocr_client import OCRRequest, healthcheck_ocr_backend, submit_tiles
+
+    started = time.perf_counter()
+    fix = "Install it, for example with: sudo apt-get install tesseract-ocr"
+    if settings.ocr.local_engine:
+        health = await healthcheck_ocr_backend(settings=settings)
+        engine, error = settings.ocr.backend, None if health.healthy else health.detail
+        if engine == "focr":
+            fix = "Check MDWB_FOCR_EXECUTABLE and MDWB_FOCR_MODEL."
+    else:
+        fix = (
+            "Check OLMOCR_SERVER, OLMOCR_API_KEY and OCR_LOCAL_URL. To read pages on this machine "
+            "instead, install Tesseract and set MDWB_OCR_BACKEND=tesseract."
+        )
+        image = Image.new("RGB", (480, 128), "white")
+        ImageDraw.Draw(image).text(
+            (24, 28), "INVOICE 7319", fill="black", font=ImageFont.load_default(size=42),
+        )
+        png = BytesIO()
+        image.save(png, format="PNG")
+        engine, error = settings.ocr.model, None
+        try:
+            result = await submit_tiles(
+                requests=[OCRRequest("doctor", png.getvalue())], settings=settings
+            )
+            engine = f"{engine} ({result.backend.backend_id})"
+            if "7319" not in result.markdown_chunks[0]:
+                error = "The engine answered but did not read the test image."
+        except Exception as exc:  # A diagnosis reports whatever would have failed the capture.
+            root: BaseException = exc
+            while root.__cause__ is not None:
+                root = root.__cause__
+            status = f" {root.response.status_code}" if isinstance(root, httpx.HTTPStatusError) else ""
+            error = f"{exc} ({type(root).__name__}{status})"
+    if error is not None:
+        return _Check("OCR", False, f"{engine}: {error}", fix)
+    return _Check("OCR", True, f"{engine} read the test image in {time.perf_counter() - started:.1f} s")
+
+
+async def _check_exports(settings: Settings) -> _Check:
+    from app.rendering import FMD_VERSION, ExportError, check_exports
 
     try:
-        settings = settings_for_policy(get_settings(), ocr_policy)
-        if inference and not settings.ocr.local_engine:
-            raise ValueError("--inference requires the focr backend or tesseract")
-        if inference:
-            health = asyncio.run(healthcheck_ocr_backend(settings=settings))
-            result, ok = asdict(health), health.healthy
-        else:
-            probe = asyncio.run(probe_ocr_backend(settings=settings))
-            result = asdict(probe)
-            ok = bool((probe.local_service or {}).get("binary_ready", True))
-    except ValueError as exc:
-        result, ok = {"error": str(exc)}, False
-    typer.echo(json.dumps(result, sort_keys=True))
+        await check_exports(settings.rendering)
+    except ExportError as exc:
+        missing = exc.code == "renderer_unavailable"
+        return _Check(
+            "Exports", None if missing else False,
+            "fmd is not installed; HTML and PDF export stay off" if missing else str(exc),
+            None if missing else f"Install fmd {FMD_VERSION} and point MDWB_FMD_EXECUTABLE at it.",
+        )
+    return _Check("Exports", True, f"fmd {FMD_VERSION} made an HTML page and a PDF")
+
+
+def _server_address(settings: APISettings) -> str:
+    """The API address without credentials or query, safe to print."""
+    parts = urlsplit(settings.base_url)
+    return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, "", ""))
+
+
+def _check_server(settings: APISettings) -> _Check:
+    address = _server_address(settings)
+    try:
+        httpx.get(f"{settings.base_url.rstrip('/')}/health", timeout=3).raise_for_status()
+    except (httpx.HTTPError, httpx.InvalidURL):
+        return _Check("Server", None, f"none at {address}; start one with: mdwb serve")
+    return _Check("Server", True, f"running at {address}")
+
+
+@cli.command()
+def doctor(
+    ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy", help="Check this OCR policy instead of the configured one."),
+    json_output: bool = typer.Option(False, "--json", help="Print the checks as JSON."),
+) -> None:
+    """Check that this machine can capture, read and export pages.
+
+    Starts the browser, reads a small test image and renders a test document. A
+    hosted OCR provider receives that one image. Exits 1 if a check fails.
+    """
+    import asyncio
+    import logging
+
+    # The result line names the cause; the log would repeat it for every retry.
+    logging.basicConfig(level=logging.ERROR)
+
+    async def machine() -> list[_Check]:
+        try:
+            # Importing the settings already evaluates them.
+            from app.ocr_policy import settings_for_policy
+            from app.settings import get_settings
+
+            settings = settings_for_policy(get_settings(), ocr_policy)
+        except ValueError as exc:
+            return [_Check("Settings", False, str(exc), "Correct the value in .env or the option.")]
+        return [
+            await _check_browser(settings), await _check_ocr(settings), await _check_exports(settings),
+        ]
+
+    checks = [*asyncio.run(machine()), _check_server(_load_env_settings())]
+    ok = all(check.ok is not False for check in checks)
+    if json_output:
+        typer.echo(json.dumps({"ok": ok, "checks": [asdict(check) for check in checks]}))
+    else:
+        for check in checks:
+            mark = {True: "✓", False: "✗", None: "-"}[check.ok]
+            typer.echo(f"{mark} {check.name:<8} {check.detail}")
+            if check.fix:
+                typer.echo(f"  {'':<8} {check.fix}")
+        typer.echo("This machine can capture pages." if ok else "Fix the lines marked ✗, then run: mdwb doctor")
     if not ok:
         raise typer.Exit(1)
 
@@ -455,7 +584,7 @@ class APISettings:
 
 def _load_cli_config() -> DecoupleConfig:
     """Read CLI configuration through decouple, including environment-only use."""
-    env_path = Path(".env")
+    env_path = config_root() / ".env"
     repository = RepositoryEnv(str(env_path)) if env_path.is_file() else RepositoryEmpty()
     return DecoupleConfig(repository)
 
@@ -465,7 +594,7 @@ def _load_env_settings() -> APISettings:
     return APISettings(
         base_url=config("API_BASE_URL", default="http://localhost:8000"),
         api_key=config("MDWB_API_KEY", default=None),
-        warning_log_path=Path(config("WARNING_LOG_PATH", default="ops/warnings.jsonl")),
+        warning_log_path=config_root() / config("WARNING_LOG_PATH", default="ops/warnings.jsonl"),
     )
 
 
@@ -1228,6 +1357,8 @@ def _iter_sse(response: httpx.Response) -> Iterable[Tuple[str, str]]:
 
 
 _TERMINAL_STATES = {"DONE", "FAILED", "CANCELLED"}
+# Keep-alives, provisional tile text and telemetry are for programs that read --raw.
+_RAW_ONLY_EVENTS = {"heartbeat", "markdown-reset", "markdown-chunk", "ocr_telemetry"}
 
 
 def _stream_job(
@@ -1387,6 +1518,8 @@ def _watch_job_events_pretty(
             typer.echo(line)
         elif not isinstance(entry, dict):
             console.print(line)
+        elif entry.get("event") in _RAW_ONLY_EVENTS:
+            pass
         elif entry.get("event") == "dom_assist":
             _print_dom_assist_event(entry)
         elif entry.get("event") == "seams":
@@ -1403,6 +1536,17 @@ def _watch_job_events_pretty(
                 if on_terminal:
                     on_terminal(state, snapshot)
                 return
+
+
+def _exit_unless_captured(state: str, snapshot: dict[str, Any] | None) -> None:
+    """End a command that waited for a capture the way the capture ended."""
+    if state == "DONE":
+        return
+    error = (snapshot or {}).get("error")
+    typer.echo(f"Capture {state.lower()}{f': {error}' if error else '.'}", err=True)
+    if state == "FAILED":
+        typer.echo("To check the browser and OCR, run this on the server: mdwb doctor", err=True)
+    raise typer.Exit(1)
 
 
 def _watch_events_with_fallback(
@@ -1683,27 +1827,30 @@ def fetch(
                 )
                 raise typer.Exit(1) from exc
             except (httpx.RequestError, ValueError, KeyboardInterrupt) as exc:
+                if isinstance(exc, httpx.ConnectError):
+                    typer.echo(
+                        f"No server answers at {_server_address(settings)}. "
+                        "Start one in another terminal with: mdwb serve", err=True,
+                    )
                 typer.echo(_uncertain_admission_message(admission_key), err=True)
                 raise typer.Exit(1) from exc
             typer.echo(f"Idempotency key: {admission_key}")
-            console.print(f"[green]Created job {job.get('id')}[/]")
-            _print_job(job)
-
-            job_id = job.get("id")
+            job_id = job["id"]
+            console.print(f"[green]Created job {job_id}[/]")
             if webhook_url:
                 typer.echo(f"Admission included {len(validated['webhooks'])} webhook(s).")
 
-        resume_marked = False
+        outcome: tuple[str, dict[str, Any] | None] | None = None
 
         def _handle_terminal(state: str, snapshot: dict[str, Any] | None) -> None:
-            nonlocal resume_marked
-            if resume_manager and state.upper() == "DONE" and not resume_marked:
+            nonlocal outcome
+            if resume_manager and state == "DONE" and outcome is None:
                 resume_manager.mark_complete(url)
-                resume_marked = True
+            outcome = state, snapshot
 
         progress_meter = _ProgressMeter() if progress_eta else None
 
-        if watch and job_id:
+        if watch:
             console.rule(f"Streaming {job_id}")
             _watch_events_with_fallback(
                 job_id,
@@ -1713,9 +1860,16 @@ def fetch(
                 interval=2.0,
                 raw=raw,
                 hooks=hook_map or None,
-                on_terminal=_handle_terminal if resume_manager else None,
+                on_terminal=_handle_terminal,
                 progress_meter=progress_meter,
                 client=shared_client,
+            )
+            if outcome is not None:
+                _exit_unless_captured(*outcome)
+        if not raw:
+            typer.echo(
+                f"Read the page with: mdwb jobs result {job_id}" if watch
+                else f"Follow it with: mdwb watch {job_id}"
             )
     finally:
         if shared_client is not None:
@@ -1884,14 +2038,23 @@ def watch(
     settings = _resolve_settings(api_base)
     hook_map = _parse_event_hooks(on_event)
     shared_client: httpx.Client | None = _client(settings) if reuse_session else None
+    outcome: tuple[str, dict[str, Any] | None] | None = None
+
+    def _handle_terminal(state: str, snapshot: dict[str, Any] | None) -> None:
+        nonlocal outcome
+        outcome = state, snapshot
+
     try:
         if follow and (after is not None or since):
             # A cursor can already include the final transition. Once the run
             # is terminal, only a finite journal read can still produce output.
             with _client_ctx_or_shared(shared_client, settings) as client:
-                snapshot = client.get(f"/jobs/{job_id}")
-                snapshot.raise_for_status()
-                follow = snapshot.json().get("state") not in _TERMINAL_STATES
+                response = client.get(f"/jobs/{job_id}")
+                response.raise_for_status()
+                current = response.json()
+                if current.get("state") in _TERMINAL_STATES:
+                    follow = False
+                    _handle_terminal(current["state"], current)
         _watch_events_with_fallback(
             job_id,
             settings,
@@ -1901,9 +2064,12 @@ def watch(
             interval=interval,
             raw=raw,
             hooks=hook_map or None,
+            on_terminal=_handle_terminal,
             progress_meter=_ProgressMeter() if progress_eta else None,
             client=shared_client,
         )
+        if outcome is not None:
+            _exit_unless_captured(*outcome)
     finally:
         if shared_client is not None:
             shared_client.close()

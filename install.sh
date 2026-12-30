@@ -11,7 +11,7 @@
 #   --dir=PATH            Installation directory (default: ./markdown_web_browser)
 #   --no-deps             Skip system dependency installation
 #   --no-browsers         Skip Playwright browser installation
-#   --ocr-key=KEY         Set OCR API key directly
+#   --ocr-key=KEY         Read pages with hosted olmOCR instead of Tesseract on this machine
 #   --help, -h            Show this help message
 
 set -euo pipefail
@@ -68,7 +68,7 @@ Options:
     --dir=PATH            Installation directory (default: $DEFAULT_INSTALL_DIR)
     --no-deps             Skip system dependency installation
     --no-browsers         Skip Playwright browser installation
-    --ocr-key=KEY         Set OCR API key directly
+    --ocr-key=KEY         Read pages with hosted olmOCR instead of Tesseract on this machine
     --help, -h            Show this help message
 
 Examples:
@@ -296,6 +296,13 @@ install_uv() {
     fi
 }
 
+# Tesseract reads captured pages on this machine, so a first capture needs no OCR account.
+# A system without the package can still use a hosted OCR service, so this never stops the install.
+install_tesseract() {
+    command_exists tesseract && return 0
+    "$@" || print_color "$YELLOW" "⚠ Tesseract could not be installed; captures will need an OCR key."
+}
+
 # Function to install system dependencies
 install_system_deps() {
     if [ "$INSTALL_DEPS" = false ]; then
@@ -313,7 +320,7 @@ install_system_deps() {
             # libvips comes with the Python environment (pyvips[binary]). Playwright's
             # own Node.js needs libatomic.so.1, which a minimal system doesn't have.
             if [ "$SKIP_CONFIRM" = false ]; then
-                read -p "Install system dependencies (git, libatomic1)? [Y/n] " -n 1 -r
+                read -p "Install system dependencies (git, libatomic1, tesseract-ocr)? [Y/n] " -n 1 -r
                 echo
                 if [[ ! $REPLY =~ ^[Yy]$ ]] && [ -n "$REPLY" ]; then
                     print_color "$YELLOW" "Skipping system dependencies"
@@ -321,9 +328,10 @@ install_system_deps() {
                 fi
             fi
 
-            print_color "$BLUE" "Installing git and libatomic1..."
+            print_color "$BLUE" "Installing git, libatomic1 and Tesseract..."
             run_apt_get update
             run_apt_get install -y git libatomic1
+            install_tesseract run_apt_get install -y tesseract-ocr
             ;;
 
         macos)
@@ -335,16 +343,19 @@ install_system_deps() {
 
             print_color "$BLUE" "Installing libvips via Homebrew..."
             brew install vips
+            install_tesseract brew install tesseract
             ;;
 
         redhat)
             print_color "$BLUE" "Installing libvips on RedHat-based system..."
             sudo yum install -y vips-devel git
+            install_tesseract sudo yum install -y tesseract
             ;;
 
         arch)
             print_color "$BLUE" "Installing libvips on Arch Linux..."
             sudo pacman -S --noconfirm libvips git
+            install_tesseract sudo pacman -S --noconfirm tesseract tesseract-data-eng
             ;;
 
         *)
@@ -578,8 +589,15 @@ setup_config() {
             print_color "$RED" "Error: installer residue in .env could not be repaired."
             return 1
         fi
-        if [ -n "$repaired" ]; then
-            print_color "$YELLOW" "$repaired"
+        # Earlier installers left OCR pointing at a server nobody runs, so no capture could finish.
+        local repaired_ocr
+        if ! repaired_ocr=$(uv run --frozen --python 3.13 python -m scripts.install_helpers repair-ocr-defaults); then
+            print_color "$RED" "Error: the OCR settings in .env could not be repaired."
+            return 1
+        fi
+        if [ -n "$repaired$repaired_ocr" ]; then
+            [ -z "$repaired" ] || print_color "$YELLOW" "$repaired"
+            [ -z "$repaired_ocr" ] || print_color "$YELLOW" "$repaired_ocr"
         else
             print_color "$GREEN" "✓ Preserved existing .env without modification"
         fi
@@ -600,6 +618,7 @@ setup_config() {
     if ! (
         umask 077
         MDWB_INSTALL_OCR_API_KEY="$OCR_API_KEY" uv run --frozen --python 3.13 python - <<'PY'
+import shutil
 from pathlib import Path
 from app.settings import load_config
 
@@ -608,6 +627,8 @@ template = Path(".env.example").read_text(encoding="utf-8")
 lines = template.splitlines()
 if key:
     lines = [f"OLMOCR_API_KEY={key}" if line.startswith("OLMOCR_API_KEY=") else line for line in lines]
+elif shutil.which("tesseract"):
+    lines = ["MDWB_OCR_BACKEND=tesseract" if line == "MDWB_OCR_BACKEND=auto" else line for line in lines]
 with Path(".env").open("x", encoding="utf-8") as stream:
     stream.write("\n".join(lines) + "\n")
 PY
@@ -616,7 +637,6 @@ PY
         return 1
     fi
     print_color "$GREEN" "✓ Created private .env from .env.example"
-    print_color "$YELLOW" "  Review OCR credentials and the exact CFT_VERSION/CFT_EXECUTABLE before capture."
 }
 
 # Function to run tests
@@ -680,20 +700,6 @@ PY
         all_passed=false
     fi
 
-    # Test environment configuration
-    if uv run --frozen --python 3.13 python - <<'PY'
-from app.settings import get_settings
-ocr = get_settings().ocr
-if not ocr.local_url and (not ocr.api_key or ocr.api_key == "sk-***"):
-    raise SystemExit("Configure a local OCR URL or a hosted OCR API key before capture.")
-print("OCR configuration is present; provider admission and output quality remain unverified.")
-PY
-    then
-        print_color "$GREEN" "✓ OCR configuration is present"
-    else
-        all_passed=false
-    fi
-
     if [ "$all_passed" = true ]; then
         return 0
     else
@@ -710,11 +716,9 @@ create_launcher() {
 #!/usr/bin/env bash
 # Markdown Web Browser CLI Launcher
 
-# Resolve the real location of this script, following symlinks, before locating
-# the bundled `scripts/` package. Deriving SCRIPT_DIR straight from
-# ${BASH_SOURCE[0]} would point at a symlink's own directory when the launcher
-# is invoked through one (e.g. ~/.local/bin/mdwb), and the relative
-# `-m scripts.mdwb_cli` import would fail with "No module named 'scripts'".
+# Resolve the real location of this script, following symlinks. Deriving
+# SCRIPT_DIR straight from ${BASH_SOURCE[0]} would point at a symlink's own
+# directory when the launcher is invoked through one (e.g. ~/.local/bin/mdwb).
 SOURCE="${BASH_SOURCE[0]}"
 while [ -L "$SOURCE" ]; do
     dir="$( cd -P "$( dirname "$SOURCE" )" >/dev/null 2>&1 && pwd )"
@@ -722,10 +726,11 @@ while [ -L "$SOURCE" ]; do
     [[ $SOURCE != /* ]] && SOURCE="$dir/$SOURCE"
 done
 SCRIPT_DIR="$( cd -P "$( dirname "$SOURCE" )" >/dev/null 2>&1 && pwd )"
-cd "$SCRIPT_DIR"
 
-# Ensure we're using the virtual environment
-exec uv run --frozen python -m scripts.mdwb_cli "$@"
+# Stay in the caller's directory, so that file arguments such as `--out page.pdf`
+# mean what they say, but take .env, job database and cache from this checkout.
+export MDWB_HOME="$SCRIPT_DIR"
+exec uv run --frozen --project "$SCRIPT_DIR" mdwb "$@"
 EOF
 
     chmod +x "$launcher_path"
@@ -865,38 +870,33 @@ main() {
     echo
     create_launcher
 
-    # Print success message
+    # Do for real what a capture needs: start the browser, read an image, render an export
     echo
-    print_color "$GREEN" "════════════════════════════════════════════════"
-    print_color "$GREEN" "   Installation Complete!                       "
-    print_color "$GREEN" "════════════════════════════════════════════════"
-    echo
-
-    # Get absolute install path for display
-    local abs_install_path
-    abs_install_path="$(pwd)"
-
-    print_color "$BLUE" "Quick Start:"
-    print_color "$BLUE" "  cd $abs_install_path"
-
-    print_color "$BLUE" "  # Start the API and browser UI"
-    print_color "$BLUE" "  uv run --frozen --python 3.13 python scripts/run_server.py --workers 1"
-    print_color "$BLUE" "  # In another terminal, submit your first capture"
-    print_color "$BLUE" "  uv run --frozen --python 3.13 python -m scripts.mdwb_cli fetch https://example.com --watch"
-    echo
-    print_color "$BLUE" "Or use the launcher:"
-    print_color "$BLUE" "  $abs_install_path/mdwb fetch https://example.com"
-    echo
-
-    if [ "$INSTALL_BROWSERS" = true ]; then
-        print_color "$BLUE" "Capture Browser Information:"
-        print_color "$BLUE" "  • CFT_VERSION requires an exact Chrome for Testing executable"
-        print_color "$BLUE" "  • Captures record the observed browser build and transport"
-        print_color "$BLUE" "  • Review CFT_EXECUTABLE, CFT_VERSION, and CFT_LABEL in your preserved configuration"
-        echo
+    print_color "$BLUE" "Checking whether this machine can capture pages..."
+    local headline="   Installation Complete!                       " color="$GREEN"
+    if ! ./mdwb doctor; then
+        headline="   Installed, but it can't capture pages yet    " color="$YELLOW"
     fi
 
-    print_color "$GREEN" "Happy browsing! 🎉"
+    echo
+    print_color "$color" "════════════════════════════════════════════════"
+    print_color "$color" "$headline"
+    print_color "$color" "════════════════════════════════════════════════"
+    echo
+
+    local mdwb=mdwb
+    command_exists mdwb || mdwb="$(pwd)/mdwb"
+
+    print_color "$BLUE" "Quick Start:"
+    print_color "$BLUE" "  # Start the server and its web page, http://localhost:8000"
+    print_color "$BLUE" "  $mdwb serve"
+    print_color "$BLUE" "  # In another terminal, capture your first page"
+    print_color "$BLUE" "  $mdwb fetch https://example.com --watch"
+    echo
+    print_color "$BLUE" "Settings: $(pwd)/.env"
+    print_color "$BLUE" "Other OCR engines, also for tables and complex layouts: see \"Choose how pages are read\""
+    print_color "$BLUE" "in the README."
+    echo
 }
 
 # Run main function

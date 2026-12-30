@@ -8,6 +8,8 @@ from typing import Optional
 import typer
 import uvicorn
 
+from app import config_root
+
 app = typer.Typer(
     help="Run the Markdown Web Browser FastAPI app with uvicorn or Granian.", add_completion=False
 )
@@ -73,6 +75,8 @@ def serve(  # type: ignore[no-untyped-def]
 ) -> None:
     """Launch the FastAPI app using the requested runtime."""
 
+    # Data files and auto-reload belong to the checkout, wherever `mdwb serve` was typed.
+    os.chdir(config_root())
     server_impl = (server or _server_default()).lower()
     if server_impl not in {"uvicorn", "granian"}:
         raise typer.BadParameter("server must be 'uvicorn' or 'granian'", param_hint="--server")

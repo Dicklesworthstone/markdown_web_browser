@@ -11,7 +11,7 @@ from typing import Final
 
 from decouple import Config as DecoupleConfig, RepositoryEmpty, RepositoryEnv
 
-from app import bundled_path
+from app import bundled_path, config_root
 from app.schemas import ConcurrencyWindow, ManifestEnvironment, ViewportSettings
 
 LOGGER = logging.getLogger(__name__)
@@ -299,7 +299,7 @@ class Settings:
 def load_config(env_path: str = ".env") -> DecoupleConfig:
     """Return a python-decouple config anchored to the repository .env file."""
 
-    target = Path(env_path)
+    target = config_root() / env_path
     if not target.exists():
         fallback = (
             target.with_suffix(target.suffix + ".example")
@@ -437,6 +437,7 @@ def get_settings(env_path: str = ".env") -> Settings:
     """Load and memoize structured settings for the current process."""
 
     cfg = load_config(env_path)
+    root = config_root()
 
     viewport_width = _int(cfg, "CAPTURE_VIEWPORT_WIDTH", default=1280)
     viewport_height = _int(cfg, "CAPTURE_VIEWPORT_HEIGHT", default=2000)
@@ -448,8 +449,8 @@ def get_settings(env_path: str = ".env") -> Settings:
     max_viewport_sweeps = _int(cfg, "MAX_VIEWPORT_SWEEPS", default=200)
     long_side_px = _int(cfg, "CAPTURE_LONG_SIDE_PX", default=1288)
     shrink_retry_limit = _int(cfg, "SCROLL_SHRINK_RETRIES", default=2)
-    blocklist_path = Path(
-        cfg("BLOCKLIST_PATH", default=str(bundled_path("config") / "blocklist.json"))
+    blocklist_path = root / cfg(
+        "BLOCKLIST_PATH", default=str(bundled_path("config") / "blocklist.json")
     )
     mask_selectors = _csv_tuple(cfg, "SCREENSHOT_MASK_SELECTORS")
     screenshot_hash = _derive_screenshot_hash(
@@ -606,10 +607,10 @@ def get_settings(env_path: str = ".env") -> Settings:
         prometheus_port=_int(cfg, "PROMETHEUS_PORT", default=9000),
         htmx_sse_heartbeat_ms=_int(cfg, "HTMX_SSE_HEARTBEAT_MS", default=4000),
     )
-    cache_root = Path(cfg("CACHE_ROOT", default=".cache"))
+    cache_root = root / cfg("CACHE_ROOT", default=".cache")
     storage = StorageSettings(
         cache_root=cache_root,
-        db_path=Path(cfg("RUNS_DB_PATH", default="runs.db")),
+        db_path=root / cfg("RUNS_DB_PATH", default="runs.db"),
         profiles_root=cache_root / "profiles",
     )
     warning_settings = WarningSettings(
@@ -629,7 +630,7 @@ def get_settings(env_path: str = ".env") -> Settings:
         log_events=_bool(cfg, "DEDUP_LOG_EVENTS", default=True),
     )
     logging_settings = LoggingSettings(
-        warning_log_path=Path(cfg("WARNING_LOG_PATH", default="ops/warnings.jsonl")),
+        warning_log_path=root / cfg("WARNING_LOG_PATH", default="ops/warnings.jsonl"),
     )
     webhook_secret = cfg("WEBHOOK_SECRET", default="mdwb-dev-webhook")
     server_runtime = cfg("MDWB_SERVER_IMPL", default="uvicorn").lower()

@@ -282,6 +282,8 @@ def test_settings_ocr_alias_fallback_and_decouple_helpers(tmp_path) -> None:
 
 
 def test_declared_model_policy_changes_provider_limits_and_capture_size(monkeypatch):
+    from dataclasses import replace
+
     from app import ocr_policy
     from app.jobs import _build_capture_config, _build_cache_seed
     from app.schemas import JobCreateRequest
@@ -309,6 +311,22 @@ def test_declared_model_policy_changes_provider_limits_and_capture_size(monkeypa
         JobCreateRequest(url=request.url, ocr_policy=fp16.ocr.model), fp16
     )
     assert other_config.long_side_px == 1288
+    # Tesseract reads the captured pixels: an unscaled 1280-pixel viewport at DPR 2.
+    local = get_settings()
+    local = replace(local, ocr=replace(local.ocr, focr_model="unlimited-ocr"))
+    for engine, density, size, expected in (
+        ("tesseract", None, None, 2560),
+        ("tesseract", 1, None, 1288),
+        ("tesseract", None, 900, 900),
+        ("focr", None, None, 1288),
+    ):
+        sized = _build_capture_config(
+            JobCreateRequest(
+                url=request.url, ocr_policy=engine, device_scale_factor=density, long_side_px=size
+            ),
+            ocr_policy.settings_for_policy(local, engine),
+        )
+        assert sized.long_side_px == expected
     assert _build_cache_seed(config=config, settings=settings) != _build_cache_seed(
         config=other_config, settings=fp16
     )

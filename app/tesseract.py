@@ -245,19 +245,36 @@ async def _command(
     return output
 
 
+def _tessdata(binary: str, languages: set[str]) -> Path:
+    """Find the folder whose languages Tesseract 4 listed; only version 5 prints its name."""
+    share = Path(binary).resolve().parent.parent / "share"
+    # Upstream, Ubuntu 22.04 and Debian 11, Enterprise Linux 9.
+    folders = ("tessdata", "tesseract-ocr/4.00/tessdata", "tesseract/tessdata")
+    top_level = {name for name in languages if "/" not in name}
+    matches = [
+        folder for folder in (share / name for name in folders)
+        if {path.stem for path in folder.glob("*.traineddata")} == top_level
+    ]
+    if len(matches) != 1:
+        raise TesseractError("The language folder of this Tesseract could not be found")
+    return matches[0]
+
+
 def _identity(
     binary: str, version: str, language: str, listing: bytes, stopped: threading.Event
 ) -> str:
     """Bind local checkpoints to installed files, preserving language priority."""
     rows = listing.decode("utf-8").splitlines()
     header = rows[0] if rows else ""
-    match = re.fullmatch(r'List of available languages in "([^"]+)" \((\d+)\):', header)
-    if not match or not Path(match[1]).is_absolute() or int(match[2]) != len(rows) - 1:
+    match = re.fullmatch(r'List of available languages(?: in "([^"]+)")? \((\d+)\):', header)
+    if not match or int(match[2]) != len(rows) - 1:
         raise TesseractError("Unrecognized Tesseract language inventory")
     names = language.split("+")
     if not set(names).issubset(rows[1:]):
         raise TesseractError("Requested Tesseract language is not installed")
-    root = Path(match[1])
+    root = Path(match[1]) if match[1] else _tessdata(binary, set(rows[1:]))
+    if not root.is_absolute():
+        raise TesseractError("Unrecognized Tesseract language inventory")
     digest = hashlib.sha256(f"mdwb.tesseract.v1\0{version}\0{language}\0".encode())
     for path in [Path(binary), *(root / f"{name}.traineddata" for name in names)]:
         if not path.is_file():

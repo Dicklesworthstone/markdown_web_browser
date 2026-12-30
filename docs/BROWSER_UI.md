@@ -355,9 +355,9 @@ instead of submitting a web search through the address bar.
 - Check server logs for stuck jobs
 
 ### "Invalid or revoked API key" Error
-- OCR API key is missing or invalid
-- Check `.env` file for `OLMOCR_API_KEY`
-- Verify key has sufficient quota
+- The hosted OCR service refused the key; run `mdwb doctor` on the server to see its answer
+- Check `.env` file for `OLMOCR_API_KEY` and verify the key has sufficient quota
+- Or read pages on the server itself with `MDWB_OCR_BACKEND=tesseract`
 
 ### Blank Page After Loading
 - Check browser console for JavaScript errors

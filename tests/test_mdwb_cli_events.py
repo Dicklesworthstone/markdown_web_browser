@@ -458,6 +458,7 @@ def test_cli_watch_invokes_fallback_with_hooks(monkeypatch):
         interval,
         raw,
         hooks,
+        on_terminal,
         progress_meter,
         client,
         after,

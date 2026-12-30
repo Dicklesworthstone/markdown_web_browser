@@ -292,8 +292,8 @@ mdwb jobs embeddings search <id> --vector @query.vec.json
 ## 12. Invariants (read these)
 
 - `cache_key` = `url + CfT + viewport + DSF + OCR model + profile_id` (content-addressed; identical requests return instantly)
-- Default OCR model: `olmOCR-2-7B-1025-FP8` (hosted); local vLLM/SGLang supported
-- `long_side_px` = 1288, `viewport_overlap_px` = 120
+- OCR: Tesseract on the server after a default install; `olmOCR-2-7B-1025-FP8` (hosted) with a key; local vLLM/SGLang supported
+- `long_side_px` = 1288 (2560 for Tesseract), `viewport_overlap_px` = 120
 - Embedding dim = 1536 (float32)
 - CfT (Chrome for Testing) is pinned; reduced motion + animations frozen for determinism
 - Rate limit 429: honor `Retry-After` (2-4 s)
@@ -306,7 +306,7 @@ mdwb jobs embeddings search <id> --vector @query.vec.json
 | 409 | duplicate cache_key under active run | Wait for the active run or pass `reuse_cache=false` |
 | 422 | URL validation failed | Must be `http://` or `https://`; non-empty; valid domain |
 | 429 | rate limit | Honor `Retry-After`; for big batches add `crawl_delay_ms` or stagger |
-| 500 | OCR backend unreachable | Check `mdwb diag` + `mdwb jobs ocr-metrics ID`; or set `OCR_LOCAL_URL` for local |
+| 500 | OCR backend unreachable | Run `mdwb doctor` on the server; it sends a test image through the engine and names the fix |
 | 502 | host unreachable (during capture) | Network; retry with `reuse_cache=true` once the host recovers |
 
 ## 15. Round-4 surfaces (new in this round)

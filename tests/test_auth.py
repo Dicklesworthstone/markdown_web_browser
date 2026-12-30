@@ -764,7 +764,8 @@ def test_cli_exports_owned_history_of_active_job_without_waiting(secured_api, mo
     resumed = runner.invoke(mdwb_cli.cli, [
         "watch", job_id, "--raw", "--after", str(final[-1]["sequence"]),
     ])
-    assert resumed.exit_code == 0 and resumed.stdout == ""
+    assert resumed.exit_code == 1 and resumed.stdout == ""
+    assert "Capture cancelled" in resumed.stderr
 
     client.headers[settings.API_KEY_HEADER] = bob
     denied = runner.invoke(mdwb_cli.cli, ["events", job_id])

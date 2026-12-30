@@ -206,6 +206,35 @@ async def test_identity_binds_executable_version_language_order_and_selected_mod
 
 
 @pytest.mark.parametrize(
+    "folder", ["tessdata", "tesseract-ocr/4.00/tessdata", "tesseract/tessdata"]
+)
+async def test_identity_finds_the_languages_of_tesseract_4(tmp_path, folder):
+    """Ubuntu 22.04 and Enterprise Linux 9 ship 4.1.1, which lists languages without their folder."""
+    bin_folder, languages = tmp_path / "bin", tmp_path / "share" / folder
+    bin_folder.mkdir()
+    languages.mkdir(parents=True)
+    for name in ("eng", "osd"):
+        (languages / f"{name}.traineddata").write_text(name)
+    binary = program(
+        bin_folder,
+        """
+        if sys.argv[1:] == ["--version"]:
+            print("tesseract 4.1.1")
+        else:
+            print("List of available languages (3):", "eng", "osd", "script/Latin", sep="\\n")
+        """,
+    )
+
+    version, first = await probe_identity(executable=binary, language="eng")
+    assert version == "4.1.1"
+    (languages / "eng.traineddata").write_text("updated")
+    assert (await probe_identity(executable=binary, language="eng"))[1] != first
+    (languages / "deu.traineddata").write_text("never listed by this program")
+    with pytest.raises(TesseractError, match="folder"):
+        await probe_identity(executable=binary, language="eng")
+
+
+@pytest.mark.parametrize(
     "language",
     [
         "",

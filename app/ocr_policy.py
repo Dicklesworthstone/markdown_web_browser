@@ -81,7 +81,10 @@ def settings_for_policy(settings: Settings, name: str | None) -> Settings:
         return settings
     policy = resolve_model_policy(name)
     if settings.ocr.local_engine and policy.key != settings.ocr.backend:
-        raise ValueError(f"The server is configured for local {settings.ocr.backend} captures only")
+        raise ValueError(
+            f"The server is configured for local {settings.ocr.backend} captures only; "
+            "MDWB_OCR_BACKEND=auto allows other engines"
+        )
     if policy.key == "tesseract":
         return replace(settings, ocr=settings.ocr.for_tesseract())
     if policy.key == "focr":

@@ -629,6 +629,68 @@ def test_fetch_retries_lost_combined_admission_with_one_key(admission_http):
     assert all(client.is_closed for client in clients)
 
 
+@pytest.mark.parametrize("raw", [False, True])
+@pytest.mark.parametrize("command", [["fetch", "https://example.org", "--watch"], ["watch", "job-7"]])
+@pytest.mark.parametrize(("state", "exit_code"), [("DONE", 0), ("FAILED", 1), ("CANCELLED", 1)])
+def test_waiting_for_a_capture_ends_like_the_capture(admission_http, state, exit_code, command, raw):
+    error = "OCR could not read the page" if state == "FAILED" else None
+    events = [
+        {"event": "snapshot", "sequence": 0, "snapshot": {"state": "OCR_WAITING"}},
+        {"event": "heartbeat", "data": {"count": 1}},
+        {"event": "markdown-chunk", "sequence": 1, "data": {"markdown": "provisional text"}},
+        {"event": "snapshot", "sequence": 2, "snapshot": {"state": state, "error": error}},
+    ]
+
+    def serve(request):
+        if request.url.path == "/jobs":
+            return httpx.Response(202, json={"id": "job-7", "state": "QUEUED"})
+        assert request.url.path == "/jobs/job-7/events"
+        return httpx.Response(200, text="".join(json.dumps(event) + "\n" for event in events))
+
+    admission_http(serve)
+    result = runner.invoke(mdwb_cli.cli, [*command, *(["--raw"] if raw else [])])
+    assert result.exit_code == exit_code, (result.output, result.exception)
+    for noise in ("heartbeat", "provisional text"):
+        assert (noise in result.stdout) is raw
+    told_how_to_read = command[0] == "fetch" and state == "DONE" and not raw
+    assert ("mdwb jobs result job-7" in result.stdout) is told_how_to_read
+    assert (f"Capture {state.lower()}" in result.stderr) is (state != "DONE")
+    if error:
+        assert f"Capture failed: {error}" in result.stderr
+
+
+@pytest.mark.parametrize(("extra", "exit_code"), [(["--after", "2"], 1), (["--once"], 0)])
+def test_watching_a_failed_capture_later(admission_http, extra, exit_code):
+    """A cursor past the end still reports the failure; `--once` only prints the history."""
+    failed = {"id": "job-7", "state": "FAILED", "error": "OCR could not read the page"}
+
+    def serve(request):
+        if request.url.path == "/jobs/job-7":
+            return httpx.Response(200, json=failed)
+        assert request.url.path == "/jobs/job-7/events.json"
+        events = [] if "after" in request.url.params else [{"event": "snapshot", "sequence": 2, "snapshot": failed}]
+        return httpx.Response(200, json={"events": events})
+
+    admission_http(serve)
+    result = runner.invoke(mdwb_cli.cli, ["watch", "job-7", *extra])
+    assert result.exit_code == exit_code, (result.output, result.exception)
+    assert ("Capture failed: OCR could not read the page" in result.stderr) is bool(exit_code)
+
+
+def test_fetch_without_a_server_says_how_to_start_one(admission_http):
+    def serve(request):
+        raise httpx.ConnectError("Connection refused", request=request)
+
+    admission_http(serve)
+    result = runner.invoke(mdwb_cli.cli, [
+        "fetch", "https://example.org", "--api-base", "http://alice:secret@localhost:8000/?token=secret",
+    ])
+    assert result.exit_code == 1
+    assert "No server answers at http://localhost:8000/. " in result.stderr
+    assert "mdwb serve" in result.stderr and "--idempotency-key" in result.stderr
+    assert "secret" not in result.output
+
+
 def test_fetch_resume_recovers_lost_receipt_across_invocations_and_preserves_done_skip(
     admission_http, monkeypatch, tmp_path,
 ):
@@ -693,7 +755,8 @@ def test_fetch_resume_recovers_terminal_failure_until_explicit_new_key(
     arguments = ["fetch", "https://example.org", "--resume", "--resume-root", str(tmp_path)]
     for extra in ([], [], ["--idempotency-key", "intentional-new-capture"]):
         result = runner.invoke(mdwb_cli.cli, [*arguments, *extra])
-        assert result.exit_code == 0, (result.output, result.exception)
+        assert result.exit_code == 1, (result.output, result.exception)
+        assert f"Capture {terminal.lower()}" in result.stderr
     assert len(calls) == 3 and len(admissions) == 2
     assert watched == ["job-1", "job-1", "job-2"]
     assert not (tmp_path / "done_flags" / f"done_{mdwb_cli._resume_hash('https://example.org')}.flag").exists()

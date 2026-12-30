@@ -357,6 +357,43 @@ def _response(job_id: str, receipt: ExportReceipt, reused: bool) -> ExportRespon
     )
 
 
+async def _renderer(settings: RenderingSettings) -> str:
+    """Return the installed fmd, refusing any release these exports weren't verified with."""
+    executable = shutil.which(settings.executable)
+    if executable is None:
+        raise ExportError(503, "renderer_unavailable", f"Install fmd {FMD_VERSION} and configure MDWB_FMD_EXECUTABLE to enable exports.")
+    executable = str(Path(executable).resolve())
+    version, _ = await _command(executable, ["--version"], b"", 1024)
+    if version.strip() != f"fmd {FMD_VERSION}".encode():
+        raise ExportError(503, "renderer_version", f"Exports require the verified fmd {FMD_VERSION} renderer.")
+    return executable
+
+
+async def _render(
+    executable: str, markdown: bytes, digest: str, format: ExportFormat
+) -> tuple[bytes, bytes]:
+    content, diagnostics = await _command(executable, [
+        "--no-config", "render", "-", "--to", format, "--out", "-",
+        "--no-remote-images", "--max-input-bytes", str(MAX_INPUT_BYTES), "--json",
+    ], markdown, MAX_OUTPUT_BYTES)
+    content = _document(content, format, digest)
+    if len(content) > MAX_OUTPUT_BYTES:
+        raise ExportError(422, "render_limit", "The rendered document exceeds its output limit.")
+    return content, diagnostics
+
+
+async def check_exports(settings: RenderingSettings) -> None:
+    """Render a small page to HTML and PDF, raising ExportError when either fails."""
+    markdown = b"# Export check\n\nInvoice 7319\n"
+    try:
+        async with asyncio.timeout(settings.timeout_seconds):
+            executable = await _renderer(settings)
+            for format in ("html", "pdf"):
+                await _render(executable, markdown, _digest(markdown), format)
+    except TimeoutError as exc:
+        raise ExportError(504, "render_timeout", "fmd did not finish in time.") from exc
+
+
 async def export_job(
     store: Store, job_id: str, request: ExportRequest, settings: RenderingSettings
 ) -> ExportResponse:
@@ -370,20 +407,8 @@ async def export_job(
             existing = await _drained(asyncio.create_task(asyncio.to_thread(_existing, source, request.format)))
             if existing is not None:
                 return _response(job_id, existing[1], True)
-            executable = shutil.which(settings.executable)
-            if executable is None:
-                raise ExportError(503, "renderer_unavailable", f"Install fmd {FMD_VERSION} and configure MDWB_FMD_EXECUTABLE to enable exports.")
-            executable = str(Path(executable).resolve())
-            version, _ = await _command(executable, ["--version"], b"", 1024)
-            if version.strip() != f"fmd {FMD_VERSION}".encode():
-                raise ExportError(503, "renderer_version", f"Exports require the verified fmd {FMD_VERSION} renderer.")
-            content, diagnostics = await _command(executable, [
-                "--no-config", "render", "-", "--to", request.format, "--out", "-",
-                "--no-remote-images", "--max-input-bytes", str(MAX_INPUT_BYTES), "--json",
-            ], source.markdown, MAX_OUTPUT_BYTES)
-            content = _document(content, request.format, source.sha256)
-            if len(content) > MAX_OUTPUT_BYTES:
-                raise ExportError(422, "render_limit", "The rendered document exceeds its output limit.")
+            executable = await _renderer(settings)
+            content, diagnostics = await _render(executable, source.markdown, source.sha256, request.format)
             receipt = ExportReceipt(
                 format=request.format, source_sha256=source.sha256, source_bytes=len(source.markdown),
                 sha256=_digest(content), size_bytes=len(content), warnings=_warnings(diagnostics),

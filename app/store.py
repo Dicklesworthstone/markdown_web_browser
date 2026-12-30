@@ -36,6 +36,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlmodel import Field, Session, SQLModel, col, create_engine, select
 from sqlmodel.sql.expression import SelectOfScalar
 
+from app import config_root
 from app.cache import normalize_capture_url
 from app.tiler import TileSlice
 
@@ -527,9 +528,11 @@ class StorageConfig:
     @classmethod
     def from_env(cls) -> StorageConfig:
         cfg = load_config()
-        cache_root = Path(cfg("CACHE_ROOT", default=".cache"))
-        db_path = Path(cfg("RUNS_DB_PATH", default="runs.db"))
-        return cls(cache_root=cache_root, db_path=db_path)
+        root = config_root()
+        return cls(
+            cache_root=root / cfg("CACHE_ROOT", default=".cache"),
+            db_path=root / cfg("RUNS_DB_PATH", default="runs.db"),
+        )
 
 
 def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

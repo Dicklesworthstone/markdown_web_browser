@@ -7,8 +7,18 @@ All notable changes to [Markdown Web Browser](https://github.com/Dicklesworthsto
 ## [Unreleased]
 
 ### Installation
+- **A new install can capture pages**: `install.sh` installs Tesseract and selects it unless you pass `--ocr-key`. Until now the settings pointed OCR at `http://localhost:8001`, where nothing runs, so every capture failed. Rerunning the installer repairs an untouched `.env` and keeps the original as `.env.bak-ocr-<timestamp>`; if you run your own server, set `OCR_LOCAL_URL`.
+- **`mdwb` works from any folder**: file arguments such as `--out page.pdf` now mean the folder you are in. Settings, job database and cache stay with the checkout.
 - **Ready-made libvips**: `pyvips[binary]` brings libvips with the Python packages, so `install.sh` on Ubuntu and Debian and the `Dockerfile` no longer install `libvips-dev` (277 packages on a new Ubuntu 26.04 server) or compile `pyvips`.
 - **Chrome for Testing 159.0.8154.112, also on ARM**: the installer and the `Dockerfile` fetch a verified build on x86_64 and aarch64. The previous pin, 130.0.6723.69, had no ARM build, so installs on ARM servers failed. An existing `.env` keeps the version it names; set `CFT_VERSION=chrome-159.0.8154.112` there and rerun `install.sh` to move to the new one.
+
+### Tesseract
+- **Reads pages at full resolution**: tiles were shrunk to half size for vision models first. On jeffreysprompts.com it now finds 96% of the page's words instead of 89%.
+- **Works with Tesseract 4.1.1**, the version of Ubuntu 22.04 and Enterprise Linux 9. Every capture there failed with "Unrecognized Tesseract language inventory".
+
+### Command line
+- **`mdwb doctor`** replaces `mdwb ocr-doctor`: it starts the browser, sends a test image through the configured OCR engine, renders an export and says how to fix what fails.
+- **`mdwb fetch --watch` and `mdwb watch` exit 1 when the capture fails** or is cancelled, and print the reason. They exited 0 before, so scripts took a failed capture for a good one. Heartbeats and provisional text appear only with `--raw`.
 
 ---
 

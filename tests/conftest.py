@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -11,6 +12,10 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.append(str(ROOT))
+
+# The checkout's own .env selects an OCR engine, Tesseract after a default install.
+# Tests choose theirs; the environment takes precedence over .env.
+os.environ["MDWB_OCR_BACKEND"] = "auto"
 
 
 @pytest.hookimpl(tryfirst=True)

@@ -99,16 +99,16 @@ This screenshot from Finviz shows a financial visualization dashboard with vario
 
 ## Read screenshots and scanned PDFs with local CPU OCR
 
-Install Tesseract 5 and its English language pack on each capture worker, or use the
-Docker image. Check the installation on the worker, then submit a capture to the running API.
+The installer and the Docker image include Tesseract and its English language pack.
+Check the installation on the worker, then submit a capture to the running API.
 
 ```sh
-mdwb ocr-doctor --ocr-policy tesseract --inference
+mdwb doctor --ocr-policy tesseract
 mdwb fetch https://example.org --ocr-policy tesseract --watch
 mdwb fetch https://example.org/report.pdf --capture-mode pdf --ocr-policy tesseract --watch
 ```
 
-The check verifies the executable and language files and reads a generated test image.
+The check starts the browser and reads a generated test image with Tesseract.
 Set `MDWB_TESSERACT_LANGUAGE=eng+deu` for installed English and German packs.
 Set `MDWB_OCR_BACKEND=tesseract` on the API and workers to require this engine.
 Local OCR sends no tiles to a hosted provider. Fetching the original URL still uses
@@ -232,20 +232,39 @@ curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/markdown_web_brow
 
 1. **Checks your system** - Detects your OS (Ubuntu/Debian, macOS, RHEL, Arch)
 2. **Installs uv package manager** - The modern Python package manager from Astral
-3. **Installs system dependencies** - Git and `libatomic1` on Ubuntu and Debian, where libvips (image processing library) comes ready-made with the Python packages; on macOS, RHEL and Arch it installs libvips itself
+3. **Installs system dependencies** - Tesseract, which reads the captured pages on your machine; Git and `libatomic1` on Ubuntu and Debian, where libvips (image processing library) comes ready-made with the Python packages; on macOS, RHEL and Arch it installs libvips itself
 4. **Clones the repository** - Downloads the latest Markdown Web Browser code
 5. **Sets up Python 3.13 environment** - Creates isolated virtual environment with all dependencies
 6. **Installs Playwright browsers** - Downloads Chrome for Testing with bot detection evasion built-in
 7. **Configures environment** - Sets up `.env` file with default settings
-8. **Runs verification tests** - Ensures everything is working correctly
-9. **Creates launcher script** - Provides a convenient `mdwb` command for CLI usage
+8. **Creates launcher script** - Provides a convenient `mdwb` command for CLI usage
+9. **Runs `mdwb doctor`** - Starts the browser and reads a test image, so you know whether captures will work
+
+Then start the server and capture your first page from a second terminal:
+
+```bash
+mdwb serve
+mdwb fetch https://example.com --watch
+```
+
+### Choose how pages are read
+
+| Engine | Set up | Good for |
+|---|---|---|
+| Tesseract (default) | Nothing; it runs on your CPU | Plain text, no account, nothing leaves your machine |
+| Hosted olmOCR | Install with `--ocr-key=KEY`, or set `OLMOCR_API_KEY` and `MDWB_OCR_BACKEND=auto` in `.env` | Tables, complex layouts |
+| Your own olmOCR server | `OCR_LOCAL_URL=http://localhost:8001` and `MDWB_OCR_BACKEND=auto` | The same on your GPU |
+| OpenAI, Anthropic, Gemini | [Native providers](docs/config.md) and `MDWB_OCR_BACKEND=auto` | Accounts you already have |
+
+Run `mdwb doctor` after a change. It sends a small test image through the engine you chose
+and says what to fix if that fails.
 
 For interactive installation or custom options:
 ```bash
 # Interactive mode (prompts for each step)
 curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/markdown_web_browser/main/install.sh | bash
 
-# Custom directory with OCR API key
+# Custom directory, pages read by hosted olmOCR
 curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/markdown_web_browser/main/install.sh | bash -s -- \
   --dir=/opt/mdwb --ocr-key=sk-YOUR-API-KEY
 
@@ -266,8 +285,8 @@ curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/markdown_web_brow
    - CLI + API - Programmatic access for automation and agents
 2. FastAPI `/jobs` endpoint enqueues a capture via the `JobManager`.
 3. Playwright (Chromium CfT, viewport 1280×2000, DPR 2, reduced motion) performs a deterministic viewport sweep.
-4. `pyvips` slices sweeps into ≤1288 px tiles with ≈120 px overlap; each tile carries offsets, DPR, hashes.
-5. The OCR client submits tiles (HTTP/2) to hosted or local olmOCR, with retries + concurrency autotune.
+4. `pyvips` slices sweeps into ≤1288 px tiles (2560 px for Tesseract) with ≈120 px overlap; each tile carries offsets, DPR, hashes.
+5. The OCR client reads tiles with Tesseract or submits them (HTTP/2) to hosted or local olmOCR, with retries + concurrency autotune.
 6. Stitcher merges Markdown, aligns headings with the DOM outline, trims overlaps via SSIM + fuzzy text comparisons, injects provenance comments (with tile metadata + highlight links), and builds the Links Appendix.
 7. `Store` writes artifacts under a content-addressed path and updates sqlite + sqlite-vec metadata for embeddings search.
 8. `/jobs/{id}`, `/jobs/{id}/stream`, `/jobs/{id}/events`, `/jobs/{id}/links.json`, etc., feed all UI layers (Browser UI, Dashboard, CLI) with consistent data.
@@ -395,10 +414,10 @@ and the hash of the page image. See the [API limits](docs/api.md#capturing-pdf-d
    - Python 3.13, uv ≥0.8, and the system deps Playwright requires.
    - Sync the Python 3.13 environment: `uv sync --locked --python 3.13`. Use `uv run --frozen mdwb` to invoke the installed CLI from the checkout.
    - Install bundled Chromium/system dependencies with `uv run playwright install chromium --with-deps`. Separately install the exact [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) build selected by `CFT_VERSION` and set `CFT_EXECUTABLE`; the capture adapter verifies the observed build. On Linux (x86_64 and ARM), `install.sh` does this for the default `chrome-159.0.8154.112` pin (`python -m scripts.install_helpers install-cft`), checking the archive against the same SHA-256 as the Dockerfile.
-   - Optional (GPU/olmOCR power users): run `scripts/setup_olmocr_cuda12.sh` to provision CUDA 12.6 + the local vLLM toolchain described in `docs/olmocr_cli_tool_documentation.md`.
+   - Optional (GPU/olmOCR power users): run `scripts/setup_olmocr_cuda12.sh` to provision CUDA 12.6 + the local vLLM toolchain described in `docs/olmocr_cli_tool_documentation.md`, then set `OCR_LOCAL_URL=http://localhost:8001`.
 2. **Configure environment**
    - Create `.env` from `.env.example` only if it does not exist; preserve existing configuration.
-   - Fill in OCR creds, `API_BASE_URL`, CfT label/build, screenshot style hash overrides, webhook secret, etc.
+   - [Choose how pages are read](#choose-how-pages-are-read) and fill in `API_BASE_URL`, CfT label/build, screenshot style hash overrides, webhook secret, etc.
    - Settings are loaded exclusively via `python-decouple` (`app/settings.py`), so keep `.env` private.
    - Capture/webhook destinations default to public networks. Private fixtures or intranet sites require server-owned network grants; see [network configuration](docs/config.md#api-access).
 3. **Run the API/UI**
@@ -543,9 +562,9 @@ reprocessing inherit the source choice unless overridden. Worker admission
 rotates among ready queues, and existing captures are not interrupted.
 
 ## Prerequisites & environment
-- **Chrome for Testing pin:** Install the exact `CFT_VERSION` build from [official CfT artifacts](https://github.com/GoogleChromeLabs/chrome-for-testing). Set `CFT_EXECUTABLE` to its executable, or on Linux place it at `~/.cache/mdwb/cft/<four-part-build>/chrome-linux64/chrome` (`chrome-linux-arm64/chrome` on ARM). The capture launcher refuses missing or mismatched builds before OCR; stock Chrome is a separate, explicitly unqualified channel. `.env` remains operator-owned; the installer only removes the colored log lines that installers before 2026-10-14 wrote into it (and resets the `CFT_VERSION` they garbled to the pin), keeping the original as `.env.bak-legacy-cft-<timestamp>`.
+- **Chrome for Testing pin:** Install the exact `CFT_VERSION` build from [official CfT artifacts](https://github.com/GoogleChromeLabs/chrome-for-testing). Set `CFT_EXECUTABLE` to its executable, or on Linux place it at `~/.cache/mdwb/cft/<four-part-build>/chrome-linux64/chrome` (`chrome-linux-arm64/chrome` on ARM). The capture launcher refuses missing or mismatched builds before OCR; stock Chrome is a separate, explicitly unqualified channel. `.env` remains operator-owned; the installer only removes the colored log lines that installers before 2026-10-14 wrote into it (and resets the `CFT_VERSION` they garbled to the pin), keeping the original as `.env.bak-legacy-cft-<timestamp>`, and clears the `OCR_LOCAL_URL=http://localhost:8001` that installers before 2026-12-30 wrote when no server runs there (selecting Tesseract if no other OCR is set up), keeping the original as `.env.bak-ocr-<timestamp>`.
 - **Transport + viewport:** Defaults (`PLAYWRIGHT_TRANSPORT=cdp`, viewport 1280×2000, DPR 2) live in `app/settings.py` and must align with PLAN §§3, 19.
-- **OCR credentials:** `OLMOCR_SERVER`, `OLMOCR_API_KEY`, and `OLMOCR_MODEL` are required unless you point at `OCR_LOCAL_URL`.
+- **OCR credentials:** Tesseract and FrankenOCR need none. Hosted olmOCR needs `OLMOCR_SERVER`, `OLMOCR_API_KEY` and `OLMOCR_MODEL`; your own server needs `OCR_LOCAL_URL`.
 - **Warning log + blocklist:** Keep `WARNING_LOG_PATH` and `BLOCKLIST_PATH` writable so scroll/overlay incidents are persisted (`docs/config.md` documents every field).
 - **Image library:** The pyvips-based tiler uses the libvips that `uv sync` installs with `pyvips[binary]`; you don't need a system package. `scripts/run_checks.sh` requires working pyvips and browser installations; its preflight cannot be skipped.
 
@@ -656,7 +675,7 @@ uv run python scripts/run_smoke.py --date $(date -u +%Y-%m-%d) --category docs_a
 ```
 
 ## Artifacts you should expect per job
-- `artifact/tiles/tile_*.png` — viewport-sweep tiles (≤1288 px long side) with overlap + SHA metadata.
+- `artifact/tiles/tile_*.png` — viewport-sweep tiles (≤1288 px long side, 2560 px for Tesseract) with overlap + SHA metadata.
 - `/jobs/{id}/artifact/highlight?tile=…&y0=…&y1=…` — quick HTML viewer that overlays the region referenced by each provenance comment (handy for code reviews and incident reports).
 - `out.md` — final Markdown with DOM-guided heading normalization plus provenance comments (`<!-- source: tile_i ... , path=…, highlight=/jobs/... -->`) and Links Appendix.
 - `links.json` — anchors/forms/headings/meta harvested from the DOM snapshot.
