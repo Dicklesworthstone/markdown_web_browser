@@ -221,6 +221,28 @@ async def test_real_scanned_pdf_citation_and_frozen_reprocess(local, tmp_path, m
             repeated = await client.post(f"/jobs/{second}/cite", json={"span": "4826"})
             assert repeated.is_success and repeated.json()["support"] == "ocr_line", repeated.text
             assert (repeated.json()["y0_px"], repeated.json()["y1_px"]) == (evidence["y0_px"], evidence["y1_px"])
+
+            # The same engine files read a page the same way, so its capture is reused.
+            again = (await client.post("/jobs", json=body)).json()
+            assert again["cache_hit"] and again["cache_source_job_id"] == first and len(downloads) == 1
+            cached = await client.post(f"/jobs/{again['id']}/cite", json={"span": "4826"})
+            assert cached.is_success and cached.json()["support"] == "ocr_line", cached.text
+
+            async def updated(**kwargs):
+                version, digest = await installed(**kwargs)
+                return version, digest[::-1]
+
+            async def missing(**kwargs):
+                raise tesseract.TesseractError("uninstalled")
+
+            installed = tesseract.probe_identity
+            for probe, reused in ((installed, True), (updated, False), (missing, False)):
+                with monkeypatch.context() as engine:
+                    engine.setattr(tesseract, "probe_identity", probe)
+                    found = await manager._reusable_capture(
+                        cache_key=manifest["cache_key"], owner=None, ocr=settings.ocr
+                    )
+                    assert (found is not None) == reused
     finally:
         await manager.shutdown()
         await store.aclose()

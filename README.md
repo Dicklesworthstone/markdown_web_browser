@@ -114,7 +114,8 @@ Set `MDWB_OCR_BACKEND=tesseract` on the API and workers to require this engine.
 Local OCR sends no tiles to a hosted provider. Fetching the original URL still uses
 the network. Tesseract transcribes text and paragraphs and does not infer complex
 tables or describe images. A restarted job can reuse completed tiles when the pixels,
-executable and language data match. New jobs bypass the whole-capture cache for local engines.
+executable and language data match, and a new job for the same page reuses a finished
+capture under the same condition. `focr` captures are always made anew.
 
 ## 🌐 Browser UI - Interactive Web Browsing
 

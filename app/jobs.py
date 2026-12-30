@@ -76,7 +76,9 @@ from app.schemas import (
     BatchJobRequest, CrawlRequest, CrawlResumeRequest, JobCreateRequest, JobReprocessRequest,
     JobSubmissionRequest, ManifestMetadata, uses_pdf_capture,
 )
-from app.settings import Settings, load_config, resolve_semantic_post_settings, settings as global_settings
+from app.settings import (
+    OCRSettings, Settings, load_config, resolve_semantic_post_settings, settings as global_settings,
+)
 from app.store import (
     PREVIEW_TILE_BYTES, PREVIEW_TILE_LIMIT, CaptureAdmission, CaptureAdmissionGone,
     CaptureAdmissionReceipt, DispatchCapacityError, PreparedCaptureSourceAdmission,
@@ -631,6 +633,24 @@ class JobManager:
             record = self.store.find_cache_hit(cache_key)
         return record if record is not None and self._cache_record_reusable(record) else None
 
+    async def _reusable_capture(self, *, cache_key: str, owner: str | None, ocr: OCRSettings) -> Any:
+        """Find a saved capture that the engine installed today would read the same way."""
+        record = await _await_thread_write(self._find_reusable_cache, cache_key=cache_key, owner=owner)
+        if record is None or ocr.backend != "tesseract":
+            return record
+        from app.tesseract import TesseractError, probe_identity
+
+        try:
+            _, installed = await probe_identity(
+                executable=ocr.tesseract_executable, language=ocr.tesseract_language,
+                timeout_seconds=min(ocr.tesseract_timeout_seconds, 5),
+            )
+        except TesseractError:
+            return None
+        manifest = await _await_thread_write(self.store.read_manifest, job_id=record.id)
+        engine = manifest.get("ocr_local_service") or {}
+        return record if engine.get("recognizer_sha256") == installed else None
+
     async def _finish_local_admission_error(
         self, job_id: str, state: JobState, message: str, *, cancel_dispatch: bool = False,
     ) -> None:
@@ -747,6 +767,7 @@ class JobManager:
         url: str,
         config: CaptureConfig,
         request: JobCreateRequest,
+        ocr: OCRSettings,
         owner: str | None = None,
         tags: list[str] | None = None,
         allocated: bool = False,
@@ -784,18 +805,15 @@ class JobManager:
 
             fallback_key = self._cache_keys.get(job_id) or config.cache_key
 
-            def find_source() -> Any:
-                try:
-                    source_record = self.store.fetch_run(source_job_id)
-                except Exception:
-                    source_record = None
-                target_key = getattr(source_record, "cache_key", None) or fallback_key
-                return (
-                    self._find_reusable_cache(cache_key=target_key, owner=owner)
-                    if target_key else None
-                )
-
-            cache_record = await _await_thread_write(find_source)
+            try:
+                source_record = await _await_thread_write(self.store.fetch_run, job_id=source_job_id)
+            except Exception:
+                source_record = None
+            target_key = getattr(source_record, "cache_key", None) or fallback_key
+            cache_record = (
+                await self._reusable_capture(cache_key=target_key, owner=owner, ocr=ocr)
+                if target_key else None
+            )
             if cache_record is not None:
                 await self._complete_as_cache_hit(
                     job_id=job_id,
@@ -1358,19 +1376,18 @@ class JobManager:
                 job_id=stable_dispatch_id, admission=admission,
                 batch_member=batch_member, webhooks=webhooks,
             )
-        # The CLI cannot attest to the loaded weights and tokenizer.
         # An interrupted job must finish the exact page it already captured.
         # A later cache entry or in-flight peer could contain a changed page.
-        # Executables and trained data can change between captures. Only reuse
-        # native tile receipts after the worker verifies its installation.
-        reuse_cache = request.reuse_cache and not active_settings.ocr.local_engine and not has_source
+        # Proving that focr's weights are unchanged means hashing gigabytes for
+        # every request, so its captures reuse only their own tile receipts.
+        reuse_cache = request.reuse_cache and active_settings.ocr.backend != "focr" and not has_source
         is_remote = self.dispatch_queue is not None and job_id is None
         cache_record = None
         # A matching capture may have completed between queue admission and
         # the worker's exclusive claim, including during a delivery outage.
         if reuse_cache:
-            cache_record = await _await_thread_write(
-                self._find_reusable_cache, cache_key=cache_key, owner=owner
+            cache_record = await self._reusable_capture(
+                cache_key=cache_key, owner=owner, ocr=active_settings.ocr
             )
         if (is_remote or stable_dispatch_id is not None) and cache_record is None:
             return await self._dispatch_capture(
@@ -1516,6 +1533,7 @@ class JobManager:
                             url=request.url,
                             config=capture_config,
                             request=request,
+                            ocr=active_settings.ocr,
                             owner=owner,
                             tags=list(combined_tags) if combined_tags else None,
                             allocated=preallocated or local_options is not None,
