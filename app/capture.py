@@ -53,7 +53,7 @@ from app.tiler import (
 from app.worker_capacity import SharedResourceCapacity, async_capacity_slot
 
 LOGGER = logging.getLogger(__name__)
-CAPTURE_PIPELINE_VERSION = "dominant-scroll-capture-v18"
+CAPTURE_PIPELINE_VERSION = "dominant-scroll-capture-v19"
 
 # Do not spend one full network timeout per picture or per scroll step.
 _IMAGE_WAIT_PER_VIEWPORT_MS = 2000
@@ -2225,13 +2225,18 @@ async def _uncover_viewport(
   const memory = Symbol.for('mdwb.bars');
   if (!window[memory]) {
     const sheet = new CSSStyleSheet();
-    sheet.replaceSync('[data-mdwb-shown], [data-mdwb-shown] * { visibility: hidden !important }');
+    sheet.replaceSync(`
+      [data-mdwb-shown], [data-mdwb-shown] * { transition: none !important }
+      [data-mdwb-shown=""], [data-mdwb-shown=""] * { visibility: hidden !important }
+    `);
     document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
     window[memory] = { sheet, hidden: [] };
   }
   const { sheet, hidden } = window[memory];
-  // Look at the page as it is without what was hidden before: a bar can have new text.
-  for (const el of hidden.splice(0)) el.removeAttribute('data-mdwb-shown');
+  // Look at the page with everything that was hidden before: a bar can have new text. It keeps
+  // a mark meanwhile, since an element with a transition would still count as hidden now.
+  const earlier = hidden.splice(0);
+  for (const el of earlier) el.setAttribute('data-mdwb-shown', 'look');
   if (first) window[memory].shown = new WeakMap();
   const shown = window[memory].shown;
   const parentOf = (el) => el.parentElement || el.getRootNode().host || null;
@@ -2313,6 +2318,7 @@ async def _uncover_viewport(
       bars.push({ el, boxes, words, place });
     }
   }
+  for (const el of earlier) if (!hidden.includes(el)) el.removeAttribute('data-mdwb-shown');
   for (const el of hidden) el.setAttribute('data-mdwb-shown', '');
   window[memory].visible = bars.filter(({ boxes }) => boxes.every((box) => box.whole));
   const result = { above: 0, below: null, behind: 0 };

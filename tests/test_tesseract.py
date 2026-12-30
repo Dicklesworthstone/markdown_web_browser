@@ -152,6 +152,56 @@ async def test_colored_words_of_dark_code_are_read_on_a_light_page():
     assert not [word for word in words if word not in text], text
 
 
+async def test_paragraphs_with_dotted_or_dashed_lines_below_words_are_read():
+    if not shutil.which("tesseract"):
+        pytest.skip("Optional local Tesseract unavailable")
+    page = Image.new("RGB", (1400, 760), "white")
+    draw = ImageDraw.Draw(page)
+    font = ImageFont.load_default(size=30)
+    baseline = font.getmetrics()[0]
+    draw.rectangle((20, 340, 1000, 740), fill="#f8f8f8")
+    below: list[tuple[int, int, int, int]] = []
+
+    def write(x, y, *parts):
+        for text, stroke, gap in parts:
+            draw.text((x, y), text, font=font, fill="#0c3c26")
+            end = x + int(draw.textlength(text, font=font))
+            top = y + baseline + 6
+            for left in range(x, end - stroke, stroke + gap) if stroke else ():
+                draw.rectangle((left, top, left + stroke - 1, top + 1), fill="#0c3c26")
+            if stroke:
+                below.append((x, top, end, top + 2))
+            x = end + 12
+
+    write(40, 30, ("The", 0, 0), ("path", 2, 2), ("function expects at least two arguments, and the", 0, 0))
+    write(40, 74, ("harbour", 2, 2), ("function allows referencing", 0, 0), ("other", 2, 2), ("sailors. Whenever a boat", 0, 0))
+    write(40, 118, ("leaves, it chops off whatever part of the rope is", 0, 0), ("left", 2, 2), ("over.", 0, 0))
+    code = [("FROM", "crew"), ("WORKDIR", "boat"), ("ENV", "harbour"), ("RUN", "sail"), ("COPY", "ropes"), ("EXPOSE", "deck")]
+    for number, (keyword, rest) in enumerate(code):
+        write(60, 360 + 60 * number, (keyword, 6, 4), (rest, 0, 0))
+    draw.text((40, 200), "Chapter one .................... 7", font=font, fill="black")
+    draw.text((40, 244), "----------------------------", font=font, fill="black")
+    # The bars of "++" are at even distances too, on both sides of the stems.
+    draw.text((40, 288), "count", font=font, fill="black")
+    for left in (130, 147):
+        draw.rectangle((left, 308, left + 13, 310), fill="black")
+        draw.rectangle((left + 6, 302, left + 7, 317), fill="black")
+    out = BytesIO()
+    page.save(out, "PNG")
+    picture = out.getvalue()
+    ready = Image.open(BytesIO(_legible(picture))).convert("L")
+    for area in below:
+        shade = ready.crop(area).tobytes()
+        # What is left are the ends of letters.
+        assert sum(value < 128 for value in shade) < 0.2 * len(shade), area
+    for area in ((0, 0, 1400, 60), (0, 190, 1400, 340), (0, 360, 1400, 360 + baseline)):
+        assert ready.crop(area).tobytes() == page.convert("L").crop(area).tobytes()
+    text = await recognize_tile(picture, executable="tesseract", language="eng", timeout_seconds=30)
+    words = "path expects arguments harbour allows referencing other sailors leaves whatever rope left over".split()
+    words += [word for line in code for word in line]
+    assert not [word for word in words if word not in text], text
+
+
 async def test_lines_of_brackets_are_read_and_other_lone_signs_stay_as_they_are():
     if not shutil.which("tesseract"):
         pytest.skip("Optional local Tesseract unavailable")

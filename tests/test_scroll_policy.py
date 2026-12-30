@@ -225,6 +225,9 @@ BARS = {
     "notice": f'<div style="position:fixed;{NOTICE}">We value your privacy</div>',
     "short": f'<div style="position:fixed;{NOTICE}">We value your privacy</div>',
     "corner": f'<div style="position:fixed;{NOTICE};right:200px">We value your privacy</div>',
+    "fading": f'<div style="position:fixed;{NOTICE};transition:all .3s">We value your privacy</div>',
+    "fading inside": '<div style="position:fixed;left:0;right:0;bottom:0">'
+                     f'<p style="margin:0;{NOTICE};transition:all .3s">We value your privacy</p></div>',
     "holder": f'<div style="position:fixed;inset:0;pointer-events:none"><p style="position:absolute;margin:0;{NOTICE}">Hi</p></div>',
     "late header": f'<div id="bar" hidden style="position:fixed;{HEADER}">Harbour</div>{FROM_100}',
     "late notice": f'<div id="bar" hidden style="position:fixed;{NOTICE}">We value your privacy</div>{FROM_100}',

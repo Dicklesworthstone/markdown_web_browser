@@ -295,7 +295,7 @@ def _identity(
     root = Path(match[1]) if match[1] else _tessdata(binary, set(rows[1:]))
     if not root.is_absolute():
         raise TesseractError("Unrecognized Tesseract language inventory")
-    digest = hashlib.sha256(f"mdwb.tesseract.v3\0{version}\0{language}\0".encode())
+    digest = hashlib.sha256(f"mdwb.tesseract.v4\0{version}\0{language}\0".encode())
     for path in [Path(binary), *(root / f"{name}.traineddata" for name in names)]:
         if not path.is_file():
             raise TesseractError("Tesseract installation is incomplete")
@@ -440,14 +440,64 @@ def _dark_areas(image: Any) -> list[tuple[_Box, np.ndarray]]:
     return areas
 
 
+def _dotted_lines(image: Any) -> tuple[np.ndarray, np.ndarray]:
+    """Find dotted and dashed lines, such as those below links, and the brightness of the paper.
+
+    They are rows of short, thin strokes at equal distances. Most of them touch nothing else,
+    unlike the bars of a "++". A row of hyphens or dots that is text has wider gaps, or no
+    letters just above it.
+    """
+    gray = image.colourspace("b-w")
+    paper = gray.rank(25, 1, 24)  # the brightest pixel nearby in the row
+    ink = (paper - gray > 40).copy_memory()
+    letters = ink.rank(1, 7, 0).rank(1, 7, 6).numpy() > 0  # strokes at least seven pixels high
+    lines = np.zeros_like(letters)
+    dark = np.flatnonzero(ink.numpy())
+    if not dark.size:
+        return lines, paper.numpy()
+    rows, shape = dark // image.width, ink.labelregions().numpy().ravel()[dark]
+    height = np.zeros(int(shape.max()) + 1, dtype=np.int64)
+    height[shape] = rows  # the pixels are in order, so that the lowest one stays
+    height[shape[::-1]] -= rows[::-1]
+    alone = np.zeros_like(letters)
+    alone.ravel()[dark] = ((height >= 1) & (height <= 5))[shape]
+    thin = np.pad((ink.numpy() > 0) & ~letters, ((0, 0), (1, 1)))
+    starts, ends = np.flatnonzero(np.diff(thin.ravel())).reshape(-1, 2).T
+    alone = np.pad(alone, ((0, 0), (1, 1))).ravel()[starts + 1]
+    widths, steps = ends - starts, np.diff(starts)
+    alike = (
+        (steps >= 3) & (steps <= 13) & (np.maximum(widths[1:], widths[:-1]) <= 9) & (np.abs(np.diff(widths)) <= 2)
+    )
+    even = alike[1:] & alike[:-1] & (np.abs(np.diff(steps)) <= 1)
+    last = (-1, 0)
+    for first, stop in np.flatnonzero(np.diff(even, prepend=False, append=False)).reshape(-1, 2).tolist():
+        row, left = divmod(int(starts[first]), thin.shape[1])
+        right = left + int(ends[stop + 1] - starts[first])
+        if stop - first < 2 or right - left < 28 or letters[row, left:right].mean() > 0.2:
+            continue
+        if alone[first:stop + 2].mean() < 0.7:
+            continue
+        above = letters[max(0, row - 18):row, left:right].any(axis=0).mean()
+        below = letters[row + 1:row + 8, left:right].any(axis=0).mean()
+        tiny = right - left >= 40 and widths[first:stop + 2].max() <= 3 and steps[first:stop + 1].max() <= 6
+        if below > 0.2 or not tiny and above < 0.1:
+            continue
+        # The end of a "p" or "g" can interrupt it.
+        begin = last[1] if last[0] == row and left - last[1] <= 40 else max(0, left - 2)
+        lines[row, begin:right + 2] = True
+        last = (row, right)
+    return lines & ~letters, paper.numpy()
+
+
 def _legible(png: bytes) -> bytes:
-    """Return a copy without colors that Tesseract would overlook, or the picture itself.
+    """Return a copy without what Tesseract would stumble over, or the picture itself.
 
     It separates ink from paper by one brightness per color channel for the whole picture.
     Beside white paper, red words on a dark box are as dark as the box, so dark areas are
     drawn as dark text on white. It also ignores a channel in which the dark part covers
     between a quarter and three quarters of the picture. Beside a large photo only one
-    channel is left, and in the blue one a blue link is as bright as paper.
+    channel is left, and in the blue one a blue link is as bright as paper. And it skips
+    whole paragraphs that have a dotted line in them, so these lines are painted over.
     """
     vips = _require_pyvips()
     try:
@@ -464,6 +514,11 @@ def _legible(png: bytes) -> bytes:
                 away = np.maximum(np.maximum(away[..., 0], away[..., 1]), away[..., 2])
                 area[:] = _INK[away][..., None]
             image = vips.Image.new_from_array(pixels)
+        lines, paper = _dotted_lines(image)
+        if lines.any():
+            pixels = image.numpy().copy()
+            pixels[lines] = paper[lines][:, None]
+            image = vips.Image.new_from_array(pixels)
         counts = image.hist_find().numpy().reshape(256, 3).astype(float)
         below = np.cumsum(counts, axis=0) / counts.sum(axis=0)
         mean = np.cumsum(counts * np.arange(256)[:, None], axis=0) / counts.sum(axis=0)
@@ -472,7 +527,7 @@ def _legible(png: bytes) -> bytes:
         dark = below[best, np.arange(3)]
         if np.any((dark >= 0.25) & (dark <= 0.75)):
             image = image.colourspace("b-w")
-        elif not areas:
+        elif not areas and not lines.any():
             return png
         return image.pngsave_buffer(compression=1)
     except vips.Error:
