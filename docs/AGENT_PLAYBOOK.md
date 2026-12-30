@@ -159,8 +159,9 @@ curl -s -X POST http://localhost:8000/jobs/abc/tag \
   -H 'Content-Type: application/json' \
   -d '{"tag": "reviewed"}'
 
-# Or submit with --tag baked in
+# The same on the command line, or right with the capture
 mdwb jobs tag abc high-priority
+mdwb fetch https://example.com --tag high-priority
 
 # Then scope a follow-up query
 curl -s "http://localhost:8000/jobs?tag=high-priority&state=DONE&limit=50" | jq
@@ -369,7 +370,7 @@ mdwb tags $ID add high-priority
 mdwb tags $ID rm high-priority
 mdwb cancel $ID
 mdwb batch-status a b c
-mdwb events-json $ID --json > events.json
+mdwb events-json $ID > events.json
 mdwb links $ID --json | jq '.counts'
 mdwb artifacts $ID --json
 mdwb schema.json --out /tmp/schema.json   # offline reference
@@ -438,7 +439,7 @@ curl http://localhost:8000/health/ready
 ### Replay vs Rerun (subtle distinction)
 
 - `mdwb jobs retry <id>`  → POST /jobs/{id}/replay   (honors request body, returns 202)
-- `mdwb jobs rerun <id>`  → POST /jobs/{id}/rerun    (uses query params, returns 202)
+- `mdwb rerun <id>`       → POST /jobs/{id}/rerun    (uses query params, returns 202)
 - Both re-emit the same URL + profile + tags; differ only in the API contract.
 
 ### Delete (irreversible)

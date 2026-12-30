@@ -945,8 +945,9 @@ async def schema_discovery() -> dict[str, Any]:
                 "POST /jobs/{id}/diff": "Compare two completed captures by heading occurrence. Send other_job_id, changes_only and limit. Resume with offset and both returned Markdown hashes.",
                 "POST /jobs/{id}/cite": "Resolve a unique literal span to its verified tile and available DOM element bounds.",
                 "GET /jobs/{id}/result.json": "Structured sections (heading + body) + normalized links. Use this when you want a TOC without re-parsing Markdown.",
+                "GET /jobs/{id}/artifacts": "List every artifact with its path.",
                 "GET /jobs/{id}/artifact/highlight?tile=...&y0=...&y1=...": "HTML viewer for a tile region referenced by a provenance comment.",
-                "GET /jobs/{id}/artifact/{path}": "Read any artifact (tiles, links.json, dom_snapshot.html, manifest.json).",
+                "GET /jobs/{id}/artifact/{path}": "Read any artifact by its path in GET /jobs/{id}/artifacts, such as links.json, artifact/dom.html or artifact/tiles/tile_0000.png.",
             },
             "embed": {
                 "POST /jobs/search": "Lexical, vector, or hybrid retrieval with exact source quotes; optional crawl_id scopes completed captures from one owned crawl.",
@@ -971,7 +972,10 @@ async def schema_discovery() -> dict[str, Any]:
             },
         },
         "cli": {
-            "mdwb fetch <url> [--watch] [--reuse-cache] [--semantic-post]": "Submit + optionally stream a capture.",
+            "mdwb agent capture <url> [--no-cache]": "Start here: capture a page, wait for it and return its Markdown with a digest and the next commands.",
+            "mdwb agent read <job_id>": "Read the next page of a capture's visible Markdown with exact source spans.",
+            "mdwb agent watch <job_id>": "Wait for a capture that was still running, or inspect it once.",
+            "mdwb fetch <url> [--watch] [--no-cache] [--semantic-post]": "Submit + optionally stream a capture.",
             "mdwb fetch <url> --capture-mode screenshot|auto|pdf": "Capture a web page or render each PDF page for OCR. Auto selects .pdf paths and detects anonymous PDF responses; explicit PDF mode also supports cookie-backed profiles at opaque download URLs. Also available on batch, crawl, agent capture and agent follow.",
             "mdwb crawl <seed_url> [--watch] [--max-pages] [--max-concurrency] [--domain-allowlist]": "Durable bounded parallel crawl.",
             "mdwb crawls list [--status] [--limit] [--offset] [--json]": "Find owned crawls across service restarts without remembering their IDs.",
@@ -987,7 +991,7 @@ async def schema_discovery() -> dict[str, Any]:
             "mdwb watch <job_id>": "Live progress overlay.",
             "mdwb diag <job_id>": "CfT/Playwright/timings triage.",
             "mdwb dom links --job-id <id>": "Render stored links.json.",
-            "mdwb replay manifest <manifest.json>": "Resubmit a stored manifest.",
+            "mdwb jobs replay manifest <manifest.json>": "Resubmit a stored manifest.",
             "mdwb jobs reprocess <job_id> [--ocr-policy] [--semantic-post/--no-semantic-post] [--no-watch] [--json]": "Reprocess frozen capture evidence as a new job; waits for completion by default.",
             "mdwb jobs ocr-metrics <job_id>": "OCR batch telemetry.",
             "mdwb jobs embeddings search <job_id>": "sqlite-vec section search.",
@@ -1003,9 +1007,9 @@ async def schema_discovery() -> dict[str, Any]:
             "mdwb agent extract <job_id> --code [--offset 0] [--limit 25]": "Whole code blocks with revision-pinned paging.",
             "mdwb agent extract <job_id> --values [--kind number|date] [--offset 0] [--limit 25]": "Bounded numeric/date extraction with revision-pinned paging and citation commands.",
             "mdwb jobs bundle <job_id> --out file.tar.zst": "Tar+compress job artifacts.",
-            "mdwb jobs artifacts manifest <job_id>": "List artifact paths.",
-            "mdwb jobs agents bead-summary <plan.md>": "Convert checklist to bead summaries.",
-            "mdwb warnings --count N": "Tail ops/warnings.jsonl.",
+            "mdwb artifacts <job_id>": "List every artifact with its path.",
+            "mdwb export <job_id>": "Save a capture as a standalone HTML page or PDF.",
+            "mdwb warnings tail [--count N]": "Tail ops/warnings.jsonl.",
             "mdwb slo --json": "Latest capture/OCR SLO rollup.",
             "mdwb discover --json": "Static catalog of every endpoint + command (use this for offline discovery).",
             "mdwb demo stream|snapshot|events": "Exercise demo endpoints (no live pipeline).",
@@ -3262,7 +3266,10 @@ async def _article_extraction_input[T](
     try:
         return await consume_published_article(_active_store(), job_id, consume)
     except CitationError as exc:
-        raise HTTPException(exc.status, detail={"code": exc.code, "message": str(exc)}) from exc
+        raise HTTPException(
+            exc.status, detail={"code": exc.code, "message": str(exc)},
+            headers={"Retry-After": "1"} if exc.status == 429 else None,
+        ) from exc
 
 
 def _article_capture_warnings(

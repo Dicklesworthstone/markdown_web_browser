@@ -508,7 +508,7 @@ than switching the accepted request to different credentials.
 
 ## CLI cheatsheet (`scripts/mdwb_cli.py`)
 - `fetch <url> [--watch]` — enqueue + optionally stream Markdown as tiles finish (percent/ETA shown unless `--no-progress`; add `--reuse-session` to keep one HTTP/2 client alive across submit + stream).
-- `fetch <url> --no-cache` — force a fresh capture even if an identical cache entry exists.
+- `fetch <url> --no-cache` — force a fresh capture even if an identical cache entry exists. `--tag research` (repeatable) marks the job for later lists and searches.
 - `fetch <url> --resume [--resume-root path]` — skip URLs already recorded in `done_flags/` (optionally `work_index_list.csv.zst`) under the chosen root; the CLI auto-enables `--watch` so completed jobs write their flag/index entries. Override locations via `--resume-index/--resume-done-dir`.
 - `fetch <url> --webhook-url https://... [--webhook-event QUEUED --webhook-event DONE]` registers callbacks in the same request as the capture. This includes the first queued event when selected, even on an immediate cache hit. Repeat `--webhook-url` for more destinations. Without explicit events the defaults are `DONE` and `FAILED`.
 - `crawl <url> --max-concurrency 3 --max-pages 20 --domain-allowlist example.com --watch --json` — capture up to three pages at once while respecting shared browser/OCR limits, breadth-first depth order, and `--crawl-delay-ms` admission spacing. The concurrency limit defaults to 1 and accepts 1–16. Progress reports active pages even while the crawl remains running. The command exits with code 0 for `completed` and code 1 for `failed` or `cancelled`; inspect per-URL results for individual outcomes. `--json` emits one final JSON object; `--no-watch --json` returns only the initial admission response.
@@ -528,8 +528,7 @@ than switching the accepted request to different credentials.
 - `jobs import-bundle <capture.tar.zst> --json` — restore a full portable bundle as a new saved capture without visiting its URL or running OCR. Retrying the same archive recovers the same imported job; use a new `--idempotency-key` to request a separate copy.
 - `agent import-bundle <capture.tar.zst>` — restore the same evidence and return the standard agent envelope with its hashes, warnings, and commands to read or extract the saved content.
 - `jobs embeddings search <job-id> --vector-file vector.json [--top-k 5]` — search sqlite-vec section embeddings for a run (supports inline `--vector` strings and `--json` output).
-- `jobs agents bead-summary <plan.md>` — convert a markdown checklist into bead-ready summaries (mirrors the intra-agent tracker described in PLAN §21).
-- `warnings --count 50` — tail `ops/warnings.jsonl` for capture/blocklist incidents.
+- `warnings tail --count 50` — tail `ops/warnings.jsonl` for capture/blocklist incidents.
 - `dom links --job-id <id>` — render the stored `links.json` (anchors/forms/headings/meta).
 - `jobs ocr-metrics <job-id> [--json]` — summarize OCR batch latency, request IDs, and quota usage from the manifest.
 - `resume status --root path [--limit 10 --pending --json]` — inspect the resume state; `--pending` shows outstanding URLs, `--json` emits `completed_entries` + `pending_entries` for automation.
@@ -646,7 +645,7 @@ Additional expectations (per PLAN §§14, 19.10, 22):
 - Keep nightly smokes green via `uv run python scripts/run_smoke.py --date $(date -u +%Y-%m-%d)`.
 - Refresh `benchmarks/production/weekly_summary.json` (generated automatically by the smoke script) for Monday ops reports.
 - Run `uv run python scripts/check_metrics.py --check-weekly` (with the default `benchmarks/production/weekly_summary.json`) before handoff so we fail fast when capture/OCR SLO p99 values exceed their 2×p95 budgets.
-- Tail `ops/warnings.jsonl` or `mdwb warnings` for canvas/video/overlay spikes.
+- Tail `ops/warnings.jsonl` or run `mdwb warnings tail` for canvas/video/overlay spikes.
 
 ## Day-to-day workflow
 - **Reserve + communicate:** Before editing, reserve files and announce the pickup via Agent Mail (cite the bead id). Keep PLAN sections annotated with `_Status — <agent>` entries so the written record matches reality.
@@ -662,7 +661,7 @@ Additional expectations (per PLAN §§14, 19.10, 22):
 - `scripts/analyze_stitch.py` — lightweight research helper that reads a manifest index and reports seam counts/hash diversity plus hyphen-break dom-assist incidents per run (optionally `--json`). Handy for bd-0jc overlap/SSIM and hyphen guard experiments.
 - Weekly seam telemetry — run `uv run python scripts/show_latest_smoke.py --weekly --json` (or parse `benchmarks/production/weekly_summary.json`) to pull `seam_markers.count`/`hashes`/`events` p50/p95 for every category. Feed those numbers straight into Grafana/Prometheus so seam regressions (or fallback spikes) page operators alongside capture/OCR SLO breaches, and archive `weekly_slo.json`/`.prom` for the rolling capture/OCR SLO window.
 - `mdwb jobs replay manifest <manifest.json>` — re-run a job with a stored manifest via `POST /replay` (accepts `--api-base`, `--http2`, `--json`); keep `scripts/replay_job.sh` around for legacy automation until everything points at the CLI.
-- `mdwb jobs show <job-id>` — inspect the latest snapshot plus sweep stats/validation issues in one table. When manifests are missing (cached jobs, trimmed SSE payloads), the CLI still prints stored seam counts (`Seam markers: X (unique hashes: Y)`) so you can spot duplicate sweeps without spelunking manifests. `mdwb diag --ocr-metrics` shows the detailed seam marker table when manifests are available.
+- `mdwb show <job-id>` — inspect the latest snapshot plus sweep stats/validation issues in one table. When manifests are missing (cached jobs, trimmed SSE payloads), the CLI still prints stored seam counts (`Seam markers: X (unique hashes: Y)`) so you can spot duplicate sweeps without spelunking manifests. `mdwb diag <job-id>` shows the detailed seam marker table when manifests are available.
 - `scripts/update_smoke_pointers.py <run-dir> [--root path]` — refresh `latest_summary.md`, `latest_manifest_index.json`, and `latest_metrics.json` after ad-hoc smoke runs so dashboards point at the right data (defaults to `MDWB_SMOKE_ROOT` unless `--root` is provided; add `--weekly-source` when overriding the rolling summary). The command now computes `latest_slo_summary.json` by default using the manifest index + PLAN §22 budget file; pass `--no-compute-slo` to skip or `--budget-file` to point at an alternate budget definition.
 - `scripts/check_metrics.py` — ping `/metrics` plus the exporter; supports `--api-base`, `--exporter-url`, `--json`, and now `--check-weekly` (validates `benchmarks/production/weekly_summary.json` so release builds fail fast if the rolling SLOs are blown). When you pass `--check-weekly --json`, the CLI always emits a `weekly` block (status, `summary_path`, `failures`) even if the summary file is missing/unreadable, which makes automation logs self-explanatory. `scripts/prom_scrape_check.py` remains as a compatibility wrapper but simply re-exports the same Typer CLI.
 - `scripts/compute_slo.py` — consumes the latest `latest_manifest_index.json` (or any manifest index) plus the benchmark budget file to produce capture/OCR SLO summaries. The CLI writes a JSON report (`--out benchmarks/production/latest_slo_summary.json`) and optionally emits Prometheus textfile metrics via `--prom-output tmp/mdwb_slo.prom`, enabling dashboards/alerts to track per-category p95 totals, breach ratios, and overall SLO status. `scripts/run_smoke.py` invokes this automatically after each smoke run so `benchmarks/production/latest_slo_summary.json` and `latest_slo.prom` stay fresh; rerun manually when you need ad-hoc SLO snapshots.
@@ -684,7 +683,7 @@ uv run python scripts/mdwb_cli.py jobs replay manifest cache/example.com/.../man
 uv run python scripts/mdwb_cli.py jobs embeddings search JOB_ID --vector "[0.12, 0.04, ...]" --top-k 3
 
 # Tail warning log via CLI
-uv run python scripts/mdwb_cli.py warnings --count 25
+uv run python scripts/mdwb_cli.py warnings tail --count 25
 
 # Download a job's tar bundle (tiles + markdown + manifest)
 uv run python scripts/mdwb_cli.py jobs bundle <job-id> --out path/to/bundle.tar.zst
@@ -705,7 +704,7 @@ uv run python scripts/run_smoke.py --date $(date -u +%Y-%m-%d) --category docs_a
 - `out.md` — final Markdown with DOM-guided heading normalization plus provenance comments (`<!-- source: tile_i ... , path=…, highlight=/jobs/... -->`) and Links Appendix.
 - `links.json` — anchors/forms/headings/meta harvested from the DOM snapshot.
 - `manifest.json` — CfT label/build, Playwright version, screenshot style hash, warnings, sweep stats, timings, and the new `seam_marker_events` list whenever seam hints were required to align tiles.
-- `dom_snapshot.html` — raw DOM capture used for link diffs and hybrid recovery (when enabled).
+- `artifact/dom.html` — raw DOM capture used for link diffs and hybrid recovery (when enabled).
 - `bundle.tar.zst` — optional tarball for incidents/export (`Store.build_bundle`).
 - Markdown output now includes seam markers (`<!-- seam-marker … -->`) and enriched provenance comments (`viewport_y`, `overlap_px`, highlight links) plus detailed `<!-- table-header-trimmed reason=… -->` breadcrumbs so reviewers can jump straight to stitched regions. Code longer than one screenshot has a block per screenshot; `<!-- code-continued -->` marks the later ones, and exports, `/extract` and the web pages show them as one.
 
@@ -763,7 +762,7 @@ verification rules, limits, and retry behavior.
 ```bash
 # Check OCR quota and performance
 mdwb jobs ocr-metrics job123
-mdwb warnings --count 20 | grep -i "ocr\|quota"
+mdwb warnings tail --count 20 | grep -i "ocr\|quota"
 
 # Reduce concurrency if hitting rate limits
 export OCR_MAX_CONCURRENCY=5
@@ -779,7 +778,7 @@ export OCR_MAX_CONCURRENCY=5
 # Check image quality in tiles
 ls cache/your-site.com/job123/artifact/tiles/
 # View highlight links for problematic sections
-curl "http://localhost:8000/jobs/job123/artifact/highlight?tile=5&y0=100&y1=200"
+curl "http://localhost:8000/jobs/job123/artifact/highlight?tile=artifact/tiles/tile_0005.png&y0=100&y1=200"
 ```
 
 **A: Optimization strategies:**
@@ -790,7 +789,7 @@ curl "http://localhost:8000/jobs/job123/artifact/highlight?tile=5&y0=100&y1=200"
 **Q: Missing content compared to browser view?**
 ```bash
 # Check DOM snapshot vs final markdown
-curl "http://localhost:8000/jobs/job123/artifact/dom_snapshot.html"
+curl "http://localhost:8000/jobs/job123/artifact/artifact/dom.html"
 mdwb dom links --job-id job123
 ```
 
@@ -803,7 +802,7 @@ mdwb dom links --job-id job123
 
 **Slow jobs:**
 1. **Check tile count**: `mdwb diag job123` - High tile counts increase OCR time
-2. **Review warnings**: `mdwb warnings` - Canvas/scroll issues affect performance
+2. **Review warnings**: `mdwb warnings tail` - Canvas/scroll issues affect performance
 3. **Monitor concurrency**: OCR auto-tune may be throttling due to latency
 
 **Memory issues:**

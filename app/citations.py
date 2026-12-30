@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import stat
 from threading import BoundedSemaphore, Event
+import time
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote, urlencode
 
@@ -58,6 +59,7 @@ MAX_ARTICLE_SOURCE_BYTES = 4 * 1024 * 1024
 MAX_ARTICLE_METADATA_BYTES = 4 * 1024 * 1024
 MAX_CITATION_TILE_BYTES = 64 * 1024 * 1024
 _ARTICLE_READ_SLOTS = BoundedSemaphore(2)
+_ARTICLE_READ_WAIT_SECONDS = 10.0
 _PUBLISHED_DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 
 
@@ -322,8 +324,12 @@ async def consume_published_article[T](
     from app.auth import current_owner
 
     slots = _ARTICLE_READ_SLOTS
-    if not slots.acquire(blocking=False):
-        raise CitationError(429, "article_capacity", "Article readers are busy; retry after another request finishes")
+    # Most readers need a fraction of a second, so the next one waits for its turn.
+    patience = time.monotonic() + _ARTICLE_READ_WAIT_SECONDS
+    while not slots.acquire(blocking=False):
+        if time.monotonic() >= patience:
+            raise CitationError(429, "article_capacity", "Article readers are busy; retry after another request finishes")
+        await asyncio.sleep(0.02)
     cancelled = Event()
     try:
         worker = asyncio.create_task(asyncio.to_thread(
@@ -1157,37 +1163,28 @@ def _ocr_line_band(
         validate_layout(layout, "\n".join(line.get("text", "") for line in lines))
     except (TesseractError, TypeError) as exc:
         raise invalid from exc
+    # The Markdown can have other spaces than the recognized line, and joining wrapped
+    # lines can remove the hyphen of a divided word.
+    quoted, *parts = (
+        re.sub(r"[\s-]+", "", text)
+        for text in (span, *(recognized_text(line["text"]) if code else line["text"] for line in lines))
+    )
+    whole = "".join(parts)
+    ends = list(accumulate(map(len, parts)))
+    places: set[tuple[int, int]] = set()
+    start = whole.find(quoted) if quoted else -1
     # Do not pick the first repeated occurrence. A line band deliberately
     # makes no claim about individual word boxes.
-    matches = []
-    if code:
-        words = " ".join(span.split())
-        if words and "\n" not in span and "\r" not in span:
-            matches = [line for line in lines if words in " ".join(recognized_text(line["text"]).split())]
-    for line in lines if not code else ():
-        start = line["text"].find(span)
-        while start >= 0:
-            if _literal_span_bounds(line["text"], start, start + len(span)):
-                matches.append(line)
-                break
-            start = line["text"].find(span, start + 1)
-    if not matches:
-        # Joining wrapped lines can also remove the hyphen of a divided word.
-        quoted, *parts = (
-            re.sub(r"[\s-]+", "", text)
-            for text in (span, *(recognized_text(line["text"]) if code else line["text"] for line in lines))
-        )
-        whole = "".join(parts)
-        start = whole.find(quoted)
-        if quoted and start >= 0 and whole.find(quoted, start + 1) < 0:
-            ends = list(accumulate(map(len, parts)))
-            found = lines[bisect.bisect_right(ends, start) : bisect.bisect_left(ends, start + len(quoted)) + 1]
-            if len(found) > 1:
-                return min(line["top"] for line in found), max(line["top"] + line["height"] for line in found)
-    if len(matches) != 1:
+    while start >= 0 and len(places) < 2:
+        end = start + len(quoted)
+        if code or _literal_span_bounds(whole, start, end):
+            places.add((bisect.bisect_right(ends, start), bisect.bisect_left(ends, end)))
+        start = whole.find(quoted, start + 1)
+    if len(places) != 1:
         return None
-    line = matches[0]
-    return line["top"], line["top"] + line["height"]
+    first, last = places.pop()
+    found = lines[first:last + 1]
+    return min(line["top"] for line in found), max(line["top"] + line["height"] for line in found)
 
 
 def cite_span(

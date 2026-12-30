@@ -266,7 +266,7 @@ def test_fetch_native_policy_payload_matches_public_job_schema(monkeypatch, poli
     monkeypatch.setattr(mdwb_cli, "_resolve_settings", lambda _: _fake_settings())
     args = [
         "fetch", "https://example.com/article", "--profile", "research", "--no-cache",
-        "--semantic-post", "--semantic-post-max-chars", "12345",
+        "--semantic-post", "--semantic-post-max-chars", "12345", "--tag", "q:pricing", "--tag", "research",
     ]
     if policy is not None:
         args.extend(["--ocr-policy", policy])
@@ -279,7 +279,7 @@ def test_fetch_native_policy_payload_matches_public_job_schema(monkeypatch, poli
     assert validated.ocr_policy == policy
     assert validated.url == "https://example.com/article" and validated.profile_id == "research"
     assert validated.reuse_cache is False and validated.semantic_post_enabled is True
-    assert validated.semantic_post_max_chars == 12345
+    assert validated.semantic_post_max_chars == 12345 and validated.tags == ["q:pricing", "research"]
     assert client.is_closed
 
 

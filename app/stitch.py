@@ -6,6 +6,7 @@ from collections import Counter, deque
 from dataclasses import dataclass, field, replace
 import difflib
 from heapq import heapify, heappop, heappush
+from itertools import accumulate
 import math
 import re
 from typing import Any, Iterator, Sequence, cast
@@ -407,6 +408,9 @@ class _TesseractLayout:
                     piece.place = next((box for rect, box in others if _contains(rect, x, piece.middle)), None)
                     if piece.place and piece.place.cell:
                         piece.block = piece.place  # of a table that only arranges the page
+        for piece in pieces:
+            if piece.block and piece.block.source != "pre" and piece.rows is None:
+                piece.words = _spaced(piece.words, piece.spans, piece.block, piece.bottom - piece.top)
         pieces = self._join_headings(self._in_page_order(pieces), tile)
         rects = {id(box): rect for rect, box in blocks}
         for piece in pieces:
@@ -652,6 +656,7 @@ class _TesseractLayout:
         rects = {id(box): rect for _, row in grid for box in row if box and (rect := _tile_rect(box, tile))}
         visible = [(rect, key) for key, rect in rects.items() if rect[3] > 0 and rect[1] < tile.height]
         read: dict[int, list[str]] = {}
+        spans: dict[int, list[tuple[float, float]]] = {}
         for line in lines:
             edge = (line.bottom - line.top) / 2
             for word, (left, right) in zip(line.words, line.spans, strict=True):
@@ -661,6 +666,10 @@ class _TesseractLayout:
                 if word == r"\|" and min(left - found[0][0], found[0][2] - right) < edge:
                     continue  # the line between two cells
                 read.setdefault(found[1], []).append(word)
+                spans.setdefault(found[1], []).append((left, right))
+        usual = sorted(line.bottom - line.top for line in lines)[len(lines) // 2]
+        for key, box in {id(box): box for _, row in grid for box in row if box and id(box) in read}.items():
+            read[key] = _spaced(read[key], spans[key], box, usual)
         words = Counter(word.replace("\\", "") for cell in read.values() for word in cell)
         shown = Counter(
             word.replace("\\", "") for _, row in grid for box in row if box and id(box) in read
@@ -1006,6 +1015,51 @@ def _literal(text: str) -> str:
 def _agree(read: str, shown: str, least: float = 0.8) -> bool:
     """Whether two texts are the same but for a few misread characters."""
     return difflib.SequenceMatcher(None, read, shown, autojunk=False).ratio() >= least
+
+
+def _spaced(words: list[str], spans: list[tuple[float, float]], box: DomTextOverlay, height: float) -> list[str]:
+    """Put spaces between words where the page has them, if the letters are exactly the same.
+
+    Tesseract reads "a citizen" as "acitizen" and "HTML" as "HT ML".
+    """
+    shown = _literal(box.text).split()
+    known = set(shown)
+    if known.issuperset(words):
+        return words
+    letters = "".join(shown)
+    begins = {offset: number for number, offset in enumerate(accumulate(map(len, shown), initial=0))}
+
+    def as_shown(text: str) -> list[str]:
+        start = letters.find(text)
+        while start >= 0:
+            first, last = begins.get(start), begins.get(start + len(text))
+            if first is not None and last is not None:
+                return shown[first:last]
+            start = letters.find(text, start + 1)
+        return []
+
+    def joined(left: int) -> bool:
+        """Two things beside each other, like the keys "Ctrl" and "K", can be one word in the page's text."""
+        first, second = words[left][-1], words[left + 1][0]
+        gap = spans[left + 1][0] - spans[left][1]
+        if first.isalnum() and second.isalnum():
+            return gap < 0.5 * height and not (first.islower() and second.isupper())
+        return gap < height
+
+    result: list[str] = []
+    index = 0
+    while index < len(words):
+        found, count = words[index:index + 1], 1
+        for number in range(1, min(3, len(words) - index) + 1):
+            part = words[index:index + number]
+            if known.issuperset(part) or not (same := as_shown("".join(part))):
+                continue
+            if len(same) >= number or all(map(joined, range(index, index + number - 1))):
+                found, count = same, number
+                break
+        result += found
+        index += count
+    return result
 
 
 def _code_line(piece: _Piece, box: DomTextOverlay, rect: _Rect, tile: TileSlice) -> str:

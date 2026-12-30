@@ -1190,6 +1190,45 @@ def test_cli_discover_no_live_runs_offline() -> None:
     assert "mdwb fetch" in result.output
     assert "mdwb crawl" in result.output
     assert "mdwb discover" in result.output
+    assert "mdwb agent capture" in result.output
+    assert "mdwb serve" in result.output
+
+
+def test_agent_catalogs_name_only_what_exists(monkeypatch) -> None:
+    """Agents copy these lines, so each address, command and option has to work."""
+    import asyncio
+    import re
+    import shlex
+
+    from typer.testing import CliRunner
+
+    from app import main
+    from scripts import mdwb_cli
+
+    def shape(address: str) -> str:
+        return re.sub(r"\{[^}]*\}", "{}", address.partition("?")[0])
+
+    # Wide enough that no option is cut in two by a line end.
+    monkeypatch.setenv("COLUMNS", "400")
+    monkeypatch.setenv("TERM", "dumb")
+    runner = CliRunner()
+    guide = asyncio.run(main.schema_discovery())
+    catalog = json.loads(runner.invoke(mdwb_cli.cli, ["discover", "--no-live", "--json"]).stdout)
+    routes = {
+        f"{method} {shape(getattr(route, 'path', ''))}"
+        for route in main.app.routes for method in getattr(route, "methods", None) or ()
+    }
+    addresses = [*catalog["api"], *(line for group in guide["endpoints"].values() for line in group)]
+    assert [line for line in addresses if shape(line) not in routes] == []
+
+    for line in guide["cli"]:
+        words = shlex.split(line)[1:]
+        command = words[:next((at for at, word in enumerate(words) if word[0] in "<[(-"), len(words))]
+        choices = command.pop().split("|") if "|" in command[-1] else [None]
+        for choice in choices:
+            shown = runner.invoke(mdwb_cli.cli, [*command, *([choice] if choice else []), "--help"])
+            assert shown.exit_code == 0, line
+            assert [flag for flag in re.findall(r"--[a-z][a-z0-9-]*", line) if flag not in shown.output] == [], line
 
 
 def test_cli_crawl_help_works() -> None:
@@ -1690,7 +1729,8 @@ async def test_crawl_cancel_api_enforces_owner_and_cancels_child(tmp_path, monke
                     await asyncio.sleep(0.02)
                     stopped = await client.get(f"/crawl/{crawl_id}", headers=headers)
             assert stopped.json()["results"][0]["job_id"]
-            assert store.fetch_run(stopped.json()["results"][0]["job_id"]).status == "CANCELLED"
+            child = store.fetch_run(stopped.json()["results"][0]["job_id"])
+            assert child is not None and child.status == "CANCELLED"
             assert (await client.post("/crawl/unknown/cancel", headers=headers)).status_code == 404
     finally:
         await crawler.shutdown()

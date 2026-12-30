@@ -1690,6 +1690,7 @@ def fetch(
     profile: Optional[str] = typer.Option(None, "--profile", help="Browser profile identifier"),
     ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy", help="OCR policy/model id"),
     priority: CapturePriority = typer.Option("normal", "--priority", help="Redis queue for this capture."),
+    tag: Optional[list[str]] = typer.Option(None, "--tag", help="Tag for the job (repeat for multiple)."),
     idempotency_key: Optional[str] = typer.Option(
         None, "--idempotency-key", help="Recover the same admission after a lost response; generated when omitted.",
     ),
@@ -1821,6 +1822,8 @@ def fetch(
         payload["priority"] = priority
     if profile:
         payload["profile_id"] = profile
+    if tag:
+        payload["tags"] = list(tag)
     if semantic_post:
         payload["semantic_post_enabled"] = True
     if semantic_post_max_chars:
@@ -5285,7 +5288,7 @@ def schema(
     if json_output:
         typer.echo(json.dumps(data, indent=2))
         return
-    typer.echo(f"[dim]{data.get('service', 'markdown-web-browser')} v{data.get('version', '?')}[/]")
+    typer.echo(f"{data.get('service', 'markdown-web-browser')} v{data.get('version', '?')}")
     typer.echo(data.get("intent", ""))
     typer.echo("")
     for surface, items in (data.get("endpoints") or {}).items():
@@ -5324,7 +5327,7 @@ def slo(
         typer.echo(json.dumps(data, indent=2))
         return
     if data.get("status") == "no-data":
-        typer.echo("[yellow]No manifests recorded yet — run a capture or smoke first.[/]")
+        typer.echo("No manifests recorded yet. Run a capture or smoke first.")
         return
     typer.echo(
         f"SLO rollup generated_at={data.get('generated_at')} entries={data.get('entry_count', 0)}"
@@ -5339,6 +5342,26 @@ def slo(
         typer.echo(f"  {category:>20s}  p50={p50}  p95={p95}  budget={budget}  breaches={breaches}")
 
 
+def _command_catalog() -> dict[str, str]:
+    """Every command as this program accepts it, with the first sentence of its help."""
+    found: dict[str, str] = {}
+
+    def walk(group: Any, words: list[str]) -> None:
+        for name, command in group.commands.items():
+            if command.hidden:
+                continue
+            subcommands = getattr(command, "commands", None)
+            if not subcommands or command.invoke_without_command:
+                pieces = command.collect_usage_pieces(typer.Context(command, info_name=name))
+                usage = [] if subcommands is not None else [piece for piece in pieces if piece != "[OPTIONS]"]
+                found[" ".join([*words, name, *usage])] = command.get_short_help_str(160)
+            if subcommands:
+                walk(command, [*words, name])
+
+    walk(typer.main.get_command(cli), ["mdwb"])
+    return found
+
+
 @cli.command()
 def discover(
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
@@ -5351,9 +5374,9 @@ def discover(
 ) -> None:
     """Print a machine-friendly catalog of every endpoint + command.
 
-    Combines a curated surface (cli, artifacts, capabilities) with the live
-    FastAPI OpenAPI schema so an agent can discover what the running server
-    actually exposes without reading source code.
+    Lists this program's own commands next to the most used endpoints, and adds
+    the live FastAPI OpenAPI schema so an agent can discover what the running
+    server actually exposes without reading source code.
     """
     api_root = _resolve_settings(api_base).base_url  # validated for default api base
     live_endpoints: list[dict[str, Any]] = []
@@ -5372,7 +5395,7 @@ def discover(
                         {"method": method.upper(), "path": path, "summary": summary[:200]}
                     )
         except Exception as exc:  # pragma: no cover - offline-safe
-            typer.echo(f"[dim](discover: live schema fetch failed: {exc})[/dim]", err=True)
+            typer.echo(f"discover: live schema fetch failed: {exc}", err=True)
 
     catalog = {
         "api": {
@@ -5386,7 +5409,8 @@ def discover(
             "GET /jobs/{id}/manifest.json": "Full CfT + timings + OCR telemetry",
             "GET /jobs/{id}/result.md": "Final Markdown output",
             "GET /jobs/{id}/artifact/highlight": "HTML viewer for a tile region",
-            "GET /jobs/{id}/artifact/{path}": "Read any artifact (tiles, links.json, dom_snapshot.html)",
+            "GET /jobs/{id}/artifacts": "List every artifact with its path",
+            "GET /jobs/{id}/artifact/{path}": "Read any artifact, such as links.json or artifact/dom.html",
             "POST /jobs/{id}/embeddings/search": "Search sqlite-vec section embeddings",
             "POST /jobs/{id}/webhooks": "Register a webhook callback",
             "GET /jobs/{id}/webhooks": "List active webhook subscriptions",
@@ -5397,32 +5421,11 @@ def discover(
             "GET /health": "Health check",
             "GET /metrics": "Prometheus scrape endpoint",
         },
-        "cli": {
-            "mdwb fetch <url> [--watch] [--reuse-cache]": "Submit + optionally stream a capture",
-            "mdwb show <job_id> [--ocr-metrics]": "Dump latest snapshot (table or JSON)",
-            "mdwb stream <job_id>": "Tail SSE feed",
-            "mdwb events <job_id>": "Tail NDJSON event log",
-            "mdwb watch <job_id>": "Live progress overlay",
-            "mdwb crawl <seed_url> [--watch]": "Submit and optionally watch a bounded crawl",
-            "mdwb crawls list [--status STATE] [--limit N] [--offset N]": "List persisted crawls",
-            "mdwb crawls show <crawl_id>": "Inspect crawl progress and captured child jobs",
-            "mdwb crawls cancel <crawl_id>": "Request cancellation and report the current state",
-            "mdwb discover": "Print this catalog",
-            "mdwb diag <job_id>": "CfT/Playwright/timings triage",
-            "mdwb dom links --job-id <id>": "Render stored links.json",
-            "mdwb replay manifest <manifest.json>": "Resubmit a stored manifest",
-            "mdwb jobs ocr-metrics <job_id>": "OCR batch telemetry",
-            "mdwb jobs embeddings search <job_id>": "sqlite-vec section search",
-            "mdwb jobs bundle <job_id>": "Tar+compress job artifacts",
-            "mdwb jobs agents bead-summary <plan.md>": "Convert checklist to bead summaries",
-            "mdwb warnings --count N": "Tail ops/warnings.jsonl",
-            "mdwb demo stream|snapshot|events": "Exercise demo endpoints (no live pipeline)",
-            "mdwb resume status --root PATH": "Inspect resume state",
-        },
+        "cli": _command_catalog(),
         "artifacts": {
             "out.md": "Final Markdown with provenance comments",
             "links.json": "DOM-harvested anchors/forms/headings/meta",
-            "dom_snapshot.html": "Raw DOM capture",
+            "artifact/dom.html": "Raw DOM capture",
             "artifact/tiles/tile_*.png": "Viewport-sweep tiles (1288 px long side)",
             "manifest.json": "CfT label/build + Playwright version + screenshot style hash + timings",
             "bundle.tar.zst": "Optional tarball (via jobs bundle)",
@@ -6727,6 +6730,7 @@ def jobs_manifest(
     out: Optional[str] = typer.Option(None, "--out", help="Write manifest JSON to this path"),
     pretty: bool = typer.Option(True, "--pretty/--raw", help="Pretty-print JSON before writing."),
 ) -> None:
+    """Print or save a job's manifest.json."""
     settings = _resolve_settings(api_base)
     with _client_ctx(settings) as client:
         response = client.get(f"/jobs/{job_id}/manifest.json")
@@ -6748,6 +6752,7 @@ def jobs_markdown(
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     out: Optional[str] = typer.Option(None, "--out", help="Write markdown to this path"),
 ) -> None:
+    """Print or save a job's final Markdown."""
     settings = _resolve_settings(api_base)
     with _client_ctx(settings) as client:
         response = client.get(f"/jobs/{job_id}/result.md")
@@ -6765,6 +6770,7 @@ def jobs_links(
     out: Optional[str] = typer.Option(None, "--out", help="Write links JSON to this path"),
     pretty: bool = typer.Option(True, "--pretty/--raw", help="Pretty-print JSON before writing."),
 ) -> None:
+    """Print or save the links, forms and headings of a job's page."""
     settings = _resolve_settings(api_base)
     with _client_ctx(settings) as client:
         response = client.get(f"/jobs/{job_id}/links.json")
@@ -6815,6 +6821,7 @@ def jobs_bundle(
         help="Write tar bundle to this path (defaults to <job-id>-bundle.tar.zst).",
     ),
 ) -> None:
+    """Download everything saved for a job as one archive, like `mdwb jobs bundle`."""
     _download_bundle(job_id, api_base, out)
 
 

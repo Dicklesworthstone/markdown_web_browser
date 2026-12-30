@@ -590,6 +590,34 @@ def test_words_divided_at_the_end_of_a_line_are_joined(first, second, more, expe
     assert _assemble([box], (0, [(first, 60, 102), (second, 60, 132)]))[0] == expected
 
 
+@pytest.mark.parametrize(("shown", "read", "expected"), [
+    ("You can register as a citizen, if", "Youcan register asa citizen, if", "You can register as a citizen, if"),
+    ("The HTML page", "The HT >125 ML page", "The HTML page"),
+    ("See fetch, headers.", "See fetch , headers.", "See fetch, headers."),
+    ("The snake_case names", "The snake_casenames", r"The snake\_case names"),
+    # These stand apart on the screen, although the page's text has no space there.
+    ("Press CtrlK to search", "Press Ctrl K to search", "Press Ctrl K to search"),
+    ("by claudeClaude today", "by claude >155 Claude today", "by claude Claude today"),
+    # Other letters or another place in the text prove nothing.
+    ("The total is 4.83", "The total is 48 3", "The total is 48 3"),
+    ("Please log in or see the login page", "Please log in or see the login page", "Please log in or see the login page"),
+    ("Take in the art", "Takein heart", "Take in heart"),
+])
+def test_words_are_separated_as_on_the_page(shown, read, expected):
+    assert _assemble([_element("p", shown, 50, 100, 600, 30)], (0, [(read, 60, 102)]))[0] == expected
+
+
+def test_words_in_table_cells_are_separated_as_on_the_page():
+    boxes = _table(("Ticket", "Price"), ("Day ticket for old men", "13 dollars"), ("", "9 dollars"))
+    del boxes[5]
+    boxes[3].update(cell=[1, 0, 1, 2])  # The cell belongs to two rows and must be corrected once.
+    boxes[3]["css_box"]["height"] = 120
+    text, _ = _assemble(boxes, (0, [
+        ("Ticket >260 Price", 60, 120), ("Dayticket for >260 13 dollars", 60, 170), ("0ld men >260 9dollars", 60, 230),
+    ]))
+    assert "| Day ticket for 0ld men | 13 dollars |" in text and "| 9 dollars |" in text
+
+
 def _code(left, *lines):
     """Lines as _read takes them; its letters are 10 pixels wide with 10 between words."""
     return [(re.sub(r"^ +", "", text), left + 10 * (len(text) - len(text.lstrip())), top) for text, top in lines]

@@ -111,7 +111,7 @@ Publish the summary in Monday’s ops update and attach the most recent
   so reviewers understand whether the latest regressions stem from stitching vs. OCR latency. Call out
   any spike in `usage` since those runs relied on seam hints rather than raw overlap hashes.
 - When an alert fires, grab the affected job id from the manifest index, run
-  `mdwb diag <job_id>` (or `mdwb jobs show`) to print the seam marker table, and attach it to the bead
+  `mdwb diag <job_id>` (or `mdwb show`) to print the seam marker table, and attach it to the bead
   or Agent Mail thread so everyone has the hashes/tiles handy for repro.
 
 ## Troubleshooting
@@ -162,7 +162,7 @@ bundles to avoid duplicating screenshots or including them in a bundle without t
   When `--follow` is set the CLI waits for the log to appear and automatically recovers from
   truncation/logrotate events, so long-lived tails keep running overnight. The pretty output still
   summarizes warning codes, blocklist selectors, sweep overlap ratios, and validation failures.
-- Job watchers (`mdwb fetch --watch`, `mdwb jobs watch`, `mdwb demo stream`) print the same
+- Job watchers (`mdwb fetch --watch`, `mdwb watch`, `mdwb demo stream`) print the same
   sweep/blocklist/validation summaries whenever manifests expose those fields, so noisy runs
   surface the breadcrumbs even without tailing the log.
 - Rotate/ship the log via your usual log aggregation tooling; the file is plain JSONL
@@ -299,7 +299,7 @@ warning spikes, job failures, or SSE stalls exceed their budgets.
 - `uv run python scripts/mdwb_cli.py jobs artifacts manifest <job-id> --out manifest.json`
   (or `markdown`, `links`) downloads the persisted files without curl; use `--pretty/--raw`
   to control JSON formatting when writing to disk.
-- `uv run python scripts/mdwb_cli.py jobs show <job-id>` now includes "Sweep" and "Validation" rows summarizing overlap ratios, shrink/retry counts, and any tile-integrity failures right in the table—use this before diving into manifests when triaging seams.
+- `uv run python scripts/mdwb_cli.py show <job-id>` now includes "Sweep" and "Validation" rows summarizing overlap ratios, shrink/retry counts, and any tile-integrity failures right in the table—use this before diving into manifests when triaging seams.
 - `uv run python scripts/mdwb_cli.py warnings tail --json` streams warning log entries with derived fields like `validation_failure_count`, `overlap_match_ratio`, and `sweep_summary`, making it easier to feed dashboards without parsing the text table.
 
 - `uv run python scripts/mdwb_cli.py jobs bundle <job-id> --out bundle.tar.zst`
@@ -321,5 +321,5 @@ warning spikes, job failures, or SSE stalls exceed their budgets.
 - **Hooks:** `mdwb_cli.py watch <job-id> --on state:DONE='notify-send mdwb done'` (and `fetch --watch --on …`) – run shell commands whenever streamed events fire; commands receive `MDWB_EVENT_*` env vars.
 - **Warnings:** `mdwb_cli.py warnings tail --json --count 100` – stream warning/blocklist incidents with sweep/validation metadata ready for dashboards.
 - **Artifacts & bundles:** `mdwb_cli.py jobs artifacts manifest|markdown|links` and `jobs bundle <job-id> --out bundle.tar.zst` – fetch Markdown/links/manifests or the tarball without manual curl.
-- **Replay:** `mdwb_cli.py jobs replay <manifest.json> --json` – replay stored manifests via `/replay`, replacing the old shell helper.
+- **Replay:** `mdwb_cli.py jobs replay manifest <manifest.json> --json` – replay stored manifests via `/replay`, replacing the old shell helper.
 - **Embeddings:** `mdwb_cli.py jobs embeddings search <job-id> --vector-file vec.json --top-k 5 --json` – query sqlite-vec directly from the CLI when agents need to jump to specific Markdown sections.

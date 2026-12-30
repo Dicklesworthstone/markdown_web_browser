@@ -838,7 +838,7 @@ retains its slot until its worker exits. Refusals include:
 | `409 source_mismatch` | The saved bytes disagree with the recorded publication or contain invalid source metadata. |
 | `409 source_changed` | The capture or its evidence changed during processing. |
 | `413 source_too_large` | A source exceeds the bounded reader's limit. |
-| `429 article_capacity` | Both article processing slots are occupied; retry later. |
+| `429 article_capacity` | Both article processing slots stayed occupied for ten seconds; retry after `Retry-After`. |
 | `404` | The capture is absent or current access is unavailable. |
 
 The database migration preserves older captures without inventing publication

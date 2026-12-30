@@ -317,6 +317,7 @@ async def test_repeated_cancellation_drains_consumer_before_releasing_read_capac
         task.cancel()
         await asyncio.sleep(0)
         assert not task.done() and not finished.is_set()
+        monkeypatch.setattr(citations, "_ARTICLE_READ_WAIT_SECONDS", 0.05)
         with pytest.raises(CitationError) as caught:
             await citations.consume_published_article(store, "article", lambda source: source.markdown)
         assert (caught.value.status, caught.value.code) == (429, "article_capacity")
@@ -329,6 +330,48 @@ async def test_repeated_cancellation_drains_consumer_before_releasing_read_capac
         await task
     assert finished.is_set()
     assert await citations.consume_published_article(store, "article", lambda source: source.job_id) == "article"
+
+
+async def test_readers_wait_for_their_turn(store, monkeypatch):
+    """Several agents that cite at the same moment must all get their answer."""
+    _publish(store)
+    entered, leave = Event(), Event()
+    monkeypatch.setattr(citations, "_ARTICLE_READ_SLOTS", BoundedSemaphore(1))
+
+    def slow(source):
+        entered.set()
+        assert leave.wait(10), "The test must release the first reader"
+        return source.job_id
+
+    first = asyncio.create_task(citations.consume_published_article(store, "article", slow))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        others = [
+            asyncio.create_task(citations.consume_published_article(store, "article", lambda source: source.job_id))
+            for _ in range(6)
+        ]
+        await asyncio.sleep(0.1)
+        assert not any(task.done() for task in others)
+    finally:
+        leave.set()
+    assert await asyncio.gather(first, *others) == ["article"] * 7
+
+
+async def test_refused_reader_learns_when_to_try_again(store, monkeypatch):
+    """The command line waits only if the answer names a time."""
+    from fastapi import HTTPException
+
+    from app import main
+
+    occupied = BoundedSemaphore(1)
+    assert occupied.acquire(blocking=False)
+    monkeypatch.setattr(citations, "_ARTICLE_READ_SLOTS", occupied)
+    monkeypatch.setattr(citations, "_ARTICLE_READ_WAIT_SECONDS", 0)
+    monkeypatch.setattr(main, "_active_store", lambda: store)
+    with pytest.raises(HTTPException) as refused:
+        await main._article_extraction_input("article", lambda source: source.job_id)
+    assert refused.value.status_code == 429
+    assert refused.value.headers == {"Retry-After": "1"}
 
 
 async def test_failed_consumer_releases_read_capacity(store, monkeypatch):

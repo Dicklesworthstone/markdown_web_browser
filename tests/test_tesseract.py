@@ -317,6 +317,14 @@ def test_ocr_line_citation_requires_unique_literal_text_and_verified_geometry():
     assert _ocr_line_band("lease ends on the second of May unless renewed", tile, [layout]) == (19, 150)
     assert _ocr_line_band("of May unless", tile, [layout]) is None  # It is there twice.
     assert _ocr_line_band("ends on the third of May", tile, [layout]) is None
+    # The Markdown separates words as the page does, the recognized line can differ.
+    spaced = _parse_tsv(tsv(
+        "5\t1\t1\t1\t1\t1\t32\t19\t360\t30\t95\tacitizen of Denmark",
+        "5\t1\t1\t1\t2\t1\t32\t70\t180\t30\t90\ta citizen of Poland",
+    ), 720, 340)
+    layout = {"tile_index": 0, "tile_sha256": tile["sha256"], **spaced.layout}
+    assert _ocr_line_band("a citizen of Denmark", tile, [layout]) == (19, 49)
+    assert _ocr_line_band("a citizen of", tile, [layout]) is None  # It is there twice as well.
     malformed = {**layout, "lines": [{**layout["lines"][0], "top": 339}]}
     with pytest.raises(CitationError):
         _ocr_line_band("example.test", tile, [malformed])
