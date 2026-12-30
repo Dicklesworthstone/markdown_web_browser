@@ -1101,6 +1101,49 @@ async def test_inner_scrollport_selection_preserves_the_main_source(
     assert ("Document end" in texts) == (layout == "scrolling-page")
 
 
+async def test_only_small_pictures_without_text_are_recorded_as_icons(
+    capture_fixture_url, operator_network_settings, monkeypatch,
+):
+    monkeypatch.setattr(capture_module, "get_settings", lambda: operator_network_settings)
+    path = '<path d="M2 2h16v16z"/>'
+    picture = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20'/%3E"
+    shapes = [
+        f'<svg aria-label="Open">{path}</svg>',
+        f'<img alt="Rated A" src="{picture}">',
+        f'<span style="background-image:url(&quot;{picture}&quot;)"></span>',
+        '<i class="glyph"></i>',
+        f'<a href="/open"><svg style="pointer-events:none">{path}</svg></a>',
+        f'<div><svg>{path}</svg><select style="position:absolute;inset:0;opacity:0"><option>Go</select></div>',
+        # Not icons: text drawn as a picture, large, hidden or covered pictures, and a number.
+        '<svg><text y="15">Ag</text></svg>',
+        f'<img class="mwe-math-fallback-image-inline" alt="x squared" src="{picture}">',
+        f'<img alt="{{\\alpha }}" src="{picture}">',
+        f'<span class="katex"><svg>{path}</svg></span>',
+        f'<svg style="width:90px;height:90px">{path}</svg>',
+        f'<img style="width:50px" alt="passing" src="{picture}">',
+        f'<svg style="visibility:hidden">{path}</svg>',
+        f'<div><svg>{path}</svg><b style="position:absolute;inset:0">Over</b></div>',
+        '<i class="number"></i>',
+    ]
+    html = (
+        '<!doctype html><style>body{margin:0}body>*{position:absolute;left:0;width:20px;height:20px}'
+        'svg,img,span,i{display:block;width:20px;height:20px}'
+        '.glyph::before{content:"\\e001"}.number::before{content:"7."}</style>'
+        + "".join(f'<section style="top:{30 * row}px">{shape}</section>' for row, shape in enumerate(shapes))
+    )
+    result = await capture_module.capture_tiles(CaptureConfig(
+        url=capture_fixture_url(html.encode()), viewport_width=320, viewport_height=480,
+        device_scale_factor=1, long_side_px=480,
+    ))
+    icons = {}
+    for box in result.dom_overlay:
+        if box["source"] == "icon":
+            place = box["css_box"]
+            assert isinstance(place, dict)
+            icons[place["y"]] = box["text"]
+    assert icons == {0: "Open", 30: "Rated A", 60: "", 90: "", 120: "", 150: ""}
+
+
 @pytest.mark.parametrize("layout", ["split-readers", "unmarked-reader"])
 async def test_unsupported_readers_refuse_incomplete_capture(
     layout, capture_fixture_url, operator_network_settings, monkeypatch,

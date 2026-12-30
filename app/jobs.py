@@ -4272,8 +4272,8 @@ def _persist_capture_source_artifacts(
                 parse_dom_snapshot(retained), retained, manifest.source_metadata,
             )
     storage.write_dom_overlay(job_id=job_id, overlay=[
-        # Plain blocks only kept columns apart. Citations need the elements with a meaning.
-        box for box in capture_result.dom_overlay if box.get("source") != "block"
+        # Plain blocks and icons only helped with reading. Citations need the elements with a meaning.
+        box for box in capture_result.dom_overlay if box.get("source") not in ("block", "icon")
     ])
     if capture_result.abandoned_tiles:
         artifacts = storage.write_tiles(

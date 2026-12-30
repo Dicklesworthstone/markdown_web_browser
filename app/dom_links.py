@@ -176,9 +176,9 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
     for item in boxes:
         text = str(item.get("text") or "").strip()
         normalized = normalize_heading_text(text)  # empty for other scripts than Latin
-        if not text and not item.get("cell"):
-            continue  # An empty cell still holds its place in a table.
         source = str(item.get("source") or item.get("tag") or "dom")
+        if not text and not item.get("cell") and source != "icon":
+            continue  # An empty cell still holds its place in a table.
         src_box = item.get("screenshot_box")
         css_box = item.get("css_box")
         css_coordinates = isinstance(css_box, Mapping)

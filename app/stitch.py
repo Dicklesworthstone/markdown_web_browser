@@ -230,6 +230,8 @@ class _TesseractHeadings:
             # A truncated title could falsely match the start of a longer one.
             if re.search(r"[\x00\ud800-\udfff]", box.text) or len(box.text.encode("utf-16-le")) >= 1000:
                 continue
+            if box.source == "icon":
+                continue  # Its text describes the picture and isn't shown.
             by_text.setdefault(" ".join(box.text.split()), []).append(box)
         for text, boxes in by_text.items():
             if text and any(re.fullmatch("h[1-6]", box.source) for box in boxes):
@@ -353,15 +355,17 @@ class _TesseractLayout:
     ) -> None:
         self._once = once  # whether lines two tiles share are written once
         self._job_id = job_id  # for the comments that tell where text is from
-        elements = [box for box in overlays or () if _page_rect(box)]
+        boxes = [box for box in overlays or () if _page_rect(box)]
+        self._order = {
+            id(box): number if box.order is None else box.order for number, box in enumerate(boxes)
+        }
+        self._icons = [box for box in boxes if box.source == "icon"]
+        elements = [box for box in boxes if box.source != "icon"]
         self._blocks = [
             box for box in elements if re.fullmatch(r"h[1-6]|p|li|pre|caption|figcaption|block", box.source)
         ]
         known = set(map(id, self._blocks))
         self._others = [box for box in elements if id(box) not in known]
-        self._order = {
-            id(box): number if box.order is None else box.order for number, box in enumerate(elements)
-        }
         self._tables = _data_tables(elements)
         self._headings: set[int] = set()
         # What is written of a table: its last row, its header and the columns without any text.
@@ -373,6 +377,7 @@ class _TesseractLayout:
         self._code: tuple[DomTextOverlay, float] | None = None  # the code written last and where it ended
         self._last: list[_Place] = []  # where the lines are that the last tile showed whole
         self._left = False  # whether the last tile left lines to this one
+        self._unfinished: DomTextOverlay | None = None  # the element the last tile showed in part
         self.shared = 0  # number of lines left out of this tile because the last one has them
         self.placed = False  # whether positions told which lines two tiles share
 
@@ -392,6 +397,7 @@ class _TesseractLayout:
         lines = _layout_lines(layout)
         usual = sorted(row["height"] for row in rows)[len(rows) // 2]
         blocks = self._blocks_in(tile)
+        self._drop_icons(lines, blocks, tile)
         repeated = self._drop_repeated(lines, blocks, usual)
         places = [_page_place(line, tile) for line in lines]
         tables, whole = self._read_tables(lines, blocks, tile, before, after, following)
@@ -415,7 +421,8 @@ class _TesseractLayout:
         for piece in pieces:
             if piece.block and piece.block.source != "pre" and piece.rows is None:
                 piece.words = _spaced(piece.words, piece.spans, piece.block, piece.bottom - piece.top)
-        pieces = self._join_headings(self._in_page_order(pieces), tile)
+        unfinished = self._goes_on(pieces, tile, after, following)
+        pieces = self._join_headings(self._in_page_order(pieces, unfinished), tile)
         rects = {id(box): rect for rect, box in blocks}
         for piece in pieces:
             if piece.block and piece.block.source == "pre" and piece.rows is None:
@@ -504,6 +511,29 @@ class _TesseractLayout:
                 self.placed = True
             self.shared += not line.words
 
+    def _drop_icons(
+        self, lines: list[_Piece], blocks: list[tuple[_Rect, DomTextOverlay]], tile: TileSlice,
+    ) -> None:
+        """Take out the signs that Tesseract returns for small pictures, such as "&" or "fe"."""
+        from app.tesseract import recognized_text
+
+        icons = self._blocks_in(tile, self._icons)
+        for line in lines if icons else ():
+            kept = []
+            for index, (word, (left, right)) in enumerate(zip(line.words, line.spans, strict=True)):
+                x = (left + right) / 2
+                icon = next((
+                    entry for entry in icons
+                    if _contains(entry[0], x, line.middle) and right - left <= 1.5 * (entry[0][2] - entry[0][0])
+                ), None)
+                if icon and len(recognized_text(word)) <= 3:
+                    owner = next((box for rect, box in blocks if _contains(rect, x, line.middle)), None)
+                    if word not in _literal(f"{icon[1].text} {owner.text if owner else ''}").split():
+                        continue
+                kept.append(index)
+            if len(kept) < len(line.words):
+                line.words, line.spans = [line.words[n] for n in kept], [line.spans[n] for n in kept]
+
     def _drop_repeated(
         self, lines: list[_Piece], blocks: list[tuple[_Rect, DomTextOverlay]], usual: float,
     ) -> str:
@@ -542,12 +572,38 @@ class _TesseractLayout:
                 line.spans = [span for index, span in enumerate(line.spans) if index not in places_gone]
         return " ".join(dropped)
 
-    def _in_page_order(self, pieces: list[_Piece]) -> list[_Piece]:
+    def _goes_on(
+        self, pieces: list[_Piece], tile: TileSlice, after: TileSlice | None, following: dict[str, Any] | None,
+    ) -> list[DomTextOverlay]:
+        """The elements of which this tile shows one part and the next tile another."""
+        if not after or not following:
+            return []
+        ends: dict[int, float] = {}
+        tables: list[tuple[_Rect, DomTextOverlay]] = []
+        for piece in pieces:
+            if box := piece.block:
+                end = tile.source_y_offset + piece.bottom / _scale_y(tile)
+                ends[id(box)] = max(end, ends.get(id(box), end))
+                if box.source == "table" and (rect := _tile_rect(box, after)):
+                    tables.append((rect, box))
+        blocks = tables + self._blocks_in(after)
+        found: list[DomTextOverlay] = []
+        for line in _layout_lines(following):
+            middle = after.source_y_offset + line.middle / _scale_y(after)
+            for span in line.spans:
+                owner = next((box for rect, box in blocks if _contains(rect, sum(span) / 2, line.middle)), None)
+                if owner and middle > ends.get(id(owner), math.inf):
+                    found.append(owner)
+        return found
+
+    def _in_page_order(self, pieces: list[_Piece], unfinished: list[DomTextOverlay]) -> list[_Piece]:
         """Write what stands above in the same column first, and columns in the order of the page.
 
-        Tesseract reads across columns, or puts one of them behind everything else.
+        Tesseract reads across columns, or puts one of them behind everything else. The widest
+        element that goes on in the next tile comes last and is the first one there, so that no
+        sidebar stands between its two parts.
         """
-        ranks: list[tuple[int, int]] = []
+        ranks: list[tuple[float, int]] = []
         for number, piece in enumerate(pieces):
             # Text outside of all elements stays behind what was read before it.
             box = piece.block or piece.place
@@ -565,6 +621,19 @@ class _TesseractLayout:
                 ):
                     lower[index].append(number)
                     above[number] += 1
+        # A frame with words of its own surrounds other text. It isn't what the edge cuts.
+        frames = {
+            id(piece.block) for index, piece in enumerate(pieces)
+            if any(pieces[number].block is not piece.block for number in lower[index])
+        }
+        first, self._unfinished = self._unfinished, max(
+            (box for box in unfinished if id(box) not in frames), key=lambda box: box.width or 0, default=None,
+        )
+        for index, piece in enumerate(pieces):
+            if piece.block and piece.block is first:
+                ranks[index] = -math.inf, index
+            elif piece.block and piece.block is self._unfinished:
+                ranks[index] = math.inf, index
         # What stands above something comes before it, wherever it is in the page.
         for index in sorted(range(len(pieces)), key=lambda number: -pieces[number].middle):
             ranks[index] = (min([ranks[index][0], *(ranks[number][0] for number in lower[index])]), index)
@@ -1354,7 +1423,7 @@ class DomOverlayIndex:
         self._map: dict[str, deque[DomTextOverlay]] = {}
         if overlays:
             for entry in overlays:
-                if not entry.normalized or entry.source == "block":
+                if not entry.normalized or entry.source in ("block", "icon"):
                     continue
                 queue = self._map.setdefault(entry.normalized, deque())
                 queue.append(entry)

@@ -325,6 +325,59 @@ def test_lists_keep_their_signs_numbers_nesting_and_wrapped_lines():
     assert text == "9. Order paint\n10. Paint the hull"
 
 
+@pytest.mark.parametrize("sidebar_first", [True, False])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_a_sidebar_does_not_interrupt_what_goes_on_in_the_next_tile(sidebar_first, wrapped):
+    text = [
+        _element("p", "Dogs ride free", 40, 400, 400, 25),
+        _element("p", "The harbour is open until the last ferry has left the pier", 40, 500, 400, 120),
+        _element("p", "Tickets are sold on board", 40, 700, 400, 25),
+    ]
+    if wrapped:  # Its own words surround everything, but they don't go on at the edge.
+        text.insert(0, _element("block", "Welcome Dogs ride free", 20, 50, 540, 900))
+    sidebar = [
+        _element("block", "Prices", 600, 100, 200, 25), _element("block", "Timetable", 600, 540, 200, 25),
+        _element("block", "Contact", 600, 650, 200, 25),
+    ]
+    boxes = sidebar + text if sidebar_first else text + sidebar
+    written, _ = _assemble([{**box, "order": order} for order, box in enumerate(boxes)], (0, [
+        ("Welcome", 40, 60), ("Prices", 600, 102), ("Dogs ride free", 40, 402),
+        ("The harbour is open", 40, 505), ("until the last ferry", 40, 533), ("Timetable", 600, 542),
+    ]), (480, [
+        ("The harbour is open", 40, 25), ("until the last ferry", 40, 53), ("Timetable", 600, 62),
+        ("has left the pier", 40, 85), ("Contact", 600, 172), ("Tickets are sold on board", 40, 222),
+        ("Goodbye", 40, 300),
+    ]), deduplicate_overlaps=True)
+    assert "The harbour is open until the last ferry has left the pier" in " ".join(written.split()), written
+    assert sorted(written.split()) == sorted(
+        "Welcome Prices Dogs ride free The harbour is open until the last ferry Timetable has left the pier "
+        "Contact Tickets are sold on board Goodbye".split()
+    )
+
+
+def test_signs_read_from_icons_are_left_out_but_no_text_of_the_page():
+    boxes = [
+        _element("h2", "Home", 60, 40, 400, 30),
+        _element("icon", "Home", 30, 42, 24, 24),  # described by the word that stands beside it
+        _element("p", "Fix the cache website#58241", 60, 100, 500, 25),
+        _element("icon", "", 60, 100, 24, 24),
+        _element("p", "Tom & Ada", 60, 160, 300, 25),
+        _element("icon", "", 100, 160, 14, 24),  # lies behind the text
+        _element("icon", "Rated A", 60, 200, 24, 24),
+        _element("icon", "", 60, 260, 60, 24),
+        _element("pre", "go build", 60, 320, 500, 25),
+        _element("icon", "", 530, 320, 24, 24),
+        _element("icon", "", 60, 400, 24, 24),
+    ]
+    text, _ = _assemble(boxes, (0, [
+        ("@ Home", 35, 45), ("& Fix the cache website#58241", 65, 102), ("Tom & Ada", 60, 162),
+        ("A", 65, 202), ("logo stays", 65, 262), ("go build >535 0", 60, 322), ("fe", 62, 402), ("Last line", 60, 500),
+    ]))
+    assert text == (
+        "## Home\n\nFix the cache website#58241\n\nTom & Ada\n\nA\n\nlogo stays\n\n```\ngo build\n```\n\nLast line"
+    )
+
+
 @pytest.mark.parametrize(("shown", "marker"), [
     ("Prices", "none"), ("Prices", None), ("Entirely different words here", "disc"),
 ])
@@ -765,8 +818,9 @@ def test_lines_two_tiles_share_are_written_once():
         ("east side. >500 on board.", 60, 113),
     ])
     text, result = _assemble(boxes, first, second)
+    # Both columns go on in the second tile. At least the first one is written in one piece.
     assert " ".join(text.split()) == (
-        "The ferry leaves at noon from Dogs stay on deck. Harbour news the pier on the east side. "
+        "Dogs stay on deck. The ferry leaves at noon from Harbour news the pier on the east side. "
         "Tickets are on board."
     ), text
     [event] = result.dedup_events

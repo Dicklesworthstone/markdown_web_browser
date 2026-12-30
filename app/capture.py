@@ -53,7 +53,7 @@ from app.tiler import (
 from app.worker_capacity import SharedResourceCapacity, async_capacity_slot
 
 LOGGER = logging.getLogger(__name__)
-CAPTURE_PIPELINE_VERSION = "dominant-scroll-capture-v19"
+CAPTURE_PIPELINE_VERSION = "dominant-scroll-capture-v20"
 
 # Do not spend one full network timeout per picture or per scroll step.
 _IMAGE_WAIT_PER_VIEWPORT_MS = 2000
@@ -2102,22 +2102,22 @@ async def _harvest_viewport_dom_overlay(
   const scrollY = pane ? yOffset : window.scrollY;
   const scrollX = typeof window.scrollX === 'number' ? window.scrollX : 0;
   const results = [];
+  const inPicture = (el, rect) => {
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden') return false;
+    if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+    if (rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw) return false;
+    // A closed <details> keeps the places of what it holds, but doesn't draw it.
+    if (!el.checkVisibility() || transparent(el) || cutOff(el, rect)) return false;
+    if (!pane) return true;
+    if (rect.right <= left || rect.left >= right) return false;
+    if (pane.contains(el)) return rect.bottom > top && rect.top < bottom;
+    return (yOffset === 0 && rect.top < top) || (atBottom && rect.bottom > bottom);
+  };
   for (const [order, el] of nodes) {
     const style = window.getComputedStyle(el);
-    if (!style || style.display === 'none' || style.visibility === 'hidden') continue;
     const rect = el.getBoundingClientRect();
-    if (!rect || rect.width <= 0 || rect.height <= 0) continue;
-    if (rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw) continue;
-    // A closed <details> keeps the places of what it holds, but doesn't draw it.
-    if (!el.checkVisibility() || transparent(el) || cutOff(el, rect)) continue;
-    if (pane) {
-      if (rect.right <= left || rect.left >= right) continue;
-      if (pane.contains(el)) {
-        if (rect.bottom <= top || rect.top >= bottom) continue;
-      } else if (!(yOffset === 0 && rect.top < top) && !(atBottom && rect.bottom > bottom)) {
-        continue;
-      }
-    }
+    if (!inPicture(el, rect)) continue;
     const tag = (el.tagName || '').toLowerCase();
     const href = tag === 'a' ? (el.getAttribute('href') || null) : null;
     const shownText = el.innerText || el.textContent || '';
@@ -2182,6 +2182,38 @@ async def _harvest_viewport_dom_overlay(
       viewport_y_offset: yOffset,
       css_box: { x: cssX, y: cssY, width: cssW, height: cssH },
       screenshot_box: { x: srcX, y: srcY, width: srcW, height: srcH },
+    });
+  }
+  // Tesseract takes small pictures without any text for letters. Formulas are pictures of text.
+  const isIcon = (el) => {
+    if (el.localName === 'svg') {
+      return !el.querySelector('text') && !el.closest('mjx-container, .MathJax, .katex, math');
+    }
+    if (el.localName === 'img') return !/\\\\|math|latex|formula/i.test(`${el.alt} ${el.className}`);
+    if (el instanceof SVGElement || el.firstElementChild || el.localName === 'input') return false;
+    const style = window.getComputedStyle(el);
+    if (el.textContent.trim()) return /material (icons|symbols)/i.test(style.fontFamily);
+    return /url\\(/.test(`${style.backgroundImage} ${style.maskImage}`) || ['::before', '::after'].some((name) => {
+      const inner = window.getComputedStyle(el, name);
+      return !/^(none|normal)$/.test(inner.content)
+        && /url\\(|[\\ue000-\\uf8ff]/.test(`${inner.content} ${inner.backgroundImage} ${inner.maskImage}`);
+    });
+  };
+  for (const el of elements) {
+    const rect = el.getBoundingClientRect();
+    if ([rect.width, rect.height].some((size) => size < 5 || size > 64)) continue;
+    // A wide one is more likely a badge with words.
+    if (rect.width > 2 * rect.height || !isIcon(el) || !inPicture(el, rect)) continue;
+    // Text can lie over it. An invisible field over the arrow of a selection doesn't count.
+    const seen = el.getRootNode().elementsFromPoint((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2)
+      .find((over) => !transparent(over));
+    if (!seen || !(el.contains(seen) || seen.contains(el))) continue;
+    const [x, y, width, height] = [rect.left + scrollX, rect.top + scrollY, rect.width, rect.height]
+      .map((value) => Math.round(value * 10) / 10);
+    results.push({
+      tag: el.localName, source: 'icon',
+      text: (el.getAttribute('alt') || el.getAttribute('aria-label') || '').slice(0, 80), href: null,
+      sweep_index: sweepIndex, viewport_y_offset: yOffset, css_box: { x, y, width, height },
     });
   }
   return results;
