@@ -9,6 +9,7 @@ All notable changes to [Markdown Web Browser](https://github.com/Dicklesworthsto
 ### Installation
 - **A new install can capture pages**: `install.sh` installs Tesseract and selects it unless you pass `--ocr-key`. Until now the settings pointed OCR at `http://localhost:8001`, where nothing runs, so every capture failed. Rerunning the installer repairs an untouched `.env` and keeps the original as `.env.bak-ocr-<timestamp>`; if you run your own server, set `OCR_LOCAL_URL`.
 - **Installs as root without `sudo`**, as in containers and minimal Debian images. It stopped there with "sudo: command not found".
+- **Updates no longer need `sudo` when the system packages are there already.** Where `sudo` asks for a password, every unattended update failed at `apt-get`. `--no-deps` no longer calls it either.
 - **Fedora, RHEL and Arch get the libraries Chrome needs**. Playwright installs them only through `apt`, so a new install there ended with a Chrome that couldn't start.
 - **`mdwb` works from any folder**: file arguments such as `--out page.pdf` now mean the folder you are in. Settings, job database and cache stay with the checkout.
 - **Ready-made libvips**: `pyvips[binary]` brings libvips with the Python packages, so `install.sh` and the `Dockerfile` no longer install libvips from the system's packages (277 packages on a new Ubuntu 26.04 server) or compile `pyvips`.

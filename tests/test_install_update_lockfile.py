@@ -10,6 +10,8 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
 INSTALL_SH = Path(__file__).resolve().parents[1] / "install.sh"
 IDENTITY = {
     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
@@ -83,6 +85,26 @@ def test_every_uv_run_in_the_installer_is_frozen():
     runs = [line for line in text.splitlines() if "uv run " in line]
     assert runs, "expected uv run calls in install.sh"
     assert all("uv run --frozen " in line for line in runs), [line for line in runs if "--frozen" not in line]
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_system_packages_are_installed_only_when_one_is_missing(tmp_path, missing):
+    """Installing them takes sudo, which can't ask for a password in a nightly update."""
+    calls = tmp_path / "calls"
+    for name in ("apt-get", "dpkg", "git", "sudo", "tesseract", "uv"):
+        (tmp_path / name).write_text(
+            f'#!/bin/sh\necho "{name} $*" >> "$T_CALLS"\n'
+            f'case "{name} $*" in dpkg*|*--dry-run*) exit {int(missing)} ;; "sudo "*) "$@" ;; esac\n')
+        (tmp_path / name).chmod(0o755)
+    env = os.environ | {"PATH": f"{tmp_path}:{os.environ['PATH']}", "T_CALLS": str(calls),
+                        "T_INSTALL_SH": str(INSTALL_SH)}
+    script = ('set --; source "$T_INSTALL_SH"; OSTYPE=linux-gnu; SKIP_CONFIRM=true; '
+              'wait_for_apt_locks() { :; }; install_system_deps; install_playwright_browsers')
+    subprocess.run(["bash", "-c", script], env=env, check=True, capture_output=True, text=True, timeout=60)
+    made = calls.read_text()
+    assert ("apt-get install" in made) is missing, made
+    assert ("--with-deps" in made) is missing, made
+    assert "playwright install chromium" in made
 
 
 def test_launcher_runs_in_the_callers_folder_with_the_checkouts_environment(tmp_path):
