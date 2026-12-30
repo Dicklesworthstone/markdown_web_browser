@@ -301,7 +301,6 @@ def upsert_embeddings(
             )
 
     if replace_run:
-        # vec0 virtual tables allocate new rowids on INSERT OR REPLACE unless deleted first
         connection.exec_driver_sql(
             "DELETE FROM section_embeddings WHERE run_id = :run_id",
             {"run_id": run_id},

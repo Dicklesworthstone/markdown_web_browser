@@ -63,7 +63,7 @@ except ImportError:  # pragma: no cover - typing fallback
         return None
 
 
-from .embeddings import EMBEDDING_DIM, EmbeddingMatch, search_embeddings  # noqa: E402
+from .embeddings import EmbeddingMatch, search_embeddings  # noqa: E402
 from .settings import load_config  # noqa: E402
 
 # Import models so they're registered with SQLModel.metadata
@@ -740,6 +740,7 @@ class Store:
             "CREATE INDEX IF NOT EXISTS idx_webhooks_job_id ON webhooks (job_id)",
             "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due ON webhook_deliveries (status, next_attempt_at)",
             "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_slot ON webhook_deliveries (status, claimed_slot)",
+            "CREATE INDEX IF NOT EXISTS idx_section_embeddings_run ON section_embeddings (run_id, section_id)",
             "CREATE INDEX IF NOT EXISTS idx_section_embedding_meta_run_model ON section_embedding_meta (run_id, model)",
             "CREATE INDEX IF NOT EXISTS idx_section_embedding_meta_model_dim ON section_embedding_meta (model, dim)",
             "CREATE INDEX IF NOT EXISTS idx_batch_runs_owner_created ON batch_runs (owner_key, created_at, id)",
@@ -749,18 +750,25 @@ class Store:
             conn.exec_driver_sql(ddl)
 
     def _ensure_vec_table(self, conn: Connection) -> None:
-        ddl = text(
-            """
-            CREATE VIRTUAL TABLE IF NOT EXISTS section_embeddings USING vec0(
-                run_id TEXT NOT NULL,
-                section_id TEXT NOT NULL,
-                tile_start INTEGER,
-                tile_end INTEGER,
-                embedding FLOAT[{dim}]
+        # sqlite-vec only computes distances. Its vec0 tables keep 1,024 vectors in one
+        # six-megabyte value and walk through it again for every vector they return,
+        # so a search over 4,000 sections took 6 seconds instead of 30 milliseconds.
+        existing = conn.exec_driver_sql(
+            "SELECT sql FROM sqlite_master WHERE name = 'section_embeddings'"
+        ).scalar()
+        if existing is None or existing.upper().startswith("CREATE VIRTUAL"):
+            conn.exec_driver_sql(
+                "CREATE TABLE section_embeddings_new (run_id TEXT NOT NULL, section_id TEXT NOT NULL, "
+                "tile_start INTEGER, tile_end INTEGER, embedding BLOB NOT NULL)"
             )
-            """.format(dim=EMBEDDING_DIM)
-        )
-        conn.exec_driver_sql(ddl.text)
+            if existing is not None:
+                LOGGER.info("Moving saved embeddings to a table that can be searched faster")
+                conn.exec_driver_sql(
+                    "INSERT INTO section_embeddings_new "
+                    "SELECT run_id, section_id, tile_start, tile_end, embedding FROM section_embeddings"
+                )
+                conn.exec_driver_sql("DROP TABLE section_embeddings")
+            conn.exec_driver_sql("ALTER TABLE section_embeddings_new RENAME TO section_embeddings")
         from .embeddings import ensure_embedding_sources
 
         ensure_embedding_sources(conn)

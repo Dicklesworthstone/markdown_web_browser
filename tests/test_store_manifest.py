@@ -1822,11 +1822,34 @@ async def test_reprocess_dispatch_never_falls_back_when_checkpoint_evidence_is_l
         await reopened.aclose()
 
 
+def _save_legacy_vectors(db_path: Path) -> list[tuple]:
+    """Create the vec0 table that versions before 2026-12-30 kept embeddings in."""
+    import sqlite_vec
+
+    rows = [
+        (f"run-{page}", f"s{part}", part, part + 1, sqlite_vec.serialize_float32([page + 1.0, part] * 768))
+        for page in range(3) for part in range(2)
+    ]
+    with sqlite3.connect(db_path) as conn:
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        conn.execute(
+            "CREATE VIRTUAL TABLE section_embeddings USING vec0(run_id TEXT NOT NULL, "
+            "section_id TEXT NOT NULL, tile_start INTEGER, tile_end INTEGER, embedding FLOAT[1536])"
+        )
+        conn.executemany(
+            "INSERT INTO section_embeddings(run_id, section_id, tile_start, tile_end, embedding) "
+            "VALUES (?, ?, ?, ?, ?)", rows,
+        )
+    return rows
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_parallel_store_startup_shares_one_complete_schema(tmp_path, legacy):
     from threading import Barrier
 
     config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
+    vectors = _save_legacy_vectors(config.db_path) if legacy else []
     if legacy:
         with sqlite3.connect(config.db_path) as conn:
             conn.execute("CREATE TABLE api_keys (id INTEGER PRIMARY KEY)")
@@ -1838,9 +1861,16 @@ def test_parallel_store_startup_shares_one_complete_schema(tmp_path, legacy):
         replica = Store(config)
         try:
             with replica.engine.connect() as conn:
+                assert [tuple(row) for row in conn.exec_driver_sql(
+                    "SELECT * FROM section_embeddings ORDER BY run_id, section_id"
+                )] == vectors
+                # Finding one page must not read the vectors of all others.
+                assert "idx_section_embeddings_run" in str(conn.exec_driver_sql(
+                    "EXPLAIN QUERY PLAN SELECT embedding FROM section_embeddings WHERE run_id = 'run-1'"
+                ).all())
                 assert conn.exec_driver_sql(
-                    "SELECT count(*) FROM section_embeddings"
-                ).scalar_one() == 0
+                    "SELECT name FROM sqlite_master WHERE name LIKE 'section_embeddings_%'"
+                ).all() == []
                 if legacy:
                     assert conn.exec_driver_sql(
                         "SELECT is_admin FROM api_keys WHERE id=7"
@@ -1867,9 +1897,25 @@ def test_interrupted_store_bootstrap_rolls_back_and_can_retry(tmp_path, monkeypa
             Store(config)
     with sqlite3.connect(config.db_path) as conn:
         assert conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == []
+
+    # The same interruption while saved embeddings move must leave them where they were.
+    vectors = _save_legacy_vectors(config.db_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(Store, "_ensure_indexes", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            Store(config)
+    with sqlite3.connect(config.db_path) as conn:
+        assert conn.execute(
+            "SELECT sql LIKE 'CREATE VIRTUAL%' FROM sqlite_master WHERE name='section_embeddings'"
+        ).fetchall() == [(1,)]
+        assert conn.execute("SELECT count(*) FROM section_embeddings_rowids").fetchall() == [(6,)]
     reopened = Store(config)
     try:
         assert reopened.pending_dispatches() == []
+        with reopened.engine.connect() as conn:
+            assert [tuple(row) for row in conn.exec_driver_sql(
+                "SELECT * FROM section_embeddings ORDER BY run_id, section_id"
+            )] == vectors
     finally:
         reopened.engine.dispose()
 

@@ -882,7 +882,7 @@ def test_multi_dimension_embeddings_384_and_incompatible_space_guard(tmp_path: P
 
 
 def test_idempotent_re_embedding_replaces_rows_and_survives_reopen(tmp_path: Path) -> None:
-    """Upserting embeddings for the same run replaces prior vec0 rows instead of duplicating them."""
+    """Upserting embeddings for the same run replaces prior rows instead of duplicating them."""
     db_path = tmp_path / "runs.db"
     cache_root = tmp_path / "cache"
     store = Store(StorageConfig(cache_root=cache_root, db_path=db_path))

@@ -129,7 +129,7 @@ Both scripts live under `scripts/agents/`, are Typer CLIs, and share helpers (`s
   concurrency window, timing metrics,
   plus capture breadcrumbs (shrink/retry counts, overlap ratios, validation failure counts)
   so dashboards can surface seam health without scraping manifests. The `section_embeddings`
-  virtual table (sqlite-vec) stores
+  table stores (and sqlite-vec compares)
   1536-dim vectors keyed by `(run_id, section_id, tile_start, tile_end)` so agents can
   jump directly to relevant Markdown spans via `Store.search_section_embeddings()` and
   the `/jobs/{id}/embeddings/search` API.
