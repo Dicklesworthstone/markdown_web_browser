@@ -11,8 +11,9 @@ from typing import Any, Iterator, Literal, Sequence
 
 from mistune import InlineParser, InlineState
 
-from app.citations import CitationError, _source_evidence
+from app.citations import CitationError, FencedCode, _source_evidence, fenced_code
 from app.schemas import (
+    CodePage,
     ExtractedCodeBlock,
     ExtractedLink,
     ExtractedSourceSpan,
@@ -25,7 +26,6 @@ from app.schemas import (
     ValuePage,
 )
 
-_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _TABLE_DELIMITER = re.compile(r":?-+:?")
 # Link metadata and code are masked by the shared Markdown evidence parser.
 # Visible URLs, HTML tags and ordered-list markers are not article quantities.
@@ -62,6 +62,7 @@ _TASK_HEADING = re.compile(
     re.I,
 )
 _MAX_EXCERPT_CHARS = 8192
+_CODE_PREVIEW_CHARS = 2000
 
 
 @dataclass
@@ -106,7 +107,9 @@ class _ArticleSource:
 
     def __init__(self, markdown: str, *, known_sources: set[tuple[int, str]] | None = None) -> None:
         self.markdown = markdown
-        self.evidence = _source_evidence(markdown, known_sources=known_sources)
+        fenced: list[tuple[int, int]] = []
+        self.evidence = _source_evidence(markdown, known_sources=known_sources, fenced=fenced)
+        self.fenced_code = fenced_code(markdown, fenced)
         self.line_starts = [0, *(match.end() for match in re.finditer(r"\n", markdown))]
         mask = [char if char in "\r\n" else " " for char in markdown]
         for start, end in self.evidence.visible:
@@ -440,7 +443,7 @@ def _table_cells(line: str) -> list[tuple[int, int]]:
     return list(zip(starts[first:last], ends[first:last], strict=True))
 
 
-def _extraction_parts(source: _ArticleSource) -> Iterator[ExtractedCodeBlock | _TableRow | tuple[int, int, str]]:
+def _extraction_parts(source: _ArticleSource) -> Iterator[FencedCode | _TableRow | tuple[int, int, str]]:
     """Read structures from parsed article visibility, retaining canonical offsets.
 
     Hidden link titles can span lines and contain apparent tables or fences.
@@ -452,19 +455,9 @@ def _extraction_parts(source: _ArticleSource) -> Iterator[ExtractedCodeBlock | _
     offset = 0
     possible_header: _TableRow | None = None
     in_table = False
-    fence_marker = ""
-    fence_start = 0
-    fence_line = 0
-    language: str | None = None
-    block_code = sorted(source.evidence.block_code)
-    block_index = 0
+    blocks = iter(source.fenced_code)
+    block = next(blocks, None)
     document_end = source.evidence.regions[-1][1]
-
-    def code_block(end: int) -> ExtractedCodeBlock:
-        return ExtractedCodeBlock(
-            language=language, content=markdown[fence_start:min(end, fence_start + 2000)],
-            source_line=fence_line,
-        )
 
     for line_no, raw in enumerate(markdown.splitlines(keepends=True), 1):
         start = offset
@@ -472,22 +465,12 @@ def _extraction_parts(source: _ArticleSource) -> Iterator[ExtractedCodeBlock | _
             break
         offset += len(raw)
         line = raw.rstrip("\r\n")
-        fence = _FENCE.match(line)
-        if fence_marker:
-            if fence and fence[1].startswith(fence_marker) and not fence[2].strip():
-                yield code_block(start)
-                fence_marker = ""
-            continue
-        while block_index < len(block_code) and block_code[block_index][1] <= start:
-            block_index += 1
-        if (
-            fence and block_index < len(block_code)
-            and block_code[block_index][0] <= start + fence.start(1) < block_code[block_index][1]
-        ):
-            fence_marker, fence_line, fence_start = fence[1], line_no, offset
-            info = fence[2].strip().split(maxsplit=1)
-            language = info[0] if info else None
-            possible_header, in_table = None, False
+        while block and block.end <= start:
+            block = next(blocks, None)
+        if block and block.start <= start:
+            if block.start == start:
+                yield block
+                possible_header, in_table = None, False
             continue
         end = start + len(line)
         line = source.visible[start:end]
@@ -509,8 +492,46 @@ def _extraction_parts(source: _ArticleSource) -> Iterator[ExtractedCodeBlock | _
             in_table = False
         possible_header = row if cells else None
         yield line_no, start, control
-    if fence_marker:
-        yield code_block(len(markdown))
+
+
+def _add_code(
+    source: _ArticleSource, block: FencedCode, kept: list[ExtractedCodeBlock], total: int, wanted: range,
+) -> int:
+    """Count a block of code and keep the wanted ones. The rest of a block from the next screenshot joins it."""
+    more = block.continues is not None and total > 0
+    total += not more
+    if total - 1 in wanted:
+        code = block.lines(source.markdown)
+        if more:
+            kept[-1].content += code
+            kept[-1].total_chars += len(code)
+        else:
+            language = block.info.split(maxsplit=1)
+            kept.append(ExtractedCodeBlock(
+                language=language[0] if language else None, content=code,
+                source_line=bisect_right(source.line_starts, block.start),
+            ))
+    return total
+
+
+def extract_code_page(
+    markdown: str, *, job_id: str, url: str, offset: int, limit: int, markdown_sha256: str | None = None,
+    known_sources: set[tuple[int, str]] | None = None,
+) -> CodePage:
+    """Return whole code blocks from a zero-based block on."""
+    digest = hashlib.sha256(markdown.encode()).hexdigest()
+    if markdown_sha256 is not None and digest != markdown_sha256.lower():
+        raise CitationError(409, "stale_capture", "Captured Markdown changed since code extraction")
+    source = _ArticleSource(markdown, known_sources=known_sources)
+    kept: list[ExtractedCodeBlock] = []
+    total = 0
+    for part in _extraction_parts(source):
+        if isinstance(part, FencedCode):
+            total = _add_code(source, part, kept, total, range(offset, offset + limit))
+    return CodePage(
+        job_id=job_id, url=url, markdown_sha256=digest, offset=offset, limit=limit,
+        total_code_blocks=total, code_blocks=kept,
+    )
 
 
 def extract_markdown(
@@ -525,9 +546,10 @@ def extract_markdown(
     )
     source = _ArticleSource(markdown, known_sources=known_sources)
     for part in _extraction_parts(source):
-        if isinstance(part, ExtractedCodeBlock):
-            if len(result.code_blocks) < 50:
-                result.code_blocks.append(part)
+        if isinstance(part, FencedCode):
+            result.total_code_blocks = _add_code(
+                source, part, result.code_blocks, result.total_code_blocks, range(50),
+            )
             continue
         if isinstance(part, _TableRow):
             if part.header:
@@ -556,6 +578,8 @@ def extract_markdown(
                     end_char=start + match.end(),
                 )
             )
+    for code in result.code_blocks:
+        code.content = code.content[:_CODE_PREVIEW_CHARS]
     return result
 
 

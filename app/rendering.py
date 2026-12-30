@@ -25,6 +25,8 @@ from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.citations import join_continued_code
+
 if TYPE_CHECKING:
     from app.settings import RenderingSettings
     from app.store import Store
@@ -408,7 +410,8 @@ async def export_job(
             if existing is not None:
                 return _response(job_id, existing[1], True)
             executable = await _renderer(settings)
-            content, diagnostics = await _render(executable, source.markdown, source.sha256, request.format)
+            whole = await asyncio.to_thread(join_continued_code, source.markdown.decode("utf-8"))
+            content, diagnostics = await _render(executable, whole.encode(), source.sha256, request.format)
             receipt = ExportReceipt(
                 format=request.format, source_sha256=source.sha256, source_bytes=len(source.markdown),
                 sha256=_digest(content), size_bytes=len(content), warnings=_warnings(diagnostics),

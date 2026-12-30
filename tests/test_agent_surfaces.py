@@ -221,10 +221,56 @@ def test_value_pages_public_api_and_agent_continuations(
     assert pieces[1]["start_char"] == pieces[0]["start_char"] + 8192
 
 
+def test_agent_and_cli_reach_every_whole_code_block(client, isolated_store, monkeypatch):
+    import json
+    import shlex
+    from contextlib import nullcontext
+    from datetime import datetime, timezone
+
+    from typer.testing import CliRunner
+
+    from scripts import mdwb_cli
+
+    job_id, url = "code-pages", "https://example.org/manual"
+    codes = [f"step_{number}()\n" for number in range(60)]
+    codes[7] = "x = 1\n" * 500
+    isolated_store.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
+    isolated_store.write_manifest(job_id=job_id, manifest={"url": url})
+    isolated_store.write_markdown(job_id=job_id, content="\n".join(f"```py\n{code}```\n" for code in codes))
+    _publish_source_fixture(isolated_store, job_id)
+    isolated_store.update_status(job_id=job_id, status="DONE")
+    monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *a, **kw: nullcontext(client))
+    monkeypatch.setattr(mdwb_cli, "_client", lambda *a, **kw: nullcontext(client))
+
+    def agent(arguments):
+        run = CliRunner().invoke(mdwb_cli.cli, ["agent", *arguments])
+        assert run.exit_code == 0, run.output
+        return json.loads(run.stdout)
+
+    overview = agent(["extract", job_id])
+    assert overview["data"]["total_code_blocks"] == 60 and len(overview["data"]["code_blocks"]) == 50
+    assert overview["warnings"] == [
+        "The overview shortens or omits code blocks from number 7 on; use --code for all of them.",
+    ]
+    found = [block["content"] for block in overview["data"]["code_blocks"][:7]]
+    (action,) = overview["next_actions"]
+    while action:
+        page = agent(shlex.split(action)[2:])
+        found += [block["content"] for block in page["data"]["code_blocks"]]
+        action = next(iter(page["next_actions"]), None)
+    assert found == codes
+    assert client.get(f"/jobs/{job_id}/code", params={"offset": 60}).json()["code_blocks"] == []
+    assert client.get(f"/jobs/{job_id}/code", params={"markdown_sha256": "0" * 64}).status_code == 409
+
+    printed = CliRunner().invoke(mdwb_cli.cli, ["jobs", "extract", job_id, "--only", "code"]).output
+    assert "Code block 60 of 60" in printed and codes[7] in printed and codes[59] in printed
+
+
 @pytest.mark.parametrize("arguments", [
     ["--values", "--table", "0"], ["--values", "--full-tables"],
     ["--values", "--table-preview-rows", "0"], ["--kind", "date"],
     ["--values", "--kind", "currency"], ["--offset", "1"],
+    ["--code", "--values"], ["--code", "--table", "0"], ["--code", "--kind", "date"],
 ])
 def test_agent_value_page_rejects_incompatible_options(monkeypatch, arguments):
     import json
@@ -1929,8 +1975,24 @@ assert(!rendered.includes('<!-- source:'), 'Provenance comment must be stripped 
     },
   };
   const { entry: app } = await loadModule(
-    process.argv[2], appSandbox, '\\nexport { renderArtifacts };'
+    process.argv[2], appSandbox, '\\nexport { parseMarkdownSafe, renderArtifacts };'
   );
+  // Both pages draw the same text, and no line may keep their loop from going on.
+  for (const draw of [api.parseMarkdownSafe, app.namespace.parseMarkdownSafe]) {
+    const code = (language, text) => `<pre><code${language && ` class="language-${language}"`}>${text}</code></pre>`;
+    for (const [markdown, html] of [
+      ['```c++\\nint x;\\n```', code('c++', 'int x;')],
+      ['```js title="a"\\nx\\n```', code('js', 'x')],
+      ['````\\n```sh\\nls\\n```\\n````', code('', '```sh\\nls\\n```')],
+      ['# \\n\\ntext', '<p># </p>\\n<p>text</p>'],
+      ['```html\\n<!-- content -->\\n```\\n\\n<!-- ours -->', code('html', '&lt;!-- content --&gt;')],
+      ['Text\\n<!-- code-continued -->', '<p>Text</p>'],
+      [
+        '1. Run:\\n\\n   ```py\\n   if a:\\n       b()\\n   ```\\n\\nMenu\\n\\n<!-- code-continued -->\\n\\n```py\\n    c()\\n```\\n\\n2. Stop',
+        '<ol start="1"><li>Run:</li></ol>\\n' + code('py', 'if a:\\n    b()\\n    c()') + '\\n<p>Menu</p>\\n<ol start="2"><li>Stop</li></ol>',
+      ],
+    ]) assert.strictEqual(draw(markdown), html);
+  }
   const artifactContainer = appSandbox.document.createElement('ul');
   app.namespace.renderArtifacts(
     artifactContainer,

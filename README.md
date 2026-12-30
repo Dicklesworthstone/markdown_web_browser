@@ -575,6 +575,10 @@ continuation offset. Paging and citation commands retain the Markdown digest
 and exact occurrence offsets. Hidden link metadata and code examples do not
 become numeric facts.
 
+Run `mdwb agent extract <job-id> --code` to page through all code blocks, each with
+its whole text. The overview shows up to 2,000 characters of the first 50. The HTTP
+endpoint is `GET /jobs/{job_id}/code`.
+
 For Redis-backed captures, select `--priority critical|high|normal|low` on
 `fetch`, `agent capture`, `batch`, or `crawl`. The default is `normal`. Saved
 priorities survive queue delivery failures and service restarts; batch and
@@ -703,7 +707,7 @@ uv run python scripts/run_smoke.py --date $(date -u +%Y-%m-%d) --category docs_a
 - `manifest.json` — CfT label/build, Playwright version, screenshot style hash, warnings, sweep stats, timings, and the new `seam_marker_events` list whenever seam hints were required to align tiles.
 - `dom_snapshot.html` — raw DOM capture used for link diffs and hybrid recovery (when enabled).
 - `bundle.tar.zst` — optional tarball for incidents/export (`Store.build_bundle`).
-- Markdown output now includes seam markers (`<!-- seam-marker … -->`) and enriched provenance comments (`viewport_y`, `overlap_px`, highlight links) plus detailed `<!-- table-header-trimmed reason=… -->` breadcrumbs so reviewers can jump straight to stitched regions.
+- Markdown output now includes seam markers (`<!-- seam-marker … -->`) and enriched provenance comments (`viewport_y`, `overlap_px`, highlight links) plus detailed `<!-- table-header-trimmed reason=… -->` breadcrumbs so reviewers can jump straight to stitched regions. Code longer than one screenshot has a block per screenshot; `<!-- code-continued -->` marks the later ones, and exports, `/extract` and the web pages show them as one.
 
 Use `mdwb jobs bundle …` or `mdwb jobs artifacts manifest …` (or `/jobs/{id}/artifact/...`) to reproduce a job locally and fetch its artifacts for debugging.
 

@@ -34,6 +34,7 @@ All notable changes to [Markdown Web Browser](https://github.com/Dicklesworthsto
 - **Refused and nonexistent addresses look alike** in capture errors and manifests, so a tenant can't list private names. Manifests count `connections_refused_or_failed`; the reasons are in the server log. That log no longer contains the query strings of page URLs.
 
 ### Captures
+- **The browser page and the dashboard no longer freeze on some code**: a block in C++ or C#, one with more than three backticks around it, or a heading without text kept their Markdown view in an endless loop. They also show code inside lists as code now, keep HTML comments that are part of it, and go on counting after it.
 - **Pages on Linux are drawn with the fonts they ask for.** The browser's private font settings named no replacements, so Arial, Times, Courier, `serif` and `monospace` all became one font: a typewriter font in the Docker image, a serif font on a new Ubuntu install. Pages that bring their own fonts were fine. Captures saved before this look different from new ones. On Fedora, RHEL and Arch, `install.sh` now also installs the Liberation fonts; an existing install gets them by running it again.
 
 ### Tesseract
@@ -46,6 +47,8 @@ All notable changes to [Markdown Web Browser](https://github.com/Dicklesworthsto
 - **Text inside a closed `<details>`** no longer gets mixed into the text below it.
 - **Closed menus no longer get mixed into the text.** A menu that is transparent or folded up still has its place in the page, and visible text was taken for its entries. FastAPI's sidebar was therefore repeated on every screen.
 - **Code is a code block** with its indentation, blank lines and, if the page names it, its language. Its lines were ordinary text with escapes, so nobody could copy them and `/extract` found no code. Lines of code can be cited like other lines.
+- **Code longer than one screenshot is one block** in `/extract`, `export.md`, HTML and PDF exports and the web pages. On 29 test pages 88 of 455 code blocks came in two or more parts, some with a line of the sidebar between them. The stored Markdown keeps the parts beside their screenshots and marks them with `<!-- code-continued -->`. Captures saved before this have no marks and stay as they are.
+- **`mdwb agent extract <job-id> --code`** and `GET /jobs/{id}/code` return every code block whole, a page at a time. `/extract` said nothing about blocks after the 50th; it now gives their number, and it cuts blocks after 2,000 characters and says so. Code inside nested lists and quotations is found too.
 - **A sidebar or banner that stays on screen is written once** instead of once per screenshot. It made up 39% of the text of FastAPI's tutorial.
 - **Lines at the edge of two tiles are no longer doubled or cut in half.** Twelve test pages had 145 doubled lines; 6 are left, most of which the pages themselves repeat.
 - **Text inside web components** gets its structure too, such as the code on MDN.

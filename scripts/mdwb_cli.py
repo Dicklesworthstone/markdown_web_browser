@@ -4129,31 +4129,35 @@ def agent_extract(
     job_id: str = typer.Argument(..., help="Completed capture to inspect"),
     table: Optional[int] = typer.Option(None, "--table", min=0, help="Read this zero-based table index."),
     values: bool = typer.Option(False, "--values", help="Page through numeric and date occurrences."),
+    code: bool = typer.Option(False, "--code", help="Page through whole code blocks."),
     kind: Optional[str] = typer.Option(None, "--kind", help="Filter --values to number or date."),
     table_preview_rows: Optional[int] = typer.Option(
         None, "--table-preview-rows", min=0, max=200, help="Overview rows per table (default 3; 0 for headers).",
     ),
     full_tables: bool = typer.Option(False, "--full-tables", help="Include all rows of the overview tables."),
-    offset: int = typer.Option(0, "--offset", min=0, help="First table row or filtered value occurrence."),
-    limit: int = typer.Option(25, "--limit", min=1, max=200, help="Table rows or value occurrences per page."),
+    offset: int = typer.Option(0, "--offset", min=0, help="First table row, code block or filtered value occurrence."),
+    limit: int = typer.Option(25, "--limit", min=1, max=200, help="Table rows, code blocks or value occurrences per page."),
     markdown_sha256: Optional[str] = typer.Option(None, "--markdown-sha256", help="Require this captured revision."),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
     """Extract tables, links, code and revision-bound numeric or date spans."""
     def operation(outcome: dict[str, Any]) -> None:
-        from app.schemas import ExtractResponse, TablePage, ValuePage
+        from app.schemas import CodePage, ExtractResponse, TablePage, ValuePage
 
-        if values and (table is not None or table_preview_rows is not None or full_tables):
-            raise _AgentFailure("invalid_request", "Choose --values or table extraction options.")
+        if values and code:
+            raise _AgentFailure("invalid_request", "Choose --values or --code.")
+        if (values or code) and (table is not None or table_preview_rows is not None or full_tables):
+            raise _AgentFailure("invalid_request", f"Choose {'--values' if values else '--code'} or table extraction options.")
         if kind is not None and (not values or kind not in {"number", "date"}):
             raise _AgentFailure("invalid_request", "Use --kind number or --kind date with --values.")
         if table_preview_rows is not None and full_tables:
             raise _AgentFailure("invalid_request", "Choose --table-preview-rows or --full-tables.")
         if table is not None and (table_preview_rows is not None or full_tables):
             raise _AgentFailure("invalid_request", "Preview options apply to the table overview.")
-        if table is None and not values and (markdown_sha256 is not None or offset or limit != 25):
-            raise _AgentFailure("invalid_request", "Select --table or --values before supplying page options.")
+        overview = table is None and not values and not code
+        if overview and (markdown_sha256 is not None or offset or limit != 25):
+            raise _AgentFailure("invalid_request", "Select --table, --values or --code before supplying page options.")
         if markdown_sha256 is not None and not re.fullmatch(r"[a-fA-F0-9]{64}", markdown_sha256):
             raise _AgentFailure("invalid_request", "Expected a 64-character hexadecimal Markdown digest.")
 
@@ -4168,7 +4172,7 @@ def agent_extract(
                 outcome["status"] = "partial"
                 outcome["warnings"].append("Capture is still active; extraction is not ready.")
                 return
-            if table is None and not values:
+            if overview:
                 overview_params = {} if full_tables else {
                     "table_preview_rows": 3 if table_preview_rows is None else table_preview_rows,
                 }
@@ -4183,6 +4187,10 @@ def agent_extract(
                     data = _agent_json(client.get(f"{path}/values", params=params), ValuePage)
                     if data["kind"] != kind or data["limit"] != limit:
                         raise ValueError("Value page selection changed")
+                elif code:
+                    data = _agent_json(client.get(f"{path}/code", params=params), CodePage)
+                    if data["limit"] != limit:
+                        raise ValueError("Code page selection changed")
                 else:
                     data = _agent_json(client.get(f"{path}/tables/{table}", params=params), TablePage)
                     if data["table_index"] != table:
@@ -4206,7 +4214,20 @@ def agent_extract(
                 outcome["warnings"].append("The overview contains the first 200 values; use --values to continue.")
             outcome["next_actions"] = []
             digest = data.get("markdown_sha256")
-            if table is None and not values and digest:
+            if overview and digest:
+                if data["code_blocks"]:
+                    cut = next(
+                        (index for index, block in enumerate(data["code_blocks"]) if block["content_truncated"]),
+                        len(data["code_blocks"]),
+                    )
+                    if cut < data["total_code_blocks"]:
+                        outcome["warnings"].append(
+                            f"The overview shortens or omits code blocks from number {cut} on; use --code for all of them.",
+                        )
+                    outcome["next_actions"].append(_agent_command(
+                        "extract", "--code", "--offset", str(cut if cut < data["total_code_blocks"] else 0),
+                        "--markdown-sha256", digest, "--", job_id,
+                    ))
                 for index, preview in enumerate(data["tables"]):
                     args = ["extract", "--table", str(index), "--markdown-sha256", digest]
                     outcome["next_actions"].append(_agent_command(*args, "--", job_id))
@@ -4242,6 +4263,12 @@ def agent_extract(
                             "cite", "--markdown-sha256", data["markdown_sha256"], "--start-char",
                             str(value["start_char"] + start), "--", job_id, value["text"][start:start + 8192],
                         ))
+            elif code:
+                if data["next_offset"] is not None:
+                    outcome["next_actions"].append(_agent_command(
+                        "extract", "--code", "--offset", str(data["next_offset"]), "--limit", str(limit),
+                        "--markdown-sha256", data["markdown_sha256"], "--", job_id,
+                    ))
             elif table is not None:
                 if data.get("next_offset") is not None:
                     outcome["next_actions"].append(_agent_command(
@@ -7140,6 +7167,19 @@ def jobs_extract(
     """Extract links, tables, code blocks, numbers and dates from a job."""
     api_root = _resolve_settings(api_base).base_url
     with _client(_resolve_settings(api_root), http2=http2, timeout=15.0) as client:
+        if only == "code" and not json_output:
+            offset: int | None = 0
+            while offset is not None:
+                response = client.get(f"{api_root}/jobs/{job_id}/code", params={"offset": offset, "limit": 200})
+                response.raise_for_status()
+                page = response.json()
+                for number, block in enumerate(page["code_blocks"], offset + 1):
+                    console.print(
+                        f"[bold]Code block {number} of {page['total_code_blocks']}[/], line {block['source_line']}",
+                    )
+                    typer.echo(block["content"])
+                offset = page["next_offset"]
+            return
         response = client.get(f"{api_root}/jobs/{job_id}/extract")
         response.raise_for_status()
         data = response.json()
@@ -7161,10 +7201,8 @@ def jobs_extract(
                 console.print(
                     f"  Table {i}: {len(t.get('headers', []))} cols x {len(t.get('rows', []))} rows"
                 )
-    if not only or only == "code":
-        codes = data.get("code_blocks", [])
-        if codes:
-            console.print(f"[bold]{len(codes)} code blocks[/]")
+    if not only and data.get("total_code_blocks"):
+        console.print(f"[bold]{data['total_code_blocks']} code blocks[/] (--only code prints them)")
     if not only or only == "values":
         values = data.get("values", [])
         if values:

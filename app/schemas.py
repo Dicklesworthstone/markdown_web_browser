@@ -2040,11 +2040,43 @@ class TablePage(BaseModel):
 
 
 class ExtractedCodeBlock(BaseModel):
-    """One code block from /jobs/{id}/extract."""
+    """One code block from /jobs/{id}/extract or /jobs/{id}/code."""
 
     language: str | None = None
     content: str
     source_line: int | None = None
+    total_chars: int = Field(default_factory=lambda data: len(data["content"]), ge=0)
+
+    @computed_field
+    @property
+    def content_truncated(self) -> bool:
+        return self.total_chars > len(self.content)
+
+
+class CodePage(BaseModel):
+    """One page of whole code blocks in source order."""
+
+    job_id: str
+    url: str
+    markdown_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    offset: int = Field(ge=0)
+    limit: int = Field(ge=1, le=200)
+    total_code_blocks: int = Field(ge=0)
+    code_blocks: list[ExtractedCodeBlock] = Field(default_factory=list, max_length=200)
+
+    @model_validator(mode="after")
+    def valid_page(self) -> CodePage:
+        if len(self.code_blocks) != min(self.limit, max(0, self.total_code_blocks - self.offset)):
+            raise ValueError("Code page must contain the requested slice of its block count")
+        if any(block.content_truncated for block in self.code_blocks):
+            raise ValueError("Code page must contain whole blocks")
+        return self
+
+    @computed_field
+    @property
+    def next_offset(self) -> int | None:
+        next_offset = self.offset + len(self.code_blocks)
+        return next_offset if next_offset < self.total_code_blocks else None
 
 
 class ExtractedValue(BaseModel):
@@ -2106,6 +2138,7 @@ class ExtractResponse(BaseModel):
     total_tables: int = 0
     table_preview_rows: int | None = Field(default=None, ge=0, le=200)
     code_blocks: list[ExtractedCodeBlock] = Field(default_factory=list)
+    total_code_blocks: int = 0
     markdown_sha256: str | None = Field(default=None, description="Revision of result.md")
     values: list[ExtractedValue] = Field(default_factory=list)
     values_truncated: bool = False

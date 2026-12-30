@@ -19,7 +19,7 @@ from app.citations import _source_evidence
 MAX_SEMANTIC_RESPONSE_BYTES = 20 * 1024 * 1024
 _PRODUCER_COMMENT = re.compile(
     r"<!--[ \t]*(?:(?:source|seam-marker|dom-assist|normalized-heading|overlap-dedup|dedup):"
-    r"|table-header-trimmed\b)[\s\S]*?(?:-->|\Z)"
+    r"|(?:table-header-trimmed|code-continued)\b)[\s\S]*?(?:-->|\Z)"
 )
 _TOKEN_COUNTERS = frozenset({
     "prompt_tokens", "completion_tokens", "total_tokens", "input_tokens", "output_tokens", "cached_tokens",

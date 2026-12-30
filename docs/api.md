@@ -814,7 +814,7 @@ Use `--text` for a readable result instead of the default JSON envelope.
 
 ### Reading a captured article
 
-The article endpoints `/read`, `/find`, `/cite`, `/extract`, `/tables/{index}`,
+The article endpoints `/read`, `/find`, `/cite`, `/extract`, `/code`, `/tables/{index}`,
 `/values`, `/summary`, `/todos`, and `/queries` consume a common verified source
 from a `DONE` capture. A batch query uses one source revision for all its sections,
 links, contents, and summary results.
@@ -1028,6 +1028,34 @@ those 200 occurrences. A complete value page exits 0 even when more pages remain
 source capture truncation or validation failures set `partial`, include warnings,
 and cause the CLI to exit 2. Request failures exit 1. Select `--values` separately
 from table preview or `--table` options.
+
+### Page through code blocks
+
+`GET /jobs/{id}/code` returns the fenced code blocks of a completed capture in
+source order, each with its whole text. It takes `offset`, `limit` (25, at most
+200) and `markdown_sha256` with the same meaning as for values. The response
+contains `job_id`, `url`, `markdown_sha256`, `offset`, `limit`,
+`total_code_blocks`, `code_blocks` and `next_offset`. Each block has its
+`language` (or `null`), its `content` without the indentation of a list or
+quotation around it, the one-based `source_line` of its fence, and
+`total_chars`.
+
+```bash
+mdwb agent extract <job-id> --code --limit 25
+mdwb jobs extract <job-id> --only code
+```
+
+The first command prints one page and the command for the next one; the second
+prints every block. The overview at `/jobs/{id}/extract` reports
+`total_code_blocks` and returns the first 50, each cut after 2,000 characters
+with `content_truncated: true`.
+
+Code that is longer than one screenshot has a block of its own per screenshot
+in the stored Markdown, so that each part stays beside the `source` comment of
+its tile. `<!-- code-continued -->` stands in front of every part after the
+first. `/code`, `/extract`, `/export.md`, `result.md?raw=true`, HTML and PDF
+exports and the web pages put the parts together again; do the same if you
+process the stored Markdown yourself.
 
 ### Citations from exact captured occurrences
 

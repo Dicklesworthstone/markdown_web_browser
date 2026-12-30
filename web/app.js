@@ -142,27 +142,48 @@ function parseMarkdownSafe(markdown, baseUrl = null) {
   if (!markdown || typeof markdown !== 'string') {
     return '';
   }
-  const cleaned = markdown.replace(/<!--[\s\S]*?-->/g, '');
-  const lines = cleaned.replace(/\r\n/g, '\n').split('\n');
+  // Comments in code are content, and one of ours says that code goes on in the next screenshot.
+  const cleaned = markdown.replace(/\r\n/g, '\n').replace(
+    /(^[ \t]*(`{3,}|~{3,})[^\n]*\n(?:[\s\S]*?\n)??[ \t]*\2[`~]*[ \t]*$)|<!--(?! code-continued -->)[\s\S]*?-->/gm,
+    (match, fenced) => fenced ?? '',
+  );
+  const lines = cleaned.split('\n');
   const out = [];
   let i = 0;
+  let code = null; // the last code block: where it is in out, its language and lines
+  let continued = false;
 
   while (i < lines.length) {
     const line = lines[i];
 
-    const fenceMatch = line.match(/^```([a-zA-Z0-9_-]*)\s*$/);
+    if (line.trim() === '<!-- code-continued -->') {
+      continued = true;
+      i++;
+      continue;
+    }
+
+    const fenceMatch = line.match(/^(\s*)(`{3,}(?=[^`]*$)|~{3,})\s*(\S*)/);
     if (fenceMatch) {
-      const lang = fenceMatch[1] ? ` class="language-${escapeHtml(fenceMatch[1])}"` : '';
+      const [, indent, fence, language] = fenceMatch;
+      const closing = new RegExp(`^\\s*${fence}${fence[0]}*\\s*$`);
+      const margin = new RegExp(`^\\s{0,${indent.length}}`);
       const codeLines = [];
       i++;
-      while (i < lines.length && !/^```\s*$/.test(lines[i])) {
-        codeLines.push(escapeHtml(lines[i]));
+      while (i < lines.length && !closing.test(lines[i])) {
+        codeLines.push(escapeHtml(lines[i].replace(margin, '')));
         i++;
       }
       if (i < lines.length) {
         i++;
       }
-      out.push(`<pre><code${lang}>${codeLines.join('\n')}</code></pre>`);
+      if (continued && code) {
+        code.lines = code.lines.concat(codeLines);
+      } else {
+        code = { place: out.length, language, lines: codeLines };
+      }
+      const lang = code.language ? ` class="language-${escapeHtml(code.language)}"` : '';
+      out[code.place] = `<pre><code${lang}>${code.lines.join('\n')}</code></pre>`;
+      continued = false;
       continue;
     }
 
@@ -237,19 +258,20 @@ function parseMarkdownSafe(markdown, baseUrl = null) {
         items.push(`<li>${formatInlineMarkdown(lines[i].replace(/^\s*\d+\.\s+/, ''), baseUrl)}</li>`);
         i++;
       }
-      out.push(`<ol>${items.join('')}</ol>`);
+      out.push(`<ol start="${parseInt(line, 10)}">${items.join('')}</ol>`);
       continue;
     }
 
+    // A paragraph takes its first line in any case, or the loop would never end.
     const paraLines = [];
-    while (
-      i < lines.length &&
-      lines[i].trim() &&
-      !/^(#{1,6}\s+|```|>\s?|(?:\s*[-*+]\s+)|(?:\s*\d+\.\s+)|(?:---|\*\*\*|___)\s*$)/.test(lines[i])
-    ) {
+    do {
       paraLines.push(formatInlineMarkdown(lines[i], baseUrl));
       i++;
-    }
+    } while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^(#{1,6}\s+|\s*(?:```|~~~)|<!-- code-continued|>\s?|(?:\s*[-*+]\s+)|(?:\s*\d+\.\s+)|(?:---|\*\*\*|___)\s*$)/.test(lines[i])
+    );
     out.push(`<p>${paraLines.join('<br>')}</p>`);
   }
 

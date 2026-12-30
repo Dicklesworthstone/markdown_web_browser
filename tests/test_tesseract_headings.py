@@ -15,9 +15,11 @@ import pytest
 from app.capture import (
     CaptureManifest, CaptureResult, ScrollPolicy, SweepStats, _harvest_viewport_dom_overlay,
 )
-from app.citations import _locate_span, inline_markdown_links
+from app.citations import (
+    CODE_CONTINUED, _locate_span, _source_evidence, inline_markdown_links, strip_markdown_comments,
+)
 from app.dom_links import DomHeading, DomTextOverlay, overlays_from_dom_boxes
-from app.extraction import extract_source_todos
+from app.extraction import extract_markdown, extract_source_todos
 from app.jobs import _parse_markdown_sections, _stitch_capture_markdown
 from app.stitch import stitch_markdown
 from app.tesseract import _literal_markdown, recognize_tile, validate_layout
@@ -615,6 +617,30 @@ def test_code_continues_in_the_next_tile_with_the_same_indentation():
         (480, _code(60, ("    a(x)", 40), ("    b(x)", 70), ("    c(x)", 100), ("    d(x)", 130))),
     )
     assert text == "```\nfor x in y:\n    a(x)\n    b(x)\n```\n\n```\n    c(x)\n    d(x)\n```"
+
+
+def test_code_over_three_tiles_is_one_block_for_readers_and_keeps_its_sources():
+    grid = {"letter_width": 10, "line_height": 30, "code_left": 10}
+    boxes = [
+        _element("li", "Run it: a() b()", 80, 380, 600, 1000, marker="1."),
+        _element("pre", "a() b()", 80, 400, 600, 900, **grid), _element("pre", "other()", 50, 1390, 600, 40, **grid),
+    ]
+    _, result = _assemble(
+        boxes, (0, [("1. >80 Run it:", 50, 382), *_code(90, ("if a:", 430), ("    b()", 520))]),
+        (480, [("Menu and search", 720, 10), *_code(90, ("    b()", 40), ("    c()", 130), ("    d()", 520))]),
+        (960, [*_code(90, ("    d()", 40), ("e()", 100)), *_code(60, ("other()", 440))]),
+    )
+    code = "if a:\n\n\n    b()\n\n\n    c()\n\n\n\n    d()\n\ne()\n"
+    assert result.markdown.count(CODE_CONTINUED) == 2
+    assert strip_markdown_comments(result.markdown).split() == [
+        "1.", "Run", "it:", "```", *code.split(), "```", "Menu", "and", "search", "```", "other()", "```",
+    ]
+    extracted = extract_markdown(result.markdown, job_id="code", url="https://example.org", links=[])
+    assert [block.content for block in extracted.code_blocks] == [code, "other()\n"]
+    evidence = _source_evidence(result.markdown)
+    for line, index in (("b()", 0), ("c()", 1), ("e()", 2)):
+        place = result.markdown.index(line)
+        assert f"tile_{index:04d}," in next(mark for start, end, mark, _ in evidence.regions if start <= place < end)
 
 
 def test_lines_two_tiles_share_are_written_once():

@@ -11,6 +11,7 @@ import re
 from typing import Any, Iterator, Sequence, cast
 from urllib.parse import quote_plus
 
+from app.citations import CODE_CONTINUED
 from app.dedup import (
     DeduplicationResult,
     _tiles_share_overlap as _dedup_tiles_share_overlap,
@@ -291,7 +292,7 @@ class _Piece:
     mark: str = ""  # the bullet or number of a list item, as it was read
     level: int = 0  # of a heading
     rows: list[str] | None = None  # of a table
-    continued: bool = False  # the table began in an earlier tile
+    continued: bool = False  # the table or code began in an earlier tile
     beside: bool = False  # another block was read in the same line
     kept: bool = False  # an earlier tile left these words to this one
     code: str = ""  # a line of code with its indentation
@@ -364,6 +365,7 @@ class _TesseractLayout:
         self._owed: dict[int, float] = {}  # table: where the rows left to the next tile begin
         self._plain: set[int] = set()  # tables that stay as they were read
         self._read: Counter[tuple[str, str]] = Counter()  # element: how many of its words were read
+        self._code: tuple[DomTextOverlay, float] | None = None  # the code written last and where it ended
         self._last: list[_Place] = []  # where the lines are that the last tile showed whole
         self._left = False  # whether the last tile left lines to this one
         self.shared = 0  # number of lines left out of this tile because the last one has them
@@ -710,8 +712,13 @@ class _TesseractLayout:
             rows=[*header, *result] if new else [], continued=continued, kept=new,
         )
 
-    def _join_code(self, pieces: list[_Piece], scale_y: float) -> list[_Piece]:
-        """Make one fenced block of the lines of the same code."""
+    def _join_code(self, pieces: list[_Piece], tile: TileSlice) -> list[_Piece]:
+        """Make one fenced block of the lines of the same code.
+
+        Code that goes on below other text, mostly in the next tile, gets a block of its own there.
+        It is marked as continued if it belongs to the block of code written last.
+        """
+        scale_y = _scale_y(tile)
         result: list[_Piece] = []
         index = 0
         while index < len(pieces):
@@ -726,13 +733,18 @@ class _TesseractLayout:
                 lines.append(pieces[index])
                 index += 1
             rows: list[str] = []
-            for last, line in zip([piece, *lines], lines, strict=False):
-                if box.line_height > 0:
-                    rows += [""] * min(3, max(0, round((line.middle - last.middle) / scale_y / box.line_height) - 1))
+            continued = self._code is not None and self._code[0] is box
+            for line in lines:
+                y = tile.source_y_offset + line.middle / scale_y
+                if self._code and self._code[0] is box and box.line_height > 0:
+                    rows += [""] * min(3, max(0, round((y - self._code[1]) / box.line_height) - 1))
                 rows.append(line.code)
+                self._code = box, y
             longest = max((len(run) for row in rows for run in re.findall("`+", row)), default=0)
             fence = "`" * max(3, longest + 1)
-            result.append(replace(piece, last=lines[-1].last, rows=[fence + box.language, *rows, fence]))
+            result.append(replace(
+                piece, last=lines[-1].last, rows=[fence + box.language, *rows, fence], continued=continued,
+            ))
         return result
 
     def render(
@@ -760,7 +772,7 @@ class _TesseractLayout:
             output.extend(lines)
 
         rest = [piece for piece in pieces if piece.kept or numbers[piece.last] >= removed]
-        for piece in self._join_code(rest, _scale_y(tile)):
+        for piece in self._join_code(rest, tile):
             item, in_list = piece.item, bool(items)
             step = numbers[piece.line] - numbers[previous.last] if previous else 1
             gap = bool(previous) and _breaks_between(previous, piece, tile) == 2 or (
@@ -780,6 +792,8 @@ class _TesseractLayout:
                         " " * len(entry[0]) + row if row else "" for row in rows[1:]
                     )]
                     indents[id(item)] += len(entry[0].partition("[")[0])
+                if piece.continued:
+                    write([CODE_CONTINUED], blank=True)
                 write(rows, blank=True, reason="code")
             elif piece.rows is not None or piece.level:
                 if piece.rows:
@@ -1571,12 +1585,14 @@ def stitch_markdown(
         if not joined:
             # HTML comments inside fenced code render as visible code and cannot
             # identify its source. Close and reopen the block around tile metadata,
-            # preserving the language, indent, and delimiter length.
+            # preserving the language, indent, and delimiter length. A comment tells
+            # readers of the text without our comments to join the two parts again.
             separator = "\n\n" if processed else ""
             if incoming_fence and not markers:
                 separator = "\n"
             if incoming_fence and markers:
                 processed.append("\n" + incoming_fence.delimiter)
+                markers.append(CODE_CONTINUED)
                 lines = [incoming_fence.opener, *lines]
             body = "\n".join(lines).strip("\n")
             if body.strip():

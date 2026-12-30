@@ -350,6 +350,10 @@ async def consume_published_article[T](
 _SOURCE = re.compile(r"<!-- source: tile_(\d{1,10}),")
 _SOURCE_HASH = re.compile(r", sha256=([a-f0-9]{64})(?=,| )")
 _SOURCE_COMMENT = re.compile(r"<!-- source:[\s\S]*?-->")
+# Stands before the fence of code that began in an earlier screenshot.
+CODE_CONTINUED = "<!-- code-continued -->"
+_CODE_JOINT = re.compile(r"^ {0,3}(" + re.escape(CODE_CONTINUED) + r")\s*\Z", re.MULTILINE)
+_FENCE = re.compile(r"[ \t]*(`{3,}|~{3,})([^\r\n]*)(?:\r\n|\r|\n|\Z)")
 _COMMENT_LINE_END = re.compile(r"[ \t]*(?:\r\n|\n|\r|\Z)")
 _MARKDOWN_CONTROL = re.compile(
     r"(?P<appendix>^## Links Appendix\r?\n<!-- links-appendix:)"
@@ -499,6 +503,8 @@ class _EvidenceBlockParser(BlockParser):
             and end is not None and len(state.tokens) > count and state.last_token()["type"] == "block_code"
         ):
             self._record_span(state, "code_blocks", m.start(), end)
+            if m.lastgroup == "fenced_code":
+                self._record_span(state, "fenced_code", m.start(), end)
         return end
 
     def parse_atx_heading(self, m: re.Match[str], state: BlockState) -> int:
@@ -532,7 +538,8 @@ class _EvidenceBlockParser(BlockParser):
         if span is None:
             state.env["hidden_links"].append((0, state.env["source_length"]))
         else:
-            state.env[kind].append(span)
+            # The line break added to a text without a final one isn't part of it.
+            state.env[kind].append((span[0], min(span[1], state.env["source_length"])))
 
     def parse_ref_link(self, m: re.Match[str], state: BlockState) -> int | None:
         assert isinstance(state, _EvidenceBlockState)
@@ -692,6 +699,7 @@ def _collect_rendered_links(
 
 def _parse_link_evidence(
     markdown: str, *, block_code: list[tuple[int, int]] | None = None,
+    fenced: list[tuple[int, int]] | None = None,
     inline_links: list[MarkdownLinkTarget] | None = None,
     headings: dict[int, MarkdownHeading] | None = None,
 ) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
@@ -711,6 +719,7 @@ def _parse_link_evidence(
     state.process(source)
     state.env["hidden_links"] = []
     state.env["code_blocks"] = []
+    state.env["fenced_code"] = []
     state.env["source_length"] = len(markdown)
     state.env["collect_links"] = inline_links is not None
     state.env["ref_destinations"] = {}
@@ -719,6 +728,8 @@ def _parse_link_evidence(
     code: list[tuple[int, int]] = state.env["code_blocks"]
     if block_code is not None:
         block_code.extend(sorted(code))  # Code after a list is parsed before the code in it.
+    if fenced is not None:
+        fenced.extend(sorted(state.env["fenced_code"]))
 
     if inline_links is not None:
         _collect_rendered_links(state, inline_links, headings)
@@ -751,10 +762,89 @@ def _parse_link_evidence(
     return ranges, sorted(code)
 
 
+@dataclass(frozen=True, slots=True)
+class FencedCode:
+    """Where a fenced block is in the Markdown, or the rest of one from the next screenshot."""
+
+    start: int  # of its first line
+    body: int
+    body_end: int
+    end: int
+    info: str
+    prefix: str  # what the list or quotation around it puts before the fence
+    continues: int | None  # where the comment begins that joins it to the block before
+
+    def lines(self, markdown: str, prefix: str = "") -> str:
+        """Its code without the list or quotation around it, behind another prefix."""
+        quotes, indent = self.prefix.count(">"), len(self.prefix.rpartition(">")[2].expandtabs(4))
+        outer = re.compile(r"(?: {0,3}>){%d}[ ]{0,%d}" % (quotes, indent))
+        result = []
+        for line in markdown[self.body:self.body_end].splitlines(keepends=True):
+            match = outer.match(line)
+            line = line[match.end():] if match else line
+            result.append(prefix + line if line.strip() else line)
+        return "".join(result)
+
+
+def fenced_code(markdown: str, spans: list[tuple[int, int]]) -> list[FencedCode]:
+    """Find the lines and the surroundings of the fenced blocks that the Markdown parser has recognized."""
+    def line_start(position: int) -> int:
+        return max(markdown.rfind("\n", 0, position), markdown.rfind("\r", 0, position)) + 1
+
+    result: list[FencedCode] = []
+    for start, end in spans:
+        opening = _FENCE.match(markdown, start)
+        if not opening or result and start < result[-1].end:
+            continue
+        start, body = line_start(start), opening.end()
+        body_end = max(body, end)
+        last = body_end
+        while last > body and markdown[last - 1] in "\r\n":
+            last -= 1
+        last = max(body, line_start(last))
+        while markdown.startswith((" ", "\t", ">"), last):
+            last += 1
+        closing = _FENCE.match(markdown, last)
+        if closing and closing[1].startswith(opening[1]) and not closing[2].strip():
+            body_end, end = max(body, line_start(last)), closing.end()
+        joint = _CODE_JOINT.search(markdown, max(0, start - 100), start)
+        # A list's first line can hold its number and the fence.
+        prefix = re.sub(r"[^>\t]", " ", markdown[start:opening.start(1)])
+        result.append(FencedCode(
+            start, body, body_end, max(body, end), opening[2].strip(), prefix, joint.start(1) if joint else None,
+        ))
+    return result
+
+
+def join_continued_code(markdown: str) -> str:
+    """Move code that goes on in the next screenshot to the end of its block.
+
+    A header or sidebar can stand between the two parts. It then follows the whole block.
+    """
+    if CODE_CONTINUED not in markdown:
+        return markdown
+    fenced: list[tuple[int, int]] = []
+    _parse_link_evidence(markdown, fenced=fenced)
+    pieces: list[str] = []
+    cursor = place = 0  # where the last block ends, in the Markdown and among the pieces
+    first: FencedCode | None = None
+    for block in fenced_code(markdown, fenced):
+        if block.continues is None or first is None:
+            pieces.append(markdown[cursor:block.body_end])
+            first, place, cursor = block, len(pieces), block.body_end
+        else:
+            pieces.append(markdown[cursor:block.continues])
+            pieces.insert(place, block.lines(markdown, first.prefix))
+            place, cursor = place + 1, block.end
+    pieces.append(markdown[cursor:])
+    return "".join(pieces)
+
+
 def strip_markdown_comments(markdown: str) -> str:
     """Remove HTML comments while preserving literal code and link destinations."""
     if "<!--" not in markdown:
         return markdown
+    markdown = join_continued_code(markdown)
     hidden, code = _parse_link_evidence(markdown)
     protected = iter(sorted([*hidden, *code]))
     span = next(protected, None)
@@ -814,10 +904,11 @@ class _SourceEvidence:
 
 def _source_evidence(
     markdown: str, *, known_sources: set[tuple[int, str]] | None = None,
+    fenced: list[tuple[int, int]] | None = None,
 ) -> _SourceEvidence:
     """Parse visibility, literal code and provenance together for indexing/search."""
     block_code: list[tuple[int, int]] = []
-    hidden, code = _parse_link_evidence(markdown, block_code=block_code)
+    hidden, code = _parse_link_evidence(markdown, block_code=block_code, fenced=fenced)
     regions = _citation_regions(
         markdown, code_ranges=code, hidden_ranges=hidden, known_sources=known_sources,
     )

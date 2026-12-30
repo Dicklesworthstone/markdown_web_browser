@@ -50,7 +50,7 @@ from app.dom_links import (
     serialize_links, source_identity,
 )
 from app.egress import validate_network_url
-from app.extraction import TextExtraction, extract_markdown, extract_source_todos, extract_table_page, extract_value_page, summarize_source
+from app.extraction import TextExtraction, extract_code_page, extract_markdown, extract_source_todos, extract_table_page, extract_value_page, summarize_source
 from app.profiles import (
     MAX_PROFILE_STATE_BYTES,
     ProfileError,
@@ -140,6 +140,7 @@ from app.schemas import (
     JobReprocessResponse,
     JobDeleteResponse,
     JobSectionsResponse,
+    CodePage,
     ExtractedLink,
     ExtractResponse,
     TablePage,
@@ -937,6 +938,7 @@ async def schema_discovery() -> dict[str, Any]:
                 "GET /jobs/{id}/headings/{heading}": "Read a heading's body, direct links and child headings. Pass occurrence and markdown_sha256 from /sections.",
                 "GET /jobs/{id}/summary": "Extract first article sentences with Markdown revision and exact source spans; accepts sentences=1..12.",
                 "GET /jobs/{id}/tables/{table_index}": "Page through table cells with revision-bound quotes. Accepts offset, limit, and markdown_sha256.",
+                "GET /jobs/{id}/code": "Page through whole code blocks. Accepts offset, limit, and markdown_sha256.",
                 "GET /jobs/{id}/values": "Page through visible numbers and dates with exact source offsets. Accepts kind, offset, limit, and markdown_sha256.",
                 "GET /jobs/{id}/todos": "Extract unfinished source tasks with revision-bound spans; accepts limit=1..200 and reports omitted tasks.",
                 "POST /jobs/{id}/find": "Page through literal occurrences in one capture with context, offsets and revision-pinned continuation.",
@@ -998,6 +1000,7 @@ async def schema_discovery() -> dict[str, Any]:
             "mdwb agent heading <job_id> <heading> [--occurrence N] [--markdown-sha256 DIGEST]": "Read one section, its outbound links and child headings, with revision-bound continuations.",
             "mdwb agent summarize <job_id> [--sentences 5]": "Source-grounded extractive summary with exact citation continuations.",
             "mdwb agent todos <job_id> [--limit 8]": "Source tasks with exact citation continuations and explicit partial coverage.",
+            "mdwb agent extract <job_id> --code [--offset 0] [--limit 25]": "Whole code blocks with revision-pinned paging.",
             "mdwb agent extract <job_id> --values [--kind number|date] [--offset 0] [--limit 25]": "Bounded numeric/date extraction with revision-pinned paging and citation commands.",
             "mdwb jobs bundle <job_id> --out file.tar.zst": "Tar+compress job artifacts.",
             "mdwb jobs artifacts manifest <job_id>": "List artifact paths.",
@@ -2874,6 +2877,22 @@ async def job_table_page(
             source.markdown, job_id=job_id, url=source.url, table_index=table_index,
             offset=offset, limit=limit, markdown_sha256=markdown_sha256,
             known_sources=source.known_sources,
+        )
+
+    return await _article_extraction_input(job_id, extract)
+
+
+@app.get("/jobs/{job_id}/code", response_model=CodePage)
+async def job_code_page(
+    job_id: str,
+    offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=200),
+    markdown_sha256: str | None = Query(None, pattern=r"^[a-fA-F0-9]{64}$"),
+) -> CodePage:
+    """Return whole code blocks from a zero-based block on, with an optional revision pin."""
+    def extract(source: PublishedArticleSource) -> CodePage:
+        return extract_code_page(
+            source.markdown, job_id=job_id, url=source.url, offset=offset, limit=limit,
+            markdown_sha256=markdown_sha256, known_sources=source.known_sources,
         )
 
     return await _article_extraction_input(job_id, extract)

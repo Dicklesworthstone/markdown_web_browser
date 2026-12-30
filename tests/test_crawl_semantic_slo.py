@@ -747,6 +747,7 @@ _SEMANTIC_MARKERS = (
     "<!-- normalized-heading: #### Example -->",
     "<!-- overlap-dedup: prev=tile_0000 curr=tile_0001 lines=1 -->",
     "<!-- table-header-trimmed reason=identical -->",
+    "<!-- code-continued -->",
 )
 
 

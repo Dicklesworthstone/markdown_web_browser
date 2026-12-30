@@ -178,7 +178,7 @@ def test_article_source_files_are_bounded_before_parsing(api, artifact):
 
 
 @pytest.mark.parametrize("arguments", [
-    ["read"], ["find", "42"], ["extract"], ["extract", "--values"], ["summarize"], ["todos"],
+    ["read"], ["find", "42"], ["extract"], ["extract", "--values"], ["extract", "--code"], ["summarize"], ["todos"],
     ["cite", "Invoice 42 is ready."],
 ])
 def test_agent_cli_propagates_publication_refusal_without_inventing_source_continuations(api, monkeypatch, arguments):

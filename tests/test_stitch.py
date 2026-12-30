@@ -4,7 +4,7 @@ from bs4 import BeautifulSoup
 import mistune
 import pytest
 
-from app.citations import _source_evidence
+from app.citations import _source_evidence, strip_markdown_comments
 from app.extraction import extract_markdown
 
 from app.dom_links import (
@@ -581,6 +581,9 @@ def test_code_fence_spanning_tiles_keeps_literal_text_and_citable_sources() -> N
     assert [block.get_text() for block in soup.select("pre > code.language-python")] == [
         "##### Literal heading\n~~~\n~~~ shorter fence\n", "null\n", "Revenue???\n```\n",
     ]
+    assert strip_markdown_comments(result.markdown).strip().split("\n\n")[0] == (
+        "~~~~python\n##### Literal heading\n~~~\n~~~ shorter fence\nnull\nRevenue???\n```\n~~~~"
+    )
     assert soup.select_one("h2").get_text() == "Article heading"
     assert result.dom_assists == []
     evidence = _source_evidence(result.markdown)

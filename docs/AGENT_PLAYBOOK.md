@@ -471,6 +471,10 @@ curl http://localhost:8000/jobs/$ID/sections | jq '.sections[].heading'
 # Extract structured data: links, tables, code blocks
 curl http://localhost:8000/jobs/$ID/extract | jq '.tables, .code_blocks | length'
 # CLI: mdwb jobs extract <id> [--only links|tables|code]
+
+# Every code block, whole; /extract has the first 50, up to 2,000 characters each
+curl "http://localhost:8000/jobs/$ID/code?offset=0&limit=25" | jq '.code_blocks[].content'
+# CLI: mdwb agent extract <id> --code
 ```
 
 ### Resolve a link by text/anchor

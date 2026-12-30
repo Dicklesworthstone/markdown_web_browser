@@ -119,6 +119,15 @@ async def test_export_records_verified_artifacts_and_reuses_without_renderer(sto
     assert bundled["markdown"] == paths.markdown_path.read_text()
 
 
+async def test_export_joins_code_that_two_screenshots_share(stored_job, fake_fmd):
+    store, paths = stored_job
+    paths.markdown_path.write_text("```py\na\n```\n\nMenu\n\n<!-- code-continued -->\n\n```py\nb\n```\n")
+    result = await export_job(store, "capture", ExportRequest(format="html"), fake_fmd())
+    content, _ = read_export(store, "capture", "html", result.source_sha256)
+    assert result.source_sha256 == hashlib.sha256(paths.markdown_path.read_bytes()).hexdigest()
+    assert b"<pre>```py\na\nb\n```\n\nMenu\n" in content
+
+
 @pytest.mark.parametrize(("mode", "code"), [
     ("version", "renderer_version"), ("failure", "render_failed"),
     ("invalid", "invalid_render"), ("overflow", "render_limit"),

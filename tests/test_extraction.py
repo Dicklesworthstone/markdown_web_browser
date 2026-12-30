@@ -5,8 +5,8 @@ from typing import Literal
 
 import pytest
 
-from app.citations import _source_evidence
-from app.extraction import extract_markdown, extract_source_todos, summarize_source
+from app.citations import _source_evidence, strip_markdown_comments
+from app.extraction import extract_code_page, extract_markdown, extract_source_todos, summarize_source
 
 
 def extract(markdown):
@@ -55,6 +55,60 @@ def test_table_rows_at_eof_and_fenced_code(suffix):
     assert code.language == "language" and code.source_line == 1
     assert code.content.endswith("900|\n~~~\n")
     assert [v.text for v in result.values] == ["$20", "12%"]
+
+
+@pytest.mark.parametrize("count", [50, 51])
+def test_code_blocks_are_counted_and_pages_have_every_whole_one(count):
+    codes = [f"step({number})\n" for number in range(count - 1)] + ["x = 1\n" * 400]
+    markdown = "\n".join(f"```py\n{code}```\n" for code in codes)
+    overview = extract(markdown)
+    assert overview.total_code_blocks == count and len(overview.code_blocks) == 50
+    if count == 50:
+        last = overview.code_blocks[-1]
+        assert last.content == codes[-1][:2000] and last.total_chars == 2400 and last.content_truncated
+    found, offset = [], 0
+    while offset is not None:
+        page = extract_code_page(markdown, job_id="sample", url="https://example.org", offset=offset, limit=20)
+        found += [block.content for block in page.code_blocks]
+        offset = page.next_offset
+    assert found == codes
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_code_in_lists_and_quotations_comes_without_their_indentation(newline):
+    markdown = (
+        "- Outer\n\n  10. Inner\n\n      ```sh\n      if true; then\n        ls\n\n      fi\n      ```\n\n"
+        "> ```\n> quoted\n>   more\n> ```\n\n1. ```js\n   go()\n   ```\n\n"
+        "Indented:\n\n    ```\n    literal\n    ```\n\nReceipts $42.\n"
+    ).replace("\n", newline)
+    result = extract(markdown)
+    assert [(code.language, code.content) for code in result.code_blocks] == [
+        ("sh", "if true; then\n  ls\n\nfi\n".replace("\n", newline)),
+        (None, "quoted\n  more\n".replace("\n", newline)), ("js", "go()\n".replace("\n", newline)),
+    ]
+    assert [code.source_line for code in result.code_blocks] == [5, 12, 17]
+    assert [value.text for value in result.values] == ["$42"]
+
+
+def test_code_from_two_screenshots_is_one_block_again():
+    markdown = (
+        "1. Run:\n\n   ```py\n   if a:\n       b()\n   ```\n\nOn this page\n\n<!-- source: tile_0001, y=1 -->\n\n"
+        "<!-- code-continued -->\n\n```py\n\n    c()\n```\n\nMenu\n\n<!-- code-continued -->\n\n```py\nd()\n```\n\n"
+        "```py\nother()\n```\n\nThe end.\n"
+    )
+    code = "if a:\n    b()\n\n    c()\nd()\n"
+    assert [block.content for block in extract(markdown).code_blocks] == [code, "other()\n"]
+    text = strip_markdown_comments(markdown)
+    assert text.startswith("1. Run:\n\n   ```py\n   if a:\n       b()\n\n       c()\n   d()\n   ```\n\nOn this page\n")
+    assert [line for line in text.splitlines() if line and line[0] not in " 1"] == [
+        "On this page", "Menu", "```py", "other()", "```", "The end.",
+    ]
+    assert [block.content for block in extract(text).code_blocks] == [code, "other()\n"]
+
+    # The same words in a program are its text, and a mark without any code before it says nothing.
+    literal = "```html\n<!-- code-continued -->\n```\n\n```\nb\n```\n"
+    assert strip_markdown_comments(literal) == literal
+    assert strip_markdown_comments("<!-- code-continued -->\n```\na\n```\n") == "```\na\n```\n"
 
 
 @pytest.mark.parametrize("count,truncated", [(200, False), (201, True)])
