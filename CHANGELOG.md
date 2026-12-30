@@ -27,6 +27,7 @@ All notable changes to [Markdown Web Browser](https://github.com/Dicklesworthsto
 ### Command line
 - **`mdwb doctor`** replaces `mdwb ocr-doctor`: it starts the browser, sends a test image through the configured OCR engine, renders an export and says how to fix what fails.
 - **`mdwb fetch --watch` and `mdwb watch` exit 1 when the capture fails** or is cancelled, and print the reason. They exited 0 before, so scripts took a failed capture for a good one. Heartbeats and provisional text appear only with `--raw`.
+- **`mdwb serve` stops after Ctrl+C** even while its web page is open in a browser. It waited for that page's event stream forever.
 - **A page that can't be opened** is reported in plain words, with the settings that allow `localhost`, instead of Playwright's call log. The server log says whether the address was refused or didn't answer.
 
 ---

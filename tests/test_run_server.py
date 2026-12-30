@@ -1,9 +1,16 @@
 from __future__ import annotations
 
+import os
+import signal
+import socket
+import subprocess
 import sys
+import time
 from types import SimpleNamespace
 from typing import Any, Dict, cast
 
+import httpx
+import pytest
 from typer.testing import CliRunner
 
 from scripts import run_server
@@ -24,11 +31,45 @@ def test_mdwb_serve_starts_configured_app(monkeypatch):
     assert options["reload"] is False
 
 
+@pytest.mark.parametrize("server", ["uvicorn", "granian"])
+def test_real_server_stops_while_a_web_page_listens(tmp_path, server):
+    """An open web page keeps /jobs/stream open; Ctrl+C has to end the server anyway."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    env = {
+        **os.environ, "RUNS_DB_PATH": str(tmp_path / "runs.db"),
+        "CACHE_ROOT": str(tmp_path / "cache"), "PROMETHEUS_PORT": "0",
+    }
+    command = [sys.executable, "-m", "scripts.mdwb_cli", "serve", "--server", server,
+               "--port", str(port), "--no-reload"]
+    # Its own session, so that the signal reaches this server's processes only.
+    process = subprocess.Popen(command, env=env, start_new_session=True)
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=30) as client:
+            for _ in range(120):
+                try:
+                    client.get("/health")
+                    break
+                except httpx.ConnectError:
+                    assert process.poll() is None
+                    time.sleep(0.25)
+            with client.stream("GET", "/jobs/stream") as events:
+                lines = events.iter_lines()  # httpx hangs up once this is dropped
+                assert next(lines).startswith("id:")
+                os.killpg(process.pid, signal.SIGINT)
+                process.wait(timeout=15)
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+
+
 def test_run_server_uvicorn(monkeypatch):
     calls: Dict[str, Any] = {}
 
     class FakeUvicorn:
-        def run(self, app, host, port, reload, workers, log_level):  # noqa: D401
+        def run(self, app, host, port, reload, workers, log_level, **_options):  # noqa: D401
             calls.update(
                 {
                     "app": app,

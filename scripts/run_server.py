@@ -14,6 +14,12 @@ app = typer.Typer(
     help="Run the Markdown Web Browser FastAPI app with uvicorn or Granian.", add_completion=False
 )
 
+# Both servers wait for open connections when they stop, and an open web page keeps
+# its event stream open forever. After these seconds uvicorn cancels the requests and
+# shuts the app down; Granian kills the worker, before `docker stop` does at 10.
+_STOP_SECONDS_UVICORN = 3
+_STOP_SECONDS_GRANIAN = 8
+
 
 def _env_str(key: str, default: str) -> str:
     return os.getenv(key, default)
@@ -100,6 +106,7 @@ def serve(  # type: ignore[no-untyped-def]
             reload=reload,
             workers=max(1, workers),
             log_level=log_level,
+            timeout_graceful_shutdown=_STOP_SECONDS_UVICORN,
         )
         return
 
@@ -116,6 +123,7 @@ def serve(  # type: ignore[no-untyped-def]
         runtime_threads=max(1, granian_runtime_threads),
         log_level=_granian_log_level(log_level),
         loop=Loops.auto,
+        workers_kill_timeout=_STOP_SECONDS_GRANIAN,
     )
     granian_server.serve()
 
