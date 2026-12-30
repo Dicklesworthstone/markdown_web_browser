@@ -932,14 +932,38 @@ async def _controlled_http(
         "0.0.0.0",
         "224.0.0.1",
         "fe80::1%eth0",
+        "::127.0.0.1",
+        "fec0::1",
     ],
 )
 def test_public_policy_refuses_nonpublic_and_metadata(address):
     assert not NetworkPolicy().allows(address)
-    if address not in {"127.0.0.1", "10.0.0.1", "::1"}:
+    if address not in {"127.0.0.1", "10.0.0.1", "::1", "fec0::1"}:
         assert not NetworkPolicy(("127.0.0.0/8", "10.0.0.0/8", "169.254.0.0/16", "::/0")).allows(
             address
         )
+
+
+async def test_this_machines_public_address_needs_a_grant(monkeypatch):
+    """The kernel delivers such connections locally, past the server's firewall."""
+    import psutil
+    from types import SimpleNamespace
+
+    from app.egress import own_addresses, resolve_addresses
+
+    assert "127.0.0.1" in {str(address) for address in own_addresses()}
+    assert await resolve_addresses("1.1.1.1", 80, NetworkPolicy()) == ["1.1.1.1"]
+    interface = [
+        SimpleNamespace(family=socket.AF_INET, address="1.1.1.1"),
+        SimpleNamespace(family=socket.AF_INET6, address="2606:4700:4700::1111%eth0"),
+    ]
+    monkeypatch.setattr(psutil, "net_if_addrs", lambda: {"eth0": interface})
+    for address in ("1.1.1.1", "2606:4700:4700::1111"):
+        with pytest.raises(EgressDenied, match="without-server-grant"):
+            await resolve_addresses(address, 80, NetworkPolicy())
+        prefix = 128 if ":" in address else 32
+        granted = NetworkPolicy((f"{address}/{prefix}",))
+        assert await resolve_addresses(address, 80, granted) == [address]
 
 
 def test_server_grants_are_bound_to_owners_and_cache_identity(operator_network_settings):
@@ -1425,9 +1449,62 @@ async def test_capture_refuses_private_navigation_before_tiling(monkeypatch):
         ),
     )
     async with _controlled_http() as (url, received):
-        with pytest.raises(EgressDenied, match="network policy"):
-            await capture.capture_tiles(capture.CaptureConfig(url=url))
+        for target in (url, url.replace("http:", "https:")):
+            with pytest.raises(EgressDenied, match="network policy.*NETWORK_PRIVATE_CIDRS") as refusal:
+                await capture.capture_tiles(capture.CaptureConfig(url=target))
+            assert "Call log" not in str(refusal.value)
         assert received == []
+
+
+async def test_webrtc_sends_nothing_past_the_proxy():
+    """Without the proxy settings the same page does send UDP, so Chrome obeys the switch."""
+    from playwright.async_api import async_playwright
+    from app.capture import _launch_browser
+    from app.settings import get_settings
+
+    packets = []
+
+    class Listener(asyncio.DatagramProtocol):
+        def datagram_received(self, data, addr):
+            packets.append(data)
+
+    transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+        Listener, local_addr=("127.0.0.1", 0)
+    )
+    port = transport.get_extra_info("sockname")[1]
+    settings = get_settings().browser
+    seen = {}
+    try:
+        async with EgressProxy(NetworkPolicy()) as proxy, async_playwright() as playwright:
+            for name, proxy_url in (("direct", None), ("proxied", proxy.url)):
+                packets.clear()
+                browser, _, _ = await _launch_browser(
+                    playwright,
+                    "cft",
+                    expected_build=settings.cft_version,
+                    executable=settings.cft_executable,
+                    fontconfig_file=settings.fontconfig_file,
+                    proxy_url=proxy_url,
+                )
+                try:
+                    page = await browser.new_page()
+                    await page.evaluate(
+                        """async (port) => {
+                            const peer = new RTCPeerConnection(
+                                {iceServers: [{urls: `stun:127.0.0.1:${port}`}]});
+                            peer.createDataChannel('x');
+                            await peer.setLocalDescription(await peer.createOffer());
+                            await new Promise(resolve => setTimeout(resolve, 2000));
+                            peer.close();
+                        }""",
+                        port,
+                    )
+                finally:
+                    await browser.close()
+                seen[name] = len(packets)
+    finally:
+        transport.close()
+    assert seen["direct"] > 0 and seen["proxied"] == 0, seen
 
 
 async def test_pinned_webhook_supports_actual_ipv6_without_proxy_authority_rewriting(

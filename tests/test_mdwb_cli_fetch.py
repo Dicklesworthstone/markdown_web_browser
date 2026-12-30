@@ -657,6 +657,7 @@ def test_waiting_for_a_capture_ends_like_the_capture(admission_http, state, exit
     assert (f"Capture {state.lower()}" in result.stderr) is (state != "DONE")
     if error:
         assert f"Capture failed: {error}" in result.stderr
+        assert (error in result.stdout) is raw
 
 
 @pytest.mark.parametrize(("extra", "exit_code"), [(["--after", "2"], 1), (["--once"], 0)])
@@ -675,6 +676,7 @@ def test_watching_a_failed_capture_later(admission_http, extra, exit_code):
     result = runner.invoke(mdwb_cli.cli, ["watch", "job-7", *extra])
     assert result.exit_code == exit_code, (result.output, result.exception)
     assert ("Capture failed: OCR could not read the page" in result.stderr) is bool(exit_code)
+    assert "OCR could not read the page" in result.output
 
 
 def test_fetch_without_a_server_says_how_to_start_one(admission_http):

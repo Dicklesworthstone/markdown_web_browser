@@ -259,7 +259,21 @@ mdwb fetch https://example.com --watch
 Run `mdwb doctor` after a change. It sends a small test image through the engine you chose
 and says what to fix if that fails.
 
-For interactive installation or custom options:
+### Capture a site on your own machine
+
+The server opens only public addresses, so that a page can't reach your private network.
+For `http://localhost:3000` and the like, set these in `.env` and restart `mdwb serve`:
+
+```bash
+NETWORK_PRIVATE_CIDRS=127.0.0.1/32,::1/128
+NETWORK_TRUST_LOCAL_OPERATOR=true
+```
+
+Pages you capture can then reach those addresses too. For other private addresses and for
+servers with API keys, see [docs/config.md](docs/config.md).
+
+### Install with other options
+
 ```bash
 # Interactive mode (prompts for each step)
 curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/markdown_web_browser/main/install.sh | bash

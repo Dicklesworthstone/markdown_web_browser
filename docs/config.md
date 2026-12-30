@@ -593,7 +593,8 @@ private manifest fields. Authenticated deployments must configure a private
 Capture connections use an ephemeral fixed HTTP proxy. It resolves
 the target once, checks every IPv4/IPv6 answer, then connects to a validated
 numeric address and verifies the actual peer. Browser redirects, subresources
-and WebSockets use the same proxy, with loopback bypass and QUIC disabled.
+and WebSockets use the same proxy, with loopback bypass, QUIC and direct WebRTC
+traffic disabled.
 Webhook delivery uses HTTPcore's public network-backend interface with the same
 all-answer validation and numeric connection pinning, preserving the original
 HTTP Host and TLS SNI. It ignores ambient proxy variables and refuses redirects; configured
@@ -605,10 +606,13 @@ OCR and embedding endpoints remain separate operator-owned service clients.
 | `NETWORK_TRUSTED_OWNERS` | empty | Exact server-owned identities such as `owner:research-team` or `key:12` eligible for those CIDRs. Administrator role alone grants no network access. |
 | `NETWORK_TRUST_LOCAL_OPERATOR` | false | Enables the same CIDRs for anonymous local operation only when `REQUIRE_API_KEY=false`. |
 
-For a controlled local fixture, set `NETWORK_PRIVATE_CIDRS=127.0.0.1/32` and
-explicitly trust its stored owner, or enable local operator access in an
-unauthenticated local deployment. Tenant request/profile fields cannot grant
-network access. Link-local and cloud metadata destinations, mapped IPv6 and
+To capture a site on the server itself, such as `http://localhost:3000`, set
+`NETWORK_PRIVATE_CIDRS=127.0.0.1/32,::1/128` and restart the server. Without API
+keys also set `NETWORK_TRUST_LOCAL_OPERATOR=true`; with them, list the owner in
+`NETWORK_TRUSTED_OWNERS`. Pages you capture can then reach those addresses too.
+The machine's own public addresses need a grant as well, because connections from
+the machine to itself bypass its firewall. Tenant request/profile fields cannot
+grant network access. Link-local and cloud metadata destinations, mapped IPv6 and
 transition addresses stay denied even with grants. Mixed allowed/disallowed DNS
 answers are refused together before any target connection. URL credentials are
 refused; use owner-scoped browser profiles for intentional authenticated sites.

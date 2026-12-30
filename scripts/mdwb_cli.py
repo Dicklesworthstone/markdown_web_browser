@@ -1525,7 +1525,10 @@ def _watch_job_events_pretty(
         elif entry.get("event") == "seams":
             _print_seam_event(entry)
         elif isinstance(entry.get("snapshot"), dict):
-            _render_snapshot(entry["snapshot"], meter=progress_meter)
+            # on_terminal reports the error of a capture that is followed to its end.
+            _render_snapshot(
+                entry["snapshot"], meter=progress_meter, show_error=not (follow and on_terminal)
+            )
         else:
             console.print_json(data=entry)
 
@@ -1545,7 +1548,7 @@ def _exit_unless_captured(state: str, snapshot: dict[str, Any] | None) -> None:
     error = (snapshot or {}).get("error")
     typer.echo(f"Capture {state.lower()}{f': {error}' if error else '.'}", err=True)
     if state == "FAILED":
-        typer.echo("To check the browser and OCR, run this on the server: mdwb doctor", err=True)
+        typer.echo("If every capture fails, run this on the server: mdwb doctor", err=True)
     raise typer.Exit(1)
 
 
@@ -1595,7 +1598,9 @@ def _watch_events_with_fallback(
         )
 
 
-def _render_snapshot(snapshot: dict[str, Any], *, meter: _ProgressMeter | None = None) -> None:
+def _render_snapshot(
+    snapshot: dict[str, Any], *, meter: _ProgressMeter | None = None, show_error: bool = True
+) -> None:
     state = snapshot.get("state")
     if state:
         _log_event("state", str(state))
@@ -1638,7 +1643,7 @@ def _render_snapshot(snapshot: dict[str, Any], *, meter: _ProgressMeter | None =
     if seam_summary != "-":
         _log_event("log", f"seams: {seam_summary}")
     error = snapshot.get("error")
-    if error:
+    if error and show_error:
         _log_event("log", json.dumps({"error": error}))
 
 

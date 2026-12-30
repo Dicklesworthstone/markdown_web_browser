@@ -21,6 +21,18 @@ from urllib.parse import urlsplit
 
 from app.settings import Settings
 import httpcore
+import psutil
+
+IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+
+# One text for a site that doesn't answer and for a refused address: telling them
+# apart would let a tenant find out which private names exist.
+PAGE_UNREACHABLE = (
+    "The page can't be opened: the site doesn't answer, or this server's network policy refuses"
+    " its address. To capture sites on the server itself or in a private network, put their"
+    " addresses in NETWORK_PRIVATE_CIDRS (127.0.0.1/32,::1/128 for localhost), set"
+    " NETWORK_TRUST_LOCAL_OPERATOR=true in the server's .env and restart it."
+)
 
 
 class EgressDenied(ValueError):
@@ -31,7 +43,8 @@ class EgressDenied(ValueError):
 class NetworkPolicy:
     private_cidrs: tuple[str, ...] = ()
 
-    def allows(self, address: str) -> bool:
+    def allows(self, address: str, *, own: frozenset[IPAddress] = frozenset()) -> bool:
+        """Whether a capture or webhook may connect there; ``own`` are this machine's addresses."""
         if "%" in address:
             return False
         ip = ipaddress.ip_address(address)
@@ -49,9 +62,13 @@ class NetworkPolicy:
             or ip.teredo is not None
             or ip in ipaddress.ip_network("64:ff9b::/96")
             or ip in ipaddress.ip_network("64:ff9b:1::/48")
+            # IPv4-compatible form of an IPv4 address; ::1 is the loopback address.
+            or (ip in ipaddress.ip_network("::/96") and not ip.is_loopback)
         ):
             return False
-        if ip.is_global:
+        # Python calls the old site-local range fec0::/10 global.
+        site_local = isinstance(ip, ipaddress.IPv6Address) and ip.is_site_local
+        if ip.is_global and not site_local and ip not in own:
             return True
         return any(ip in ipaddress.ip_network(cidr) for cidr in self.private_cidrs)
 
@@ -87,16 +104,31 @@ def validate_network_url(url: str) -> None:
         raise EgressDenied("invalid-port")
 
 
+def own_addresses() -> frozenset[IPAddress]:
+    """Every address of this machine.
+
+    The kernel delivers connections to any of them locally, past the firewall that
+    protects a server's public address. They need a grant like loopback does.
+    """
+    return frozenset(
+        ipaddress.ip_address(entry.address.partition("%")[0])
+        for entries in psutil.net_if_addrs().values()
+        for entry in entries
+        if entry.family in {socket.AF_INET, socket.AF_INET6}
+    )
+
+
 async def resolve_addresses(host: str, port: int, policy: NetworkPolicy) -> list[str]:
     answers = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
     if not answers:
         raise EgressDenied("non-public-destination-without-server-grant")
+    own = own_addresses()
     addresses = []
     for family, _, _, _, destination in answers:
         address = destination[0]
         if family not in {socket.AF_INET, socket.AF_INET6} or not isinstance(address, str):
             raise EgressDenied("unsupported-address-family")
-        if not policy.allows(address):
+        if not policy.allows(address, own=own):
             raise EgressDenied("non-public-destination-without-server-grant")
         if address not in addresses:
             addresses.append(address)

@@ -31,7 +31,9 @@ from app.capture_warnings import (
     build_sweep_warning,
     collect_capture_warnings,
 )
-from app.egress import EgressDenied, EgressProxy, network_policy, validate_network_url
+from app.egress import (
+    PAGE_UNREACHABLE, EgressDenied, EgressProxy, network_policy, validate_network_url,
+)
 from app.schemas import CaptureMode, uses_pdf_capture
 from app.profiles import (
     ProfileError,
@@ -688,6 +690,10 @@ async def _capture_tiles(config: CaptureConfig, settings: Settings) -> CaptureRe
                 warning_settings=warning_cfg,
                 _artifacts_out=extra_artifacts,
             )
+        except EgressDenied:
+            # The caller can't be told whether the address was refused or didn't answer.
+            LOGGER.warning("Page not opened. Connections refused or failed: %s", egress.denials)
+            raise
         finally:
             try:
                 if context is not None:
@@ -824,7 +830,7 @@ class _DocumentTracker:
         frame = tree["frameTree"]["frame"]
         loader = frame["loaderId"]
         if loader in self.denied:
-            raise EgressDenied("Capture navigation refused by the network policy")
+            raise EgressDenied(PAGE_UNREACHABLE)
         if frame.get("unreachableUrl"):
             raise RuntimeError("The committed main document is a browser navigation error page")
         if frame["url"].startswith(("http://", "https://")) and loader not in self.responses:
@@ -888,7 +894,14 @@ async def _perform_viewport_sweeps(
         tracker = await _DocumentTracker.attach(context, page)
         await _mask_automation(page)
         config.report_stage("NAVIGATING")
-        await page.goto(config.url, wait_until="commit", timeout=30000)
+        try:
+            await page.goto(config.url, wait_until="commit", timeout=30000)
+        except PlaywrightError as exc:
+            # The egress proxy answers a refused or failed HTTPS connection this way.
+            if "ERR_TUNNEL_CONNECTION_FAILED" in exc.message:
+                raise EgressDenied(PAGE_UNREACHABLE) from exc
+            reason = exc.message.partition("\nCall log:")[0].removeprefix("Page.goto: ")
+            raise RuntimeError(f"The page can't be opened: {reason}") from exc
         # A client redirect/reload can invalidate pixels, overlays, blocklist
         # CSS and readiness observations together. Retry on the live page;
         # replaying the URL could repeat a POST or lose browser state.
@@ -1907,6 +1920,9 @@ async def _launch_browser(
         launch_args.extend(
             [
                 "--disable-quic",
+                # WebRTC would send UDP past the proxy. Chrome renamed this switch and
+                # ignores the name it doesn't know; older pinned builds need the second.
+                "--webrtc-ip-handling-policy=disable_non_proxied_udp",
                 "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             ]
         )
