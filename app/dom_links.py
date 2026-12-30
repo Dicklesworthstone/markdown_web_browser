@@ -74,6 +74,10 @@ class DomTextOverlay:
     letter_width: float = 0
     line_height: float = 0
     language: str = ""
+    numbers_until: float = 0  # the numbers of its lines are left of this, 0 if it shows none
+    characters: str = ""  # all that occur in the code but letters and spaces, empty if unknown
+    # Lines of code that are only a few signs: left, top, width and height inside the box, text.
+    signs: tuple[tuple[float, float, float, float, str], ...] = ()
     # Of text: where the page itself ends lines, in CSS pixels from the top, None if unknown;
     # and if the browser hyphenates its words, those that have a hyphen of their own.
     breaks: tuple[float, ...] | None = None
@@ -195,6 +199,7 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
             item.get(name) for name in ("code_left", "letter_width", "line_height", "language")
         )
         order, breaks, hyphenated = item.get("order"), item.get("breaks"), item.get("hyphenated")
+        numbers, characters, signs = (item.get(name) for name in ("numbers_until", "characters", "signs"))
         result.append(
             DomTextOverlay(
                 text=text,
@@ -218,6 +223,13 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
                 letter_width=float(letter) if isinstance(letter, (int, float)) else 0,
                 line_height=float(height) if isinstance(height, (int, float)) else 0,
                 language=language if isinstance(language, str) and re.fullmatch(r"[a-z0-9+#]{1,20}", language) else "",
+                numbers_until=float(numbers) if isinstance(numbers, (int, float)) else 0,
+                characters=characters if isinstance(characters, str) else "",
+                signs=tuple(
+                    (float(sign[0]), float(sign[1]), float(sign[2]), float(sign[3]), str(sign[4])) for sign in signs
+                    if isinstance(sign, list) and len(sign) == 5 and str(sign[4]).strip()
+                    and all(isinstance(value, (int, float)) for value in sign[:4])
+                ) if isinstance(signs, list) else (),
                 breaks=tuple(map(float, breaks))
                 if isinstance(breaks, list) and all(isinstance(value, (int, float)) for value in breaks) else None,
                 hyphenated=tuple(map(str, hyphenated)) if isinstance(hyphenated, list) else None,

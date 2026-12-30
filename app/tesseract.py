@@ -375,6 +375,20 @@ def recognized_text(markdown: str) -> str:
     return re.sub(r"\\(.)", r"\1", text)
 
 
+# What Tesseract returns in code for other characters, the likeliest first.
+LOOKALIKES = {
+    "“": '"`', "”": '"`', "‘": "'`", "’": "'`", "~": "`", "°": "`", "¢": "{", "£": "{", "—": "–-", "–": "-—", "@": "0",
+}
+
+
+def as_in_code(text: str, characters: str) -> str:
+    """Replace what doesn't occur in the code of the page by a character that does and looks like it."""
+    return "".join(
+        next((like for like in LOOKALIKES.get(sign, "") if sign not in characters and like in characters), sign)
+        for sign in text
+    )
+
+
 _LITERAL_ENTITIES = {"amp": "&", "lt": "<", "gt": ">", "#46": ".", "#58": ":", "#64": "@"}
 
 

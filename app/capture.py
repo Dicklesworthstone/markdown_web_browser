@@ -53,7 +53,7 @@ from app.tiler import (
 from app.worker_capacity import SharedResourceCapacity, async_capacity_slot
 
 LOGGER = logging.getLogger(__name__)
-CAPTURE_PIPELINE_VERSION = "dominant-scroll-capture-v20"
+CAPTURE_PIPELINE_VERSION = "dominant-scroll-capture-v21"
 
 # Do not spend one full network timeout per picture or per scroll step.
 _IMAGE_WAIT_PER_VIEWPORT_MS = 2000
@@ -2017,6 +2017,15 @@ async def _harvest_viewport_dom_overlay(
     return Boolean(area) && (Math.min(rect.right, area[2]) - Math.max(rect.left, area[0]) <= 0
       || Math.min(rect.bottom, area[3]) - Math.max(rect.top, area[1]) <= 0);
   };
+  // The number of a line is no code: the page marks it as such or leaves it out of a copy.
+  const numbersLine = (el, node) => {
+    if (!/^\\s*\\d+\\s*$/.test(node.data)) return false;
+    for (let outer = node.parentElement; outer && outer !== el; outer = outer.parentElement) {
+      if (outer.ariaHidden === 'true' || window.getComputedStyle(outer).userSelect === 'none'
+          || /(^|[ _-])(line-?(no|nos|nums?|numbers?)|gutter|ln)($|[ _-])/i.test(outer.getAttribute('class') || '')) return true;
+    }
+    return false;
+  };
   // Where lines of code begin inside its box, how wide a space is and how high a line:
   // these tell indentation and blank lines.
   const codeGrid = (el, box) => {
@@ -2026,6 +2035,7 @@ async def _harvest_viewport_dom_overlay(
     let left = null, width = 0, height = 0;
     for (let count = 0; count < 200 && texts.nextNode(); count++) {
       const node = texts.currentNode;
+      if (numbersLine(el, node)) continue;
       const measure = (found) => {
         if (!found) return null;
         range.setStart(node, found.index);
@@ -2049,6 +2059,58 @@ async def _harvest_viewport_dom_overlay(
       width ||= (measure(word)?.width ?? 0) / (word ? word[0].length : 1);
     }
     return left === null ? {} : { code_left: round(left), letter_width: round(width), line_height: round(height) };
+  };
+  // How far the numbers reach if the page numbers its lines, and which characters but letters
+  // there are. Also lines that are only a few signs, like closing brackets, and where they stand
+  // in its box: OCR overlooks them or takes them for a digit.
+  const codeLines = (el, box) => {
+    const sign = /^[^\\p{L}\\p{N}\\s]{1,8}$/u;
+    const characters = new Set();
+    const texts = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    const parts = [];
+    let numbered = [...el.querySelectorAll('*')].slice(0, 50)
+      .some((inner) => /^(counter\\(|"\\s*\\d+\\s*"$)/.test(window.getComputedStyle(inner, '::before').content));
+    while (texts.nextNode()) {
+      if (numbersLine(el, texts.currentNode)) {
+        numbered = true;
+        continue;
+      }
+      for (const character of texts.currentNode.data.match(/[^\\p{L}\\s]/gu) || []) characters.add(character);
+      for (const found of texts.currentNode.data.matchAll(/\\S(?:[^\\n]*\\S)?/g)) {
+        if (parts.length >= 10000) return {};
+        range.setStart(texts.currentNode, found.index);
+        range.setEnd(texts.currentNode, found.index + found[0].length);
+        const area = range.getBoundingClientRect();
+        if (area.width > 0 && area.height > 0) {
+          parts.push({ area, text: found[0], inside: texts.currentNode.parentElement });
+        }
+      }
+    }
+    const signs = [];
+    for (const part of parts) {
+      if (signs.length >= 500) break;
+      if (!sign.test(part.text)) continue;
+      const middle = (part.area.top + part.area.bottom) / 2;
+      const { left: start, right: end } = part.area;
+      if (cutOff(part.inside, { left: start, right: end, top: middle - 1, bottom: middle + 1 })) continue;
+      const row = parts.filter(({ area }) => area.top < middle && area.bottom > middle)
+        .sort((a, b) => a.area.left - b.area.left);
+      while (row.length > 1 && /^\\d+$/.test(row[0].text)) row.shift(); // the number of the line
+      const text = row.map((other) => other.text).join('');
+      if (row[0] !== part || !sign.test(text)
+          || row.some(({ area }, index) => index && area.left - row[index - 1].area.right > 2)) continue;
+      const { left, top, height } = part.area;
+      signs.push([left - box.left, top - box.top, row.at(-1).area.right - left, height]
+        .map((value) => Math.round(value * 10) / 10).concat(text));
+    }
+    // No code begins left of this place. Some pages put the numbers into a box of their own.
+    const numbers_until = parts.reduce((least, { area }) => Math.min(least, area.left - box.left), box.width);
+    return {
+      characters: [...characters].slice(0, 200).join(''),
+      ...(numbered && { numbers_until }),
+      ...(signs.length && { signs }),
+    };
   };
   // Lines that end where the page says so, measured from the top of the box: all others
   // only end because the box is full. Without an answer, no lines may be joined.
@@ -2167,7 +2229,7 @@ async def _harvest_viewport_dom_overlay(
       order,
       ...(marker && { marker }),
       ...(repeated && { repeated }),
-      ...(tag === 'pre' && { ...codeGrid(el, rect), language: language(el) }),
+      ...(tag === 'pre' && { ...codeGrid(el, rect), ...codeLines(el, rect), language: language(el) }),
       ...(/^(p|li|figcaption|caption|td|th|block)$/.test(source) && {
         ...forcedBreaks(el, rect, shownText), ...hyphenated(style, shownText),
       }),

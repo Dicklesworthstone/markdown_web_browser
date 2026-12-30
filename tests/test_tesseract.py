@@ -20,6 +20,7 @@ import pytest
 from app.citations import CitationError, _literal_span_bounds, _ocr_line_band, inline_markdown_links
 from app.stitch import stitch_markdown
 from app.tesseract import (
+    LOOKALIKES,
     TesseractError,
     TesseractResult,
     _add_brackets,
@@ -354,6 +355,18 @@ def test_ocr_line_citation_requires_unique_literal_text_and_verified_geometry():
     assert _ocr_line_band("<none>\n    return", tile, [layout], code=True) == (19, 100)
     assert _ocr_line_band("<none>\nraise", tile, [layout], code=True) is None
     assert _ocr_line_band("&lt;none", tile, [layout], code=True) is None
+    # Code can have the characters of the page in place of those recognized.
+    signs = _parse_tsv(tsv(
+        "5\t1\t1\t1\t1\t1\t32\t19\t360\t30\t95\t“—‘~°”’¢£–@",
+        "5\t1\t1\t1\t2\t1\t32\t70\t180\t30\t90\tsay(“on”)",
+    ), 720, 340)
+    layout = {"tile_index": 0, "tile_sha256": tile["sha256"], **signs.layout}
+    for choice in range(2):
+        span = "".join((LOOKALIKES[sign] * 2)[choice] for sign in "“—‘~°”’¢£–@")
+        assert _ocr_line_band(span, tile, [layout], code=True) == (19, 49), span
+    assert _ocr_line_band('say("on")', tile, [layout], code=True) == (70, 100)
+    assert _ocr_line_band('say("on")', tile, [layout]) is None
+    assert _ocr_line_band('say("off")', tile, [layout], code=True) is None
     # A quotation from a wrapped paragraph covers its lines, also when a divided word was joined.
     prose = _parse_tsv(tsv(
         "5\t1\t1\t1\t1\t1\t32\t19\t360\t30\t95\tThe pier lease ends on the se-",

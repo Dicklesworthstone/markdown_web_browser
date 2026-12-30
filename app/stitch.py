@@ -20,7 +20,7 @@ from app.dedup import (
 )
 from app.dom_links import DomHeading, DomTextOverlay, normalize_heading_text
 from app.settings import get_settings
-from app.tiler import TileSlice
+from app.tiler import TileSlice, _require_pyvips
 
 _HEADING_RE = re.compile(r"^(#{1,6})(\s+.+)")
 _HEADING_PREFIX_RE = re.compile(r"^\s*(?:>+\s*)*(?:#{1,6}\s+)")
@@ -398,15 +398,17 @@ class _TesseractLayout:
         usual = sorted(row["height"] for row in rows)[len(rows) // 2]
         blocks = self._blocks_in(tile)
         self._drop_icons(lines, blocks, tile)
+        self._drop_line_numbers(lines, blocks, tile)
         repeated = self._drop_repeated(lines, blocks, usual)
+        self._read_signs(lines, blocks, tile)
         places = [_page_place(line, tile) for line in lines]
         tables, whole = self._read_tables(lines, blocks, tile, before, after, following)
         self._drop_shared(lines, places, blocks, tile, after, following)
         areas = [rect for table, _ in self._tables if (rect := _tile_rect(table, tile))]
         pieces: list[_Piece] = []
         for line in lines:
-            if line.line in tables:
-                pieces.append(tables[line.line])
+            if table := tables.pop(line.line, None):
+                pieces.append(table)
             if line.words:
                 pieces.extend([line] if line.line in whole else _split_line(line, blocks, usual, areas))
         pieces = _attach_marks(pieces, blocks, usual)
@@ -533,6 +535,61 @@ class _TesseractLayout:
                 kept.append(index)
             if len(kept) < len(line.words):
                 line.words, line.spans = [line.words[n] for n in kept], [line.spans[n] for n in kept]
+
+    def _drop_line_numbers(
+        self, lines: list[_Piece], blocks: list[tuple[_Rect, DomTextOverlay]], tile: TileSlice,
+    ) -> None:
+        """Take the numbers of the lines out of code, also misread ones. Marks of a comparison stay."""
+        from app.tesseract import recognized_text
+
+        scale = (tile.scale_x or tile.scale) * tile.device_scale_factor
+        for rect, box in blocks:
+            if not box.numbers_until:
+                continue
+            beside = rect[0], rect[1], rect[0] + box.numbers_until * scale, rect[3]
+            for line in lines:
+                kept = [
+                    index for index, (word, span) in enumerate(zip(line.words, line.spans, strict=True))
+                    if not _contains(beside, sum(span) / 2, line.middle) or recognized_text(word) in {"+", "-", "−", "–"}
+                ]
+                if len(kept) < len(line.words):
+                    line.words, line.spans = [line.words[n] for n in kept], [line.spans[n] for n in kept]
+
+    def _read_signs(self, lines: list[_Piece], blocks: list[tuple[_Rect, DomTextOverlay]], tile: TileSlice) -> None:
+        """Take a sign that is a whole line of code from the page, if something is drawn at its place.
+
+        Tesseract overlooks a closing bracket there or takes it for "3" or "?".
+        """
+        scale_x, scale_y = (tile.scale_x or tile.scale) * tile.device_scale_factor, _scale_y(tile)
+        tables = [rect for table, _ in self._tables if (rect := _tile_rect(table, tile))]
+        picture = None
+        for rect, box in blocks:
+            if not box.signs or box.repeated or any(_center_inside(rect, table) for table in tables):
+                continue
+            inside = [line for line in lines if any(_contains(rect, sum(span) / 2, line.middle) for span in line.spans)]
+            for x, y, width, height, text in box.signs:
+                left, top = rect[0] + x * scale_x, rect[1] + y * scale_y
+                place = left, top, left + width * scale_x, top + height * scale_y
+                sign = _literal(text)
+                for line in inside:
+                    found = [n for n, span in enumerate(line.spans) if _contains(place, sum(span) / 2, line.middle)]
+                    if not found:
+                        continue
+                    first, last = found[0], found[-1]
+                    start, end = line.spans[first][0], line.spans[last][1]
+                    if end - start <= 2 * (place[2] - left):
+                        line.words[first:last + 1], line.spans[first:last + 1] = [sign], [(start, end)]
+                if top < 0 or place[3] > tile.height or any(
+                    top < line.middle < place[3] and start < place[2] and end > left
+                    for line in lines for start, end in line.spans
+                ):
+                    continue
+                picture = picture or _require_pyvips().Image.new_from_buffer(tile.png_bytes, "")
+                if not _is_drawn(picture, place):
+                    continue
+                # It goes with the line above it, because it has none of its own.
+                near = min(inside or lines, key=lambda line: (line.middle > top, abs(line.middle - top)))
+                lines.append(_Piece(near.line, near.last, [sign], [(left, place[2])], top, place[3]))
 
     def _drop_repeated(
         self, lines: list[_Piece], blocks: list[tuple[_Rect, DomTextOverlay]], usual: float,
@@ -1137,6 +1194,16 @@ def _contains(rect: _Rect, x: float, y: float) -> bool:
     return rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3]
 
 
+def _is_drawn(picture: Any, place: _Rect) -> bool:
+    """Whether anything in a place of a picture stands out from its ground."""
+    left, top, right, bottom = max(0, int(place[0])), max(0, int(place[1])), math.ceil(place[2]), math.ceil(place[3])
+    right, bottom = min(picture.width, right), min(picture.height, bottom)
+    if right <= left or bottom <= top:
+        return False
+    colors = picture.crop(left, top, right - left, bottom - top).stats()  # one row for each, after one for all
+    return any(colors(1, row)[0] - colors(0, row)[0] > 40 for row in range(1, colors.height))
+
+
 def _scale_y(tile: TileSlice) -> float:
     return (tile.scale_y or tile.scale) * tile.device_scale_factor
 
@@ -1222,9 +1289,9 @@ def _spaced(words: list[str], spans: list[tuple[float, float]], box: DomTextOver
 
 def _code_line(piece: _Piece, box: DomTextOverlay, rect: _Rect, tile: TileSlice) -> str:
     """Return a line of code as it was read, with its indentation and the spaces inside."""
-    from app.tesseract import recognized_text
+    from app.tesseract import as_in_code, recognized_text
 
-    words = [recognized_text(word) for word in piece.words]
+    words = [as_in_code(recognized_text(word), box.characters) for word in piece.words]
     scale = (tile.scale_x or tile.scale) * tile.device_scale_factor
     letter = box.letter_width * scale
     if not letter > 0:

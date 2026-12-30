@@ -146,10 +146,13 @@ On web captures with Tesseract, each recognized word is matched with the page el
 drawn around it, which gives headings, lists, tables, code blocks and paragraphs. The text
 follows the order of the page. A paragraph is one line, however often the browser wrapped it,
 and a word the browser hyphenated is whole again; line breaks the page itself makes stay. The
-words themselves stay as Tesseract read them, mistakes included. A `dom-assist` comment
-names each heading, list, table and code block formed this way. A menu or bar that stays
-on screen while the page scrolls is written once. Text that doesn't fit the page's
-elements is left as it was read. Scanned PDFs and offline replay skip this step.
+words themselves stay as Tesseract read them, mistakes included. In code, the page corrects
+characters that don't occur there, such as curly quotes, supplies lines that are only signs
+where the screenshot shows something, and tells which numbers only count the lines; those are
+left out. A `dom-assist` comment names each heading, list, table and code block formed this
+way. A menu or bar that stays on screen while the page scrolls is written once. Text that
+doesn't fit the page's elements is left as it was read. Scanned PDFs and offline replay skip
+this step.
 
 ### Access the Browser
 

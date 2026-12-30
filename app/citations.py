@@ -1132,6 +1132,10 @@ def _literal_span_bounds(text: str, start: int, end: int) -> bool:
     return True
 
 
+# Characters that code can have in place of the recognized ones, see ``LOOKALIKES``.
+_SAME_IN_CODE = str.maketrans("“”‘’~°\"`¢£—–@", "''''''''{{--0")
+
+
 def _ocr_line_band(
     span: str, tile: dict[str, Any], layouts: list[dict[str, Any]], *, code: bool = False,
 ) -> tuple[int, int] | None:
@@ -1163,10 +1167,10 @@ def _ocr_line_band(
         validate_layout(layout, "\n".join(line.get("text", "") for line in lines))
     except (TesseractError, TypeError) as exc:
         raise invalid from exc
-    # The Markdown can have other spaces than the recognized line, and joining wrapped
-    # lines can remove the hyphen of a divided word.
+    # The Markdown can have other spaces than the recognized line, joining wrapped lines can
+    # remove the hyphen of a divided word, and code has the look-alike the page uses.
     quoted, *parts = (
-        re.sub(r"[\s-]+", "", text)
+        re.sub(r"[\s-]+", "", text.translate(_SAME_IN_CODE) if code else text)
         for text in (span, *(recognized_text(line["text"]) if code else line["text"] for line in lines))
     )
     whole = "".join(parts)
