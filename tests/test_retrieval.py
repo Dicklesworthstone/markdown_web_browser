@@ -192,6 +192,20 @@ async def test_rrf_combines_independently_known_lexical_and_vector_ranks(store: 
 
 
 @pytest.mark.asyncio
+async def test_lexical_rank_prefers_terms_that_stand_in_one_line(store: Store) -> None:
+    _capture(store, "a-spread", "# Moon\ntide\n\nmoon tide\n\nheight\n")
+    _capture(
+        store, "b-together",
+        "# Coast\nA tide table lists every day. " + "On many other things we agree. " * 60
+        + "The height of the tide depends on the moon.\n",
+    )
+    result = await _search(store, "height tide moon", mode="lexical")
+    assert [hit.job_id for hit in result.matches] == ["b-together", "a-spread"]
+    # The quote is limited, so it has to begin where the terms stand together.
+    assert result.matches[0].quote.endswith("The height of the tide depends on the moon.")
+
+
+@pytest.mark.asyncio
 async def test_owner_and_filters_apply_before_ranking_and_file_reads(
     store: Store, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

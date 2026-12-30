@@ -5912,6 +5912,30 @@ def build_store(config: StorageConfig | None = None) -> Store:
     return Store(config=config)
 
 
+def _closest_terms(
+    line: str, patterns: Sequence[re.Pattern[str]],
+) -> tuple[re.Match[str], int]:
+    """Find the shortest stretch with every term that this line holds: its first match and its end.
+
+    A long paragraph often has a word such as "the" far before the passage that was asked for.
+    """
+    found = sorted(
+        ((match, index) for index, pattern in enumerate(patterns) for match in pattern.finditer(line)),
+        key=lambda item: item[0].start(),
+    )
+    terms = len({index for _, index in found})
+    first, end = found[0][0], max(match.end() for match, _ in found)
+    latest: dict[int, re.Match[str]] = {}
+    for match, index in found:
+        latest[index] = match
+        if len(latest) == terms:
+            start = min(latest.values(), key=lambda item: item.start())
+            stop = max(item.end() for item in latest.values())
+            if stop - start.start() < end - first.start():
+                first, end = start, stop
+    return first, end
+
+
 def _markdown_search_hit(
     markdown: str, patterns: Sequence[re.Pattern[str]], context_chars: int,
     *, segments: Sequence[tuple[int, int]] | None = None,
@@ -5936,21 +5960,23 @@ def _markdown_search_hit(
 
     anchor_start, anchor_end, segment_start, segment_end = min(first_matches)
     score = 0.0
-    # Prefer a dense matching line, with source order breaking equal-score ties.
+    best_line: tuple[int, str] | None = None
+    # Prefer the line with the most of the terms, then the densest, then the first. By density
+    # alone a line "of the" would beat the sentence that holds every word of the query.
     for left, right in segments:
         line_start = left
         for line in markdown[left:right].splitlines(keepends=True):
-            line_matches = [
-                match for pattern in patterns if (match := pattern.search(line)) is not None
-            ]
-            density = len(line_matches) / max(1, len(line.split()))
-            if density > score:
-                score = density
-                earliest = min(line_matches, key=lambda match: match.start())
-                anchor_start = line_start + earliest.start()
-                anchor_end = line_start + earliest.end()
+            terms = sum(pattern.search(line) is not None for pattern in patterns)
+            density = min(1.0, terms / max(1, len(line.split())))
+            if terms and terms + density > score:
+                score = terms + density
+                best_line = line_start, line
                 segment_start, segment_end = left, right
             line_start += len(line)
+    if best_line is not None:
+        line_start, line = best_line
+        first, _ = _closest_terms(line, patterns)
+        anchor_start, anchor_end = line_start + first.start(), line_start + first.end()
 
     # Keep the excerpt verbatim and inside the same visible source segment.
     # Regex offsets refer to the original string even for Unicode case matches.

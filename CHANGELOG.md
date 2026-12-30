@@ -71,6 +71,7 @@ All notable changes to [Markdown Web Browser](https://github.com/Dicklesworthsto
 - **A list or quotation directly before a code block counts as text again.** It was taken for code, so its tasks were missing, and the saved search index of such a page was discarded at every read.
 
 ### Search
+- **Word search puts the page with the passage first.** It ranked by how densely one line matched, so a line "of the" beat the sentence that held every word. Of 301 quotations from eight public pages, 38 brought up another page first; now 2 do. The excerpt begins where the words stand closest together, also inside a long paragraph.
 - **Vector search no longer slows down with every saved page**: 38 ms instead of 6.5 seconds over 4,000 sections of 200 pages, and 1 ms instead of 130 ms within one page. Saved embeddings move to an ordinary table the first time the new version opens the database.
 
 ### Exports

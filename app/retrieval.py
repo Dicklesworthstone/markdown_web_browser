@@ -33,7 +33,7 @@ from app.schemas import (
 )
 from app.store import (
     EmbeddingSectionLimitError, RunRecord, SearchPage, Store, _HitGroup, _SearchWindow,
-    _extract_sections_for_embedding,
+    _closest_terms, _extract_sections_for_embedding,
 )
 
 MAX_MARKDOWN_BYTES = 4 * 1024 * 1024
@@ -378,7 +378,7 @@ def _section_excerpt(
     if not pieces:
         return None
     found: set[int] = set()
-    best: tuple[tuple[int, int], int, int, int, int] | None = None
+    best: tuple[tuple[int, int], int, int] | None = None
     occurrences = 0
     fallback: tuple[int, int] | None = None
     for left, right in pieces:
@@ -396,27 +396,27 @@ def _section_excerpt(
             ):
                 fallback = candidate
             line_terms: set[int] = set()
-            line_count, first, last = 0, len(content), 0
+            line_count = 0
             for index, pattern in enumerate(patterns):
-                for match in pattern.finditer(content):
+                for _match in pattern.finditer(content):
                     found.add(index)
                     line_terms.add(index)
                     occurrences += 1
                     line_count += 1
-                    first = min(first, match.start())
-                    last = max(last, match.end())
             if line_count:
                 key = (len(line_terms), line_count)
                 if best is None or key > best[0]:
-                    best = (key, candidate[0], candidate[1], first, last)
+                    best = (key, *candidate)
     if fallback is None:
         return None
     lexical_score = None
-    if patterns and len(found) == len(patterns):
-        lexical_score = round(len(patterns) + occurrences / max(1, end - start), 9)
+    if best is not None and len(found) == len(patterns):
+        # Terms that stand together in one line count more than terms spread over the section.
+        lexical_score = round(best[0][0] + occurrences / max(1, end - start), 9)
     if best is not None:
-        _, left, right, first, last = best
-        quote_start = max(left, left + first - context_chars)
+        _, left, right = best
+        first, last = _closest_terms(markdown[left:right], patterns)
+        quote_start = max(left, left + first.start() - context_chars)
         # Keep an exact bounded slice even for a very long matched line.
         quote_end = min(right, left + last + context_chars, quote_start + 1024)
     else:

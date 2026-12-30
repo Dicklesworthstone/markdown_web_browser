@@ -578,7 +578,7 @@ does not qualify the rewritten text as literal screenshot evidence.
 }
 ```
 
-Omit `job_id` to search the caller's corpus. Terms are AND-combined, quoted phrases match literally, and matching is case insensitive. Provenance comments, the generated Links Appendix, and Markdown link destinations are excluded. `context_chars` controls the context around the selected match; the excerpt stays within the same source segment and line.
+Omit `job_id` to search the caller's corpus. Terms are AND-combined, quoted phrases match literally, and matching is case insensitive. Provenance comments, the generated Links Appendix, and Markdown link destinations are excluded. A page whose best line holds more of the terms comes first; among equals, the line with fewer other words. The excerpt begins where the terms of that line stand closest together. `context_chars` controls the context around the first of them; the excerpt stays within the same source segment and line.
 
 Set `crawl_id` to search a crawl as a collection. Only captures reserved by that
 owned crawl and currently marked `DONE` are eligible. Completed captures are

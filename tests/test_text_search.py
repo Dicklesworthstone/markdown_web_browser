@@ -109,6 +109,32 @@ def test_text_search_keeps_top_k_stable_without_truncating_the_corpus(search_sto
     assert result["unreadable"] == 1
 
 
+def test_text_search_puts_the_sentence_with_every_word_first(search_store):
+    sentence = "Along the coast, the height of the tide depends on the moon and on the shape of the bay."
+    scattered = "Phases of the\n\nmoon\n\nTide\n\nThe height above the ground varies here.\n"
+    with search_store.session() as session:
+        session.add_all([
+            _run_record(search_store, "a-scattered", scattered),
+            _run_record(search_store, "b-sentence", f"of the\n\nMoon\n\n{sentence}\n"),
+        ])
+        session.commit()
+    result = search_store.search_markdown(query="height of the tide moon", owner=None)
+    assert [hit["job_id"] for hit in result["matches"]] == ["b-sentence", "a-scattered"]
+    assert result["matches"][0]["quote"] in sentence
+    assert "height of the tide depends on the moon" in result["matches"][0]["quote"]
+
+
+def test_text_search_quotes_the_passage_inside_a_long_paragraph():
+    paragraph = (
+        "The bay is wide. " + "The wind is mild and the sand is warm. " * 12
+        + "Only the height of the tide surprises visitors. " + "The road leads back to the town. " * 12
+    )
+    patterns = [re.compile(word, re.IGNORECASE) for word in ("the", "height", "of", "tide")]
+    hit = _markdown_search_hit(paragraph, patterns, 40)
+    assert hit is not None and "the height of the tide" in hit["quote"]
+    assert paragraph[hit["match_start"]:hit["match_end"]] == hit["quote"]
+
+
 def test_text_search_enforces_owner_and_all_filters(search_store):
     with search_store.session() as session:
         records = [
