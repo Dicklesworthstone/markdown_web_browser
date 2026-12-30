@@ -1056,7 +1056,11 @@ mdwb agent cite --start-char 184 --markdown-sha256 <sha256> -- <job-id> 'Revenue
 ### Source-grounded summaries and tasks
 
 `GET /jobs/{id}/summary?sentences=5` returns the first visible article sentences
-from a completed capture. `sentences` accepts 1–12. The existing `summary` string
+from a completed capture. `sentences` accepts 1–12. Menus, buttons and link lists
+are skipped: a paragraph counts if it holds whole sentences, and if the page has a
+single top heading with most of its prose below, the summary begins there. Notices of
+fewer than eight words before the first full paragraph ("For other uses, see …") are
+left out. Notices inside the article can still appear, such as a sponsor's line. The existing `summary` string
 contains the selected prose; URL, section count, character count, outbound-link
 count, embedding model, and generation time remain separate fields. The method
 is explicitly `extractive-first-sentences`: it selects source sentences without
@@ -1064,8 +1068,10 @@ generating interpretations or new claims. The `summary` query in
 `POST /jobs/{id}/queries` uses the same implementation.
 
 `GET /jobs/{id}/todos?limit=8` extracts unfinished checkboxes, explicit `TODO:` /
-`Task:` / `Action:` markers, and list items beneath task/action headings such as
-“Next Steps.” `limit` accepts 1–200. Completed checkboxes, generic explanatory
+`Task:` / `Action:` markers, and list items beneath headings that announce tasks, such
+as “Next Steps” or “Action items.” Headings that only mention them, such as “GitHub
+Actions” or “Next article,” don't count. Web captures read with Tesseract keep the
+page's checkboxes as `- [ ]` and `- [x]`. `limit` accepts 1–200. Completed checkboxes, generic explanatory
 paragraphs, and fenced/indented examples do not become tasks. The `todos` array
 contains only extracted source actions; its method is `source-task-extraction`.
 

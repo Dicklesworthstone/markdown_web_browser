@@ -99,9 +99,9 @@ A citation verifies its source tile and reports tile and Markdown digests.
 Unique DOM support adds a pixel band and highlight URL. Tile-only support
 returns a partial result and does not claim a precise DOM band.
 
-`summarize` extracts the first requested sentences; it does not perform model
-synthesis or fact checking. `todos` extracts unfinished checkboxes, explicit
-task lines, and bullets under actionable headings. It does not invent tasks
+`summarize` extracts the first sentences of the article, without the menus above it;
+it does not perform model synthesis or fact checking. `todos` extracts unfinished
+checkboxes, explicit task lines, and bullets under headings that announce tasks. It does not invent tasks
 from ordinary navigation or background bullets. Both skip generated source
 comments, fenced code, and the marked Links Appendix. They return the source
 Markdown digest so downstream consumers can track their input.
@@ -395,8 +395,8 @@ mdwb agent todos "$ID" --limit 8
 ```
 
 Summaries select the first visible article sentences. Tasks are unfinished
-checkboxes, explicit task markers, or list items under action headings; generic
-prose and completed tasks are excluded. Both endpoints read the canonical
+checkboxes, explicit task markers, or list items under headings that announce
+tasks ("Next steps"); generic prose and completed tasks are excluded. Both endpoints read the canonical
 Markdown and return `markdown_sha256` plus `sources: [{text, spans: [{quote,
 start_char, end_char, source_line}]}]`. Multiple spans preserve readable text
 without citing hidden link destinations or titles. Pass each span and the

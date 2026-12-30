@@ -676,7 +676,7 @@ async def test_real_page_keeps_its_structure():
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(channel="chromium", headless=True)
         try:
-            page = await browser.new_page(viewport={"width": 900, "height": 1500})
+            page = await browser.new_page(viewport={"width": 900, "height": 1600})
             await page.set_content("""
               <style>body { font: 22px/1.5 sans-serif; margin: 30px } td, th { border: 1px solid; padding: 8px 14px }
                 .cards { display: flex; gap: 60px } .cards > div { width: 320px } table { border-collapse: collapse }</style>
@@ -697,7 +697,11 @@ async def test_real_page_keeps_its_structure():
               <style>.tasks input { width: 18px; height: 18px; margin: 0 6px 4px -28px }</style>
               <ul class="tasks" style="list-style: none"><li><input type="checkbox" checked disabled>Paint the hull</li>
                 <li><p style="margin: 0"><input type="checkbox" disabled>Buy new ropes</p><ul><li>Twelve metres each</li></ul></li>
-                <li><input type="checkbox">Only red boats</li></ul>
+                <li><input type="checkbox">Only red boats</li>
+                <li><div><div><input type="checkbox" checked disabled></div>Sell the old anchor</div>
+                  <div><div><input type="checkbox" disabled></div>Ask for a mooring</div></li></ul>
+              <style>.tasks div > div { float: left }</style>
+              <details style="position: absolute; top: 440px; left: 30px"><summary></summary><p>Folded</p></details>
               <div class="highlight-python notranslate"><pre style="padding: 14px; background: #eee">"""
               "def fare(age):\n    if not age:\n        return 0\n\n    return 13\n</pre></div><my-notes></my-notes>")
             # Text inside of a web component is out of reach for ordinary selectors.
@@ -712,9 +716,9 @@ async def test_real_page_keeps_its_structure():
             await browser.close()
     # Closed menus lie over the text without being seen. The screenshot shows what is fading in.
     found = " ".join(str(box["text"]) for box in boxes)
-    assert "Appearing" in found and not {"Deutsch", "English", "Closed"} & set(found.split())
+    assert "Appearing" in found and not {"Deutsch", "English", "Closed", "Folded"} & set(found.split())
     read = await recognize_tile(picture, executable="tesseract", language="eng", timeout_seconds=30, include_layout=True)
-    tile = replace(_tile(data=picture), width=900, height=1500)
+    tile = replace(_tile(data=picture), width=900, height=1600)
     capture = _capture(tile, boxes)
     capture.ocr_layout = [{"tile_index": 0, "tile_sha256": tile.sha256, **read.layout}]
     text = _stitch_capture_markdown(capture_result=capture, chunks=[read.markdown], job_id="demo").markdown
@@ -726,7 +730,8 @@ async def test_real_page_keeps_its_structure():
     assert "Our internationalization is a two-engine boat\n" in text
     assert re.search(r"^Home\s+Contact$", text, re.M)
     assert "- [x] Paint the hull\n- [ ] Buy new ropes\n  - Twelve metres each\n" in text and "Only red boats" in text
+    assert "- [x] Sell the old anchor\n- [ ] Ask for a mooring\n" in text  # both in one list item, as on GitHub
     # A box to click on, as beside the products of a shop, isn't a task.
-    assert extract_source_todos(text).texts == ["Buy new ropes"]
+    assert extract_source_todos(text).texts == ["Buy new ropes", "Ask for a mooring"]
     assert "```python\ndef fare(age):\n    if not age:\n        return 0\n\n    return 13\n```" in text
     assert "3. Lower the flag\n" in text and "```\n    let  boat = 1\n```" in text, text

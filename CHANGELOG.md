@@ -38,7 +38,10 @@ All notable changes to [Markdown Web Browser](https://github.com/Dicklesworthsto
 
 ### Tesseract
 - **A sentence copied from the page is found and can be cited**, even if the browser wrapped it. Each paragraph is now one line, words the browser hyphenated are whole again, and the page's own line breaks stay. On twelve test pages `find` and `cite` missed a third of all eight-word quotations that Tesseract had read correctly; now they miss about 1%. The highlight covers all lines of the quotation.
-- **Text follows the order of the page.** Tesseract sometimes reads a column or a card last, so its text ended up far below. On those twelve pages 75 lines stood after text that is below them; now none does.
+- **Text follows the order of the page.** Tesseract sometimes reads a column or a card last, so its text ended up far below. On those twelve pages 43 lines stood after text that is below them; now none does. (An earlier version of this entry said 75, a count from other captures.)
+- **Colored text beside a dark photo is read.** Tesseract judges each color channel on its own and ignores the unclear ones; blue links then looked like paper. On Wikipedia's article about lighthouses every link in the first paragraphs was missing. Such tiles are now read from a gray copy, 9 of 256 in our tests.
+- **Tasks keep their checkboxes**: `- [ ]` and `- [x]`, also where GitHub puts several into one list item. `/todos` couldn't tell open tasks from finished ones. Boxes that filter a list of products stay out.
+- **Text inside a closed `<details>`** no longer gets mixed into the text below it.
 - **Closed menus no longer get mixed into the text.** A menu that is transparent or folded up still has its place in the page, and visible text was taken for its entries. FastAPI's sidebar was therefore repeated on every screen.
 - **Code is a code block** with its indentation, blank lines and, if the page names it, its language. Its lines were ordinary text with escapes, so nobody could copy them and `/extract` found no code. Lines of code can be cited like other lines.
 - **A sidebar or banner that stays on screen is written once** instead of once per screenshot. It made up 39% of the text of FastAPI's tutorial.
@@ -50,6 +53,11 @@ All notable changes to [Markdown Web Browser](https://github.com/Dicklesworthsto
 - **A page captured before is reused**, as with the other engines, for 24 hours if the Tesseract program and language files are still the same. Until now every capture with Tesseract was made anew. The commands and the browser page say when they show a saved copy; `--no-cache` or Refresh loads the page again.
 - **Reads pages at full resolution**: tiles were shrunk to half size for vision models first. On jeffreysprompts.com it now finds 96% of the page's words instead of 89%.
 - **Works with Tesseract 4.1.1**, the version of Ubuntu 22.04 and Enterprise Linux 9. Every capture there failed with "Unrecognized Tesseract language inventory".
+
+### Summaries and tasks
+- **Summaries begin with the article** instead of the menu above it. On 13 pages we hadn't used before, 58 of 63 summary sentences come from the page's main content (35 of 65 before), and 10 summaries begin with one of its first three paragraphs (3 before). Notices inside the main content, such as a sponsor's line or Wikipedia's maintenance banners, can still get in.
+- **Only headings that announce tasks turn their list into tasks**, such as "Next steps" or "Action items". "GitHub Actions", "Next article" or "Links tab (domain grouping + actions)" did so too.
+- **A list or quotation directly before a code block counts as text again.** It was taken for code, so its tasks were missing, and the saved search index of such a page was discarded at every read.
 
 ### Search
 - **Vector search no longer slows down with every saved page**: 38 ms instead of 6.5 seconds over 4,000 sections of 200 pages, and 1 ms instead of 130 ms within one page. Saved embeddings move to an ordinary table the first time the new version opens the database.

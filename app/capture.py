@@ -53,7 +53,7 @@ from app.tiler import (
 from app.worker_capacity import SharedResourceCapacity, async_capacity_slot
 
 LOGGER = logging.getLogger(__name__)
-CAPTURE_PIPELINE_VERSION = "dominant-scroll-capture-v16"
+CAPTURE_PIPELINE_VERSION = "dominant-scroll-capture-v17"
 
 # Do not spend one full network timeout per picture or per scroll step.
 _IMAGE_WAIT_PER_VIEWPORT_MS = 2000
@@ -1827,7 +1827,26 @@ async def _harvest_viewport_dom_overlay(
     while (el && /^(inline|contents)/.test(window.getComputedStyle(el).display)) el = parentOf(el);
     if (el && !el.matches(selectors)) blocks.add(el);
   }
-  const nodes = [...elements.entries()].filter(([, el]) => blocks.has(el) || el.matches(selectors));
+  // Tasks begin with a checkbox. Mostly each is a list item, but GitHub puts several into one.
+  // Checkboxes that filter a list of products can be clicked and aren't tasks.
+  const tasks = new Map();
+  const checkboxes = new Map();
+  for (const box of elements) {
+    const item = box.matches('input[type="checkbox"]') && box.getBoundingClientRect().width > 0 && box.closest('li');
+    if (item) checkboxes.set(item, [...(checkboxes.get(item) || []), box]);
+  }
+  for (const [item, inside] of checkboxes) {
+    for (const box of inside.slice(0, 200)) {
+      let entry = inside.length > 1 ? box : item;
+      while (entry !== item && inside.every((el) => el === box || !entry.parentElement.contains(el))) entry = entry.parentElement;
+      if (entry === box || !(box.disabled || /task|to-?do|check-?list/i.test(`${box.className} ${entry.className}`))) continue;
+      const before = document.createRange();
+      before.setStart(entry, 0);
+      before.setEndBefore(box);
+      if (!before.toString().trim()) tasks.set(entry, box);
+    }
+  }
+  const nodes = [...elements.entries()].filter(([, el]) => blocks.has(el) || tasks.has(el) || el.matches(selectors));
   // The numbers of a list's items, as the browser counts them.
   const lists = new Map();
   const ordinal = (item) => {
@@ -1843,15 +1862,6 @@ async def _harvest_viewport_dom_overlay(
       })));
     }
     return lists.get(list).get(item);
-  };
-  // The checkbox a task begins with. Those that filter a list of products can be clicked.
-  const taskBox = (item) => {
-    const box = [...item.querySelectorAll('input[type="checkbox"]')].find((el) => el.closest('li') === item);
-    if (!box || !(box.disabled || /task|to-?do|check-?list/i.test(`${box.className} ${item.className}`))) return null;
-    const before = document.createRange();
-    before.setStart(item, 0);
-    before.setEndBefore(box);
-    return before.toString().trim() || box.getBoundingClientRect().width <= 0 ? null : box;
   };
   // A menu that stays on screen is in every screenshot. Remember what was already shown whole.
   const memory = Symbol.for('mdwb.shown');
@@ -1994,7 +2004,8 @@ async def _harvest_viewport_dom_overlay(
     const rect = el.getBoundingClientRect();
     if (!rect || rect.width <= 0 || rect.height <= 0) continue;
     if (rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw) continue;
-    if (transparent(el) || cutOff(el, rect)) continue;
+    // A closed <details> keeps the places of what it holds, but doesn't draw it.
+    if (!el.checkVisibility() || transparent(el) || cutOff(el, rect)) continue;
     if (pane) {
       if (rect.right <= left || rect.left >= right) continue;
       if (pane.contains(el)) {
@@ -2024,7 +2035,7 @@ async def _harvest_viewport_dom_overlay(
       el.setAttribute('data-mdwb-src-h', String(srcH));
     } catch (_e) {}
     const role = el.getAttribute('role');
-    const source = role === 'heading' ? "[role='heading']" : blocks.has(el) ? 'block' : tag;
+    const source = role === 'heading' ? "[role='heading']" : tasks.has(el) ? 'li' : blocks.has(el) ? 'block' : tag;
     let resolvedHref = null;
     if (href) {
       try {
@@ -2033,9 +2044,8 @@ async def _harvest_viewport_dom_overlay(
       } catch (_e) {}
     }
     let marker = null;
-    const task = tag === 'li' ? taskBox(el) : null;
-    if (task) {
-      marker = task.checked ? '[x]' : '[ ]';
+    if (tasks.has(el)) {
+      marker = tasks.get(el).checked ? '[x]' : '[ ]';
     } else if (tag === 'li' && style.display === 'list-item') {
       const own = window.getComputedStyle(el, '::marker').content;
       marker = own && own !== 'normal' ? 'none'

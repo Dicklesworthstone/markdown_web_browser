@@ -548,7 +548,7 @@ or `mdwb agent todos <job-id> --limit 8`. These commands call the public summary
 and task endpoints and return one `mdwb.agent.v1` JSON envelope containing the
 Markdown revision SHA, exact quotation offsets, and `cite` continuation commands.
 Summaries select the first article sentences; tasks come from unfinished source
-checkboxes, explicit task markers, or lists under action headings. Generated
+checkboxes, explicit task markers, or lists under headings such as "Next steps". Generated
 metadata and code examples are excluded. Both starters share that extraction
 implementation. Partial captures and omitted tasks are reported explicitly by
 the canonical commands with warnings and exit code 2. See [the API contract](docs/api.md#source-grounded-summaries-and-tasks).

@@ -493,7 +493,11 @@ class _EvidenceBlockParser(BlockParser):
             # its child. That lookahead must not move the parent's mapping
             # cursor beyond the list content it still needs to map.
             state.child_cursor = previous_cursor
-        if end is not None and len(state.tokens) > count and state.last_token()["type"] == "block_code":
+        # A list or quotation parses the code that ends it, but isn't code itself.
+        if (
+            m.lastgroup in {"fenced_code", "indent_code"}
+            and end is not None and len(state.tokens) > count and state.last_token()["type"] == "block_code"
+        ):
             self._record_span(state, "code_blocks", m.start(), end)
         return end
 
@@ -714,7 +718,7 @@ def _parse_link_evidence(
     hidden: list[tuple[int, int]] = state.env["hidden_links"]
     code: list[tuple[int, int]] = state.env["code_blocks"]
     if block_code is not None:
-        block_code.extend(code)
+        block_code.extend(sorted(code))  # Code after a list is parsed before the code in it.
 
     if inline_links is not None:
         _collect_rendered_links(state, inline_links, headings)

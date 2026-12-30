@@ -206,7 +206,8 @@ def _article_blocks(
 
     A captured page begins with menus, buttons and banners. If its only top heading
     has most of the prose below it, what stands above isn't part of the article.
-    Without any prose, every line counts.
+    Neither are short notices before the first full paragraph. Without any prose,
+    every line counts.
     """
     everything = [(start, end, _sentence_ends(source, start, end)) for start, end in blocks]
     prose = [
@@ -220,6 +221,10 @@ def _article_blocks(
         below = [block for block in prose if block[0] > titles[0]]
         if 2 * sum(end - start for start, end, _ in below) >= sum(end - start for start, end, _ in prose):
             prose = below
+    # "For other uses, see …", a byline or a news banner often comes before the first full paragraph.
+    sizes = [len(_WORD.findall(source.visible, start, end)) for start, end, _ in prose]
+    lead = next((index for index, size in enumerate(sizes) if size >= 20), 0)
+    prose = [block for index, block in enumerate(prose) if index >= lead or sizes[index] >= 8]
     return prose or everything
 
 

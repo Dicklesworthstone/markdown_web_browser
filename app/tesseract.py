@@ -17,6 +17,10 @@ import struct
 import threading
 from typing import Any, Literal, overload
 
+import numpy as np
+
+from app.tiler import _require_pyvips
+
 _MAX_TEXT_BYTES = 1024 * 1024
 _MAX_DIAGNOSTIC_BYTES = 64 * 1024
 _MAX_MODEL_BYTES = 512 * 1024 * 1024
@@ -291,7 +295,7 @@ def _identity(
     root = Path(match[1]) if match[1] else _tessdata(binary, set(rows[1:]))
     if not root.is_absolute():
         raise TesseractError("Unrecognized Tesseract language inventory")
-    digest = hashlib.sha256(f"mdwb.tesseract.v1\0{version}\0{language}\0".encode())
+    digest = hashlib.sha256(f"mdwb.tesseract.v2\0{version}\0{language}\0".encode())
     for path in [Path(binary), *(root / f"{name}.traineddata" for name in names)]:
         if not path.is_file():
             raise TesseractError("Tesseract installation is incomplete")
@@ -391,6 +395,32 @@ def _literal_markdown(output: bytes) -> str:
     return text.replace("@", "&#64;")
 
 
+def _legible(png: bytes) -> bytes:
+    """Return a gray copy where Tesseract would overlook colored text.
+
+    It separates ink from paper in each color channel, and ignores a channel in which the
+    dark part covers between a quarter and three quarters of the picture. Beside a large
+    photo only one channel is left, and in the blue one a blue link is as bright as paper.
+    """
+    vips = _require_pyvips()
+    try:
+        image = vips.Image.new_from_buffer(png, "", access="sequential")
+        if image.format != "uchar" or image.bands < 3:
+            return png
+        counts = image[:3].hist_find().numpy().reshape(256, 3).astype(float)
+        below = np.cumsum(counts, axis=0) / counts.sum(axis=0)
+        mean = np.cumsum(counts * np.arange(256)[:, None], axis=0) / counts.sum(axis=0)
+        inside = np.where((below > 0) & (below < 1), below * (1 - below), np.inf)
+        best = np.argmax((mean[-1] * below - mean) ** 2 / inside, axis=0)
+        dark = below[best, np.arange(3)]
+        if not np.any((dark >= 0.25) & (dark <= 0.75)):
+            return png
+        gray = vips.Image.new_from_buffer(png, "", access="sequential")[:3].colourspace("b-w")
+        return gray.pngsave_buffer(compression=1)
+    except vips.Error:
+        return png  # Tesseract says what is wrong with it.
+
+
 @overload
 async def recognize_tile(
     png: bytes, *, executable: str, language: str, timeout_seconds: float,
@@ -432,7 +462,7 @@ async def recognize_tile(
             args = ("stdin", "stdout", "-l", language, "--dpi", "150")
             if include_layout:
                 args += ("tsv",)
-            output = await _command(binary, args, inherited_fds, png)
+            output = await _command(binary, args, inherited_fds, await asyncio.to_thread(_legible, png))
             if include_layout:
                 return await asyncio.to_thread(_parse_tsv, output, width, height)
             return await asyncio.to_thread(_literal_markdown, output)

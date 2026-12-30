@@ -5,6 +5,7 @@ from typing import Literal
 
 import pytest
 
+from app.citations import _source_evidence
 from app.extraction import extract_markdown, extract_source_todos, summarize_source
 
 
@@ -396,6 +397,36 @@ def test_summaries_of_web_pages_begin_with_the_article():
 def test_only_headings_that_announce_tasks_make_their_lists_tasks(heading, announces):
     found = extract_source_todos(f"# Boat\n\n## {heading}\n\n- Paint the hull\n\n## Crew\n\n- Anna\n").texts
     assert found == (["Paint the hull"] if announces else [])
+
+
+@pytest.mark.parametrize("opening,kept", [
+    ("For other uses, see Boat (disambiguation).", False),
+    ("November 19, 2026: Boat 19 released!", False),
+    ("Boat is a small library for crossing wide rivers.", True),
+])
+def test_short_notices_before_the_first_full_paragraph_are_no_summary(opening, kept):
+    full = "A boat is a watercraft of a large range of types and sizes, but generally smaller than a ship, which can carry boats."
+    first = [item.text for item in summarize_source(f"# Boat\n\n{opening}\n\n{full}\n\nBoats float.\n").sources]
+    assert first == ([opening] if kept else []) + [full, "Boats float."]
+    # Without a full paragraph the short ones are all there is.
+    assert summarize_source(f"# Boat\n\n{opening}\n\nBoats float.\n").texts == [opening, "Boats float."]
+
+
+@pytest.mark.parametrize("before,tasks", [
+    ("- [ ] Ask for a mooring\n\n", ["Ask for a mooring"]),
+    ("- [ ] Ask for a mooring\n", ["Ask for a mooring"]),
+    ("> TODO: Ask for a mooring\n", ["Ask for a mooring"]),
+    ("- Run this:\n\n  ```\n  row()\n  ```\n- [ ] Ask for a mooring\n\n", ["Ask for a mooring"]),
+    ("1. Open\n2. Close\n\n", []),
+])
+def test_a_list_or_quotation_before_code_is_no_code(before, tasks):
+    text = f"{before}```python\nsail()\n```\n"
+    assert extract_source_todos(text).texts == tasks
+    assert extract(text).code_blocks[-1].content.strip() == "sail()"
+    # The stored index is only used if these are in order and don't overlap.
+    code = _source_evidence(text).block_code
+    assert all(left[1] <= right[0] for left, right in zip(code, code[1:]))
+    assert [text[start:end].count("```") for start, end in code] == [2] * len(code)
 
 
 def test_summary_limits_and_empty_sources_are_explicit():

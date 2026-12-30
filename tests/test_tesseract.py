@@ -21,6 +21,7 @@ from app.citations import CitationError, _literal_span_bounds, _ocr_line_band, i
 from app.stitch import stitch_markdown
 from app.tesseract import (
     TesseractError,
+    _legible,
     _literal_markdown,
     _parse_tsv,
     probe_identity,
@@ -87,6 +88,33 @@ async def test_real_engine_reads_pages_blanks_and_rejects_missing_languages():
 def tsv(*rows: str) -> bytes:
     header = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext"
     return (header + "\n1\t1\t0\t0\t0\t0\t0\t0\t720\t340\t-1\t\n" + "\n".join(rows) + "\n").encode()
+
+
+@pytest.mark.parametrize("ink,photo,gray", [
+    ((51, 102, 204), True, True),  # a link beside a dark photo
+    ((51, 102, 204), False, False),
+    ((0, 0, 0), False, False),
+])
+async def test_colored_text_is_read_beside_a_dark_photo(ink, photo, gray):
+    if not shutil.which("tesseract"):
+        pytest.skip("Optional local Tesseract unavailable")
+    page = Image.new("RGB", (1200, 600), "white")
+    draw = ImageDraw.Draw(page)
+    font = ImageFont.load_default(size=36)
+    draw.text((32, 40), "Lamps and lenses serve as a", font=font, fill="black")
+    draw.text((32, 110), "navigational aid for pilots", font=font, fill=ink)
+    if photo:
+        shades = random.Random(7)
+        for x in range(700, 1200, 10):
+            for y in range(0, 600, 10):
+                draw.rectangle((x, y, x + 9, y + 9), fill=(shades.randrange(10, 50), shades.randrange(50, 90), shades.randrange(60, 100)))
+    out = BytesIO()
+    page.save(out, "PNG")
+    picture = out.getvalue()
+    legible = _legible(picture)
+    assert (Image.open(BytesIO(legible)).mode == "L") if gray else legible is picture
+    text = await recognize_tile(picture, executable="tesseract", language="eng", timeout_seconds=30)
+    assert "Lamps and lenses serve as a" in text and "navigational aid for pilots" in text
 
 
 def test_tsv_preserves_reading_order_paragraphs_literal_text_and_word_union():
