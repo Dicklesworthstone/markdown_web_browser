@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import Any, Callable, List, Literal, Sequence
 
 from playwright.async_api import (
-    Browser, BrowserContext, CDPSession, ElementHandle, Error as PlaywrightError, Page, Request, async_playwright,
+    Browser, BrowserContext, CDPSession, ElementHandle, Error as PlaywrightError, Page, Request, Response,
+    async_playwright,
 )
 from pydantic import TypeAdapter
 
@@ -61,6 +62,7 @@ _IMAGE_WAIT_PER_VIEWPORT_MS = 2000
 _IMAGE_WAIT_PER_CAPTURE_MS = 5000
 _DATA_WAIT_PER_VIEWPORT_S = 2.0
 _DATA_WAIT_PER_CAPTURE_S = 5.0
+_UNREAD_ANSWER_S = 1.0
 _MAX_DOCUMENT_RESTARTS = 2
 # Playwright gives a page load or screenshot 30 seconds, but waits forever for the
 # answer to a script or for something to close. Each stage gets more than they need.
@@ -898,21 +900,50 @@ class _DocumentTracker:
 @dataclass
 class _ViewportActivity:
     pending_data: set[Request] = field(default_factory=set)
-    data_finished: asyncio.Event = field(default_factory=asyncio.Event)
-    requests_started: int = 0
+    data_ended: asyncio.Event = field(default_factory=asyncio.Event)
+    begun: list[Request] = field(default_factory=list)
     remaining_image_wait_ms: int = field(default_factory=lambda: _IMAGE_WAIT_PER_CAPTURE_MS)
     remaining_data_wait: float = field(default_factory=lambda: _DATA_WAIT_PER_CAPTURE_S)
 
     def started(self, request: Request) -> None:
         if request.resource_type in {"fetch", "xhr"}:
-            self.requests_started += 1
+            self.begun.append(request)
             self.pending_data.add(request)
-            self.data_finished.clear()
+
+    def answered(self, response: Response) -> None:
+        """A page that never reads the answer of its visitor counter keeps that request open.
+
+        Only an answer that has nothing more to bring counts as ended: an error, an empty one,
+        or one so short that it came together with its headers.
+        """
+        length = response.headers.get("content-length", "")
+        brings_nothing = response.status == 204 or response.status >= 400
+        if response.request in self.pending_data and (
+            brings_nothing or length.isdecimal() and int(length) <= 1024
+        ):
+            asyncio.get_running_loop().call_later(_UNREAD_ANSWER_S, self.ended, response.request)
 
     def ended(self, request: Request) -> None:
         self.pending_data.discard(request)
-        if not self.pending_data:
-            self.data_finished.set()
+        self.data_ended.set()
+
+    async def settle(self, page: Page, limit_s: float, *, only: set[Request] | None = None) -> None:
+        """Wait until the open requests have ended and the page shows what they brought."""
+
+        def waiting() -> bool:
+            return bool(self.pending_data if only is None else self.pending_data & only)
+
+        started = time.monotonic()
+        try:
+            async with asyncio.timeout(limit_s):
+                while waiting():
+                    while waiting():
+                        self.data_ended.clear()
+                        await self.data_ended.wait()
+                    await _stabilize_viewport(page, settle_ms=0)
+        except TimeoutError:
+            pass
+        self.remaining_data_wait -= time.monotonic() - started
 
 
 type _SweepResult = tuple[
@@ -946,6 +977,7 @@ async def _perform_viewport_sweeps(
     try:
         activity = _ViewportActivity()
         page.on("request", activity.started)
+        page.on("response", activity.answered)
         page.on("requestfinished", activity.ended)
         page.on("requestfailed", activity.ended)
         tracker = await _DocumentTracker.attach(context, page)
@@ -1134,7 +1166,8 @@ async def _sweep_document(
     dom_overlay_entries: list[dict[str, object]] = []
     seen_overlay: dict[tuple[str, str, int, int, str], dict[str, object]] = {}
     validation_failures: list[str] = []
-    unsettled_sweeps = 0
+    doubtful_sweeps: dict[int, set[Request]] = {}  # the requests that were open meanwhile
+    unsettled_sweeps: set[int] = set()
     viewport_step = max(1, config.viewport_height - viewport_overlap_px)
 
     pane: _InnerScrollport | None = None
@@ -1172,7 +1205,6 @@ async def _sweep_document(
         nonlocal overlap_pairs, matching_pairs, previous_tile, y_offset, scroll_height
         nonlocal busy_timeout_count, again, went_back, covered_sweeps, moves, asked_offset
         again, went_back, covered_sweeps, moves, asked_offset = False, 0, 0, 0, 0.0
-        nonlocal unsettled_sweeps
         shrink_events += 1
         if retry_attempts >= shrink_retry_limit:
             raise RuntimeError(
@@ -1200,7 +1232,8 @@ async def _sweep_document(
         dom_overlay_entries.clear()
         seen_overlay.clear()
         validation_failures.clear()
-        unsettled_sweeps = 0
+        doubtful_sweeps.clear()
+        unsettled_sweeps.clear()
         y_offset = 0.0
         scroll_height = new_height
         attempt_count += 1
@@ -1219,17 +1252,8 @@ async def _sweep_document(
         # DOM quietness can precede hydration or a new batch of feed rows.
         # Observe actual browser requests before sampling geometry and pixels.
         if activity.pending_data and activity.remaining_data_wait > 0:
-            started = time.monotonic()
-            try:
-                async with asyncio.timeout(min(activity.remaining_data_wait, _DATA_WAIT_PER_VIEWPORT_S)):
-                    while activity.pending_data:
-                        await activity.data_finished.wait()
-                        await _stabilize_viewport(page, settle_ms=0)
-            except TimeoutError:
-                pass
-            activity.remaining_data_wait -= time.monotonic() - started
-        data_unsettled = bool(activity.pending_data)
-        starts_before_sampling = activity.requests_started
+            await activity.settle(page, min(activity.remaining_data_wait, _DATA_WAIT_PER_VIEWPORT_S))
+        open_before, begun_before = set(activity.pending_data), len(activity.begun)
         # An image can change layout when its intrinsic size becomes known.
         # Measure coordinates only after waiting for the visible image requests.
         pending_images, broken_images, waited_ms = await _settle_visible_images(
@@ -1353,8 +1377,10 @@ async def _sweep_document(
             )
         # A request may start and finish between measuring the DOM and reading
         # the pixels. Even an empty pending set then cannot establish readiness.
-        if data_unsettled or activity.requests_started != starts_before_sampling:
-            unsettled_sweeps += 1
+        # Whether it brought anything that this screenshot lacks shows at the end.
+        in_doubt = open_before.union(activity.begun[begun_before:])
+        if in_doubt:
+            doubtful_sweeps[sweep_count] = in_doubt
         for box_entry in step_boxes:
             css_box = box_entry.get("css_box")
             css_x, css_y = (
@@ -1465,6 +1491,15 @@ async def _sweep_document(
         was_again, again, went_back, moves = again, False, 0, 0
         end_covered = covered.below is not None
         shown_until = y_offset + free_end
+        if in_doubt and y_offset + config.viewport_height >= scroll_height:
+            # What is still on its way can make the page longer, as in a list that goes on.
+            wait_s = min(max(0.0, activity.remaining_data_wait), _DATA_WAIT_PER_VIEWPORT_S)
+            await activity.settle(page, wait_s, only=in_doubt)
+            new_height = await _scroll_height(page, pane)
+            if pane and new_height > scroll_height:
+                unsettled_sweeps.add(sweep_count - 1)
+            elif new_height > scroll_height:
+                scroll_height = new_height
         if y_offset + config.viewport_height >= scroll_height:
             if end_covered and not was_again and sweep_count < max_steps:
                 again = True
@@ -1515,12 +1550,27 @@ async def _sweep_document(
             count=float(len(validation_failures)),
             threshold=0.0,
         ))
+    if doubtful_sweeps:
+        # Ads and visitor counters send requests all the time. A screenshot only lacks something
+        # if its place shows more now, if a request still has no answer, or if nobody can tell.
+        last = max(doubtful_sweeps)
+        later = await _shown_later(page, pane, last)
+        unsettled_sweeps.update(doubtful_sweeps if later is None else later[0])
+        for index, requests in doubtful_sweeps.items():
+            if index not in unsettled_sweeps and (
+                requests & activity.pending_data
+                or later and index in later[1]
+                or any([await _in_large_frame(page, request) for request in requests])
+            ):
+                unsettled_sweeps.add(index)
+        if reached_bottom and last == sweep_count - 1 and await _scroll_height(page, pane) > scroll_height:
+            unsettled_sweeps.add(last)
     if unsettled_sweeps:
-        validation_failures.append(f"Data requests were unsettled on {unsettled_sweeps} viewport(s)")
+        validation_failures.append(f"Data requests were unsettled on {len(unsettled_sweeps)} viewport(s)")
         warning_entries.append(CaptureWarningEntry(
             code="viewport-data-pending",
-            message="Data requests were pending or began while the viewport was being captured.",
-            count=float(unsettled_sweeps),
+            message="Something appeared only after its place was captured, or could still have: data was on its way.",
+            count=float(len(unsettled_sweeps)),
             threshold=0.0,
         ))
     if covered_sweeps:
@@ -2481,7 +2531,15 @@ async def _uncover_viewport(
       :root {}
     `);
     document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
-    window[memory] = { sheet, hidden: [], shift: 0 };
+    // What an element itself shows: its own text, without that of the elements in it, or a picture.
+    const reads = (el) => {
+      if (/^(script|style|noscript|template)$/.test(el.localName)) return '';
+      if (/^(img|canvas|video)$/.test(el.localName)) return el.currentSrc || el.src || el.localName;
+      let text = '';
+      for (let node = el.firstChild; node; node = node.nextSibling) if (node.nodeType === Node.TEXT_NODE) text += node.data;
+      return text.trim();
+    };
+    window[memory] = { sheet, hidden: [], shift: 0, reads, seen: [] };
   }
   const { sheet, hidden } = window[memory];
   // Look at the page with everything that was hidden before: a bar can have new text. It keeps
@@ -2549,15 +2607,16 @@ async def _uncover_viewport(
   const half = (bottom - top) / 2;
   const places = window[memory].places = new Map();
   const floating = new Set();
-  const shows = (el) => {
-    if (/^(img|canvas|video)$/.test(el.localName)) return true;
-    for (let node = el.firstChild; node; node = node.nextSibling) {
-      if (node.nodeType === Node.TEXT_NODE && /\\S/.test(node.data)) return true;
-    }
-    return false;
-  };
+  const { reads } = window[memory];
+  const view = window[memory].view = { from: top + yOffset, to: bottom + yOffset, shows: new Set(), canvas: false };
   for (const el of elements) {
     const { position, transform, translate, overflowY } = window.getComputedStyle(el);
+    const content = reads(el);
+    const area = content ? el.getBoundingClientRect() : null;
+    if (area && area.bottom > top && area.top < bottom && visible(el)) {
+      view.shows.add(content);
+      view.canvas ||= el.localName === 'canvas' && area.width >= 100 && area.height >= 100;
+    }
     // Where the page's text from here on is, for _keep_place. What slides in, or runs through a
     // small box, moves on its own.
     if (floating.has(el) || floating.has(parentOf(el)) || /^(fixed|absolute|sticky)$/.test(position)
@@ -2567,10 +2626,7 @@ async def _uncover_viewport(
       if (overflowY !== 'visible' && el.clientHeight < half && el.scrollHeight > el.clientHeight + 1) {
         for (const child of el.children) floating.add(child);
       }
-      if (shows(el)) {
-        const area = el.getBoundingClientRect();
-        if (area.height > 0 && area.top >= top) places.set(el, { start: area.top + yOffset, end: area.bottom + yOffset });
-      }
+      if (area?.height > 0 && area.top >= top) places.set(el, { start: area.top + yOffset, end: area.bottom + yOffset });
     }
     if (!/^(fixed|sticky)$/.test(position) || !visible(el)) continue;
     const boxes = drawn(el, []);
@@ -2649,6 +2705,7 @@ async def _remember_bars(page: Page) -> None:
     """The last screenshot is kept, so the bars it showed whole can be hidden from now on."""
     await page.evaluate("""() => {
       const memory = window[Symbol.for('mdwb.bars')];
+      memory?.seen.push(memory.view);
       for (const { el, words, place } of memory?.visible ?? []) {
         const before = memory.shown.get(el);
         memory.shown.set(el, { place, words: new Set([...(before?.words ?? []), ...words]) });
@@ -2727,7 +2784,68 @@ async def _forget_places(page: Page) -> None:
       memory.sheet.cssRules[2].style.cssText = '';
       memory.shift = 0;
       memory.places = null;
+      memory.seen = [];
     }""")
+
+
+async def _shown_later(
+    page: Page, pane: _InnerScrollport | None, last: int
+) -> tuple[set[int], set[int]] | None:
+    """Which screenshots up to this one lack text or a picture that is in their place now.
+
+    Second, those with a canvas: what a page draws there can't be compared. None if there is no
+    record of what the screenshots show.
+    """
+    _, y_offset, _ = await _viewport_geometry(page, pane)
+    raw = await page.evaluate(
+        """
+({ pane, last, yOffset }) => {
+  const memory = window[Symbol.for('mdwb.bars')];
+  if (!memory) return null;
+  const { seen, reads } = memory;
+  // A screenshot further down can have it, and what repeats on a page is no news.
+  const known = new Set(seen.flatMap(({ shows }) => [...shows]));
+  const earlier = seen.slice(0, last + 1);
+  const later = new Set();
+  const look = (root, depth) => {
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot && depth < 50) look(el.shadowRoot, depth + 1);
+      const content = reads(el);
+      if (!content || known.has(content)) continue;
+      const { top, width, height } = el.getBoundingClientRect();
+      const middle = top + height / 2 + yOffset;
+      const index = earlier.findIndex(({ from, to }) => from <= middle && middle < to);
+      // Visitor counters add tiny pictures, and text for screen readers is in a box of one pixel.
+      const least = /^(img|canvas|video)$/.test(el.localName) ? 32 : 4;
+      if (index >= 0 && width >= least && height >= least
+          && el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) later.add(index);
+    }
+  };
+  look(pane || document, 0);
+  return [[...later], earlier.flatMap(({ canvas }, index) => canvas ? [index] : [])];
+}
+        """,
+        {"pane": pane.element if pane else None, "last": last, "yOffset": y_offset},
+    )
+    return (set(raw[0]), set(raw[1])) if isinstance(raw, list) else None
+
+
+async def _in_large_frame(page: Page, request: Request) -> bool:
+    """Whether a page within the page asked, one that fills a fifth of the screen or more.
+
+    It can hold what the reader came for, and its text isn't compared. Ads are smaller.
+    """
+    try:
+        frame = request.frame
+        if frame == page.main_frame:
+            return False
+        while frame.parent_frame and frame.parent_frame != page.main_frame:
+            frame = frame.parent_frame
+        box = await (await frame.frame_element()).bounding_box()
+    except PlaywrightError:  # a service worker asked, or the frame is gone
+        return False
+    screen = page.viewport_size
+    return bool(box and screen and box["width"] * box["height"] * 5 >= screen["width"] * screen["height"])
 
 
 def _seam_hash(value: float) -> str:

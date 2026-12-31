@@ -247,6 +247,9 @@ class EgressProxy:
         task = asyncio.create_task(self._handle(reader, writer))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
+        # A handler that is cancelled before its first step, or while it waits for a website to
+        # take the rest, doesn't get to close this connection. The server would wait for it forever.
+        task.add_done_callback(lambda _: writer.transport.abort())
 
     async def _connect(
         self, host: str, port: int

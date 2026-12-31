@@ -164,6 +164,19 @@ def test_capture_carries_read_budget_through_watch_and_page_continuations(monkey
     assert requested == [("POST", "/jobs"), ("GET", "/jobs/job"), ("POST", "/jobs/job/read")]
 
 
+def test_a_saved_copy_is_fetched_at_once_and_a_running_capture_at_the_interval(monkeypatch):
+    """Every answer from the cache took a second longer than the server needed."""
+    clock, asked = deterministic_clock(monkeypatch), []
+
+    def handler(request):
+        asked.append(clock[0])
+        return httpx.Response(200, json={"id": "job", "state": "CAPTURING", "url": "https://example.org"})
+
+    invoke_agent(monkeypatch, handler, ["watch", "job", "--timeout", "6"])
+    waits = [later - earlier for earlier, later in zip(asked, asked[1:])]
+    assert waits == pytest.approx([0.1, 0.2, 0.4, 0.8, 1, 1, 1, 1])
+
+
 def test_watch_budget_returns_resumable_partial_without_cancelling(monkeypatch):
     clock = deterministic_clock(monkeypatch)
     calls = []

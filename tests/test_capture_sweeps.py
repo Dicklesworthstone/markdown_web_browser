@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Iterator, Sequence, cast
 
 import pytest
@@ -254,6 +255,28 @@ async def test_data_request_during_pixels_qualifies_capture(monkeypatch, resourc
     assert tiles
     assert bool(failures) == (resource_type != "image")
     assert ("viewport-data-pending" in {entry.code for entry in warnings}) == bool(failures)
+
+
+@pytest.mark.parametrize(("status", "headers", "ended"), [
+    (403, {}, True), (204, {}, True), (200, {"content-length": "2"}, True),
+    (200, {}, False), (200, {"content-length": "90000"}, False),
+])
+async def test_an_answer_that_nobody_reads_ends_a_request_only_if_it_brings_nothing(
+    monkeypatch, status, headers, ended
+) -> None:
+    """medium.com and stripe.com leave such answers unread; Chrome reports those requests as open for good."""
+    from types import SimpleNamespace
+
+    class Asked:
+        resource_type = "fetch"
+
+    monkeypatch.setattr(capture_module, "_UNREAD_ANSWER_S", 0)
+    activity, request = capture_module._ViewportActivity(), cast(Any, Asked())
+    activity.started(request)
+    activity.answered(cast(Any, SimpleNamespace(request=request, status=status, headers=headers)))
+    assert activity.pending_data == {request}
+    await asyncio.sleep(0.01)
+    assert activity.pending_data == (set() if ended else {request})
 
 
 async def test_continued_shrink_after_retry_limit_refuses_mixed_attempt(monkeypatch) -> None:
@@ -609,6 +632,95 @@ async def test_capture_waits_for_hydration_and_scroll_fetches(
     assert colors == [[51, 170, 85], [17, 68, 119]] + ([] if stalled else [[204, 102, 34]])
     assert ("viewport-data-pending" in {w.code for w in result.manifest.warnings}) == stalled
     assert bool(result.manifest.validation_failures) == stalled
+
+
+@pytest.mark.parametrize(("first_screen", "script", "lacking"), [
+    pytest.param("", "setInterval(() => fetch('/count', {method: 'POST'}), 40)", False, id="visitor counter"),
+    pytest.param("", "fetch('/two'); fetch('/denied', {method: 'POST'})", False, id="answers nobody reads"),
+    pytest.param("<iframe src='/inner' width=100 height=60></iframe>", "", False, id="ad in a small frame"),
+    pytest.param("<p id=late style='position:absolute;width:1px;height:1px;overflow:hidden'></p>",
+                 "slow(() => late.textContent = 'New page')", False, id="text for screen readers"),
+    pytest.param("<iframe src='/inner' width=300 height=300></iframe>", "", True, id="embedded page"),
+    pytest.param("<p id=late></p>", "slow(() => late.textContent = 'New words')", True, id="text"),
+    pytest.param("<p id=late style='opacity:0'>Words</p>", "slow(() => late.style.opacity = 1)", True,
+                 id="text that was invisible"),
+    pytest.param("", """addEventListener('scroll', () => slow(
+        () => document.querySelector('section').textContent = 'New words'), {once: true})""", True,
+                 id="text on a screen before the request"),
+    pytest.param("<img id=late width=64 height=64 src='/first.svg'>", "slow(() => late.src = '/second.svg')", True,
+                 id="picture"),
+    pytest.param("<canvas id=late width=200 height=150></canvas>",
+                 "slow(() => late.getContext('2d').fillRect(0, 0, 99, 99))", True, id="chart"),
+    pytest.param("", "fetch('/part').then(answer => answer.text())", True, id="answer that is still coming"),
+])
+async def test_only_requests_that_can_bring_something_count_against_a_capture(
+    first_screen, script, lacking, monkeypatch, operator_network_settings,
+):
+    """Three of four ordinary pages counted as incomplete because of their ads and visitor counters."""
+    from dataclasses import replace
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    at_the_end, over = threading.Event(), threading.Event()
+    slow = "const slow = (then) => fetch('/slow').then(answer => answer.text()).then(then);"
+    page = f"""<!doctype html><style>*{{margin:0;border:0}}section{{height:320px}}</style>
+    <section>{first_screen}</section><section>Second</section><section>Third</section><script>
+    addEventListener('scroll', () => {{ if (scrollY >= 640) navigator.sendBeacon('/end'); }});
+    {slow} {script}</script>"""
+    inner = f"<!doctype html><p id=late></p><script>{slow} slow(() => late.textContent = 'New words')</script>"
+    picture = "<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'><rect width='64' height='64'/></svg>"
+    answers = {
+        "/": (200, "text/html", page), "/inner": (200, "text/html", inner), "/slow": (200, "text/plain", "done"),
+        "/two": (200, "application/json", "{}"), "/denied": (403, "text/html", "No"),
+        "/first.svg": (200, "image/svg+xml", picture), "/second.svg": (200, "image/svg+xml", picture),
+        "/part": (200, "text/plain", "The first half"),
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/end":
+                at_the_end.set()
+            if self.path == "/slow":
+                at_the_end.wait(20)
+            status, mime, text = answers.get(self.path, (204, "text/plain", ""))
+            self.send_response(status)
+            self.send_header("Content-Type", mime)
+            if self.path not in {"/denied", "/part"}:
+                self.send_header("Content-Length", str(len(text)))
+            self.end_headers()
+            self.wfile.write(text.encode())
+            self.wfile.flush()
+            if self.path == "/part":
+                over.wait(20)
+
+        do_POST = do_GET
+
+        def log_message(self, *args):
+            pass
+
+    settings = replace(operator_network_settings, browser=replace(
+        operator_network_settings.browser, playwright_channel="cft", scroll_settle_ms=0,
+        viewport_overlap_px=0, tile_overlap_px=0,
+    ))
+    monkeypatch.setattr(capture_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(capture_module, "_DATA_WAIT_PER_VIEWPORT_S", 0.5)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.daemon_threads = True
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        try:
+            result = await capture_module.capture_tiles(CaptureConfig(
+                url=f"http://127.0.0.1:{server.server_port}/", viewport_width=320,
+                viewport_height=320, device_scale_factor=1, long_side_px=320,
+            ))
+        finally:
+            at_the_end.set()
+            over.set()
+            server.shutdown()
+            server_thread.join()
+    assert len(result.tiles) == 3
+    assert ("viewport-data-pending" in {w.code for w in result.manifest.warnings}) == lacking
+    assert bool(result.manifest.validation_failures) == lacking
 
 
 @pytest.mark.asyncio()

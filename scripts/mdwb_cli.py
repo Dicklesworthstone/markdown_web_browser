@@ -3246,13 +3246,15 @@ def _agent_capture_result(
     outcome["data"].update(job_id=job_id, snapshot=snapshot)
     outcome["next_actions"] = [_agent_watch_command(job_id, read_chars=read_chars, ocr_policy=ocr_policy)]
     deadline = time.monotonic() + timeout
+    pause = min(0.1, poll_interval)  # a saved copy is there almost at once
     while snapshot["state"] not in {"DONE", "FAILED", "CANCELLED"}:
         remaining = deadline - time.monotonic()
         if not follow or remaining <= 0:
             outcome["status"] = "partial"
             outcome["warnings"].append("Capture is still active. Use agent watch to retrieve its result.")
             return
-        time.sleep(min(poll_interval, remaining))
+        time.sleep(min(pause, remaining))
+        pause = min(pause * 2, poll_interval)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             continue

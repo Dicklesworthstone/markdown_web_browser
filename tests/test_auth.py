@@ -1023,6 +1023,71 @@ async def test_proxy_denies_actual_private_http_and_connect_before_connection():
     assert proxy.tasks == set()
 
 
+@pytest.mark.parametrize("moment", ["a connection just came in", "a website doesn't take the rest"])
+@pytest.mark.parametrize("loop", ["asyncio", "uvloop"])
+def test_proxy_closes_even_if_a_handler_is_cancelled_before_it_closed_its_connection(loop, moment):
+    """Python waits for every open connection when a server closes; one left open held a finished capture."""
+
+    class Website:
+        """Has sent everything, but never reads the end of the request."""
+
+        def __init__(self):
+            self.waited_for = asyncio.Event()
+
+        def write(self, data):
+            pass
+
+        async def drain(self):
+            pass
+
+        def can_write_eof(self):
+            return False
+
+        def close(self):
+            pass
+
+        async def wait_closed(self):
+            self.waited_for.set()
+            await asyncio.Event().wait()
+
+    async def scenario():
+        proxy, website, answer = EgressProxy(NetworkPolicy()), Website(), asyncio.StreamReader()
+        accept, came_in = proxy._accept, asyncio.Event()
+        closing: list[asyncio.Task[None]] = []
+
+        def accept_while_closing(reader, writer):
+            # The handler's task exists when the proxy closes, but hasn't begun.
+            closing.append(asyncio.ensure_future(proxy.__aexit__()))
+            accept(reader, writer)
+            came_in.set()
+
+        async def connect(host, port):
+            return answer, website
+
+        if moment == "a connection just came in":
+            setattr(proxy, "_accept", accept_while_closing)
+        setattr(proxy, "_connect", connect)
+        await proxy.__aenter__()
+        _, browser = await asyncio.open_connection("127.0.0.1", int(proxy.url.rsplit(":", 1)[1]))
+        if moment == "a connection just came in":
+            await asyncio.wait_for(came_in.wait(), 3)
+        else:
+            browser.write(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            browser.write_eof()
+            answer.feed_eof()
+            await asyncio.wait_for(website.waited_for.wait(), 3)
+            closing.append(asyncio.ensure_future(proxy.__aexit__()))
+        try:
+            await asyncio.wait_for(closing[0], 3)
+        finally:
+            browser.close()
+        assert proxy.tasks == set()
+
+    factory = asyncio.new_event_loop if loop == "asyncio" else pytest.importorskip("uvloop").new_event_loop
+    with asyncio.Runner(loop_factory=factory) as runner:
+        runner.run(scenario())
+
+
 async def test_proxy_uses_one_dns_answer_set_and_pins_actual_peer(monkeypatch):
     import httpx
 
