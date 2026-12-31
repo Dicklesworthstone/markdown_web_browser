@@ -8,7 +8,14 @@ import math
 import pytest
 import pyvips
 
-from app.tiler import _PNG_ENCODE_ARGS, TileSlice, overlap_matches, set_tile_overlap, slice_into_tiles, validate_tiles
+from app.tiler import (
+    _PNG_ENCODE_ARGS,
+    TileSlice,
+    overlap_matches,
+    set_tile_overlap,
+    slice_into_tiles,
+    validate_tiles,
+)
 
 
 def _png_bytes(width: int = 10, height: int = 10) -> bytes:
@@ -193,7 +200,9 @@ async def test_slice_into_tiles_records_overlap_hashes_on_patterned_image() -> N
 
 @pytest.mark.asyncio()
 @pytest.mark.parametrize("dpr", [1.0, 2.0, 3.0])
-async def test_patterned_geometry_inverse_crop_mapping_and_highlights_across_dpr(dpr: float) -> None:
+async def test_patterned_geometry_inverse_crop_mapping_and_highlights_across_dpr(
+    dpr: float,
+) -> None:
     src_w, src_h = 2000, 2800
     png = _patterned_png_bytes(width=src_w, height=src_h)
     css_viewport_y = 600
@@ -335,8 +344,13 @@ async def test_reading_pane_crop_preserves_original_columns_and_inverse_mapping(
     """A nonzero horizontal origin must survive resize, tiling and source mapping."""
     source = _labelled_grid(1000, 1400, dpr)
     tiles = await slice_into_tiles(
-        source, start_x_css=200, stop_x_css=900, viewport_y_offset=300,
-        device_scale_factor=dpr, target_long_side_px=1000, overlap_px=120,
+        source,
+        start_x_css=200,
+        stop_x_css=900,
+        viewport_y_offset=300,
+        device_scale_factor=dpr,
+        target_long_side_px=1000,
+        overlap_px=120,
     )
     validate_tiles(tiles)
     covered_end = 0.0
@@ -361,7 +375,8 @@ async def test_reading_pane_crop_preserves_original_columns_and_inverse_mapping(
                 px = int((css_x - 200) * dpr * tile.scale_x)
                 py = int((css_y * dpr - y) * tile.scale_y)
                 assert image.getpoint(px, py)[:3] == pytest.approx(
-                    [row * 37 % 256, column * 53 % 256, 127], abs=1,
+                    [row * 37 % 256, column * 53 % 256, 127],
+                    abs=1,
                 )
                 source_x, source_y = tile.tile_to_source_px(px, py)
                 assert source_x == pytest.approx(css_x * dpr, abs=1 / tile.scale_x + 1)
@@ -372,10 +387,18 @@ async def test_reading_pane_crop_preserves_original_columns_and_inverse_mapping(
         assert current.top_overlap_sha256 is not None
 
 
-@pytest.mark.parametrize("left,right", [
-    (-1, 50), (50, 50), (50, 101), (100, None), (0.1, 0.2),
-    (float("nan"), 50), (0, float("inf")),
-])
+@pytest.mark.parametrize(
+    "left,right",
+    [
+        (-1, 50),
+        (50, 50),
+        (50, 101),
+        (100, None),
+        (0.1, 0.2),
+        (float("nan"), 50),
+        (0, float("inf")),
+    ],
+)
 async def test_reading_pane_crop_refuses_invalid_horizontal_bounds(left, right):
     with pytest.raises(ValueError, match="[Hh]orizontal"):
         await slice_into_tiles(_png_bytes(100, 200), start_x_css=left, stop_x_css=right)
@@ -402,7 +425,10 @@ async def test_invalid_geometry_refused_before_decode(size, overlap, dpr):
 )
 @pytest.mark.parametrize("scaled", [False, True])
 async def test_two_screenshots_fit_if_the_text_is_in_its_place_in_both(
-    moved: int, sidebar: bool, fits: bool, scaled: bool,
+    moved: int,
+    sidebar: bool,
+    fits: bool,
+    scaled: bool,
 ) -> None:
     """A list beside the text that stays on screen is no fault; text that moved is one.
 
@@ -415,14 +441,16 @@ async def test_two_screenshots_fit_if_the_text_is_in_its_place_in_both(
         page = np.full((rows, columns), 255, np.uint8)
         for y in range(6, rows - 14, 24):
             for x in range(4, columns - 12, 12):
-                page[y:y + random.integers(6, 14), x:x + random.integers(3, 10)] = random.integers(0, 90)
+                page[y : y + random.integers(6, 14), x : x + random.integers(3, 10)] = (
+                    random.integers(0, 90)
+                )
         return page
 
     page, side, header = words(1000, 480, 1), words(400, 128, 2), words(100, 640, 3)
 
     async def screenshot(top: int, shift: int, bar: int = 0) -> TileSlice:
         view = np.full((400, 640), 255, np.uint8)
-        view[:, 160:] = page[top - shift:top - shift + 400]
+        view[:, 160:] = page[top - shift : top - shift + 400]
         if sidebar:
             view[:, :128] = side
         view[:bar] = header[:bar]
@@ -430,8 +458,12 @@ async def test_two_screenshots_fit_if_the_text_is_in_its_place_in_both(
         if scaled:
             image = image.resize(2, kernel="nearest")
         [tile] = await slice_into_tiles(
-            image.pngsave_buffer(), overlap_px=0, tile_index_offset=top, viewport_y_offset=top,
-            target_long_side_px=644 if scaled else 640, device_scale_factor=2 if scaled else 1,
+            image.pngsave_buffer(),
+            overlap_px=0,
+            tile_index_offset=top,
+            viewport_y_offset=top,
+            target_long_side_px=644 if scaled else 640,
+            device_scale_factor=2 if scaled else 1,
         )
         return tile
 

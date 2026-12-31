@@ -55,40 +55,61 @@ def crawl_config(**overrides):
     )
 
 
-@pytest.mark.parametrize(("seed", "domains", "allowed", "outside"), [
-    (
-        "https://[2001:db8::1]/", ["[2001:0DB8:0:0:0:0:0:1]:443"],
-        "https://[2001:db8::1]:8443/article", "https://[2001:db8::2]/outside",
-    ),
-    (
-        "https://xn--bcher-kva.example/", ["BÜCHER.example."],
-        "https://docs.xn--bcher-kva.example/article",
-        "https://xn--bcher-kva.example.attacker.test/outside",
-    ),
-])
+@pytest.mark.parametrize(
+    ("seed", "domains", "allowed", "outside"),
+    [
+        (
+            "https://[2001:db8::1]/",
+            ["[2001:0DB8:0:0:0:0:0:1]:443"],
+            "https://[2001:db8::1]:8443/article",
+            "https://[2001:db8::2]/outside",
+        ),
+        (
+            "https://xn--bcher-kva.example/",
+            ["BÜCHER.example."],
+            "https://docs.xn--bcher-kva.example/article",
+            "https://xn--bcher-kva.example.attacker.test/outside",
+        ),
+    ],
+)
 async def test_recovery_applies_canonical_domain_scope_to_the_saved_frontier(
-    tmp_path, seed, domains, allowed, outside,
+    tmp_path,
+    seed,
+    domains,
+    allowed,
+    outside,
 ):
     """Use real persisted page admission; the capture runner is an explicit fixture."""
     storage = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
     original_store = Store(storage)
     journal = CrawlStore(original_store)
     config = CrawlConfig(
-        seed_url=seed, domain_allowlist=domains, max_pages=5, max_depth=1,
-        respect_robots_txt=False, crawl_delay_ms=0,
+        seed_url=seed,
+        domain_allowlist=domains,
+        max_pages=5,
+        max_depth=1,
+        respect_robots_txt=False,
+        crawl_delay_ms=0,
     )
     persisted = asdict(config)
     # Existing frontiers retain their original spelling across an upgrade.
     persisted["domain_allowlist"] = domains
     try:
         journal.create(
-            crawl_id="domain-scope-recovery", owner=None, config=persisted,
-            options={"reuse_cache": False}, limit=1,
+            crawl_id="domain-scope-recovery",
+            owner=None,
+            config=persisted,
+            options={"reuse_cache": False},
+            limit=1,
         )
         page = journal.activate_page("domain-scope-recovery", seed, owner=None)
         assert page is not None
         journal.complete_page(
-            "domain-scope-recovery", page, owner=None, status="success", discovered_links=2,
+            "domain-scope-recovery",
+            page,
+            owner=None,
+            status="success",
+            discovered_links=2,
             frontier=[allowed, outside],
         )
     finally:
@@ -148,10 +169,16 @@ async def test_http_error_page_keeps_artifacts_and_cannot_expand_the_frontier(tm
     manager = JobManager(store=store, runner=runner)
     crawler = CrawlOrchestrator(job_manager=manager)
     try:
-        crawl_id = await crawler.start_crawl(crawl_config(max_depth=2, max_pages=5), reuse_cache=False)
+        crawl_id = await crawler.start_crawl(
+            crawl_config(max_depth=2, max_pages=5), reuse_cache=False
+        )
         result = await wait_status(crawler, crawl_id, timeout=20)
         assert (result["completed"], result["failed"]) == (2, 1)
-        assert sorted(calls) == ["https://example.com/", "https://example.com/article", "https://example.com/missing"]
+        assert sorted(calls) == [
+            "https://example.com/",
+            "https://example.com/article",
+            "https://example.com/missing",
+        ]
         failed = next(row for row in result["results"] if row["status"] == "failed")
         assert failed["error"] == f"Main document navigation returned HTTP {status}"
         assert failed["discovered_links"] == 0
@@ -179,7 +206,11 @@ async def test_restart_preserves_frontier_completed_pages_owner_and_active_child
 
     def links(store, job_id):
         run = store.fetch_run(job_id)
-        return [{"href": "/a"}, {"href": "/b"}, {"href": "https://foreign.test/"}] if run.url.endswith("/") else []
+        return (
+            [{"href": "/a"}, {"href": "/b"}, {"href": "https://foreign.test/"}]
+            if run.url.endswith("/")
+            else []
+        )
 
     monkeypatch.setattr(Store, "read_links", links)
 
@@ -204,7 +235,9 @@ async def test_restart_preserves_frontier_completed_pages_owner_and_active_child
             await asyncio.wait_for(entered.wait(), 5)
             checkpoint = await before.aget_crawl_status(crawl_id)
             assert checkpoint is not None
-            active_id = next(row["job_id"] for row in checkpoint["results"] if row["url"].endswith("/a"))
+            active_id = next(
+                row["job_id"] for row in checkpoint["results"] if row["url"].endswith("/a")
+            )
         with queued_owner("bob"):
             assert await after.aget_crawl_status(crawl_id) is None
             assert not await after.cancel_crawl(crawl_id)
@@ -218,7 +251,10 @@ async def test_restart_preserves_frontier_completed_pages_owner_and_active_child
             result = await wait_status(after, crawl_id)
         assert result["completed"] == 3 and result["failed"] == 0
         assert result["visited"] == 3 and result["pending"] == 0
-        assert next(row["job_id"] for row in result["results"] if row["url"].endswith("/a")) == active_id
+        assert (
+            next(row["job_id"] for row in result["results"] if row["url"].endswith("/a"))
+            == active_id
+        )
         counts = Counter(url for url, _ in calls)
         assert counts == {
             "https://example.com/": 1,
@@ -228,7 +264,9 @@ async def test_restart_preserves_frontier_completed_pages_owner_and_active_child
         assert len({job_id for _, job_id in calls}) == 3
         with second_store.engine.connect() as connection:
             assert connection.exec_driver_sql("SELECT count(*) FROM runs").scalar_one() == 3
-            assert connection.exec_driver_sql("SELECT DISTINCT owner_key FROM runs").scalars().all() == ["alice"]
+            assert connection.exec_driver_sql(
+                "SELECT DISTINCT owner_key FROM runs"
+            ).scalars().all() == ["alice"]
     finally:
         await before.shutdown()
         await after.shutdown()
@@ -263,10 +301,14 @@ async def test_recovered_crawl_visits_hash_routes_once_and_keeps_document_anchor
         links = serialize_links(extract_links_from_dom(html, base_url=effective))
         if url == seed:
             # Captures written before route-aware harvesting saved relative fragments.
-            links.extend([
-                {"href": "#/guide"}, {"href": "#!legacy"}, {"href": "https://outside.test/#/guide"},
-                {"href": "/appendix#section"},
-            ])
+            links.extend(
+                [
+                    {"href": "#/guide"},
+                    {"href": "#!legacy"},
+                    {"href": "https://outside.test/#/guide"},
+                    {"href": "/appendix#section"},
+                ]
+            )
         store.write_links(job_id=job_id, links=links)
         return result, artifacts
 
@@ -276,8 +318,13 @@ async def test_recovered_crawl_visits_hash_routes_once_and_keeps_document_anchor
     try:
         with queued_owner("alice"):
             config = replace(crawl_config(max_depth=2, max_pages=8), seed_url=seed)
-            journal.create(crawl_id="hash-routes", owner="alice", config=asdict(config),
-                           options={"reuse_cache": True}, limit=1)
+            journal.create(
+                crawl_id="hash-routes",
+                owner="alice",
+                config=asdict(config),
+                options={"reuse_cache": True},
+                limit=1,
+            )
             page = journal.activate_page("hash-routes", seed, owner="alice")
             assert page and page.job_id
             await manager.ensure_crawl_child(page.job_id, JobCreateRequest(url=seed), owner="alice")
@@ -286,7 +333,13 @@ async def test_recovered_crawl_visits_hash_routes_once_and_keeps_document_anchor
         await crawler.recover_pending()
         with queued_owner("alice"):
             result = await wait_status(crawler, "hash-routes")
-        expected = {(seed, 0), ("https://example.com/appendix", 1), (guide, 1), (legacy, 1), (api, 2)}
+        expected = {
+            (seed, 0),
+            ("https://example.com/appendix", 1),
+            (guide, 1),
+            (legacy, 1),
+            (api, 2),
+        }
         assert calls[0] == seed and calls[-1] == api
         assert Counter(calls) == Counter(url for url, _ in expected)
         assert result["completed"] == len(expected) and result["failed"] == 0
@@ -312,19 +365,32 @@ async def test_recovery_finishes_a_previously_admitted_incomplete_url_and_its_si
     config = replace(crawl_config(), domain_allowlist=[])
     valid = "https://example.com/readable"
     try:
-        journal.create(crawl_id="incomplete-target", owner=None, config=asdict(config),
-                       options={"reuse_cache": False}, limit=1)
+        journal.create(
+            crawl_id="incomplete-target",
+            owner=None,
+            config=asdict(config),
+            options={"reuse_cache": False},
+            limit=1,
+        )
         seed = journal.activate_page("incomplete-target", config.seed_url, owner=None)
         assert seed and seed.job_id
-        journal.complete_page("incomplete-target", seed, owner=None, status="success",
-                              discovered_links=3, frontier=["https://", "https://example.com:port", valid])
+        journal.complete_page(
+            "incomplete-target",
+            seed,
+            owner=None,
+            status="success",
+            discovered_links=3,
+            frontier=["https://", "https://example.com:port", valid],
+        )
         incomplete = journal.activate_page("incomplete-target", "https://", owner=None)
         assert incomplete and incomplete.job_id
         await crawler.recover_pending()
         result = await wait_status(crawler, "incomplete-target", timeout=3)
         assert result["completed"] == 2 and result["failed"] == 1
         failed = next(row for row in result["results"] if row["status"] == "failed")
-        assert failed["job_id"] == incomplete.job_id and failed["error"] == "Invalid crawl target URL"
+        assert (
+            failed["job_id"] == incomplete.job_id and failed["error"] == "Invalid crawl target URL"
+        )
         assert calls == [valid]
         assert store.fetch_run(incomplete.job_id) is None
     finally:
@@ -347,12 +413,15 @@ async def test_resume_reuses_child_finished_before_parent_page_commit(tmp_path):
     try:
         with queued_owner("alice"):
             journal.create(
-                crawl_id="crawl-before-result", owner="alice",
+                crawl_id="crawl-before-result",
+                owner="alice",
                 config=asdict(crawl_config(max_depth=0, max_pages=1)),
                 options={"profile_id": None, "ocr_policy": None, "reuse_cache": False},
                 limit=32,
             )
-            page = journal.activate_page("crawl-before-result", "https://example.com/", owner="alice")
+            page = journal.activate_page(
+                "crawl-before-result", "https://example.com/", owner="alice"
+            )
             assert page is not None and page.job_id
             request = JobCreateRequest(url=page.url, reuse_cache=False)
             await manager.ensure_crawl_child(page.job_id, request, owner="alice")
@@ -438,7 +507,9 @@ class RecordingQueue:
 
 
 @pytest.mark.parametrize("profile_id", [None, "work"])
-async def test_mixed_pdf_crawl_survives_restart_and_dispatches_the_saved_mode(tmp_path, monkeypatch, profile_id):
+async def test_mixed_pdf_crawl_survives_restart_and_dispatches_the_saved_mode(
+    tmp_path, monkeypatch, profile_id
+):
     from app import jobs
     from app.profiles import import_profile
     from app.schemas import CrawlRequest, uses_pdf_capture
@@ -448,9 +519,14 @@ async def test_mixed_pdf_crawl_survives_restart_and_dispatches_the_saved_mode(tm
     paper = "https://example.com/report%2EPdF?edition=2"
     article = "https://example.com/story?q=paper.pdf"
     profiles = tmp_path / "profiles"
-    monkeypatch.setattr(jobs, "global_settings", replace(
-        jobs.global_settings, storage=replace(jobs.global_settings.storage, profiles_root=profiles),
-    ))
+    monkeypatch.setattr(
+        jobs,
+        "global_settings",
+        replace(
+            jobs.global_settings,
+            storage=replace(jobs.global_settings.storage, profiles_root=profiles),
+        ),
+    )
     if profile_id is not None:
         import_profile(profiles, profile_id, {"cookies": [], "origins": []}, expected_revision=None)
     storage = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
@@ -465,17 +541,29 @@ async def test_mixed_pdf_crawl_survives_restart_and_dispatches_the_saved_mode(tm
         modes[config.url] = uses_pdf_capture(config.url, config.capture_mode)
         result = await _fake_runner(**kwargs)
         if config.url == seed:
-            worker_store.write_links(job_id=kwargs["job_id"], links=[
-                {"href": "/report%2EPdF?edition=2#page=2"},
-                {"href": paper}, {"href": article}, {"href": "https://outside.test/report.pdf"},
-            ])
+            worker_store.write_links(
+                job_id=kwargs["job_id"],
+                links=[
+                    {"href": "/report%2EPdF?edition=2#page=2"},
+                    {"href": paper},
+                    {"href": article},
+                    {"href": "https://outside.test/report.pdf"},
+                ],
+            )
         return result
 
     worker = JobManager(store=worker_store, runner=runner)
-    crawler, recovered = CrawlOrchestrator(job_manager=manager), CrawlOrchestrator(job_manager=manager)
+    crawler, recovered = (
+        CrawlOrchestrator(job_manager=manager),
+        CrawlOrchestrator(job_manager=manager),
+    )
     body = {
-        "url": seed, "max_pages": 4, "domain_allowlist": ["example.com"],
-        "respect_robots_txt": False, "crawl_delay_ms": 0, "reuse_cache": False,
+        "url": seed,
+        "max_pages": 4,
+        "domain_allowlist": ["example.com"],
+        "respect_robots_txt": False,
+        "crawl_delay_ms": 0,
+        "reuse_cache": False,
         "profile_id": profile_id,
     }
     original = CrawlRequest.model_validate(body)
@@ -485,12 +573,15 @@ async def test_mixed_pdf_crawl_survives_restart_and_dispatches_the_saved_mode(tm
         crawl_id = await crawler.start_crawl_request(request, idempotency_key="mixed-crawl")
         await asyncio.wait_for(queue.enqueued.wait(), 5)
         await crawler.shutdown()
-        assert await recovered.start_crawl_request(request, idempotency_key="mixed-crawl") == crawl_id
+        assert (
+            await recovered.start_crawl_request(request, idempotency_key="mixed-crawl") == crawl_id
+        )
         with pytest.raises(CaptureAdmissionConflict):
             await recovered.start_crawl_request(original, idempotency_key="mixed-crawl")
         with pytest.raises(ValueError, match="capture mode conflicts"):
             await manager.ensure_crawl_child(
-                queue.deliveries[0]["job_id"], JobCreateRequest(url=seed, reuse_cache=False, profile_id=profile_id),
+                queue.deliveries[0]["job_id"],
+                JobCreateRequest(url=seed, reuse_cache=False, profile_id=profile_id),
             )
         for index in range(3):
             await asyncio.wait_for(queue.enqueued.wait(), 6)
@@ -499,8 +590,10 @@ async def test_mixed_pdf_crawl_survives_restart_and_dispatches_the_saved_mode(tm
             assert delivery["request_options"]["capture_mode"] == "auto"
             assert delivery["request_options"].get("profile_id") == profile_id
             await worker.run_queued_capture(
-                delivery["job_id"], JobCreateRequest.model_validate(delivery["request_options"]),
-                retry=False, cache_key=delivery["cache_key"],
+                delivery["job_id"],
+                JobCreateRequest.model_validate(delivery["request_options"]),
+                retry=False,
+                cache_key=delivery["cache_key"],
             )
         result = await wait_status(recovered, crawl_id)
         assert result["completed"] == len(queue.deliveries) == 3
@@ -524,7 +617,9 @@ async def test_remote_crawl_restart_keeps_dispatch_and_reuses_worker_result(tmp_
     crawler, after = CrawlOrchestrator(job_manager=manager), CrawlOrchestrator(job_manager=peer)
     try:
         with queued_owner("alice"):
-            crawl_id = await crawler.start_crawl(crawl_config(max_depth=0), reuse_cache=False, priority="high")
+            crawl_id = await crawler.start_crawl(
+                crawl_config(max_depth=0), reuse_cache=False, priority="high"
+            )
             await asyncio.wait_for(queue.enqueued.wait(), 5)
         await crawler.shutdown()
         await after.recover_pending()
@@ -536,7 +631,8 @@ async def test_remote_crawl_restart_keeps_dispatch_and_reuses_worker_result(tmp_
             await worker.run_queued_capture(
                 delivery["job_id"],
                 JobCreateRequest.model_validate(delivery["request_options"]),
-                retry=False, cache_key=delivery["cache_key"],
+                retry=False,
+                cache_key=delivery["cache_key"],
             )
             result = await wait_status(after, crawl_id)
         assert len(queue.deliveries) == 1
@@ -567,7 +663,9 @@ async def test_stable_crawl_child_cannot_change_priority(tmp_path, original, rep
             assert same["id"] == first["id"]
             with pytest.raises(ValueError, match="priority conflicts"):
                 await manager.ensure_crawl_child(
-                    "priority-child", request.model_copy(update={"priority": replacement}), owner="alice",
+                    "priority-child",
+                    request.model_copy(update={"priority": replacement}),
+                    owner="alice",
                 )
             assert len(queue.deliveries) == 1
             assert queue.deliveries[0]["priority"] == JobPriority[original.upper()]
@@ -578,13 +676,23 @@ async def test_stable_crawl_child_cannot_change_priority(tmp_path, original, rep
         await store.aclose()
 
 
-@pytest.mark.parametrize("parent_priority,child_priority,expected", [
-    (None, None, True), ("normal", None, True), (None, "normal", True),
-    ("normal", "normal", True), ("high", "high", True),
-    (None, "high", False), ("high", None, False),
-    ("normal", "high", False), ("high", "normal", False),
-])
-async def test_crawl_recovery_compares_normalized_priority(tmp_path, parent_priority, child_priority, expected):
+@pytest.mark.parametrize(
+    "parent_priority,child_priority,expected",
+    [
+        (None, None, True),
+        ("normal", None, True),
+        (None, "normal", True),
+        ("normal", "normal", True),
+        ("high", "high", True),
+        (None, "high", False),
+        ("high", None, False),
+        ("normal", "high", False),
+        ("high", "normal", False),
+    ],
+)
+async def test_crawl_recovery_compares_normalized_priority(
+    tmp_path, parent_priority, child_priority, expected
+):
     from app.crawl_store import matches_crawl_child
 
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
@@ -597,11 +705,18 @@ async def test_crawl_recovery_compares_normalized_priority(tmp_path, parent_prio
         request["priority"] = child_priority
     try:
         crawl = journal.create(
-            crawl_id="priority-identity", owner=None, config=asdict(crawl_config()), options=options, limit=1,
+            crawl_id="priority-identity",
+            owner=None,
+            config=asdict(crawl_config()),
+            options=options,
+            limit=1,
         )
         page = journal.activate_page(crawl.crawl_id, request["url"], owner=None)
         assert page is not None
-        assert matches_crawl_child(crawl, page, url=page.url, profile_id=None, request=request) is expected
+        assert (
+            matches_crawl_child(crawl, page, url=page.url, profile_id=None, request=request)
+            is expected
+        )
         assert matches_crawl_child(crawl, page, url=page.url, profile_id=None, request=None) is (
             parent_priority in {None, "normal"}
         )
@@ -616,9 +731,11 @@ async def test_cancel_persisted_identity_before_admission_never_creates_capture(
     journal = CrawlStore(store)
     try:
         journal.create(
-            crawl_id="crawl-before-admission", owner=None,
+            crawl_id="crawl-before-admission",
+            owner=None,
             config=asdict(crawl_config()),
-            options={"reuse_cache": False}, limit=32,
+            options={"reuse_cache": False},
+            limit=32,
         )
         page = journal.activate_page("crawl-before-admission", "https://example.com/", owner=None)
         assert page and page.job_id
@@ -644,9 +761,12 @@ async def test_stable_dispatch_reuse_precedes_capacity_and_rejects_conflicts(tmp
             saved = store.fetch_dispatch("stable-child", owner="alice")
             assert saved is not None
             assert not store.reserve_dispatch(
-                job_id="stable-child", owner="alice", request=saved[0],
+                job_id="stable-child",
+                owner="alice",
+                request=saved[0],
                 cache_key="a-new-process-must-not-replace-the-original-key",
-                snapshot={}, limit=0,
+                snapshot={},
+                limit=0,
             )
             again = await manager.ensure_crawl_child("stable-child", request, owner="alice")
             assert again["id"] == initial["id"]
@@ -654,8 +774,12 @@ async def test_stable_dispatch_reuse_precedes_capacity_and_rejects_conflicts(tmp
             assert again_saved is not None and again_saved[1] == saved[1]
             with pytest.raises(ValueError, match="conflicts"):
                 store.reserve_dispatch(
-                    job_id="stable-child", owner="bob", request=saved[0],
-                    cache_key=saved[1], snapshot={}, limit=100,
+                    job_id="stable-child",
+                    owner="bob",
+                    request=saved[0],
+                    cache_key=saved[1],
+                    snapshot={},
+                    limit=100,
                 )
             assert len(store.read_job_events("stable-child", owner="alice")) == 1
             assert len(queue.deliveries) == 1
@@ -687,7 +811,9 @@ async def test_pause_during_cached_child_admission_drains_clone_and_reuses_it(
     entered, release = Event(), Event()
     shutdown = None
     try:
-        source = await manager.create_job(JobCreateRequest(url="https://example.com/", reuse_cache=False))
+        source = await manager.create_job(
+            JobCreateRequest(url="https://example.com/", reuse_cache=False)
+        )
         await manager._tasks[source["id"]]
         store.write_markdown(job_id=source["id"], content="# Cached crawl page\n")
         register = store.register_cached_run
@@ -698,7 +824,9 @@ async def test_pause_during_cached_child_admission_drains_clone_and_reuses_it(
             return register(**kwargs)
 
         monkeypatch.setattr(store, "register_cached_run", gated_clone)
-        crawl_id = await crawler.start_crawl(crawl_config(max_depth=0), reuse_cache=True, priority="high")
+        crawl_id = await crawler.start_crawl(
+            crawl_config(max_depth=0), reuse_cache=True, priority="high"
+        )
         assert await asyncio.to_thread(entered.wait, 3)
         pending = await crawler.aget_crawl_status(crawl_id)
         assert pending is not None
@@ -716,7 +844,9 @@ async def test_pause_during_cached_child_admission_drains_clone_and_reuses_it(
                     await asyncio.sleep(0.01)
             assert store.dispatch_cancel_reason(admitted_id) == "crawl cancelled"
         await asyncio.sleep(0.03)
-        assert not shutdown.done(), "pausing must drain a stable cache clone before releasing its parent"
+        assert not shutdown.done(), (
+            "pausing must drain a stable cache clone before releasing its parent"
+        )
         if cancelled_waiter:
             shutdown.cancel()
         release.set()
@@ -728,7 +858,9 @@ async def test_pause_during_cached_child_admission_drains_clone_and_reuses_it(
             await asyncio.wait_for(shutdown, 3)
         await manager.shutdown()
         await after.recover_pending()
-        result = await wait_status(after, crawl_id, status="cancelled" if cancelled_waiter else "completed")
+        result = await wait_status(
+            after, crawl_id, status="cancelled" if cancelled_waiter else "completed"
+        )
         child_id = result["results"][0]["job_id"]
         assert child_id == admitted_id
         child = peer_store.fetch_run(child_id)
@@ -740,10 +872,15 @@ async def test_pause_during_cached_child_admission_drains_clone_and_reuses_it(
         saved = peer_store.fetch_dispatch(child_id, owner=None)
         assert saved is not None and saved[0]["priority"] == "high"
         repeated = await peer.ensure_crawl_child(
-            child_id, JobCreateRequest(url=source["url"], priority="high"), owner=None,
+            child_id,
+            JobCreateRequest(url=source["url"], priority="high"),
+            owner=None,
         )
         assert repeated["state"] == expected
-        states = [event.get("snapshot", {}).get("state") for event in peer_store.read_job_events(child_id, owner=None)]
+        states = [
+            event.get("snapshot", {}).get("state")
+            for event in peer_store.read_job_events(child_id, owner=None)
+        ]
         assert states[-1] == expected
         if cancelled_waiter:
             assert "DONE" not in states
@@ -762,7 +899,9 @@ async def test_pause_during_cached_child_admission_drains_clone_and_reuses_it(
         await peer_store.aclose()
 
 
-async def test_shutdown_drains_cancelled_parent_admission_and_recovery_finds_it(tmp_path, monkeypatch):
+async def test_shutdown_drains_cancelled_parent_admission_and_recovery_finds_it(
+    tmp_path, monkeypatch
+):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     manager = JobManager(store=store, runner=_fake_runner)
     crawler = CrawlOrchestrator(job_manager=manager)
@@ -777,7 +916,9 @@ async def test_shutdown_drains_cancelled_parent_admission_and_recovery_finds_it(
         return create(**kwargs)
 
     monkeypatch.setattr(crawler._durable, "create", delayed_create)
-    admission = asyncio.create_task(crawler.start_crawl(crawl_config(max_depth=0), reuse_cache=False))
+    admission = asyncio.create_task(
+        crawler.start_crawl(crawl_config(max_depth=0), reuse_cache=False)
+    )
     shutdown = None
     try:
         assert await asyncio.to_thread(entered.wait, 3)
@@ -818,11 +959,20 @@ async def test_crawl_api_reads_completed_status_from_a_cold_replica(tmp_path, mo
     monkeypatch.setattr(api, "store", store)
     monkeypatch.setattr(api, "_crawler", crawler)
     try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as client:
-            started = await client.post("/jobs/crawl", json={
-                "url": "https://example.com/", "max_pages": 1, "max_depth": 0,
-                "respect_robots_txt": False, "crawl_delay_ms": 0, "reuse_cache": False,
-            })
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+        ) as client:
+            started = await client.post(
+                "/jobs/crawl",
+                json={
+                    "url": "https://example.com/",
+                    "max_pages": 1,
+                    "max_depth": 0,
+                    "respect_robots_txt": False,
+                    "crawl_delay_ms": 0,
+                    "reuse_cache": False,
+                },
+            )
             assert started.status_code == 202, started.text
             crawl_id = started.json()["crawl_id"]
             complete = await wait_status(crawler, crawl_id)
@@ -880,8 +1030,11 @@ def _seed_crawl_catalog(store):
             # explicit concurrency setting was introduced.
             config.pop("max_concurrency")
         journal.create(
-            crawl_id=crawl_id, owner=owner, config=config,
-            options={"reuse_cache": False}, limit=32,
+            crawl_id=crawl_id,
+            owner=owner,
+            config=config,
+            options={"reuse_cache": False},
+            limit=32,
         )
     for crawl_id, paths in (
         ("alice-running", ["a-failed", "b-active", "c-pending", "d-skipped"]),
@@ -891,18 +1044,32 @@ def _seed_crawl_catalog(store):
         seed = journal.activate_page(crawl_id, "https://example.com/", owner="owner:alice")
         assert seed is not None
         journal.complete_page(
-            crawl_id, seed, owner="owner:alice", status="success",
-            discovered_links=len(paths), frontier=[f"https://example.com/{path}" for path in paths],
+            crawl_id,
+            seed,
+            owner="owner:alice",
+            status="success",
+            discovered_links=len(paths),
+            frontier=[f"https://example.com/{path}" for path in paths],
         )
-    failed = journal.activate_page("alice-running", "https://example.com/a-failed", owner="owner:alice")
+    failed = journal.activate_page(
+        "alice-running", "https://example.com/a-failed", owner="owner:alice"
+    )
     assert failed is not None
     journal.complete_page(
-        "alice-running", failed, owner="owner:alice", status="failed", error="capture failed",
+        "alice-running",
+        failed,
+        owner="owner:alice",
+        status="failed",
+        error="capture failed",
     )
-    assert journal.activate_page("alice-running", "https://example.com/b-active", owner="owner:alice")
+    assert journal.activate_page(
+        "alice-running", "https://example.com/b-active", owner="owner:alice"
+    )
     journal.skip_page("alice-running", "https://example.com/d-skipped", owner="owner:alice")
     cancelled = journal.activate_page(
-        "alice-cancelled", "https://example.com/a-cancelled", owner="owner:alice",
+        "alice-cancelled",
+        "https://example.com/a-cancelled",
+        owner="owner:alice",
     )
     assert cancelled is not None
     journal.complete_page("alice-cancelled", cancelled, owner="owner:alice", status="cancelled")
@@ -915,11 +1082,15 @@ def _seed_crawl_catalog(store):
             "UPDATE crawl_runs SET started_at=? WHERE crawl_id=?",
             [(started_at, crawl_id) for crawl_id, _, started_at in entries],
         )
-        connection.exec_driver_sql("UPDATE crawl_runs SET status='pending' WHERE crawl_id='alice-pending'")
+        connection.exec_driver_sql(
+            "UPDATE crawl_runs SET status='pending' WHERE crawl_id='alice-pending'"
+        )
     return [crawl_id for crawl_id, owner, _ in entries if owner == "owner:alice"]
 
 
-async def test_crawl_catalog_api_scopes_filters_pages_and_counts_on_a_cold_replica(tmp_path, monkeypatch):
+async def test_crawl_catalog_api_scopes_filters_pages_and_counts_on_a_cold_replica(
+    tmp_path, monkeypatch
+):
     import app.main as api
 
     config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
@@ -938,7 +1109,9 @@ async def test_crawl_catalog_api_scopes_filters_pages_and_counts_on_a_cold_repli
     headers = {api.settings.API_KEY_HEADER: alice}
     try:
         assert not cold._tasks and not cold._active_crawls
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as client:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+        ) as client:
             assert (await client.get("/crawl")).status_code == 401
             response = await client.get("/crawl", headers=headers)
             assert response.status_code == 200, response.text
@@ -956,7 +1129,12 @@ async def test_crawl_catalog_api_scopes_filters_pages_and_counts_on_a_cold_repli
                 "alice-cancelled": (2, 1, 0, 0, 1),
             }.items():
                 item = summaries[crawl_id]
-                assert tuple(item[key] for key in ("visited", "completed", "failed", "active", "pending")) == counts
+                assert (
+                    tuple(
+                        item[key] for key in ("visited", "completed", "failed", "active", "pending")
+                    )
+                    == counts
+                )
                 assert item["seed_url"] == "https://example.com/"
                 assert item["max_pages"] == 8 and item["max_depth"] == 1
                 assert "results" not in item and "queued_urls" not in item
@@ -976,20 +1154,34 @@ async def test_crawl_catalog_api_scopes_filters_pages_and_counts_on_a_cold_repli
             assert page.json()["total"] == 6 and page.json()["filtered"] == 2
             assert page.json()["filters"] == {"limit": "2", "offset": "1"}
             assert [item["crawl_id"] for item in page.json()["items"]] == expected[1:3]
-            for state, count in {"pending": 1, "running": 2, "completed": 1, "failed": 1, "cancelled": 1}.items():
-                filtered = await client.get("/crawl", params={"status": state, "limit": 1}, headers=headers)
+            for state, count in {
+                "pending": 1,
+                "running": 2,
+                "completed": 1,
+                "failed": 1,
+                "cancelled": 1,
+            }.items():
+                filtered = await client.get(
+                    "/crawl", params={"status": state, "limit": 1}, headers=headers
+                )
                 assert filtered.status_code == 200, filtered.text
                 assert filtered.json()["total"] == count and filtered.json()["filtered"] == 1
                 assert filtered.json()["filters"] == {"status": state, "limit": "1", "offset": "0"}
                 assert all(item["status"] == state for item in filtered.json()["items"])
             filtered_page = await client.get(
-                "/crawl", params={"status": "running", "limit": 1, "offset": 1}, headers=headers,
+                "/crawl",
+                params={"status": "running", "limit": 1, "offset": 1},
+                headers=headers,
             )
             assert filtered_page.status_code == 200, filtered_page.text
             assert filtered_page.json()["total"] == 2 and filtered_page.json()["filtered"] == 1
-            assert [item["crawl_id"] for item in filtered_page.json()["items"]] == ["alice-running-z"]
+            assert [item["crawl_id"] for item in filtered_page.json()["items"]] == [
+                "alice-running-z"
+            ]
             for offset in (6, 1 << 100):
-                beyond = await client.get("/crawl", params={"limit": 100, "offset": offset}, headers=headers)
+                beyond = await client.get(
+                    "/crawl", params={"limit": 100, "offset": offset}, headers=headers
+                )
                 assert beyond.status_code == 200, beyond.text
                 assert beyond.json()["total"] == 6 and beyond.json()["filtered"] == 0
                 assert beyond.json()["items"] == []
@@ -1002,21 +1194,32 @@ async def test_crawl_catalog_api_scopes_filters_pages_and_counts_on_a_cold_repli
                 assert [item["crawl_id"] for item in scoped.json()["items"]] == visible
             errors = []
             for crawl_id in ("bob-running", "anonymous-running", "missing"):
-                for method, path in (("GET", f"/crawl/{crawl_id}"), ("POST", f"/crawl/{crawl_id}/cancel")):
+                for method, path in (
+                    ("GET", f"/crawl/{crawl_id}"),
+                    ("POST", f"/crawl/{crawl_id}/cancel"),
+                ):
                     denied = await client.request(method, path, headers=headers)
                     assert denied.status_code == 404, denied.text
                     errors.append(denied.json())
             assert all(error == errors[0] for error in errors)
             unchanged = await client.post("/crawl/alice-completed/cancel", headers=headers)
             assert unchanged.status_code == 200, unchanged.text
-            assert unchanged.json()["status"] == "completed" and not unchanged.json()["cancel_requested"]
+            assert (
+                unchanged.json()["status"] == "completed"
+                and not unchanged.json()["cancel_requested"]
+            )
             cancelled = await client.post("/crawl/alice-pending/cancel", headers=headers)
             assert cancelled.status_code == 200, cancelled.text
-            assert cancelled.json()["status"] == "cancelled" and cancelled.json()["cancel_requested"]
+            assert (
+                cancelled.json()["status"] == "cancelled" and cancelled.json()["cancel_requested"]
+            )
             refreshed = await client.get("/crawl", params={"status": "cancelled"}, headers=headers)
             assert refreshed.status_code == 200, refreshed.text
             assert refreshed.json()["total"] == 2
-            assert {item["crawl_id"] for item in refreshed.json()["items"]} == {"alice-pending", "alice-cancelled"}
+            assert {item["crawl_id"] for item in refreshed.json()["items"]} == {
+                "alice-pending",
+                "alice-cancelled",
+            }
 
             monkeypatch.setattr(api, "settings", replace(api.settings, REQUIRE_API_KEY=False))
             anonymous = await client.get("/crawl")
@@ -1033,7 +1236,9 @@ async def test_crawl_catalog_api_scopes_filters_pages_and_counts_on_a_cold_repli
         await reader.aclose()
 
 
-async def test_crawl_catalog_api_validates_queries_without_initializing_a_crawl_database(tmp_path, monkeypatch):
+async def test_crawl_catalog_api_validates_queries_without_initializing_a_crawl_database(
+    tmp_path, monkeypatch
+):
     import app.main as api
 
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
@@ -1044,24 +1249,38 @@ async def test_crawl_catalog_api_validates_queries_without_initializing_a_crawl_
     monkeypatch.setattr(api, "_crawler", crawler)
     monkeypatch.setattr(api, "settings", replace(api.settings, REQUIRE_API_KEY=False))
     try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as client:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+        ) as client:
             for params in (
-                {"status": "DONE"}, {"status": ""}, {"status": "' OR 1=1 --"},
-                {"limit": 0}, {"limit": 101}, {"limit": "nope"},
-                {"offset": -1}, {"offset": "nope"},
+                {"status": "DONE"},
+                {"status": ""},
+                {"status": "' OR 1=1 --"},
+                {"limit": 0},
+                {"limit": 101},
+                {"limit": "nope"},
+                {"offset": -1},
+                {"offset": "nope"},
             ):
                 invalid = await client.get("/crawl", params=params)
                 assert invalid.status_code == 422, invalid.text
-            empty = await client.get("/crawl", params={"status": "running", "limit": 100, "offset": 25})
+            empty = await client.get(
+                "/crawl", params={"status": "running", "limit": 100, "offset": 25}
+            )
             assert empty.status_code == 200, empty.text
             assert empty.json() == {
-                "items": [], "total": 0, "filtered": 0,
+                "items": [],
+                "total": 0,
+                "filtered": 0,
                 "filters": {"status": "running", "limit": "100", "offset": "25"},
             }
         with store.engine.connect() as connection:
-            assert connection.exec_driver_sql(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('crawl_runs','crawl_pages')"
-            ).all() == []
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('crawl_runs','crawl_pages')"
+                ).all()
+                == []
+            )
         assert not crawler._tasks and not crawler._active_crawls
     finally:
         await crawler.shutdown()
@@ -1099,7 +1318,9 @@ async def test_child_timeout_cancels_writer_and_counts_the_page_as_failed(tmp_pa
         await store.aclose()
 
 
-async def test_cancelled_sdk_caller_stops_child_before_pausing_supplied_manager(tmp_path, monkeypatch):
+async def test_cancelled_sdk_caller_stops_child_before_pausing_supplied_manager(
+    tmp_path, monkeypatch
+):
     from app.crawler import RobotsChecker, run_crawl
 
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
@@ -1119,9 +1340,9 @@ async def test_cancelled_sdk_caller_stops_child_before_pausing_supplied_manager(
 
     monkeypatch.setattr(RobotsChecker, "can_fetch", allow)
     manager = JobManager(store=store, runner=runner)
-    caller = asyncio.create_task(run_crawl(
-        "https://example.com/", max_depth=0, max_pages=1, job_manager=manager
-    ))
+    caller = asyncio.create_task(
+        run_crawl("https://example.com/", max_depth=0, max_pages=1, job_manager=manager)
+    )
     try:
         await asyncio.wait_for(entered.wait(), 3)
         caller.cancel()
@@ -1177,7 +1398,8 @@ async def test_parallel_crawl_bounds_siblings_waits_for_depth_and_respects_page_
     crawler = CrawlOrchestrator(job_manager=manager)
     try:
         crawl_id = await crawler.start_crawl(
-            crawl_config(max_depth=2, max_pages=5, max_concurrency=2), reuse_cache=False,
+            crawl_config(max_depth=2, max_pages=5, max_concurrency=2),
+            reuse_cache=False,
         )
         async with asyncio.timeout(5):
             await entered["a"].wait()
@@ -1214,9 +1436,7 @@ async def test_parallel_crawl_bounds_siblings_waits_for_depth_and_respects_page_
         await store.aclose()
 
 
-async def test_parallel_crawl_cross_replica_cancel_drains_every_active_child(
-    tmp_path, monkeypatch
-):
+async def test_parallel_crawl_cross_replica_cancel_drains_every_active_child(tmp_path, monkeypatch):
     storage = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
     store, peer_store = Store(storage), Store(storage)
     entered = {name: asyncio.Event() for name in ("a", "b")}
@@ -1224,7 +1444,11 @@ async def test_parallel_crawl_cross_replica_cancel_drains_every_active_child(
     calls = []
 
     def links(storage, job_id):
-        return [{"href": f"/{name}"} for name in ("a", "b", "c")] if storage.fetch_run(job_id).url.endswith("/") else []
+        return (
+            [{"href": f"/{name}"} for name in ("a", "b", "c")]
+            if storage.fetch_run(job_id).url.endswith("/")
+            else []
+        )
 
     async def runner(**kwargs):
         name = kwargs["url"].removeprefix("https://example.com/")
@@ -1244,7 +1468,8 @@ async def test_parallel_crawl_cross_replica_cancel_drains_every_active_child(
     try:
         with queued_owner("alice"):
             crawl_id = await crawler.start_crawl(
-                crawl_config(max_pages=4, max_concurrency=2), reuse_cache=False,
+                crawl_config(max_pages=4, max_concurrency=2),
+                reuse_cache=False,
             )
             async with asyncio.timeout(5):
                 await entered["a"].wait()
@@ -1279,7 +1504,9 @@ async def test_parallel_crawl_restart_recovers_all_reserved_child_ids(tmp_path, 
     calls = []
 
     def links(storage, job_id):
-        return [{"href": "/a"}, {"href": "/b"}] if storage.fetch_run(job_id).url.endswith("/") else []
+        return (
+            [{"href": "/a"}, {"href": "/b"}] if storage.fetch_run(job_id).url.endswith("/") else []
+        )
 
     async def before_runner(**kwargs):
         name = kwargs["url"].removeprefix("https://example.com/")
@@ -1317,7 +1544,9 @@ async def test_parallel_crawl_restart_recovers_all_reserved_child_ids(tmp_path, 
         assert len({job_id for _, job_id in calls}) == 3
         with second_store.engine.connect() as connection:
             assert connection.exec_driver_sql("SELECT count(*) FROM runs").scalar_one() == 3
-            assert connection.exec_driver_sql("SELECT DISTINCT owner_key FROM runs").scalars().all() == ["alice"]
+            assert connection.exec_driver_sql(
+                "SELECT DISTINCT owner_key FROM runs"
+            ).scalars().all() == ["alice"]
     finally:
         await before.shutdown()
         await after.shutdown()
@@ -1344,7 +1573,9 @@ async def test_crawl_cancel_then_pause_drains_each_pending_child_admission(tmp_p
     shutdown = None
 
     def links(storage, job_id):
-        return [{"href": "/a"}, {"href": "/b"}] if storage.fetch_run(job_id).url.endswith("/") else []
+        return (
+            [{"href": "/a"}, {"href": "/b"}] if storage.fetch_run(job_id).url.endswith("/") else []
+        )
 
     async def gated_admission(job_id, request, *, owner):
         name = request.url.removeprefix("https://example.com/")
@@ -1519,7 +1750,9 @@ async def test_owned_sdk_manager_drains_before_store_close(tmp_path, monkeypatch
 
     # The seed must release its own writer before its parent completes. SDK
     # shutdown still owns other captures admitted on the same manager.
-    await manager.create_job(JobCreateRequest(url="https://example.com/background", reuse_cache=False))
+    await manager.create_job(
+        JobCreateRequest(url="https://example.com/background", reuse_cache=False)
+    )
     await asyncio.wait_for(entered.wait(), 3)
     monkeypatch.setattr(RobotsChecker, "can_fetch", allow)
     monkeypatch.setattr(jobs_module, "JobManager", lambda: manager)
@@ -1537,7 +1770,9 @@ async def test_owned_sdk_manager_drains_before_store_close(tmp_path, monkeypatch
         assert not caller.done() and closed == []
         assert not manager.shutdown_complete
         release.set()
-        with pytest.raises(JobShutdownTimeout if interruption == "timeout" else asyncio.CancelledError):
+        with pytest.raises(
+            JobShutdownTimeout if interruption == "timeout" else asyncio.CancelledError
+        ):
             await asyncio.wait_for(caller, 3)
         assert manager.shutdown_complete and closed == [True]
     finally:
@@ -1563,7 +1798,9 @@ async def wait_refusal(journal, crawl_id, *, owner="alice"):
 @pytest.mark.parametrize("policy", ["private-unknown-policy", "GLM-OCR-MaaS"])
 @pytest.mark.parametrize("cancelled", [False, True])
 async def test_recovered_policy_refusal_finishes_without_allocating_a_child(
-    tmp_path, policy, cancelled,
+    tmp_path,
+    policy,
+    cancelled,
 ):
     storage = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
     store, peer_store = Store(storage), Store(storage)
@@ -1579,8 +1816,11 @@ async def test_recovered_policy_refusal_finishes_without_allocating_a_child(
     crawl_id = "refused-policy"
     try:
         journal.create(
-            crawl_id=crawl_id, owner="alice", config=asdict(crawl_config(max_depth=0, max_pages=1)),
-            options={"ocr_policy": policy, "reuse_cache": False}, limit=1,
+            crawl_id=crawl_id,
+            owner="alice",
+            config=asdict(crawl_config(max_depth=0, max_pages=1)),
+            options={"ocr_policy": policy, "reuse_cache": False},
+            limit=1,
         )
         page = journal.activate_page(crawl_id, "https://example.com/", owner="alice")
         assert page is not None and page.job_id
@@ -1591,7 +1831,9 @@ async def test_recovered_policy_refusal_finishes_without_allocating_a_child(
             assert await crawler.aget_crawl_status(crawl_id) is None
             assert not await crawler.cancel_crawl(crawl_id)
         with queued_owner("alice"):
-            result = await wait_status(crawler, crawl_id, status="cancelled" if cancelled else "failed")
+            result = await wait_status(
+                crawler, crawl_id, status="cancelled" if cancelled else "failed"
+            )
         assert result["finished_at"] and result["active"] == 0
         assert result["results"][0]["job_id"] == page.job_id
         assert result["results"][0]["status"] == ("cancelled" if cancelled else "failed")
@@ -1599,13 +1841,19 @@ async def test_recovered_policy_refusal_finishes_without_allocating_a_child(
         if cancelled:
             assert result["error"] is None
         else:
-            assert result["error"] == "Saved crawl request is no longer valid; review its URL, profile and OCR policy"
+            assert (
+                result["error"]
+                == "Saved crawl request is no longer valid; review its URL, profile and OCR policy"
+            )
             assert policy not in result["error"]
         assert calls == [] and store.fetch_run(page.job_id) is None
         assert crawl_id not in {record.crawl_id for record in journal.recoverable(limit=10)}
         replacement = journal.create(
-            crawl_id="after-refusal", owner="alice", config=asdict(crawl_config()),
-            options={"reuse_cache": False}, limit=1,
+            crawl_id="after-refusal",
+            owner="alice",
+            config=asdict(crawl_config()),
+            options={"reuse_cache": False},
+            limit=1,
         )
         assert replacement.crawl_id == "after-refusal"
     finally:
@@ -1617,7 +1865,9 @@ async def test_recovered_policy_refusal_finishes_without_allocating_a_child(
 
 @pytest.mark.parametrize("failure", ["capacity", "journal", "profile-storage"])
 async def test_transient_admission_failure_retries_the_same_reserved_child(
-    tmp_path, monkeypatch, failure,
+    tmp_path,
+    monkeypatch,
+    failure,
 ):
     from app.jobs import EventPersistenceError, JobCapacityError
     from app.profiles import ProfileError
@@ -1647,9 +1897,11 @@ async def test_transient_admission_failure_retries_the_same_reserved_child(
     monkeypatch.setattr(manager, "ensure_crawl_child", unavailable_once)
     try:
         journal.create(
-            crawl_id="transient-admission", owner="alice",
+            crawl_id="transient-admission",
+            owner="alice",
             config=asdict(crawl_config(max_depth=0, max_pages=1)),
-            options={"reuse_cache": False}, limit=1,
+            options={"reuse_cache": False},
+            limit=1,
         )
         page = journal.activate_page("transient-admission", "https://example.com/", owner="alice")
         assert page is not None and page.job_id
@@ -1658,7 +1910,9 @@ async def test_transient_admission_failure_retries_the_same_reserved_child(
             await asyncio.wait_for(crawler._tasks["transient-admission"], 3)
             paused = journal.get("transient-admission", owner="alice")
             assert paused is not None and paused.error is None and paused.finished_at is None
-            assert journal.active_pages("transient-admission", owner="alice")[0].job_id == page.job_id
+            assert (
+                journal.active_pages("transient-admission", owner="alice")[0].job_id == page.job_id
+            )
             assert store.fetch_run(page.job_id) is None
             await crawler.recover_pending()
         with queued_owner("alice"):
@@ -1683,8 +1937,12 @@ async def test_malformed_capture_profile_is_a_safe_permanent_crawl_refusal(tmp_p
 
     profiles = tmp_path / "profiles"
     monkeypatch.setattr(
-        jobs, "global_settings",
-        replace(jobs.global_settings, storage=replace(jobs.global_settings.storage, profiles_root=profiles)),
+        jobs,
+        "global_settings",
+        replace(
+            jobs.global_settings,
+            storage=replace(jobs.global_settings.storage, profiles_root=profiles),
+        ),
     )
     secret = uuid4().hex
     path = profile_state_path(profiles, "broken", owner="alice")
@@ -1696,9 +1954,11 @@ async def test_malformed_capture_profile_is_a_safe_permanent_crawl_refusal(tmp_p
     journal = CrawlStore(store)
     try:
         journal.create(
-            crawl_id="broken-profile", owner="alice",
+            crawl_id="broken-profile",
+            owner="alice",
             config=asdict(crawl_config(max_depth=0, max_pages=1)),
-            options={"profile_id": "broken", "reuse_cache": False}, limit=1,
+            options={"profile_id": "broken", "reuse_cache": False},
+            limit=1,
         )
         page = journal.activate_page("broken-profile", "https://example.com/", owner="alice")
         assert page is not None and page.job_id
@@ -1718,7 +1978,9 @@ async def test_malformed_capture_profile_is_a_safe_permanent_crawl_refusal(tmp_p
 
 @pytest.mark.parametrize("phase", ["done", "live-done", "cancelled"])
 async def test_retired_policy_preserves_completed_child_and_existing_cancellation(
-    tmp_path, monkeypatch, phase,
+    tmp_path,
+    monkeypatch,
+    phase,
 ):
     import app.ocr_policy as policy
 
@@ -1735,7 +1997,9 @@ async def test_retired_policy_preserves_completed_child_and_existing_cancellatio
         result = await _fake_runner(**kwargs)
         if phase == "live-done":
             store.update_status(
-                job_id=kwargs["job_id"], status="DONE", finished_at=datetime.now(timezone.utc),
+                job_id=kwargs["job_id"],
+                status="DONE",
+                finished_at=datetime.now(timezone.utc),
             )
             entered.set()
             await release.wait()
@@ -1747,15 +2011,18 @@ async def test_retired_policy_preserves_completed_child_and_existing_cancellatio
     journal = CrawlStore(store)
     try:
         journal.create(
-            crawl_id="retired-policy", owner="alice",
+            crawl_id="retired-policy",
+            owner="alice",
             config=asdict(crawl_config(max_depth=0, max_pages=1)),
-            options={"ocr_policy": _SAVED_CRAWL_POLICY, "reuse_cache": False}, limit=1,
+            options={"ocr_policy": _SAVED_CRAWL_POLICY, "reuse_cache": False},
+            limit=1,
         )
         page = journal.activate_page("retired-policy", "https://example.com/", owner="alice")
         assert page is not None and page.job_id
         with queued_owner("alice"):
             await manager.ensure_crawl_child(
-                page.job_id, JobCreateRequest(url=page.url, ocr_policy=_SAVED_CRAWL_POLICY, reuse_cache=False),
+                page.job_id,
+                JobCreateRequest(url=page.url, ocr_policy=_SAVED_CRAWL_POLICY, reuse_cache=False),
                 owner="alice",
             )
             if phase == "done":
@@ -1777,13 +2044,21 @@ async def test_retired_policy_preserves_completed_child_and_existing_cancellatio
             assert not manager._tasks[page.job_id].done()
             release.set()
         with queued_owner("alice"):
-            result = await wait_status(crawler, "retired-policy", status="cancelled" if phase == "cancelled" else "completed")
+            result = await wait_status(
+                crawler,
+                "retired-policy",
+                status="cancelled" if phase == "cancelled" else "completed",
+            )
         assert result["error"] is None and result["active"] == 0
         assert result["completed"] == (0 if phase == "cancelled" else 1)
         assert result["results"][0]["job_id"] == page.job_id
-        assert result["results"][0]["status"] == ("cancelled" if phase == "cancelled" else "success")
+        assert result["results"][0]["status"] == (
+            "cancelled" if phase == "cancelled" else "success"
+        )
         record = store.fetch_run(page.job_id)
-        assert record is not None and record.status == ("CANCELLED" if phase == "cancelled" else "DONE")
+        assert record is not None and record.status == (
+            "CANCELLED" if phase == "cancelled" else "DONE"
+        )
         assert calls == [page.job_id]
     finally:
         release.set()
@@ -1795,7 +2070,9 @@ async def test_retired_policy_preserves_completed_child_and_existing_cancellatio
 
 
 @pytest.mark.parametrize("terminal_first", [True, False])
-async def test_refusal_race_preserves_the_first_durable_outcome(tmp_path, monkeypatch, terminal_first):
+async def test_refusal_race_preserves_the_first_durable_outcome(
+    tmp_path, monkeypatch, terminal_first
+):
     from arq import Retry
     from app.queue import capture_writer_lock
 
@@ -1811,7 +2088,9 @@ async def test_refusal_race_preserves_the_first_durable_outcome(tmp_path, monkey
             entered.set()
             await publish.wait()
             store.update_status(
-                job_id=kwargs["job_id"], status="DONE", finished_at=datetime.now(timezone.utc),
+                job_id=kwargs["job_id"],
+                status="DONE",
+                finished_at=datetime.now(timezone.utc),
             )
             committed.set()
             await release.wait()
@@ -1830,9 +2109,11 @@ async def test_refusal_race_preserves_the_first_durable_outcome(tmp_path, monkey
 
     try:
         journal.create(
-            crawl_id="refusal-order", owner="alice",
+            crawl_id="refusal-order",
+            owner="alice",
             config=asdict(crawl_config(max_depth=0 if terminal_first else 1, max_pages=2)),
-            options={"reuse_cache": False}, limit=1,
+            options={"reuse_cache": False},
+            limit=1,
         )
         page = journal.activate_page("refusal-order", "https://example.com/", owner="alice")
         assert page is not None and page.job_id
@@ -1840,9 +2121,13 @@ async def test_refusal_race_preserves_the_first_durable_outcome(tmp_path, monkey
             monkeypatch.setattr(manager, "ensure_crawl_child", refuse_after_commit)
         else:
             with queued_owner("alice"):
-                await manager.ensure_crawl_child(page.job_id, JobCreateRequest(url=page.url, reuse_cache=False), owner="alice")
+                await manager.ensure_crawl_child(
+                    page.job_id, JobCreateRequest(url=page.url, reuse_cache=False), owner="alice"
+                )
             await asyncio.wait_for(entered.wait(), 3)
-            journal.request_failure("refusal-order", owner="alice", error="Earlier admission refusal", page=page)
+            journal.request_failure(
+                "refusal-order", owner="alice", error="Earlier admission refusal", page=page
+            )
             journal.request_cancel("refusal-order", owner="alice")
             publish.set()
             await asyncio.wait_for(committed.wait(), 3)
@@ -1854,12 +2139,20 @@ async def test_refusal_race_preserves_the_first_durable_outcome(tmp_path, monkey
             pending = journal.get("refusal-order", owner="alice")
             assert pending is not None and pending.status == "running"
             assert pending.finished_at is None and pending.error == "Earlier admission refusal"
-            with pytest.raises(Retry), capture_writer_lock(store.db_path, page.job_id, retry_delay=1):
+            with (
+                pytest.raises(Retry),
+                capture_writer_lock(store.db_path, page.job_id, retry_delay=1),
+            ):
                 pytest.fail("the parent acknowledged a terminal child before writer cleanup")
             release.set()
         with queued_owner("alice"):
-            result = await wait_status(crawler, "refusal-order", status="completed" if terminal_first else "failed")
-        assert result["completed"] == 1 and result["failed"] == result["active"] == result["pending"] == 0
+            result = await wait_status(
+                crawler, "refusal-order", status="completed" if terminal_first else "failed"
+            )
+        assert (
+            result["completed"] == 1
+            and result["failed"] == result["active"] == result["pending"] == 0
+        )
         assert result["error"] == (None if terminal_first else "Earlier admission refusal")
         assert result["results"][0]["job_id"] == page.job_id
         assert result["results"][0]["status"] == "success"
@@ -1873,12 +2166,21 @@ async def test_refusal_race_preserves_the_first_durable_outcome(tmp_path, monkey
         await store.aclose()
 
 
-@pytest.mark.parametrize(("phase", "conflict"), [
-    ("done", "policy"), ("running", "policy"), ("cancelled", "policy"), ("done", "route"),
-    ("done", "malformed-dispatch"),
-])
+@pytest.mark.parametrize(
+    ("phase", "conflict"),
+    [
+        ("done", "policy"),
+        ("running", "policy"),
+        ("cancelled", "policy"),
+        ("done", "route"),
+        ("done", "malformed-dispatch"),
+    ],
+)
 async def test_conflicting_child_is_never_adopted_or_cancelled_by_a_crawl(
-    tmp_path, monkeypatch, phase, conflict,
+    tmp_path,
+    monkeypatch,
+    phase,
+    conflict,
 ):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     entered, release = asyncio.Event(), asyncio.Event()
@@ -1892,11 +2194,16 @@ async def test_conflicting_child_is_never_adopted_or_cancelled_by_a_crawl(
     manager = JobManager(store=store, runner=runner)
     crawler = CrawlOrchestrator(job_manager=manager)
     journal = CrawlStore(store)
-    config = replace(crawl_config(max_depth=0, max_pages=1), seed_url="https://example.com/#/intended")
+    config = replace(
+        crawl_config(max_depth=0, max_pages=1), seed_url="https://example.com/#/intended"
+    )
     try:
         journal.create(
-            crawl_id="conflicting-child", owner="alice", config=asdict(config),
-            options={"ocr_policy": _SAVED_CRAWL_POLICY, "reuse_cache": False}, limit=1,
+            crawl_id="conflicting-child",
+            owner="alice",
+            config=asdict(config),
+            options={"ocr_policy": _SAVED_CRAWL_POLICY, "reuse_cache": False},
+            limit=1,
         )
         page = journal.activate_page("conflicting-child", config.seed_url, owner="alice")
         assert page is not None and page.job_id
@@ -1916,17 +2223,26 @@ async def test_conflicting_child_is_never_adopted_or_cancelled_by_a_crawl(
             assert journal.request_cancel("conflicting-child", owner="alice")
         if conflict == "malformed-dispatch":
             with store.engine.begin() as connection:
-                connection.exec_driver_sql("UPDATE capture_dispatch SET request='null' WHERE job_id=?", (page.job_id,))
+                connection.exec_driver_sql(
+                    "UPDATE capture_dispatch SET request='null' WHERE job_id=?", (page.job_id,)
+                )
         await crawler.recover_pending()
         with queued_owner("alice"):
-            result = await wait_status(crawler, "conflicting-child", status="cancelled" if phase == "cancelled" else "failed")
+            result = await wait_status(
+                crawler,
+                "conflicting-child",
+                status="cancelled" if phase == "cancelled" else "failed",
+            )
         assert result["completed"] == 0 and result["active"] == 0
         assert result["results"][0]["job_id"] == page.job_id
         assert store.dispatch_cancel_reason(page.job_id) is None
         record = store.fetch_run(page.job_id)
         assert record is not None and record.status == ("DONE" if phase == "done" else "CAPTURING")
         if phase != "done":
-            assert not manager._tasks[page.job_id].done() and not manager._tasks[page.job_id].cancelling()
+            assert (
+                not manager._tasks[page.job_id].done()
+                and not manager._tasks[page.job_id].cancelling()
+            )
         else:
             assert result["results"][0]["status"] == "failed"
     finally:
@@ -1940,7 +2256,8 @@ async def test_crawl_reuses_cached_capture_with_equivalent_url_identity(tmp_path
     import app.jobs as jobs
 
     monkeypatch.setattr(
-        jobs, "global_settings",
+        jobs,
+        "global_settings",
         replace(jobs.global_settings, ocr=replace(jobs.global_settings.ocr, local_url="")),
     )
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
@@ -1953,7 +2270,9 @@ async def test_crawl_reuses_cached_capture_with_equivalent_url_identity(tmp_path
     manager = JobManager(store=store, runner=runner)
     crawler = CrawlOrchestrator(job_manager=manager)
     try:
-        source = await manager.create_job(JobCreateRequest(url="https://example.com/", reuse_cache=False))
+        source = await manager.create_job(
+            JobCreateRequest(url="https://example.com/", reuse_cache=False)
+        )
         await manager._tasks[source["id"]]
         store.write_markdown(job_id=source["id"], content="# Reusable captured page\n")
         config = replace(crawl_config(max_depth=0, max_pages=1), seed_url="https://example.com")
@@ -1974,7 +2293,9 @@ async def test_crawl_reuses_cached_capture_with_equivalent_url_identity(tmp_path
         assert snapshot is not None and snapshot["cache_hit"] and snapshot["url"] == config.seed_url
         assert snapshot["cache_source_job_id"] == source["id"]
         repeated = await manager.ensure_crawl_child(
-            page["job_id"], JobCreateRequest.model_validate(saved[0]), owner=None,
+            page["job_id"],
+            JobCreateRequest.model_validate(saved[0]),
+            owner=None,
         )
         assert repeated["id"] == page["job_id"] and repeated["state"] == "DONE"
         assert calls == [source["id"]]
@@ -2013,12 +2334,20 @@ async def test_malformed_saved_config_reconciles_owned_children_before_finishing
     config = asdict(crawl_config(max_depth=1, max_pages=2))
     page = None
     try:
-        journal.create(crawl_id="bad-config", owner="alice", config=config, options={"reuse_cache": False}, limit=1)
+        journal.create(
+            crawl_id="bad-config",
+            owner="alice",
+            config=config,
+            options={"reuse_cache": False},
+            limit=1,
+        )
         if phase != "pending":
             page = journal.activate_page("bad-config", "https://example.com/", owner="alice")
             assert page is not None and page.job_id
             with queued_owner("alice"):
-                await manager.ensure_crawl_child(page.job_id, JobCreateRequest(url=page.url, reuse_cache=False), owner="alice")
+                await manager.ensure_crawl_child(
+                    page.job_id, JobCreateRequest(url=page.url, reuse_cache=False), owner="alice"
+                )
                 if phase == "done":
                     await wait_child(manager, page.job_id)
                     await manager.wait_for_job_cleanup(page.job_id)
@@ -2026,15 +2355,23 @@ async def test_malformed_saved_config_reconciles_owned_children_before_finishing
                     await asyncio.wait_for(entered.wait(), 3)
         config["max_pages"] = "invalid-limit"
         with store.engine.begin() as connection:
-            connection.exec_driver_sql("UPDATE crawl_runs SET config=? WHERE crawl_id=?", (json.dumps(config), "bad-config"))
+            connection.exec_driver_sql(
+                "UPDATE crawl_runs SET config=? WHERE crawl_id=?",
+                (json.dumps(config), "bad-config"),
+            )
         await crawler.recover_pending()
         if phase == "running":
             assert page is not None and page.job_id
             await asyncio.wait_for(cancelling.wait(), 3)
             pending = journal.get("bad-config", owner="alice")
-            assert pending is not None and pending.status == "running" and pending.finished_at is None
+            assert (
+                pending is not None and pending.status == "running" and pending.finished_at is None
+            )
             assert pending.error == "Saved crawl configuration is no longer valid"
-            with pytest.raises(Retry), capture_writer_lock(store.db_path, page.job_id, retry_delay=1):
+            with (
+                pytest.raises(Retry),
+                capture_writer_lock(store.db_path, page.job_id, retry_delay=1),
+            ):
                 pytest.fail("invalid configuration released an owned writer before cleanup")
             release.set()
         with queued_owner("alice"):
@@ -2049,7 +2386,9 @@ async def test_malformed_saved_config_reconciles_owned_children_before_finishing
             assert page.job_id is not None
             assert result["results"][0]["job_id"] == page.job_id
             saved = store.fetch_run(page.job_id)
-            assert saved is not None and saved.status == ("DONE" if phase == "done" else "CANCELLED")
+            assert saved is not None and saved.status == (
+                "DONE" if phase == "done" else "CANCELLED"
+            )
     finally:
         release.set()
         await crawler.shutdown()
@@ -2059,7 +2398,9 @@ async def test_malformed_saved_config_reconciles_owned_children_before_finishing
 
 @pytest.mark.parametrize("phase", ["late-admission", "terminal-writer"])
 async def test_parallel_refusal_retains_sibling_ownership_through_pause_and_recovery(
-    tmp_path, monkeypatch, phase,
+    tmp_path,
+    monkeypatch,
+    phase,
 ):
     from arq import Retry
     from app.queue import capture_writer_lock
@@ -2085,12 +2426,16 @@ async def test_parallel_refusal_retains_sibling_ownership_through_pause_and_reco
             else:
                 result = await _fake_runner(**kwargs)
                 store.write_links(job_id=job_id, links=[{"href": "/grandchild"}])
-                store.update_status(job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc))
+                store.update_status(
+                    job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc)
+                )
                 await release.wait()
                 return result
         result = await _fake_runner(**kwargs)
         if name == "":
-            store.write_links(job_id=job_id, links=[{"href": f"/{child}"} for child in ("a", "b", "c")])
+            store.write_links(
+                job_id=job_id, links=[{"href": f"/{child}"} for child in ("a", "b", "c")]
+            )
         return result
 
     manager = JobManager(store=store, runner=runner, job_timeout_seconds=0)
@@ -2126,7 +2471,9 @@ async def test_parallel_refusal_retains_sibling_ownership_through_pause_and_reco
     monkeypatch.setattr(manager, "_adopt_committed_terminal", observed_terminal)
     try:
         with queued_owner("alice"):
-            crawl_id = await crawler.start_crawl(crawl_config(max_depth=2, max_pages=5, max_concurrency=2), reuse_cache=False)
+            crawl_id = await crawler.start_crawl(
+                crawl_config(max_depth=2, max_pages=5, max_concurrency=2), reuse_cache=False
+            )
         await asyncio.wait_for(a_entered.wait(), 3)
         await asyncio.wait_for(b_admitting.wait(), 3)
         if phase == "terminal-writer":
@@ -2143,7 +2490,10 @@ async def test_parallel_refusal_retains_sibling_ownership_through_pause_and_reco
         if phase == "late-admission":
             await asyncio.sleep(0.03)
             assert not pause.done(), "parent pause must retain its in-flight sibling admission"
-            with pytest.raises(Retry), capture_writer_lock(store.db_path, f"crawl:{crawl_id}", retry_delay=1):
+            with (
+                pytest.raises(Retry),
+                capture_writer_lock(store.db_path, f"crawl:{crawl_id}", retry_delay=1),
+            ):
                 pytest.fail("parent fence escaped before the sibling admission settled")
             admit.set()
             await asyncio.wait_for(cancelling.wait(), 3)
@@ -2151,7 +2501,10 @@ async def test_parallel_refusal_retains_sibling_ownership_through_pause_and_reco
         await asyncio.wait_for(pause, 3)
         with capture_writer_lock(store.db_path, f"crawl:{crawl_id}", retry_delay=1):
             pass
-        with pytest.raises(Retry), capture_writer_lock(store.db_path, identities["b"], retry_delay=1):
+        with (
+            pytest.raises(Retry),
+            capture_writer_lock(store.db_path, identities["b"], retry_delay=1),
+        ):
             pytest.fail("the sibling writer escaped its unfinished cleanup")
         await after.recover_pending()
         # Pausing can interrupt the refused page's acknowledgement. Let the
@@ -2165,7 +2518,11 @@ async def test_parallel_refusal_retains_sibling_ownership_through_pause_and_reco
                 if pending["active"] == 1:
                     break
                 await asyncio.sleep(0.01)
-        assert pending is not None and pending["status"] == "running" and pending["finished_at"] is None
+        assert (
+            pending is not None
+            and pending["status"] == "running"
+            and pending["finished_at"] is None
+        )
         assert pending["error"] == refusal.error and pending["active"] == 1
         assert pending["completed"] == 1 and pending["pending"] == 1
         assert calls == ["", "b"] and set(identities) == {"", "a", "b"}
@@ -2216,7 +2573,9 @@ async def test_retired_parent_grants_cannot_fill_recovery_catalog_or_capacity(tm
                 grant = session.get(ResourceOwner, f"crawl:{crawl_id}")
                 if retirement == "anonymous-claimed":
                     assert grant is None
-                    session.add(ResourceOwner(resource=f"crawl:{crawl_id}", owner_key="owner:other"))
+                    session.add(
+                        ResourceOwner(resource=f"crawl:{crawl_id}", owner_key="owner:other")
+                    )
                 elif retirement == "missing":
                     assert grant is not None
                     session.delete(grant)
@@ -2235,11 +2594,17 @@ async def test_retired_parent_grants_cannot_fill_recovery_catalog_or_capacity(tm
         assert journal.recoverable(limit=1) == []
         assert journal.list_summaries(owner=owner, limit=1)["total"] == 0
         current = journal.create(
-            crawl_id="authorized-crawl", owner=owner, config=config, options=options, limit=1,
+            crawl_id="authorized-crawl",
+            owner=owner,
+            config=config,
+            options=options,
+            limit=1,
         )
         assert [entry.crawl_id for entry in journal.recoverable(limit=1)] == [current.crawl_id]
         catalog = journal.list_summaries(owner=owner, limit=1)
-        assert catalog["total"] == 1 and [entry["crawl_id"] for entry in catalog["items"]] == [current.crawl_id]
+        assert catalog["total"] == 1 and [entry["crawl_id"] for entry in catalog["items"]] == [
+            current.crawl_id
+        ]
         await crawler.recover_pending()
         with queued_owner(owner):
             result = await wait_status(crawler, current.crawl_id)
@@ -2276,7 +2641,9 @@ async def crawl_export_http(tmp_path, monkeypatch):
     alice_headers = {api.settings.API_KEY_HEADER: alice}
     bob_headers = {api.settings.API_KEY_HEADER: bob}
     try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as client:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+        ) as client:
             yield writer, journal, page, paths, client, alice_headers, bob_headers
     finally:
         await writer.aclose()
@@ -2284,7 +2651,9 @@ async def crawl_export_http(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("terminal", ["completed", "failed", "cancelled"])
-async def test_crawl_export_api_streams_verified_terminal_corpus_from_cold_store(crawl_export_http, terminal):
+async def test_crawl_export_api_streams_verified_terminal_corpus_from_cold_store(
+    crawl_export_http, terminal
+):
     from app.crawl_export import validate_crawl_export
 
     _, journal, page, paths, client, headers, _ = crawl_export_http
@@ -2321,11 +2690,15 @@ async def test_crawl_export_api_streams_verified_terminal_corpus_from_cold_store
 
 
 @pytest.mark.parametrize("resource", ["parent", "child"])
-async def test_crawl_export_api_enforces_current_parent_and_child_grants(crawl_export_http, resource):
+async def test_crawl_export_api_enforces_current_parent_and_child_grants(
+    crawl_export_http, resource
+):
     writer, journal, page, _, client, headers, other_headers = crawl_export_http
     assert journal.finish_if_idle("corpus", owner="owner:alice")
     assert (await client.get("/crawl/corpus/export.jsonl")).status_code == 401
-    assert (await client.get("/crawl/corpus/export.jsonl", headers=other_headers)).status_code == 404
+    assert (
+        await client.get("/crawl/corpus/export.jsonl", headers=other_headers)
+    ).status_code == 404
     allowed = await client.get("/crawl/corpus/export.jsonl", headers=headers)
     assert allowed.status_code == 200, allowed.text
     key = "crawl:corpus" if resource == "parent" else f"job:{page.job_id}"
@@ -2343,8 +2716,12 @@ async def test_crawl_export_api_enforces_current_parent_and_child_grants(crawl_e
     assert "owner:alice" not in revoked.text
 
 
-@pytest.mark.parametrize("condition", ["active", "missing-crawl", "missing-source", "bad-source", "bad-journal"])
-async def test_crawl_export_api_refuses_unavailable_or_unverified_sources_safely(crawl_export_http, condition):
+@pytest.mark.parametrize(
+    "condition", ["active", "missing-crawl", "missing-source", "bad-source", "bad-journal"]
+)
+async def test_crawl_export_api_refuses_unavailable_or_unverified_sources_safely(
+    crawl_export_http, condition
+):
     writer, journal, _, paths, client, headers, _ = crawl_export_http
     route = "/crawl/corpus/export.jsonl"
     if condition != "active":
@@ -2360,8 +2737,11 @@ async def test_crawl_export_api_refuses_unavailable_or_unverified_sources_safely
             connection.exec_driver_sql("UPDATE crawl_runs SET config='{' WHERE crawl_id='corpus'")
     response = await client.get(route, headers=headers)
     expected_code = {
-        "active": "crawl_not_complete", "missing-crawl": "crawl_not_found",
-        "missing-source": "source_mismatch", "bad-source": "source_mismatch", "bad-journal": "crawl_invalid",
+        "active": "crawl_not_complete",
+        "missing-crawl": "crawl_not_found",
+        "missing-source": "source_mismatch",
+        "bad-source": "source_mismatch",
+        "bad-journal": "crawl_invalid",
     }[condition]
     assert response.status_code == (404 if condition == "missing-crawl" else 409), response.text
     if condition == "missing-crawl":
@@ -2379,7 +2759,8 @@ async def test_crawl_export_api_refuses_unavailable_or_unverified_sources_safely
 
 @pytest.mark.parametrize("termination", ["cancel", "disconnect", "send-error"])
 async def test_crawl_export_api_holds_capacity_during_send_and_releases_after_disconnect(
-    crawl_export_http, termination,
+    crawl_export_http,
+    termination,
 ):
     import app.main as api
     from starlette.requests import ClientDisconnect
@@ -2402,7 +2783,10 @@ async def test_crawl_export_api_holds_capacity_during_send_and_releases_after_di
             if termination == "send-error":
                 raise OSError("Fixture connection closed while sending")
 
-    scope = {"type": "http", "asgi": {"spec_version": "2.3" if termination == "disconnect" else "2.4"}}
+    scope = {
+        "type": "http",
+        "asgi": {"spec_version": "2.3" if termination == "disconnect" else "2.4"},
+    }
     sending = asyncio.create_task(response(scope, receive, send))
     try:
         await asyncio.wait_for(entered.wait(), 3)
@@ -2435,6 +2819,7 @@ async def test_crawl_export_api_holds_capacity_during_send_and_releases_after_di
 
 # Crawl continuation API tests
 
+
 @pytest.fixture
 async def crawl_resume_http(tmp_path, monkeypatch):
     """A partial real crawl with one completed, one failed, and one unvisited URL."""
@@ -2450,8 +2835,14 @@ async def crawl_resume_http(tmp_path, monkeypatch):
         if url.endswith("/1-retry") and calls[url] == 1:
             raise RuntimeError("Authored transient capture failure")
         result, artifacts = await _fake_runner(**kwargs)
-        links = ["https://example.com/1-retry", "https://example.com/2-later"] if url == "https://example.com/" else []
-        store.write_links(job_id=job_id, links=[{"href": link, "text": "Continue"} for link in links])
+        links = (
+            ["https://example.com/1-retry", "https://example.com/2-later"]
+            if url == "https://example.com/"
+            else []
+        )
+        store.write_links(
+            job_id=job_id, links=[{"href": link, "text": "Continue"} for link in links]
+        )
         result.manifest.artifact_sha256 = store.capture_file_hashes(job_id)
         store.write_manifest(job_id=job_id, manifest=result.manifest)
         return result, artifacts
@@ -2468,11 +2859,21 @@ async def crawl_resume_http(tmp_path, monkeypatch):
     headers = {api.settings.API_KEY_HEADER: alice}
     other_headers = {api.settings.API_KEY_HEADER: bob}
     try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as client:
-            started = await client.post("/jobs/crawl", headers=headers, json={
-                "url": "https://example.com/", "max_pages": 2, "max_depth": 1,
-                "respect_robots_txt": False, "crawl_delay_ms": 0, "reuse_cache": False,
-            })
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+        ) as client:
+            started = await client.post(
+                "/jobs/crawl",
+                headers=headers,
+                json={
+                    "url": "https://example.com/",
+                    "max_pages": 2,
+                    "max_depth": 1,
+                    "respect_robots_txt": False,
+                    "crawl_delay_ms": 0,
+                    "reuse_cache": False,
+                },
+            )
             assert started.status_code == 202, started.text
             source_id = started.json()["crawl_id"]
             with queued_owner("owner:alice"):
@@ -2485,7 +2886,9 @@ async def crawl_resume_http(tmp_path, monkeypatch):
         await store.aclose()
 
 
-async def test_crawl_continuation_api_reuses_successes_and_publishes_a_new_complete_corpus(crawl_resume_http):
+async def test_crawl_continuation_api_reuses_successes_and_publishes_a_new_complete_corpus(
+    crawl_resume_http,
+):
     store, crawler, calls, source, client, headers, other_headers = crawl_resume_http
     source_id = source["crawl_id"]
     original = await client.get(f"/crawl/{source_id}/export.jsonl", headers=headers)
@@ -2500,10 +2903,21 @@ async def test_crawl_continuation_api_reuses_successes_and_publishes_a_new_compl
     with queued_owner("owner:alice"):
         result = await wait_status(crawler, new_id, timeout=15)
     assert (result["completed"], result["failed"], result["pending"]) == (3, 0, 0)
-    assert calls == Counter({"https://example.com/": 1, "https://example.com/1-retry": 2, "https://example.com/2-later": 1})
+    assert calls == Counter(
+        {
+            "https://example.com/": 1,
+            "https://example.com/1-retry": 2,
+            "https://example.com/2-later": 1,
+        }
+    )
     original_child = next(row["job_id"] for row in source["results"] if row["status"] == "success")
-    assert next(row["job_id"] for row in result["results"] if row["url"] == source["seed_url"]) == original_child
-    assert (await client.get(f"/crawl/{source_id}/export.jsonl", headers=headers)).content == original.content
+    assert (
+        next(row["job_id"] for row in result["results"] if row["url"] == source["seed_url"])
+        == original_child
+    )
+    assert (
+        await client.get(f"/crawl/{source_id}/export.jsonl", headers=headers)
+    ).content == original.content
     exported = await client.get(f"/crawl/{new_id}/export.jsonl", headers=headers)
     assert exported.status_code == 200, exported.text
     corpus = [json.loads(line) for line in exported.content.splitlines()]
@@ -2523,14 +2937,24 @@ async def test_crawl_continuation_api_reuses_successes_and_publishes_a_new_compl
         assert grant is not None
         session.delete(grant)
         session.commit()
-    recovered = await client.post(f"/crawl/{source_id}/resume", headers=keyed, json={"max_pages": 3})
+    recovered = await client.post(
+        f"/crawl/{source_id}/resume", headers=keyed, json={"max_pages": 3}
+    )
     assert recovered.status_code == 202 and recovered.json()["crawl_id"] == new_id
-    refused = await client.post(f"/crawl/{source_id}/resume", headers={**headers, "Idempotency-Key": "new-resume"}, json={"max_pages": 3})
+    refused = await client.post(
+        f"/crawl/{source_id}/resume",
+        headers={**headers, "Idempotency-Key": "new-resume"},
+        json={"max_pages": 3},
+    )
     assert refused.status_code == 404
 
 
-@pytest.mark.parametrize("refusal", ["other-owner", "revoked-child", "tampered-markdown", "too-small"])
-async def test_crawl_continuation_api_refuses_invalid_reuse_without_new_capture(crawl_resume_http, refusal):
+@pytest.mark.parametrize(
+    "refusal", ["other-owner", "revoked-child", "tampered-markdown", "too-small"]
+)
+async def test_crawl_continuation_api_refuses_invalid_reuse_without_new_capture(
+    crawl_resume_http, refusal
+):
     store, _, calls, source, client, headers, other_headers = crawl_resume_http
     source_id = source["crawl_id"]
     expected_status = 409
@@ -2547,10 +2971,13 @@ async def test_crawl_continuation_api_refuses_invalid_reuse_without_new_capture(
         expected_status = 404
     elif refusal == "tampered-markdown":
         child_id = next(row["job_id"] for row in source["results"] if row["status"] == "success")
-        store.write_markdown(job_id=child_id, content="Unpublished replacement", index_sections=False)
+        store.write_markdown(
+            job_id=child_id, content="Unpublished replacement", index_sections=False
+        )
     before = dict(calls)
     response = await client.post(
-        f"/crawl/{source_id}/resume", headers={**headers, "Idempotency-Key": "refused-resume"},
+        f"/crawl/{source_id}/resume",
+        headers={**headers, "Idempotency-Key": "refused-resume"},
         json={"max_pages": 1 if refusal == "too-small" else 3},
     )
     assert response.status_code == expected_status, response.text

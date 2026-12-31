@@ -1,4 +1,5 @@
 """Restore portable captures, or re-run local OCR against their original pixels."""
+
 from __future__ import annotations
 
 import asyncio
@@ -57,7 +58,12 @@ class _ArchivedTile(BaseModel):
     seam_top_hash: str | None = None
     seam_bottom_hash: str | None = None
     source_rect: tuple[float, float, float, float] | None = None
-    source_crop_box: tuple[NonNegativeInt, NonNegativeInt, NonNegativeInt, NonNegativeInt] = (0, 0, 0, 0)
+    source_crop_box: tuple[NonNegativeInt, NonNegativeInt, NonNegativeInt, NonNegativeInt] = (
+        0,
+        0,
+        0,
+        0,
+    )
     source_width: NonNegativeInt = 0
     source_height: NonNegativeInt = 0
     coordinate_space: str = "CSS document offsets; screenshot physical-pixel source_rect"
@@ -65,7 +71,11 @@ class _ArchivedTile(BaseModel):
     css_height: NonNegativeInt = 0
 
     def restore(self, index: int, pixels: dict[str, bytes]) -> TileSlice:
-        if self.index != index or self.path != f"artifact/tiles/tile_{index:04d}.png" or self.path not in pixels:
+        if (
+            self.index != index
+            or self.path != f"artifact/tiles/tile_{index:04d}.png"
+            or self.path not in pixels
+        ):
             raise ValueError("Replay requires contiguous tiles in their published capture order")
         data = pixels[self.path]
         with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
@@ -74,8 +84,12 @@ class _ArchivedTile(BaseModel):
             image.verify()
         x, y, width, height = self.source_crop_box
         return TileSlice(
-            **self.model_dump(exclude={"path", "source_crop_box"}), png_bytes=data,
-            source_crop_x=x, source_crop_y=y, source_crop_width=width, source_crop_height=height,
+            **self.model_dump(exclude={"path", "source_crop_box"}),
+            png_bytes=data,
+            source_crop_x=x,
+            source_crop_y=y,
+            source_crop_width=width,
+            source_crop_height=height,
         )
 
 
@@ -109,7 +123,8 @@ def _import_warnings(manifest: dict[str, Any]) -> tuple[bool, list[str]]:
     failures = manifest.get("validation_failures") or []
     source_warnings = manifest.get("warnings") or []
     if (
-        not isinstance(sweeps, dict) or not isinstance(failures, list)
+        not isinstance(sweeps, dict)
+        or not isinstance(failures, list)
         or not isinstance(source_warnings, list)
         or ("partial" in manifest and type(manifest["partial"]) is not bool)
     ):
@@ -117,15 +132,21 @@ def _import_warnings(manifest: dict[str, Any]) -> tuple[bool, list[str]]:
     partial = bool(manifest.get("partial") or sweeps.get("truncated_by_max_steps") or failures)
     warnings = []
     for warning in source_warnings[:64]:
-        message = warning.get("message") or warning.get("code") if isinstance(warning, dict) else warning
+        message = (
+            warning.get("message") or warning.get("code") if isinstance(warning, dict) else warning
+        )
         if isinstance(message, str) and message:
             warnings.append(message[:512])
     if len(source_warnings) > 64:
         warnings.append("Additional original capture warnings are retained in the manifest.")
     if sweeps.get("truncated_by_max_steps"):
-        warnings.append("Capture reached its viewport-sweep limit; the original document may be incomplete.")
+        warnings.append(
+            "Capture reached its viewport-sweep limit; the original document may be incomplete."
+        )
     if failures:
-        warnings.append("Capture completed with validation failures; inspect its original manifest.")
+        warnings.append(
+            "Capture completed with validation failures; inspect its original manifest."
+        )
     warnings.append(
         "Imported evidence has no server reprocessing checkpoint. Use local bundle replay to rerun OCR on its retained pixels."
     )
@@ -138,27 +159,51 @@ def _import_manifest(original: dict[str, Any], *, url: str) -> dict[str, Any]:
     # Only capture evidence fields can enter the active publication. The exact
     # original, including any historical identity, remains separate evidence.
     allowed = {entry.name for entry in fields(CaptureManifest)} | {
-        "environment", "metadata_checklist", "timings", "partial", "ocr_provider",
+        "environment",
+        "metadata_checklist",
+        "timings",
+        "partial",
+        "ocr_provider",
     }
     discarded = {
-        "profile_id", "profile_state_sha256", "profile_state_status", "request_options",
-        "cache_seed", "cache_key", "cache_hit", "source_checkpoint_sha256",
-        "source_capture_job_id", "capture_reused", "artifact_sha256",
-        "embedding_model", "embedding_dim", "sections_embedded", "embedding_requested_model",
+        "profile_id",
+        "profile_state_sha256",
+        "profile_state_status",
+        "request_options",
+        "cache_seed",
+        "cache_key",
+        "cache_hit",
+        "source_checkpoint_sha256",
+        "source_capture_job_id",
+        "capture_reused",
+        "artifact_sha256",
+        "embedding_model",
+        "embedding_dim",
+        "sections_embedded",
+        "embedding_requested_model",
         "embedding_status",
     }
     manifest = {key: value for key, value in original.items() if key in allowed - discarded}
     manifest.update(
-        url=url, profile_id=None, profile_state_sha256=None, cache_key=None, cache_seed=None,
-        cache_hit=False, capture_reused=False,
+        url=url,
+        profile_id=None,
+        profile_state_sha256=None,
+        cache_key=None,
+        cache_seed=None,
+        cache_hit=False,
+        capture_reused=False,
         request_options={"url": url, "profile_id": None, "reuse_cache": False, "tags": []},
     )
     return manifest
 
 
 def import_bundle(
-    store: Store, bundle_path: Path, *, owner: str | None,
-    idempotency_key: str | None = None, cancelled: threading.Event | None = None,
+    store: Store,
+    bundle_path: Path,
+    *,
+    owner: str | None,
+    idempotency_key: str | None = None,
+    cancelled: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Restore verified source evidence without browser, OCR, or embedding IO.
 
@@ -173,14 +218,22 @@ def import_bundle(
         if owner is not None and (not isinstance(owner, str) or not owner):
             raise ValueError("Invalid import owner")
         if idempotency_key is not None and (
-            not isinstance(idempotency_key, str) or re.fullmatch(r"[!-~]{1,200}", idempotency_key) is None
+            not isinstance(idempotency_key, str)
+            or re.fullmatch(r"[!-~]{1,200}", idempotency_key) is None
         ):
-            raise ValueError("Idempotency-Key must contain 1 to 200 visible ASCII characters without spaces")
+            raise ValueError(
+                "Idempotency-Key must contain 1 to 200 visible ASCII characters without spaces"
+            )
         digest = _bundle_digest(bundle_path, cancelled)
-        admission = CaptureAdmission(
-            key_sha256=hashlib.sha256(idempotency_key.encode("ascii")).hexdigest(),
-            request_sha256=digest, operation="bundle_import",
-        ) if idempotency_key is not None else None
+        admission = (
+            CaptureAdmission(
+                key_sha256=hashlib.sha256(idempotency_key.encode("ascii")).hexdigest(),
+                request_sha256=digest,
+                operation="bundle_import",
+            )
+            if idempotency_key is not None
+            else None
+        )
         if admission is not None:
             previous = store.fetch_capture_admission(owner=owner, admission=admission)
             if previous is not None:
@@ -226,37 +279,58 @@ def import_bundle(
             files = {entry["path"]: entry for entry in capture["files"]}
             partial, warnings = _import_warnings(original)
             source_job_id = original.get("job_id")
-            if source_job_id is not None and (not isinstance(source_job_id, str) or len(source_job_id) > 128):
+            if source_job_id is not None and (
+                not isinstance(source_job_id, str) or len(source_job_id) > 128
+            ):
                 source_job_id = None
-            result = BundleImportResponse.model_validate({
-                "schema": "mdwb.bundle-import.v1", "job_id": uuid4().hex, "url": url,
-                "state": "DONE", "bundle_sha256": digest,
-                "source_manifest_sha256": files["manifest.json"]["sha256"],
-                "markdown_sha256": files["out.md"]["sha256"], "source_job_id": source_job_id,
-                "imported_at": datetime.now(timezone.utc).isoformat(),
-                "restored_files": len(capture["restored"]) + 2,
-                "tiles_verified": capture["tiles_verified"], "reused": False,
-                "partial": partial, "warnings": warnings,
-            }).model_dump(mode="json", by_alias=True)
+            result = BundleImportResponse.model_validate(
+                {
+                    "schema": "mdwb.bundle-import.v1",
+                    "job_id": uuid4().hex,
+                    "url": url,
+                    "state": "DONE",
+                    "bundle_sha256": digest,
+                    "source_manifest_sha256": files["manifest.json"]["sha256"],
+                    "markdown_sha256": files["out.md"]["sha256"],
+                    "source_job_id": source_job_id,
+                    "imported_at": datetime.now(timezone.utc).isoformat(),
+                    "restored_files": len(capture["restored"]) + 2,
+                    "tiles_verified": capture["tiles_verified"],
+                    "reused": False,
+                    "partial": partial,
+                    "warnings": warnings,
+                }
+            ).model_dump(mode="json", by_alias=True)
             manifest = _import_manifest(original, url=url)
             manifest["tiles_total"] = result["tiles_verified"]
             manifest["bundle_import"] = {**result, "reprocess_available": False}
             manifest["artifact_sha256"] = {
-                relative: files[relative]["sha256"] for relative in capture["restored"]
+                relative: files[relative]["sha256"]
+                for relative in capture["restored"]
                 if not relative.startswith("artifact/tiles/")
             } | {"artifact/imported_manifest.json": result["source_manifest_sha256"]}
             return store.publish_imported_bundle(
-                staged_root=staged, manifest=manifest, result=result, owner=owner,
-                admission=admission, cancelled=cancelled,
+                staged_root=staged,
+                manifest=manifest,
+                result=result,
+                owner=owner,
+                admission=admission,
+                cancelled=cancelled,
             )
     except (CancelledError, CaptureAdmissionConflict, CaptureAdmissionGone):
         raise
     except BundleLimitError as exc:
         raise BundleImportError(413, "bundle_too_large", str(exc)) from exc
     except (ValueError, UnicodeError, TypeError, KeyError, RecursionError) as exc:
-        raise BundleImportError(400, "bundle_invalid", str(exc).replace(str(bundle_path), "upload")) from exc
+        raise BundleImportError(
+            400, "bundle_invalid", str(exc).replace(str(bundle_path), "upload")
+        ) from exc
     except (OSError, SQLAlchemyError) as exc:
-        raise BundleImportError(503, "import_unavailable", "Capture import storage is unavailable; retry with the same key.") from exc
+        raise BundleImportError(
+            503,
+            "import_unavailable",
+            "Capture import storage is unavailable; retry with the same key.",
+        ) from exc
 
 
 def replay_bundle(
@@ -273,23 +347,31 @@ def replay_bundle(
         raise ValueError("Offline replay requires --ocr-policy focr or tesseract")
     if model is not None:
         if policy != "focr":
-            raise ValueError("--model is only available with focr. Set MDWB_TESSERACT_LANGUAGE for Tesseract")
+            raise ValueError(
+                "--model is only available with focr. Set MDWB_TESSERACT_LANGUAGE for Tesseract"
+            )
         settings = replace(settings, ocr=replace(settings.ocr, focr_model=model))
     local = settings_for_policy(settings, policy)
 
     capture = Store.load_bundle(bundle, replay_pixels=True)
     files = {f["path"]: f for f in capture["files"]}
     if "out.md" not in files or not capture["tiles"]:
-        raise ValueError("Pixel replay requires the original Markdown and at least one retained tile")
+        raise ValueError(
+            "Pixel replay requires the original Markdown and at least one retained tile"
+        )
     tiles = [
         _ArchivedTile.model_validate(row).restore(index, capture["pixels"])
         for index, row in enumerate(capture["tiles"])
     ]
-    requests = [OCRRequest(tile_id=f"tile_{tile.index:04d}", tile_bytes=tile.png_bytes) for tile in tiles]
+    requests = [
+        OCRRequest(tile_id=f"tile_{tile.index:04d}", tile_bytes=tile.png_bytes) for tile in tiles
+    ]
     result = asyncio.run(submit_tiles(requests=requests, settings=local))
     pdf = capture["manifest"].get("browser_transport") == "pdfium"
     content = stitch_markdown(
-        result.markdown_chunks, tiles, deduplicate_overlaps=False if pdf else None,
+        result.markdown_chunks,
+        tiles,
+        deduplicate_overlaps=False if pdf else None,
     ).markdown.encode("utf-8")
     with tempfile.TemporaryDirectory(dir=out.parent) as directory:
         staged = Path(directory) / "out.md"

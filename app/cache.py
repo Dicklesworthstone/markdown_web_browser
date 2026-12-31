@@ -162,9 +162,7 @@ def compute_cache_key_from_config(config: CaptureConfig, settings: Any) -> str:
             blocklist_selectors=blocklist_selectors,
             ocr_model=config.ocr_model or config.ocr_policy or settings.ocr.model,
             ocr_use_fp8=(
-                config.ocr_use_fp8
-                if config.ocr_use_fp8 is not None
-                else settings.ocr.use_fp8
+                config.ocr_use_fp8 if config.ocr_use_fp8 is not None else settings.ocr.use_fp8
             ),
         )
 

@@ -183,8 +183,11 @@ def code_lines(value: Any) -> tuple[tuple[float, float, float, float, str], ...]
     return tuple(
         (float(line[0]), float(line[1]), float(line[2]), float(line[3]), line[4])
         for line in (value if isinstance(value, list) else ())
-        if isinstance(line, list) and len(line) == 5 and isinstance(line[4], str)
-        and len(line[4].splitlines()) <= 1 and "\0" not in line[4]
+        if isinstance(line, list)
+        and len(line) == 5
+        and isinstance(line[4], str)
+        and len(line[4].splitlines()) <= 1
+        and "\0" not in line[4]
         and all(type(number) in (int, float) and math.isfinite(number) for number in line[:4])
     )
 
@@ -215,7 +218,11 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
             item.get(name) for name in ("code_left", "letter_width", "line_height", "language")
         )
         order, breaks, hyphenated = item.get("order"), item.get("breaks"), item.get("hyphenated")
-        numbers, target, before = item.get("numbers_until"), item.get("resolved_href"), item.get("before")
+        numbers, target, before = (
+            item.get("numbers_until"),
+            item.get("resolved_href"),
+            item.get("before"),
+        )
         result.append(
             DomTextOverlay(
                 text=text,
@@ -229,24 +236,32 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
                 coordinate_space="css_document" if css_coordinates else "screenshot_document",
                 marker=marker if isinstance(marker, str) else None,
                 cell=(cell[0], cell[1], cell[2], cell[3])
-                if isinstance(cell, list) and len(cell) == 4
-                and all(type(value) is int and value >= 0 for value in cell) else None,
+                if isinstance(cell, list)
+                and len(cell) == 4
+                and all(type(value) is int and value >= 0 for value in cell)
+                else None,
                 order=order if type(order) is int else None,
                 seen=(float(first), float(last))
-                if isinstance(first, (int, float)) and isinstance(last, (int, float)) else None,
+                if isinstance(first, (int, float)) and isinstance(last, (int, float))
+                else None,
                 repeated=item.get("repeated") is True,
                 code_left=float(left) if isinstance(left, (int, float)) else 0,
                 letter_width=float(letter) if isinstance(letter, (int, float)) else 0,
                 line_height=float(height) if isinstance(height, (int, float)) else 0,
-                language=language if isinstance(language, str) and re.fullmatch(r"[a-z0-9+#]{1,20}", language) else "",
+                language=language
+                if isinstance(language, str) and re.fullmatch(r"[a-z0-9+#]{1,20}", language)
+                else "",
                 numbers_until=float(numbers) if isinstance(numbers, (int, float)) else 0,
                 lines=code_lines(item.get("lines")),
                 destination=_markdown_destination(target, angled=True)
-                if isinstance(target, str) and re.match(r"(?i)https?://.|mailto:.", target) else "",
+                if isinstance(target, str) and re.match(r"(?i)https?://.|mailto:.", target)
+                else "",
                 before=before if isinstance(before, str) else None,
                 ticks=item.get("ticks") is True,
                 breaks=tuple(map(float, breaks))
-                if isinstance(breaks, list) and all(isinstance(value, (int, float)) for value in breaks) else None,
+                if isinstance(breaks, list)
+                and all(isinstance(value, (int, float)) for value in breaks)
+                else None,
                 hyphenated=tuple(map(str, hyphenated)) if isinstance(hyphenated, list) else None,
             )
         )
@@ -277,7 +292,11 @@ def _resolve_href(href: str, base_url: str | None) -> str:
 def parse_dom_snapshot(dom_snapshot: Path | bytes | str) -> BeautifulSoup:
     if isinstance(dom_snapshot, Path):
         dom_snapshot = dom_snapshot.read_bytes()
-    html = dom_snapshot.decode("utf-8", errors="replace") if isinstance(dom_snapshot, bytes) else dom_snapshot
+    html = (
+        dom_snapshot.decode("utf-8", errors="replace")
+        if isinstance(dom_snapshot, bytes)
+        else dom_snapshot
+    )
     return BeautifulSoup(html, "html.parser")
 
 
@@ -308,7 +327,12 @@ def _http_source_url(value: object, base: str | None = None) -> str | None:
         if len(resolved) > _MAX_SOURCE_URL_CHARS:
             return None
         parsed = AnyHttpUrl(resolved)
-        if not parsed.host or parsed.username is not None or parsed.password is not None or parsed.port == 0:
+        if (
+            not parsed.host
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.port == 0
+        ):
             return None
         return resolved
     except (ValueError, UnicodeError):
@@ -319,7 +343,9 @@ def _declared_date(value: object) -> str | None:
     if not isinstance(value, str) or len(value) > 64:
         return None
     text = value.strip()
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?", text):
+    if not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?", text
+    ):
         return None
     try:
         if len(text) == 10:
@@ -338,7 +364,9 @@ def source_identity(requested_url: str, manifest: Mapping[str, Any]) -> dict[str
     if original := _http_source_url(manifest.get("url") or requested_url):
         identity.setdefault("requested_url", original)
     navigation = manifest.get("navigation")
-    if isinstance(navigation, dict) and (document_url := _http_source_url(navigation.get("document_url"))):
+    if isinstance(navigation, dict) and (
+        document_url := _http_source_url(navigation.get("document_url"))
+    ):
         identity.setdefault("document_url", document_url)
     if isinstance(navigation, dict) and navigation.get("renderer") == "pdfium":
         for name in ("pdf_sha256", "pdf_pages", "pdf_bytes", "renderer", "pypdfium2_version"):
@@ -348,10 +376,16 @@ def source_identity(requested_url: str, manifest: Mapping[str, Any]) -> dict[str
 
 
 def retained_source_metadata(
-    soup: BeautifulSoup, dom: bytes, identity: Mapping[str, Any],
+    soup: BeautifulSoup,
+    dom: bytes,
+    identity: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Read publisher declarations from the retained serialization without following links."""
-    data = {**identity, "dom_artifact": "artifact/dom.html", "dom_sha256": hashlib.sha256(dom).hexdigest()}
+    data = {
+        **identity,
+        "dom_artifact": "artifact/dom.html",
+        "dom_sha256": hashlib.sha256(dom).hexdigest(),
+    }
     declarations: dict[str, str] = {}
     head = soup.head
     base = _http_source_url(data.get("document_url"))
@@ -372,20 +406,38 @@ def retained_source_metadata(
             if "canonical" in _normalize_rel(tag.get("rel")):
                 canonical = _http_source_url(tag.get("href"), base)
                 if canonical:
-                    data["canonical_url"], declarations["canonical_url"] = canonical, 'link[rel~="canonical"]'
+                    data["canonical_url"], declarations["canonical_url"] = (
+                        canonical,
+                        'link[rel~="canonical"]',
+                    )
                     break
-        for selector in ('meta[property="article:published_time" i]', 'meta[itemprop~="datePublished" i]',
-                         'meta[name="citation_publication_date" i]'):
-            published = next((stamp for tag in head.select(selector)
-                              if (stamp := _declared_date(tag.get("content")))), None)
+        for selector in (
+            'meta[property="article:published_time" i]',
+            'meta[itemprop~="datePublished" i]',
+            'meta[name="citation_publication_date" i]',
+        ):
+            published = next(
+                (
+                    stamp
+                    for tag in head.select(selector)
+                    if (stamp := _declared_date(tag.get("content")))
+                ),
+                None,
+            )
             if published:
                 data["published_at"], declarations["published_at"] = published, selector
                 break
     language = soup.html.get("lang") if soup.html else None
-    if isinstance(language, str) and len(language) <= 255 and re.fullmatch(
-        r"(?:[a-z]{2,8}(?:-[a-z]{3}){0,3}(?:-[a-z]{4})?(?:-[a-z]{2}|-\d{3})?"
-        r"(?:-[a-z0-9]{5,8}|-\d[a-z0-9]{3})*(?:-[0-9a-wy-z](?:-[a-z0-9]{2,8})+)*"
-        r"(?:-x(?:-[a-z0-9]{1,8})+)?|x(?:-[a-z0-9]{1,8})+)", language.strip(), re.I | re.ASCII,
+    if (
+        isinstance(language, str)
+        and len(language) <= 255
+        and re.fullmatch(
+            r"(?:[a-z]{2,8}(?:-[a-z]{3}){0,3}(?:-[a-z]{4})?(?:-[a-z]{2}|-\d{3})?"
+            r"(?:-[a-z0-9]{5,8}|-\d[a-z0-9]{3})*(?:-[0-9a-wy-z](?:-[a-z0-9]{2,8})+)*"
+            r"(?:-x(?:-[a-z0-9]{1,8})+)?|x(?:-[a-z0-9]{1,8})+)",
+            language.strip(),
+            re.I | re.ASCII,
+        )
     ):
         data["language"], declarations["language"] = language.strip(), "html[lang]"
     if "published_at" not in data:
@@ -398,10 +450,16 @@ def retained_source_metadata(
 
 
 def _linked_publication_date(
-    soup: BeautifulSoup, identity: Mapping[str, Any], base: str | None,
+    soup: BeautifulSoup,
+    identity: Mapping[str, Any],
+    base: str | None,
 ) -> str | None:
     """Consider JSON-LD page/article nodes that explicitly identify this document."""
-    targets = {url for key in ("document_url", "canonical_url") if isinstance(url := identity.get(key), str)}
+    targets = {
+        url
+        for key in ("document_url", "canonical_url")
+        if isinstance(url := identity.get(key), str)
+    }
     targets.update(urldefrag(url).url for url in tuple(targets))
     dates: set[str] = set()
     remaining = _MAX_JSON_LD_CHARS
@@ -420,17 +478,24 @@ def _linked_publication_date(
                 continue
             context = root.get("@context")
             contexts = context if isinstance(context, list) else [context]
-            if not any(isinstance(item, str) and item.rstrip("/") in ("http://schema.org", "https://schema.org")
-                       for item in contexts):
+            if not any(
+                isinstance(item, str)
+                and item.rstrip("/") in ("http://schema.org", "https://schema.org")
+                for item in contexts
+            ):
                 continue
             graph = root.get("@graph")
             for node in [root, *(graph if isinstance(graph, list) else [])]:
-                if not isinstance(node, dict) or not (stamp := _declared_date(node.get("datePublished"))):
+                if not isinstance(node, dict) or not (
+                    stamp := _declared_date(node.get("datePublished"))
+                ):
                     continue
                 types = node.get("@type")
                 types = types if isinstance(types, list) else [types]
-                if not any(t in ("WebPage", "Article", "NewsArticle", "BlogPosting", "ScholarlyArticle")
-                           for t in types):
+                if not any(
+                    t in ("WebPage", "Article", "NewsArticle", "BlogPosting", "ScholarlyArticle")
+                    for t in types
+                ):
                     continue
                 # A local #fragment can name anything embedded in the page, including
                 # a related article. Require an explicit page URL or unfragmented ID.
@@ -455,7 +520,11 @@ def extract_links_from_dom(
 ) -> Sequence[LinkRecord]:
     """Parse the DOM snapshot and return structured link records."""
 
-    soup = dom_snapshot if isinstance(dom_snapshot, BeautifulSoup) else parse_dom_snapshot(dom_snapshot)
+    soup = (
+        dom_snapshot
+        if isinstance(dom_snapshot, BeautifulSoup)
+        else parse_dom_snapshot(dom_snapshot)
+    )
     effective_base = base_url
     base_tag = soup.find("base", href=True)
     if base_tag is not None:
@@ -463,7 +532,9 @@ def extract_links_from_dom(
         base_href = base_href_attr[0] if isinstance(base_href_attr, list) else base_href_attr
         if isinstance(base_href, str) and base_href.strip():
             try:
-                effective_base = urljoin(base_url, base_href.strip()) if base_url else base_href.strip()
+                effective_base = (
+                    urljoin(base_url, base_href.strip()) if base_url else base_href.strip()
+                )
             except ValueError:
                 pass
     records: list[LinkRecord] = []
@@ -528,7 +599,9 @@ def extract_links_from_dom(
 
 
 def extract_links_from_dom_boxes(
-    boxes: Sequence[Mapping[str, Any]], *, base_url: str | None = None,
+    boxes: Sequence[Mapping[str, Any]],
+    *,
+    base_url: str | None = None,
 ) -> list[LinkRecord]:
     """Retain actual links observed in earlier viewports of a changing DOM.
 
@@ -557,7 +630,8 @@ def extract_links_from_dom_boxes(
         else:
             target = _resolve_href(raw, document_url)
         if (
-            not target or len(target) > 16_384
+            not target
+            or len(target) > 16_384
             or any(ord(char) < 32 or ord(char) == 127 for char in target)
         ):
             continue
@@ -569,7 +643,9 @@ def extract_links_from_dom_boxes(
                 if parsed.scheme.lower() in {"http", "https"} and not parsed.hostname:
                     continue
             if (
-                raw.startswith("#") and not is_hash_route(raw) and document_url
+                raw.startswith("#")
+                and not is_hash_route(raw)
+                and document_url
                 and urldefrag(target).url == urldefrag(document_url).url
             ):
                 target = raw
@@ -641,11 +717,18 @@ class _ObservedTargets:
 
 
 def resolve_and_extract_markdown_links(
-    markdown: str, *, base_url: str | None = None, dom_links: Sequence[LinkRecord] | None = None,
+    markdown: str,
+    *,
+    base_url: str | None = None,
+    dom_links: Sequence[LinkRecord] | None = None,
 ) -> tuple[str, list[LinkRecord]]:
     """Resolve actual inline anchors without reserializing the rest of the document."""
     # Stitched source comments are common even in articles without hyperlinks.
-    if "](" not in markdown and "]:" not in markdown and not re.search(r"<(?!!--)[^<>\s]", markdown):
+    if (
+        "](" not in markdown
+        and "]:" not in markdown
+        and not re.search(r"<(?!!--)[^<>\s]", markdown)
+    ):
         return markdown, []
     observed = _ObservedTargets(dom_links or ())
     records: list[LinkRecord] = []
@@ -659,7 +742,12 @@ def resolve_and_extract_markdown_links(
             if not target:
                 continue
             parsed = urlparse(target)
-            if not target.startswith("#") and parsed.scheme.lower() not in {"http", "https", "mailto", "tel"}:
+            if not target.startswith("#") and parsed.scheme.lower() not in {
+                "http",
+                "https",
+                "mailto",
+                "tel",
+            }:
                 continue
             domain = _derive_domain(target)
         except ValueError:
@@ -669,9 +757,16 @@ def resolve_and_extract_markdown_links(
             continue
         if target != link.href:
             edits[link.start, link.end] = _markdown_destination(target, angled=link.angled)
-        records.append(LinkRecord(
-            text=link.label, href=target, source="OCR", delta="OCR only", kind="markdown", domain=domain,
-        ))
+        records.append(
+            LinkRecord(
+                text=link.label,
+                href=target,
+                source="OCR",
+                delta="OCR only",
+                kind="markdown",
+                domain=domain,
+            )
+        )
     if edits:
         # Reference uses and their definitions can occur in either order.
         pieces: list[str] = []
@@ -685,7 +780,10 @@ def resolve_and_extract_markdown_links(
 
 
 def resolve_markdown_links(
-    markdown: str, *, base_url: str | None = None, dom_links: Sequence[LinkRecord] | None = None,
+    markdown: str,
+    *,
+    base_url: str | None = None,
+    dom_links: Sequence[LinkRecord] | None = None,
 ) -> str:
     if not base_url and not dom_links:
         return markdown
@@ -693,7 +791,10 @@ def resolve_markdown_links(
 
 
 def extract_links_from_markdown(
-    markdown: str, *, base_url: str | None = None, dom_links: Sequence[LinkRecord] | None = None,
+    markdown: str,
+    *,
+    base_url: str | None = None,
+    dom_links: Sequence[LinkRecord] | None = None,
 ) -> Sequence[LinkRecord]:
     return resolve_and_extract_markdown_links(markdown, base_url=base_url, dom_links=dom_links)[1]
 
@@ -703,9 +804,7 @@ def format_links_appendix(records: Sequence[LinkRecord]) -> str:
     if not records:
         return ""
     matched = sum(1 for r in records if r.source == "DOM+OCR" and r.delta == "✓")
-    mismatched = sum(
-        1 for r in records if r.source == "DOM+OCR" and r.delta != "✓"
-    )
+    mismatched = sum(1 for r in records if r.source == "DOM+OCR" and r.delta != "✓")
     dom_only = sum(1 for r in records if r.source == "DOM")
     ocr_only = sum(1 for r in records if r.source == "OCR")
     pdf_count = sum(1 for r in records if r.pdf_pages)
@@ -728,7 +827,9 @@ def append_links_appendix(markdown: str, records: Sequence[LinkRecord]) -> str:
     """Append the `## Links Appendix` section to stitched Markdown when links exist."""
     if not records:
         return markdown
-    if "<!-- links-appendix:" in markdown and _source_evidence(markdown).regions[-1][1] < len(markdown):
+    if "<!-- links-appendix:" in markdown and _source_evidence(markdown).regions[-1][1] < len(
+        markdown
+    ):
         return markdown
     appendix = format_links_appendix(records)
     if not appendix:
@@ -790,7 +891,8 @@ def blend_dom_with_ocr(
 
 
 def blend_pdf_with_ocr(
-    targets: Mapping[str, list[int]], ocr_links: Sequence[LinkRecord],
+    targets: Mapping[str, list[int]],
+    ocr_links: Sequence[LinkRecord],
 ) -> list[LinkRecord]:
     """Preserve annotation order and page evidence, even for repeated destinations."""
     observed: dict[str, LinkRecord] = {}
@@ -799,11 +901,16 @@ def blend_pdf_with_ocr(
     merged = []
     for href, pages in targets.items():
         ocr = observed.pop(href, None)
-        merged.append(LinkRecord(
-            href=href, text=ocr.text if ocr and ocr.text else f"PDF page {pages[0]}",
-            source="PDF+OCR" if ocr else "PDF", delta="URL match" if ocr else "PDF only",
-            kind="anchor", pdf_pages=tuple(pages),
-        ))
+        merged.append(
+            LinkRecord(
+                href=href,
+                text=ocr.text if ocr and ocr.text else f"PDF page {pages[0]}",
+                source="PDF+OCR" if ocr else "PDF",
+                delta="URL match" if ocr else "PDF only",
+                kind="anchor",
+                pdf_pages=tuple(pages),
+            )
+        )
     return [*merged, *observed.values()]
 
 

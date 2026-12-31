@@ -25,10 +25,21 @@ FOCR_VERSION = "0.10.0"
 _MAX_BATCH_OUTPUT = 64 * 1024 * 1024
 _MAX_MODEL_BYTES = 64 * 1024 * 1024 * 1024
 _MODEL_SIDECARS = (
-    "tokenizer.json", "qwen.tiktoken", "tokenizer_rhythm.json", "tokenizer_pitch.json",
-    "tokenizer_lift.json", "tokenizer_note.json", "vocab.json", "merges.txt",
-    "added_tokens.json", "tokenizer_config.json", "config.json", "generation_config.json",
-    "preprocessor_config.json", "processor_config.json", "special_tokens_map.json",
+    "tokenizer.json",
+    "qwen.tiktoken",
+    "tokenizer_rhythm.json",
+    "tokenizer_pitch.json",
+    "tokenizer_lift.json",
+    "tokenizer_note.json",
+    "vocab.json",
+    "merges.txt",
+    "added_tokens.json",
+    "tokenizer_config.json",
+    "config.json",
+    "generation_config.json",
+    "preprocessor_config.json",
+    "processor_config.json",
+    "special_tokens_map.json",
 )
 
 
@@ -65,7 +76,9 @@ class FocrIdentity:
     def verify(self) -> None:
         for path, expected in self.files:
             if _file_stamp(path) != expected:
-                raise FocrError("focr installation changed during OCR; no new tiles can be checkpointed")
+                raise FocrError(
+                    "focr installation changed during OCR; no new tiles can be checkpointed"
+                )
 
 
 def _resolve_binary(executable: str | Path) -> str:
@@ -96,14 +109,23 @@ async def _settle[T](task: asyncio.Task[T]) -> T:
 
 
 async def _command(
-    binary: str, args: list[str], cwd: Path | None, output_limit: int,
-    *, inherited_fds: tuple[int, ...] = (), environment: dict[str, str] | None = None,
+    binary: str,
+    args: list[str],
+    cwd: Path | None,
+    output_limit: int,
+    *,
+    inherited_fds: tuple[int, ...] = (),
+    environment: dict[str, str] | None = None,
 ) -> tuple[int, bytes, str]:
     # Own the process even if cancellation races with its creation.
     spawning = asyncio.create_task(
         asyncio.create_subprocess_exec(
-            binary, *args, cwd=cwd, stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            binary,
+            *args,
+            cwd=cwd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
             start_new_session=os.name == "posix",
             pass_fds=inherited_fds,
             env=environment,
@@ -125,7 +147,9 @@ async def _command(
     assert out_pipe is not None and err_pipe is not None
 
     async def collect() -> tuple[int, tuple[bytes, bool], tuple[bytes, bool]]:
-        out, err = await asyncio.gather(_read_pipe(out_pipe, output_limit), _read_pipe(err_pipe, 4096))
+        out, err = await asyncio.gather(
+            _read_pipe(out_pipe, output_limit), _read_pipe(err_pipe, 4096)
+        )
         return await proc.wait(), out, err
 
     reading = asyncio.create_task(collect())
@@ -155,7 +179,9 @@ def _timeout(seconds: float) -> float:
 
 
 async def probe_focr_version(
-    *, executable: str | Path, timeout_seconds: float = 5.0,
+    *,
+    executable: str | Path,
+    timeout_seconds: float = 5.0,
     inherited_fds: tuple[int, ...] = (),
     environment: dict[str, str] | None = None,
 ) -> str:
@@ -163,8 +189,12 @@ async def probe_focr_version(
     try:
         async with asyncio.timeout(_timeout(timeout_seconds)):
             code, output, stderr = await _command(
-                _resolve_binary(executable), ["--version"], None, 1024,
-                inherited_fds=inherited_fds, environment=environment,
+                _resolve_binary(executable),
+                ["--version"],
+                None,
+                1024,
+                inherited_fds=inherited_fds,
+                environment=environment,
             )
     except TimeoutError as exc:
         raise FocrError("focr version probe timed out") from exc
@@ -187,7 +217,11 @@ def _file_stamp(path: Path) -> tuple[int, ...] | None:
 
 
 def _installation_identity(
-    binary: str, artifact: Path, model_id: str, environment: dict[str, str], stopped: threading.Event,
+    binary: str,
+    artifact: Path,
+    model_id: str,
+    environment: dict[str, str],
+    stopped: threading.Event,
 ) -> FocrIdentity:
     """Hash weights, shards and every supported tokenizer sidecar, including absence."""
     files = [Path(binary), artifact]
@@ -209,7 +243,12 @@ def _installation_identity(
             raise FocrError("focr model shard index has no weights")
         shards = set()
         for value in weight_map.values():
-            if not isinstance(value, str) or not value or Path(value).is_absolute() or ".." in Path(value).parts:
+            if (
+                not isinstance(value, str)
+                or not value
+                or Path(value).is_absolute()
+                or ".." in Path(value).parts
+            ):
                 raise FocrError("focr model shard index contains an invalid shard path")
             shards.add(value)
         if len(shards) > 256:
@@ -219,13 +258,30 @@ def _installation_identity(
     files.extend(artifact.parent / name for name in _MODEL_SIDECARS)
     # Snapshot the subprocess environment, and bind all focr runtime switches.
     # This is transport inheritance, not an alternate application config loader.
-    runtime = {key: value for key, value in environment.items() if key.startswith("FOCR_") or key in {
-        "OMP_NUM_THREADS", "RAYON_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
-    }}
-    digest = hashlib.sha256(json.dumps({
-        "protocol": "mdwb.focr-installation.v1", "version": FOCR_VERSION,
-        "model_id": model_id, "runtime": runtime,
-    }, sort_keys=True, separators=(",", ":")).encode())
+    runtime = {
+        key: value
+        for key, value in environment.items()
+        if key.startswith("FOCR_")
+        or key
+        in {
+            "OMP_NUM_THREADS",
+            "RAYON_NUM_THREADS",
+            "OPENBLAS_NUM_THREADS",
+            "MKL_NUM_THREADS",
+        }
+    }
+    digest = hashlib.sha256(
+        json.dumps(
+            {
+                "protocol": "mdwb.focr-installation.v1",
+                "version": FOCR_VERSION,
+                "model_id": model_id,
+                "runtime": runtime,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    )
     stamps = []
     total_bytes = 0
     for path in dict.fromkeys(files):
@@ -251,21 +307,29 @@ def _installation_identity(
                         raise FocrError("focr identity check cancelled")
                     bytes_read += len(chunk)
                     if bytes_read > before[2]:
-                        raise FocrError("focr installation grew while computing checkpoint identity")
+                        raise FocrError(
+                            "focr installation grew while computing checkpoint identity"
+                        )
                     digest.update(chunk)
             if bytes_read != before[2]:
                 raise FocrError("focr installation shrank while computing checkpoint identity")
             if _file_stamp(path) != before:
                 raise FocrError("focr installation changed while computing checkpoint identity")
         stamps.append((path, before))
-    identity = FocrIdentity(digest.hexdigest(), binary, str(artifact), model_id, tuple(stamps), environment)
+    identity = FocrIdentity(
+        digest.hexdigest(), binary, str(artifact), model_id, tuple(stamps), environment
+    )
     identity.verify()
     return identity
 
 
 async def probe_focr_identity(
-    *, executable: str | Path, model: str | Path, input_bytes: bytes,
-    timeout_seconds: float, inherited_fds: tuple[int, ...] = (),
+    *,
+    executable: str | Path,
+    model: str | Path,
+    input_bytes: bytes,
+    timeout_seconds: float,
+    inherited_fds: tuple[int, ...] = (),
 ) -> FocrIdentity:
     """Resolve with the real CLI's no-inference preflight, then attest its local files."""
     binary = _resolve_binary(executable)
@@ -280,32 +344,61 @@ async def probe_focr_identity(
     try:
         async with asyncio.timeout(_timeout(timeout_seconds)):
             await probe_focr_version(
-                executable=binary, timeout_seconds=timeout_seconds,
-                inherited_fds=inherited_fds, environment=environment,
+                executable=binary,
+                timeout_seconds=timeout_seconds,
+                inherited_fds=inherited_fds,
+                environment=environment,
             )
             with tempfile.TemporaryDirectory(prefix="mdwb-focr-check-") as directory:
                 root = Path(directory)
                 (root / "input.png").write_bytes(input_bytes)
-                code, output, stderr = await _command(binary, [
-                    "ocr", "--check", "--json", "--model", selected_model, "input.png",
-                ], root, 64 * 1024, inherited_fds=inherited_fds, environment=environment)
+                code, output, stderr = await _command(
+                    binary,
+                    [
+                        "ocr",
+                        "--check",
+                        "--json",
+                        "--model",
+                        selected_model,
+                        "input.png",
+                    ],
+                    root,
+                    64 * 1024,
+                    inherited_fds=inherited_fds,
+                    environment=environment,
+                )
                 if code:
                     raise FocrError(f"focr model preflight exited with code {code}: {stderr}")
                 try:
                     report = json.loads(output, object_pairs_hook=_unique_json_fields)
                 except (ValueError, RecursionError) as exc:
                     raise FocrError("focr model preflight returned malformed JSON") from exc
-                if (not isinstance(report, dict) or type(report.get("schema_version")) is not int
-                    or report["schema_version"] != 1 or report.get("command") != "ocr.check"
-                    or report.get("ok") is not True or not isinstance(report.get("model"), dict)):
+                if (
+                    not isinstance(report, dict)
+                    or type(report.get("schema_version")) is not int
+                    or report["schema_version"] != 1
+                    or report.get("command") != "ocr.check"
+                    or report.get("ok") is not True
+                    or not isinstance(report.get("model"), dict)
+                ):
                     raise FocrError("Unrecognized focr model preflight response")
                 model_info = report["model"]
-                if any(not isinstance(model_info.get(key), str) or not model_info[key] for key in ("id", "path")):
+                if any(
+                    not isinstance(model_info.get(key), str) or not model_info[key]
+                    for key in ("id", "path")
+                ):
                     raise FocrError("focr model preflight did not identify the installed model")
                 artifact = Path(os.path.abspath(root / model_info["path"]))
-                hashing = asyncio.create_task(asyncio.to_thread(
-                    _installation_identity, binary, artifact, model_info["id"], environment, stopped,
-                ))
+                hashing = asyncio.create_task(
+                    asyncio.to_thread(
+                        _installation_identity,
+                        binary,
+                        artifact,
+                        model_info["id"],
+                        environment,
+                        stopped,
+                    )
+                )
                 try:
                     identity = await asyncio.shield(hashing)
                 except asyncio.CancelledError:
@@ -358,16 +451,24 @@ def validate_tile_diagnostics(value: object, tile_id: str) -> None:
     tile = value["tile"]
     if (mode is not None and not isinstance(mode, str)) or not isinstance(tile, dict):
         raise FocrError("Invalid focr decode diagnostics")
-    if tile.get("tile_id") != tile_id or not set(tile) <= {"tile_id", "seconds", "finish_reason", "warnings"}:
+    if tile.get("tile_id") != tile_id or not set(tile) <= {
+        "tile_id",
+        "seconds",
+        "finish_reason",
+        "warnings",
+    }:
         raise FocrError("Invalid focr diagnostic tile identity")
     if "seconds" in tile and (
-        type(tile["seconds"]) not in (int, float) or not math.isfinite(tile["seconds"]) or tile["seconds"] < 0
+        type(tile["seconds"]) not in (int, float)
+        or not math.isfinite(tile["seconds"])
+        or tile["seconds"] < 0
     ):
         raise FocrError("Invalid focr tile timing")
     if "finish_reason" in tile and tile["finish_reason"] != "stop":
         raise FocrError("Incomplete focr tile diagnostics")
     if "warnings" in tile and (
-        not isinstance(tile["warnings"], list) or any(not isinstance(warning, dict) for warning in tile["warnings"])
+        not isinstance(tile["warnings"], list)
+        or any(not isinstance(warning, dict) for warning in tile["warnings"])
     ):
         raise FocrError("Invalid focr tile warnings")
 
@@ -379,12 +480,20 @@ def _parse_batch(
         report = json.loads(payload, object_pairs_hook=_unique_json_fields)
     except (ValueError, RecursionError) as exc:
         raise FocrError("focr returned malformed batch JSON") from exc
-    if (not isinstance(report, dict) or type(report.get("schema_version")) is not int
-        or report["schema_version"] != 1 or report.get("command") != "ocr-batch"):
+    if (
+        not isinstance(report, dict)
+        or type(report.get("schema_version")) is not int
+        or report["schema_version"] != 1
+        or report.get("command") != "ocr-batch"
+    ):
         raise FocrError("Unrecognized focr ocr-batch response")
     rows = report.get("results")
-    if (type(report.get("count")) is not int or report["count"] != len(names)
-        or not isinstance(rows, list) or len(rows) > len(names)):
+    if (
+        type(report.get("count")) is not int
+        or report["count"] != len(names)
+        or not isinstance(rows, list)
+        or len(rows) > len(names)
+    ):
         raise FocrError("focr returned an incomplete or stopped batch")
     by_name = {}
     for row in rows:
@@ -402,7 +511,11 @@ def _parse_batch(
         if row is None:
             failures.append(f"{request.tile_id}: missing result")
             continue
-        if row.get("ok") is not True or row.get("error") is not None or not isinstance(row.get("markdown"), str):
+        if (
+            row.get("ok") is not True
+            or row.get("error") is not None
+            or not isinstance(row.get("markdown"), str)
+        ):
             # A batch may exit 0 on mixed success and include partial Markdown on failure.
             reason = str(row.get("error") or "invalid result")[:400]
             failures.append(f"{request.tile_id}: {reason}")
@@ -415,27 +528,45 @@ def _parse_batch(
             failures.append(f"{request.tile_id}: incomplete or invalid finish_reason {reason}")
             continue
         successes[index] = row["markdown"]
-        tile_diagnostics = {"tile_id": request.tile_id, **{
-            key: row[key] for key in ("seconds", "finish_reason", "warnings") if key in row
-        }}
-        validate_tile_diagnostics({"decode_mode": report.get("decode_mode"), "tile": tile_diagnostics}, request.tile_id)
+        tile_diagnostics = {
+            "tile_id": request.tile_id,
+            **{key: row[key] for key in ("seconds", "finish_reason", "warnings") if key in row},
+        }
+        validate_tile_diagnostics(
+            {"decode_mode": report.get("decode_mode"), "tile": tile_diagnostics}, request.tile_id
+        )
         telemetry.append(tile_diagnostics)
     diagnostics = {
-        "cli_version": FOCR_VERSION, "schema_version": 1, "decode_mode": report.get("decode_mode"),
-        "requested_model": model, "tile_count": len(names), "tiles": telemetry,
+        "cli_version": FOCR_VERSION,
+        "schema_version": 1,
+        "decode_mode": report.get("decode_mode"),
+        "requested_model": model,
+        "tile_count": len(names),
+        "tiles": telemetry,
     }
     if failures or report.get("stopped") is not None:
         sample = "; ".join(failures[:5])
-        reason = "incomplete or stopped batch; " if report.get("stopped") is not None or len(rows) != len(names) else ""
+        reason = (
+            "incomplete or stopped batch; "
+            if report.get("stopped") is not None or len(rows) != len(names)
+            else ""
+        )
         raise FocrPartialError(
-            f"focr {reason}failed {len(failures)} of {len(names)} tiles: {sample}", successes, diagnostics,
+            f"focr {reason}failed {len(failures)} of {len(names)} tiles: {sample}",
+            successes,
+            diagnostics,
         )
     return FocrBatchResult([successes[index] for index in range(len(names))], diagnostics)
 
 
 async def run_focr_batch(
-    *, requests: Sequence[OCRRequest], executable: str | Path, model: str | Path,
-    timeout_seconds: float, inherited_fds: tuple[int, ...] = (), identity: FocrIdentity | None = None,
+    *,
+    requests: Sequence[OCRRequest],
+    executable: str | Path,
+    model: str | Path,
+    timeout_seconds: float,
+    inherited_fds: tuple[int, ...] = (),
+    identity: FocrIdentity | None = None,
 ) -> FocrBatchResult:
     """Load the local model once for all tiles. Input IDs stay outside filesystem paths."""
     binary = identity.executable if identity else _resolve_binary(executable)
@@ -455,7 +586,9 @@ async def run_focr_batch(
         async with asyncio.timeout(_timeout(timeout_seconds)):
             if identity is None:
                 await probe_focr_version(
-                    executable=binary, timeout_seconds=timeout_seconds, inherited_fds=inherited_fds,
+                    executable=binary,
+                    timeout_seconds=timeout_seconds,
+                    inherited_fds=inherited_fds,
                 )
             else:
                 await asyncio.to_thread(identity.verify)
@@ -467,12 +600,25 @@ async def run_focr_batch(
                 except asyncio.CancelledError:
                     await _settle(staging)
                     raise
-                code, output, stderr = await _command(binary, [
-                    "ocr-batch", "--json", "--model", selected_model, "--inputs-from", "inputs.txt"
-                ], root, _MAX_BATCH_OUTPUT, inherited_fds=inherited_fds,
-                    environment=identity.environment if identity else None)
+                code, output, stderr = await _command(
+                    binary,
+                    [
+                        "ocr-batch",
+                        "--json",
+                        "--model",
+                        selected_model,
+                        "--inputs-from",
+                        "inputs.txt",
+                    ],
+                    root,
+                    _MAX_BATCH_OUTPUT,
+                    inherited_fds=inherited_fds,
+                    environment=identity.environment if identity else None,
+                )
                 if identity is not None:
-                    checking = asyncio.create_task(asyncio.to_thread(_verify_inputs, root, names, requests))
+                    checking = asyncio.create_task(
+                        asyncio.to_thread(_verify_inputs, root, names, requests)
+                    )
                     try:
                         await asyncio.shield(checking)
                     except asyncio.CancelledError:
@@ -484,20 +630,27 @@ async def run_focr_batch(
             if identity is not None:
                 await asyncio.to_thread(identity.verify)
             try:
-                result = await asyncio.to_thread(_parse_batch, output, names, requests, selected_model)
+                result = await asyncio.to_thread(
+                    _parse_batch, output, names, requests, selected_model
+                )
             except FocrPartialError as exc:
                 if code:
                     raise FocrPartialError(
                         f"focr exited with code {code}: {exc}. {stderr}".rstrip(),
-                        exc.successes, exc.diagnostics,
+                        exc.successes,
+                        exc.diagnostics,
                     ) from exc
                 raise
             except FocrError as exc:
                 if code:
-                    raise FocrError(f"focr exited with code {code}: {exc}. {stderr}".rstrip()) from exc
+                    raise FocrError(
+                        f"focr exited with code {code}: {exc}. {stderr}".rstrip()
+                    ) from exc
                 raise
             if code:
-                raise FocrError(f"focr exited with code {code}: {stderr or 'no diagnostic on stderr'}")
+                raise FocrError(
+                    f"focr exited with code {code}: {stderr or 'no diagnostic on stderr'}"
+                )
             return result
     except TimeoutError as exc:
         raise FocrError("focr OCR batch timed out") from exc

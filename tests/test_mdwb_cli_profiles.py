@@ -10,8 +10,11 @@ from scripts import mdwb_cli
 
 runner = CliRunner()
 METADATA = {
-    "id": "research", "revision": "a" * 64, "updated_at": "2026-01-01T00:00:00+00:00",
-    "cookie_count": 1, "origin_count": 0,
+    "id": "research",
+    "revision": "a" * 64,
+    "updated_at": "2026-01-01T00:00:00+00:00",
+    "cookie_count": 1,
+    "origin_count": 0,
 }
 
 
@@ -37,15 +40,27 @@ def test_profile_import_sends_state_and_returns_only_metadata(profile_cli, tmp_p
     source = tmp_path / "login.json"
     source.write_text(json.dumps(state))
     response["json"] = {**METADATA, "storage_state": state}
-    result = runner.invoke(mdwb_cli.cli, [
-        "profiles", "import", "research", str(source), "--expected-revision", "b" * 64, "--json",
-    ])
+    result = runner.invoke(
+        mdwb_cli.cli,
+        [
+            "profiles",
+            "import",
+            "research",
+            str(source),
+            "--expected-revision",
+            "b" * 64,
+            "--json",
+        ],
+    )
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout) == METADATA
     assert "private-input-secret" not in result.output
     assert len(requests) == 1 and requests[0].method == "PUT"
     assert requests[0].url.path == "/profiles/research"
-    assert json.loads(requests[0].content) == {"storage_state": state, "expected_revision": "b" * 64}
+    assert json.loads(requests[0].content) == {
+        "storage_state": state,
+        "expected_revision": "b" * 64,
+    }
     assert client.is_closed
 
 
@@ -81,12 +96,17 @@ def test_profile_http_errors_have_one_safe_json_result(profile_cli, status):
     assert client.is_closed
 
 
-@pytest.mark.parametrize("encoded,code", [
-    (b'{"value":"private-input-secret"', "invalid_input"),
-    (b'"private-input-secret"', "invalid_input"),
-    (b"x" * (2 * 1024 * 1024 + 1), "too_large"),
-])
-def test_profile_import_rejects_bad_local_files_without_requests(profile_cli, tmp_path, encoded, code):
+@pytest.mark.parametrize(
+    "encoded,code",
+    [
+        (b'{"value":"private-input-secret"', "invalid_input"),
+        (b'"private-input-secret"', "invalid_input"),
+        (b"x" * (2 * 1024 * 1024 + 1), "too_large"),
+    ],
+)
+def test_profile_import_rejects_bad_local_files_without_requests(
+    profile_cli, tmp_path, encoded, code
+):
     requests, *_ = profile_cli
     source = tmp_path / "login.json"
     source.write_bytes(encoded)

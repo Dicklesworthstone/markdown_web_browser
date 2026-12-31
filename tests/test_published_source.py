@@ -27,7 +27,9 @@ def store(tmp_path):
 
 def _publish(store: Store, *, owner: str | None = None, links: bool = True, state: str = "DONE"):
     paths = store.allocate_run(
-        job_id="article", url="https://example.org/report", owner=owner,
+        job_id="article",
+        url="https://example.org/report",
+        owner=owner,
         started_at=datetime.now(timezone.utc),
     )
     if owner is not None:
@@ -42,21 +44,48 @@ def _publish(store: Store, *, owner: str | None = None, links: bool = True, stat
         "- [ ] Verify the café report.\r\n"
     ).encode("utf-8")
     paths.markdown_path.write_bytes(markdown)
-    paths.artifacts_manifest_path.write_text(json.dumps([{
-        "index": 0, "path": "artifact/tiles/tile_0000.png", "sha256": tile_digest,
-        "width": 600, "height": 900,
-    }]), encoding="utf-8")
+    paths.artifacts_manifest_path.write_text(
+        json.dumps(
+            [
+                {
+                    "index": 0,
+                    "path": "artifact/tiles/tile_0000.png",
+                    "sha256": tile_digest,
+                    "width": 600,
+                    "height": 900,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
     if links:
-        paths.links_path.write_text(json.dumps({"anchors": [{
-            "href": "https://example.org/next", "text": "Next report", "source": "dom",
-        }]}), encoding="utf-8")
+        paths.links_path.write_text(
+            json.dumps(
+                {
+                    "anchors": [
+                        {
+                            "href": "https://example.org/next",
+                            "text": "Next report",
+                            "source": "dom",
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
     hashes = {
         "out.md": hashlib.sha256(markdown).hexdigest(),
-        "artifact/artifacts.json": hashlib.sha256(paths.artifacts_manifest_path.read_bytes()).hexdigest(),
+        "artifact/artifacts.json": hashlib.sha256(
+            paths.artifacts_manifest_path.read_bytes()
+        ).hexdigest(),
     }
     if links:
         hashes["links.json"] = hashlib.sha256(paths.links_path.read_bytes()).hexdigest()
-    manifest: dict[str, Any] = {"url": "https://example.org/report", "artifact_sha256": hashes, "tiles_total": 1}
+    manifest: dict[str, Any] = {
+        "url": "https://example.org/report",
+        "artifact_sha256": hashes,
+        "tiles_total": 1,
+    }
     with queued_owner(owner):
         store.write_manifest(job_id="article", manifest=manifest)
     store.update_status(job_id="article", status=state, finished_at=datetime.now(timezone.utc))
@@ -78,14 +107,14 @@ async def test_article_consumer_receives_one_exact_published_unicode_crlf_revisi
         assert source.links["anchors"][0]["text"] == "Next report"
         quote = "€42.50"
         start = source.markdown.index(quote)
-        assert source.markdown[start:start + len(quote)] == quote
+        assert source.markdown[start : start + len(quote)] == quote
         assert "\r\n" in source.markdown and "😀" in source.markdown
         return source.markdown_sha256, start, quote
 
     with queued_owner("alice"):
         digest, start, quote = await citations.consume_published_article(store, "article", consume)
     assert digest == manifest["artifact_sha256"]["out.md"]
-    assert raw.decode("utf-8")[start:start + len(quote)] == quote
+    assert raw.decode("utf-8")[start : start + len(quote)] == quote
 
 
 @pytest.mark.parametrize("reader", [None, "bob"])
@@ -114,7 +143,9 @@ async def test_article_refuses_uncompleted_runs_even_with_all_published_files(st
     assert (caught.value.status, caught.value.code) == (409, "capture_incomplete")
 
 
-@pytest.mark.parametrize("change", ["legacy", "markdown-hash", "inventory-hash", "invalid-hash", "receipt"])
+@pytest.mark.parametrize(
+    "change", ["legacy", "markdown-hash", "inventory-hash", "invalid-hash", "receipt"]
+)
 async def test_article_requires_complete_publication_hashes_and_independent_receipt(store, change):
     _paths, _raw, manifest = _publish(store)
     hashes = manifest["artifact_sha256"]
@@ -139,9 +170,13 @@ async def test_article_requires_complete_publication_hashes_and_independent_rece
     assert (caught.value.status, caught.value.code) == (409, expected)
 
 
-@pytest.mark.parametrize("artifact", ["out.md", "artifact/artifacts.json", "links.json", "manifest"])
+@pytest.mark.parametrize(
+    "artifact", ["out.md", "artifact/artifacts.json", "links.json", "manifest"]
+)
 @pytest.mark.parametrize("change", ["tampered", "missing"])
-async def test_published_article_refuses_changed_or_missing_files_before_consuming(store, artifact, change):
+async def test_published_article_refuses_changed_or_missing_files_before_consuming(
+    store, artifact, change
+):
     paths, _raw, _manifest = _publish(store)
     target = paths.manifest_path if artifact == "manifest" else paths.root / artifact
     if change == "tampered":
@@ -150,7 +185,9 @@ async def test_published_article_refuses_changed_or_missing_files_before_consumi
         target.rename(target.with_suffix(target.suffix + ".held"))
     consumed = []
     with pytest.raises(CitationError) as caught:
-        await citations.consume_published_article(store, "article", lambda source: consumed.append(source))
+        await citations.consume_published_article(
+            store, "article", lambda source: consumed.append(source)
+        )
     assert (caught.value.status, caught.value.code) == (409, "source_mismatch")
     assert consumed == []
 
@@ -168,7 +205,10 @@ async def test_mutating_text_and_its_manifest_hash_cannot_forge_a_publication(st
 
 async def test_absent_links_are_empty_but_unpublished_existing_links_are_refused(store):
     paths, _raw, _manifest = _publish(store, links=False)
-    assert await citations.consume_published_article(store, "article", lambda source: source.links) == []
+    assert (
+        await citations.consume_published_article(store, "article", lambda source: source.links)
+        == []
+    )
     paths.links_path.write_text("[]", encoding="utf-8")
     with pytest.raises(CitationError) as caught:
         await citations.consume_published_article(store, "article", lambda source: source.links)
@@ -178,11 +218,19 @@ async def test_absent_links_are_empty_but_unpublished_existing_links_are_refused
 @pytest.mark.parametrize("bound", ["MAX_ARTICLE_SOURCE_BYTES", "MAX_ARTICLE_METADATA_BYTES"])
 async def test_article_limits_count_exact_file_bytes_before_decoding(store, monkeypatch, bound):
     paths, raw, _manifest = _publish(store)
-    size = len(raw) if bound == "MAX_ARTICLE_SOURCE_BYTES" else max(
-        len(path.read_bytes()) for path in (paths.manifest_path, paths.artifacts_manifest_path, paths.links_path)
+    size = (
+        len(raw)
+        if bound == "MAX_ARTICLE_SOURCE_BYTES"
+        else max(
+            len(path.read_bytes())
+            for path in (paths.manifest_path, paths.artifacts_manifest_path, paths.links_path)
+        )
     )
     monkeypatch.setattr(citations, bound, size)
-    assert await citations.consume_published_article(store, "article", lambda source: source.markdown) == raw.decode()
+    assert (
+        await citations.consume_published_article(store, "article", lambda source: source.markdown)
+        == raw.decode()
+    )
     monkeypatch.setattr(citations, bound, size - 1)
     with pytest.raises(CitationError) as caught:
         await citations.consume_published_article(store, "article", lambda source: source.markdown)
@@ -234,19 +282,35 @@ async def test_auxiliary_evidence_read_by_consumer_is_rechecked_before_returning
 
 async def test_auxiliary_evidence_reader_honors_its_explicit_byte_limit(store):
     relative, _path, payload = _publish_auxiliary_evidence(store)
-    assert await citations.consume_published_article(
-        store, "article", lambda source: source.read_artifact(relative, limit=len(payload)),
-    ) == payload
+    assert (
+        await citations.consume_published_article(
+            store,
+            "article",
+            lambda source: source.read_artifact(relative, limit=len(payload)),
+        )
+        == payload
+    )
     with pytest.raises(CitationError) as caught:
         await citations.consume_published_article(
-            store, "article", lambda source: source.read_artifact(relative, limit=len(payload) - 1),
+            store,
+            "article",
+            lambda source: source.read_artifact(relative, limit=len(payload) - 1),
         )
     assert (caught.value.status, caught.value.code) == (413, "source_too_large")
 
 
-@pytest.mark.parametrize("change", [
-    "source", "same-bytes-replacement", "manifest", "links-appeared", "grant", "run-identity", "root",
-])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "source",
+        "same-bytes-replacement",
+        "manifest",
+        "links-appeared",
+        "grant",
+        "run-identity",
+        "root",
+    ],
+)
 async def test_article_rechecks_files_and_authorization_after_consumer(store, change):
     paths, raw, manifest = _publish(store, owner="alice", links=change != "links-appeared")
 
@@ -258,7 +322,9 @@ async def test_article_rechecks_files_and_authorization_after_consumer(store, ch
             paths.markdown_path.rename(paths.markdown_path.with_suffix(".held"))
             paths.markdown_path.write_bytes(raw)
         elif change == "manifest":
-            paths.manifest_path.write_text(json.dumps({**manifest, "validation_failures": ["changed"]}), encoding="utf-8")
+            paths.manifest_path.write_text(
+                json.dumps({**manifest, "validation_failures": ["changed"]}), encoding="utf-8"
+            )
         elif change == "links-appeared":
             paths.links_path.write_text("[]", encoding="utf-8")
         elif change == "root":
@@ -292,13 +358,20 @@ async def test_article_refuses_fifo_source_without_waiting_for_a_writer(store):
     paths.markdown_path.rename(paths.markdown_path.with_suffix(".held"))
     os.mkfifo(paths.markdown_path)
     with pytest.raises(CitationError) as caught:
-        await asyncio.wait_for(citations.consume_published_article(
-            store, "article", lambda source: source.markdown,
-        ), timeout=5)
+        await asyncio.wait_for(
+            citations.consume_published_article(
+                store,
+                "article",
+                lambda source: source.markdown,
+            ),
+            timeout=5,
+        )
     assert caught.value.status == 409
 
 
-async def test_repeated_cancellation_drains_consumer_before_releasing_read_capacity(store, monkeypatch):
+async def test_repeated_cancellation_drains_consumer_before_releasing_read_capacity(
+    store, monkeypatch
+):
     _publish(store)
     entered, leave, finished = Event(), Event(), Event()
     monkeypatch.setattr(citations, "_ARTICLE_READ_SLOTS", BoundedSemaphore(1))
@@ -311,7 +384,9 @@ async def test_repeated_cancellation_drains_consumer_before_releasing_read_capac
         finally:
             finished.set()
 
-    task = asyncio.create_task(citations.consume_published_article(store, "article", blocked_consumer))
+    task = asyncio.create_task(
+        citations.consume_published_article(store, "article", blocked_consumer)
+    )
     try:
         assert await asyncio.to_thread(entered.wait, 5)
         task.cancel()
@@ -319,7 +394,9 @@ async def test_repeated_cancellation_drains_consumer_before_releasing_read_capac
         assert not task.done() and not finished.is_set()
         monkeypatch.setattr(citations, "_ARTICLE_READ_WAIT_SECONDS", 0.05)
         with pytest.raises(CitationError) as caught:
-            await citations.consume_published_article(store, "article", lambda source: source.markdown)
+            await citations.consume_published_article(
+                store, "article", lambda source: source.markdown
+            )
         assert (caught.value.status, caught.value.code) == (429, "article_capacity")
         task.cancel()
         await asyncio.sleep(0)
@@ -329,7 +406,10 @@ async def test_repeated_cancellation_drains_consumer_before_releasing_read_capac
     with pytest.raises(asyncio.CancelledError):
         await task
     assert finished.is_set()
-    assert await citations.consume_published_article(store, "article", lambda source: source.job_id) == "article"
+    assert (
+        await citations.consume_published_article(store, "article", lambda source: source.job_id)
+        == "article"
+    )
 
 
 async def test_readers_wait_for_their_turn(store, monkeypatch):
@@ -347,7 +427,9 @@ async def test_readers_wait_for_their_turn(store, monkeypatch):
     try:
         assert await asyncio.to_thread(entered.wait, 5)
         others = [
-            asyncio.create_task(citations.consume_published_article(store, "article", lambda source: source.job_id))
+            asyncio.create_task(
+                citations.consume_published_article(store, "article", lambda source: source.job_id)
+            )
             for _ in range(6)
         ]
         await asyncio.sleep(0.1)
@@ -383,4 +465,7 @@ async def test_failed_consumer_releases_read_capacity(store, monkeypatch):
 
     with pytest.raises(RuntimeError, match="Consumer failed"):
         await citations.consume_published_article(store, "article", failed_consumer)
-    assert await citations.consume_published_article(store, "article", lambda source: source.job_id) == "article"
+    assert (
+        await citations.consume_published_article(store, "article", lambda source: source.job_id)
+        == "article"
+    )

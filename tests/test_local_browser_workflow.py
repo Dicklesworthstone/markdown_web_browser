@@ -17,7 +17,10 @@ from tests.test_pdf_capture import _done
     reason="Needs Tesseract with English data and a configured Chrome executable",
 )
 async def test_html_to_retrievable_cited_markdown(
-    tmp_path, monkeypatch, capture_fixture_url, operator_network_settings,
+    tmp_path,
+    monkeypatch,
+    capture_fixture_url,
+    operator_network_settings,
 ):
     source = capture_fixture_url(b"""<!doctype html><html lang="en"><title>Inventory</title>
     <style>body{font:36px sans-serif;margin:40px}h1{font:48px sans-serif}h2{font:44px sans-serif}
@@ -33,7 +36,10 @@ async def test_html_to_retrievable_cited_markdown(
         storage=replace(base.storage, db_path=store.db_path, cache_root=tmp_path / "cache"),
         browser=replace(base.browser, viewport_overlap_px=120, tile_overlap_px=80),
         ocr=replace(
-            base.ocr, backend="auto", tesseract_executable="tesseract", tesseract_language="eng",
+            base.ocr,
+            backend="auto",
+            tesseract_executable="tesseract",
+            tesseract_language="eng",
         ),
     )
     monkeypatch.setenv("REQUIRE_API_KEY", "false")
@@ -43,11 +49,20 @@ async def test_html_to_retrievable_cited_markdown(
     monkeypatch.setattr(jobs, "global_settings", settings)
     monkeypatch.setattr(capture, "get_settings", lambda: settings)
     try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
-            job = await client.post("/jobs", json={
-                "url": source, "ocr_policy": "tesseract", "viewport_width": 960, "viewport_height": 680,
-                "device_scale_factor": 1, "long_side_px": 960,
-            })
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+        ) as client:
+            job = await client.post(
+                "/jobs",
+                json={
+                    "url": source,
+                    "ocr_policy": "tesseract",
+                    "viewport_width": 960,
+                    "viewport_height": 680,
+                    "device_scale_factor": 1,
+                    "long_side_px": 960,
+                },
+            )
             assert job.is_success, job.text
             job_id = job.json()["id"]
             await _done(client, job_id)
@@ -60,16 +75,22 @@ async def test_html_to_retrievable_cited_markdown(
             sections = await client.get(prefix + "/sections")
             assert sections.is_success and "Parts received" in sections.text
             links = (await client.get(prefix + "/navigation")).json()["links"]
-            assert any(link["target_url"] == source.replace("/fixture", "/supplier") for link in links)
+            assert any(
+                link["target_url"] == source.replace("/fixture", "/supplier") for link in links
+            )
             result = await client.post("/jobs/search", json={"query": "4826", "state": "DONE"})
             assert result.is_success, result.text
             match = result.json()["matches"][0]
             assert match["job_id"] == job_id and "4826" in match["quote"]
-            assert text[match["match_start"]:match["match_end"]] == match["quote"]
-            citation = await client.post(prefix + "/cite", json={
-                "span": match["quote"], "start_char": match["match_start"],
-                "markdown_sha256": match["markdown_sha256"],
-            })
+            assert text[match["match_start"] : match["match_end"]] == match["quote"]
+            citation = await client.post(
+                prefix + "/cite",
+                json={
+                    "span": match["quote"],
+                    "start_char": match["match_start"],
+                    "markdown_sha256": match["markdown_sha256"],
+                },
+            )
             assert citation.is_success, citation.text
             assert citation.json()["tile_index"] > 0
     finally:

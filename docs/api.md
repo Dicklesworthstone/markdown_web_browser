@@ -2158,6 +2158,7 @@ import httpx
 API_KEY = "mdwb_your_api_key"
 BASE_URL = "https://mdwb.example.com"
 
+
 async def capture_url(url: str) -> dict:
     headers = {"X-API-Key": API_KEY}
 
@@ -2363,12 +2364,9 @@ The signature is an HMAC-SHA256 digest prefixed with `v1=`:
 import hmac
 import hashlib
 
+
 def verify_webhook(payload: bytes, signature: str, secret: str) -> bool:
-    expected = hmac.new(
-        secret.encode(),
-        payload,
-        hashlib.sha256
-    ).hexdigest()
+    expected = hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
     return hmac.compare_digest(f"v1={expected}", signature)
 ```
 
@@ -2399,7 +2397,7 @@ async def capture_with_retry(url: str, max_retries: int = 3):
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 429:
                 retry_after = int(e.response.headers.get("Retry-After", 60))
-                await asyncio.sleep(retry_after * (2 ** attempt))
+                await asyncio.sleep(retry_after * (2**attempt))
             else:
                 raise
     raise Exception("Max retries exceeded")

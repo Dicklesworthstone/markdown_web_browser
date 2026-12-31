@@ -211,18 +211,26 @@ def test_diff_works_against_two_snapshots(
     ],
 )
 def test_diff_preserves_all_sections_in_document_order(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch, before, after, expected,
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    before,
+    after,
+    expected,
 ) -> None:
     import app.main
 
     monkeypatch.setattr(app.main.JOB_MANAGER, "get_snapshot", lambda jid: {"state": "DONE"})
     monkeypatch.setattr(
-        type(app.main.store), "read_markdown", lambda self, jid: {"a": before, "b": after}[jid],
+        type(app.main.store),
+        "read_markdown",
+        lambda self, jid: {"a": before, "b": after}[jid],
     )
     response = client.post("/jobs/a/diff", json={"other_job_id": "b", "include_links": False})
     assert response.status_code == 200
     sections = response.json()["sections"]
-    assert [(s["heading"], s["state"], s["a_excerpt"], s["b_excerpt"]) for s in sections] == expected
+    assert [
+        (s["heading"], s["state"], s["a_excerpt"], s["b_excerpt"]) for s in sections
+    ] == expected
     if sections and sections[0]["heading"] == "":
         assert sections[0]["anchor"] is None
 
@@ -232,7 +240,11 @@ def test_diff_preserves_all_sections_in_document_order(
     [("OCR_WAITING", None, 409), ("DONE", "markdown", 404), ("DONE", "links", 404)],
 )
 def test_diff_requires_both_requested_capture_artifacts(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch, state, missing, expected_status,
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    state,
+    missing,
+    expected_status,
 ) -> None:
     import app.main
 
@@ -247,7 +259,9 @@ def test_diff_requires_both_requested_capture_artifacts(
         return [{"href": "https://example.com/"}]
 
     monkeypatch.setattr(
-        app.main.JOB_MANAGER, "get_snapshot", lambda jid: {"state": state if jid == "b" else "DONE"},
+        app.main.JOB_MANAGER,
+        "get_snapshot",
+        lambda jid: {"state": state if jid == "b" else "DONE"},
     )
     monkeypatch.setattr(type(app.main.store), "read_markdown", read_markdown)
     monkeypatch.setattr(type(app.main.store), "read_links", read_links)
@@ -270,8 +284,10 @@ def capture(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
 
     def save(job_id: str, markdown: str, *, state: str = "DONE", tags: list[str] | None = None):
         paths = store.allocate_run(
-            job_id=job_id, url=f"https://example.com/{job_id}",
-            started_at=datetime.now(timezone.utc), tags=tags,
+            job_id=job_id,
+            url=f"https://example.com/{job_id}",
+            started_at=datetime.now(timezone.utc),
+            tags=tags,
         )
         store.write_markdown(job_id=job_id, content=markdown)
         store.update_status(job_id=job_id, status=state)

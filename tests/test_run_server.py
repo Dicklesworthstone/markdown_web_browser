@@ -39,11 +39,24 @@ def _serving(tmp_path, server, *options):
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     env = {
-        **os.environ, "RUNS_DB_PATH": str(tmp_path / "runs.db"), "PYTHONPATH": str(tmp_path),
-        "CACHE_ROOT": str(tmp_path / "cache"), "PROMETHEUS_PORT": "0",
+        **os.environ,
+        "RUNS_DB_PATH": str(tmp_path / "runs.db"),
+        "PYTHONPATH": str(tmp_path),
+        "CACHE_ROOT": str(tmp_path / "cache"),
+        "PROMETHEUS_PORT": "0",
     }
-    command = [sys.executable, "-m", "scripts.mdwb_cli", "serve", "--server", server,
-               "--port", str(port), "--no-reload", *options]
+    command = [
+        sys.executable,
+        "-m",
+        "scripts.mdwb_cli",
+        "serve",
+        "--server",
+        server,
+        "--port",
+        str(port),
+        "--no-reload",
+        *options,
+    ]
     # Its own session, so that a signal reaches this server's processes only.
     process = subprocess.Popen(command, env=env, start_new_session=True)
     try:
@@ -65,7 +78,10 @@ def _serving(tmp_path, server, *options):
 @pytest.mark.parametrize("server", ["uvicorn", "granian"])
 def test_real_server_stops_while_a_web_page_listens(tmp_path, server):
     """An open web page keeps /jobs/stream open; Ctrl+C has to end the server anyway."""
-    with _serving(tmp_path, server) as (process, client), client.stream("GET", "/jobs/stream") as events:
+    with (
+        _serving(tmp_path, server) as (process, client),
+        client.stream("GET", "/jobs/stream") as events,
+    ):
         lines = events.iter_lines()  # httpx hangs up once this is dropped
         assert next(lines).startswith("id:")
         os.killpg(process.pid, signal.SIGINT)

@@ -32,7 +32,11 @@ class _ReprocessManager:
         self.error: Exception | None = None
 
     async def reprocess_job(
-        self, source_job_id: str, request: JobReprocessRequest, *, owner: str | None = None,
+        self,
+        source_job_id: str,
+        request: JobReprocessRequest,
+        *,
+        owner: str | None = None,
     ) -> dict:
         self.calls.append((source_job_id, request, owner, current_owner()))
         if self.error is not None:
@@ -52,14 +56,17 @@ def reprocess_api(monkeypatch):
         client.close()
 
 
-@pytest.mark.parametrize("body", [
-    {},
-    {"priority": "normal"},
-    {"priority": "critical"},
-    {"semantic_post_enabled": False},
-    {"ocr_policy": "luna", "semantic_post_enabled": True, "semantic_post_max_chars": 25000},
-    {"ocr_policy": None, "semantic_post_enabled": None, "semantic_post_max_chars": None},
-])
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"priority": "normal"},
+        {"priority": "critical"},
+        {"semantic_post_enabled": False},
+        {"ocr_policy": "luna", "semantic_post_enabled": True, "semantic_post_max_chars": 25000},
+        {"ocr_policy": None, "semantic_post_enabled": None, "semantic_post_max_chars": None},
+    ],
+)
 def test_reprocess_admits_once_and_preserves_explicit_overrides(reprocess_api, body):
     client, manager = reprocess_api
     response = client.post("/jobs/source-job/reprocess", json=body)
@@ -72,38 +79,46 @@ def test_reprocess_admits_once_and_preserves_explicit_overrides(reprocess_api, b
     assert request.model_dump(exclude_unset=True) == body
 
 
-@pytest.mark.parametrize("body", [
-    {"url": "https://example.com/new-page"},
-    {"profile_id": "different-login"},
-    {"viewport_width": 1024},
-    {"long_side_px": 1024},
-    {"reuse_cache": True},
-    {"tags": ["changed"]},
-    {"priority": "urgent"},
-    {"priority": 0},
-    {"ocr_policy": "unknown-policy"},
-    {"semantic_post_enabled": "false"},
-    {"semantic_post_enabled": 0},
-    {"semantic_post_max_chars": 0},
-    {"semantic_post_max_chars": 200001},
-    {"semantic_post_max_chars": True},
-    {"semantic_post_max_chars": 1.5},
-])
-def test_reprocess_rejects_capture_overrides_and_invalid_values_before_admission(reprocess_api, body):
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"url": "https://example.com/new-page"},
+        {"profile_id": "different-login"},
+        {"viewport_width": 1024},
+        {"long_side_px": 1024},
+        {"reuse_cache": True},
+        {"tags": ["changed"]},
+        {"priority": "urgent"},
+        {"priority": 0},
+        {"ocr_policy": "unknown-policy"},
+        {"semantic_post_enabled": "false"},
+        {"semantic_post_enabled": 0},
+        {"semantic_post_max_chars": 0},
+        {"semantic_post_max_chars": 200001},
+        {"semantic_post_max_chars": True},
+        {"semantic_post_max_chars": 1.5},
+    ],
+)
+def test_reprocess_rejects_capture_overrides_and_invalid_values_before_admission(
+    reprocess_api, body
+):
     client, manager = reprocess_api
     response = client.post("/jobs/source-job/reprocess", json=body)
     assert response.status_code == 422
     assert manager.calls == []
 
 
-@pytest.mark.parametrize("error,expected_status", [
-    (KeyError("foreign source must not be revealed"), 404),
-    (ValueError("Source job is still active"), 409),
-    (ValueError("Source checkpoint is unavailable"), 409),
-    (ValueError("Source checkpoint digest changed"), 409),
-    (JobCapacityError("Capture queue unavailable"), 503),
-    (EventPersistenceError("Capture admission journal is unavailable"), 503),
-])
+@pytest.mark.parametrize(
+    "error,expected_status",
+    [
+        (KeyError("foreign source must not be revealed"), 404),
+        (ValueError("Source job is still active"), 409),
+        (ValueError("Source checkpoint is unavailable"), 409),
+        (ValueError("Source checkpoint digest changed"), 409),
+        (JobCapacityError("Capture queue unavailable"), 503),
+        (EventPersistenceError("Capture admission journal is unavailable"), 503),
+    ],
+)
 def test_reprocess_maps_failure_without_retrying_admission(reprocess_api, error, expected_status):
     client, manager = reprocess_api
     manager.error = error
@@ -141,7 +156,9 @@ def test_reprocess_propagates_authenticated_owner_and_hides_foreign_sources(tmp_
             ("source-job", alice, 202),
         ):
             response = client.post(
-                f"/jobs/{path}/reprocess", json={}, headers={settings.API_KEY_HEADER: key},
+                f"/jobs/{path}/reprocess",
+                json={},
+                headers={settings.API_KEY_HEADER: key},
             )
             assert response.status_code == expected
         assert len(manager.calls) == 1
@@ -159,7 +176,10 @@ def test_reprocess_is_discoverable_with_strict_override_schema(reprocess_api):
     request = openapi["components"]["schemas"]["JobReprocessRequest"]
     assert request["additionalProperties"] is False
     assert set(request["properties"]) == {
-        "ocr_policy", "semantic_post_enabled", "semantic_post_max_chars", "priority",
+        "ocr_policy",
+        "semantic_post_enabled",
+        "semantic_post_max_chars",
+        "priority",
     }
     endpoint = openapi["paths"]["/jobs/{job_id}/reprocess"]["post"]
     assert endpoint["responses"]["202"]["content"]["application/json"]["schema"] == {
@@ -168,13 +188,18 @@ def test_reprocess_is_discoverable_with_strict_override_schema(reprocess_api):
 
 
 async def test_authenticated_cache_hit_reprocesses_through_public_api_and_replays_receipt(
-    tmp_path, monkeypatch,
+    tmp_path,
+    monkeypatch,
 ):
     storage = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     manager = jobs.JobManager(store=storage)
     settings = replace(
-        jobs.global_settings, REQUIRE_API_KEY=True, API_KEY_HEADER="X-Reprocess-Key",
-        browser=replace(jobs.global_settings.browser, cft_version="chrome-130", browser_transport="cdp"),
+        jobs.global_settings,
+        REQUIRE_API_KEY=True,
+        API_KEY_HEADER="X-Reprocess-Key",
+        browser=replace(
+            jobs.global_settings.browser, cft_version="chrome-130", browser_transport="cdp"
+        ),
         ocr=replace(jobs.global_settings.ocr, local_url=""),
     )
     monkeypatch.setattr(jobs, "global_settings", settings)
@@ -189,22 +214,33 @@ async def test_authenticated_cache_hit_reprocesses_through_public_api_and_replay
     try:
         with queued_owner("owner:alice"):
             request, source, _, digest = await _saved_source(
-                tmp_path, monkeypatch, storage, priority="high",
+                tmp_path,
+                monkeypatch,
+                storage,
+                priority="high",
             )
             claim_resource(storage, "job:source")
-        async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as client:
+        async with AsyncClient(
+            transport=ASGITransport(app=main.app), base_url="http://test"
+        ) as client:
             headers = {settings.API_KEY_HEADER: alice}
-            accepted = request.model_copy(update={
-                "url": "https://EXAMPLE.com/frozen-invoice", "reuse_cache": True,
-                "priority": "low", "tags": ["cache:accepted"],
-            })
+            accepted = request.model_copy(
+                update={
+                    "url": "https://EXAMPLE.com/frozen-invoice",
+                    "reuse_cache": True,
+                    "priority": "low",
+                    "tags": ["cache:accepted"],
+                }
+            )
             response = await client.post("/jobs", json=accepted.model_dump(), headers=headers)
             assert response.status_code == 202
             alias = response.json()
             assert alias["state"] == "DONE" and alias["cache_hit"] is True
             alias_id = alias["id"]
             tagged = await client.post(
-                f"/jobs/{alias_id}/tags", json={"tags": ["cache:latest"]}, headers=headers,
+                f"/jobs/{alias_id}/tags",
+                json={"tags": ["cache:latest"]},
+                headers=headers,
             )
             assert tagged.status_code == 200
             _forbid_browser_and_credentials(monkeypatch, manager)
@@ -259,7 +295,9 @@ async def test_authenticated_cache_hit_reprocesses_through_public_api_and_replay
             assert replayed.json() == {**receipt, "state": "DONE"}
             markdown = await client.get(f"/jobs/{target}/result.md", headers=headers)
             assert markdown.status_code == 200 and "Verified saved capture." in markdown.text
-            foreign_target = await client.get(f"/jobs/{target}", headers={settings.API_KEY_HEADER: bob})
+            foreign_target = await client.get(
+                f"/jobs/{target}", headers={settings.API_KEY_HEADER: bob}
+            )
             assert foreign_target.status_code == 404
             assert ocr_calls == 1
     finally:

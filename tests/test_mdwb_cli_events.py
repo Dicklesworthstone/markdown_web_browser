@@ -168,7 +168,8 @@ def test_cli_events_invokes_watch_job_events(monkeypatch, tmp_path: Path) -> Non
             "job123",
             "--since",
             "2025-11-08T00:00:00Z",
-            "--after", "0",
+            "--after",
+            "0",
             "--follow",
             "--interval",
             "0.5",
@@ -194,13 +195,21 @@ def test_missing_ndjson_route_falls_back_to_sse_until_cancellation(capsys):
         seen.append(request.url.path)
         if request.url.path.endswith("/events"):
             return httpx.Response(405)
-        return httpx.Response(200, text="event: state\ndata: CANCELLED\n\nevent: state\ndata: DONE\n\n")
+        return httpx.Response(
+            200, text="event: state\ndata: CANCELLED\n\nevent: state\ndata: DONE\n\n"
+        )
 
     completed = []
     with httpx.Client(base_url="http://api", transport=httpx.MockTransport(handle)) as client:
         mdwb_cli._watch_events_with_fallback(
-            "job", API_SETTINGS, cursor=None, follow=True, interval=0, raw=True,
-            on_terminal=lambda *args: completed.append(args), client=client,
+            "job",
+            API_SETTINGS,
+            cursor=None,
+            follow=True,
+            interval=0,
+            raw=True,
+            on_terminal=lambda *args: completed.append(args),
+            client=client,
         )
     out = capsys.readouterr()
     assert json.loads(out.out) == {"event": "state", "payload": "CANCELLED"}
@@ -228,8 +237,13 @@ def test_watch_job_events_pretty_triggers_hooks_in_raw_mode(monkeypatch, capsys)
     )
 
     mdwb_cli._watch_job_events_pretty(
-        "job-hooks", API_SETTINGS, cursor=None, follow=False, interval=0.1,
-        raw=True, hooks={"snapshot": ["echo"]},
+        "job-hooks",
+        API_SETTINGS,
+        cursor=None,
+        follow=False,
+        interval=0.1,
+        raw=True,
+        hooks={"snapshot": ["echo"]},
     )
     assert capsys.readouterr().out == events[0] + "\n"
     assert received and received[0]["snapshot"]["state"] == "BROWSER_STARTING"
@@ -247,8 +261,13 @@ def test_raw_watch_emits_one_intact_terminal_record_and_finishes(state, monkeypa
     monkeypatch.setattr(mdwb_cli, "_iter_event_lines", event_feed)
     completed = []
     mdwb_cli._watch_job_events_pretty(
-        "job", API_SETTINGS, cursor=None, follow=True, interval=0,
-        raw=True, on_terminal=lambda *args: completed.append(args),
+        "job",
+        API_SETTINGS,
+        cursor=None,
+        follow=True,
+        interval=0,
+        raw=True,
+        on_terminal=lambda *args: completed.append(args),
     )
     assert capsys.readouterr().out == line + "\n"
     assert completed == [(state, snapshot)]
@@ -534,11 +553,21 @@ def test_reconnect_resumes_from_sequence_after_read_error_and_ignores_heartbeats
     completed = []
     with httpx.Client(base_url="http://api", transport=httpx.MockTransport(handle)) as client:
         mdwb_cli._watch_events_with_fallback(
-            "job", API_SETTINGS, cursor=timestamp, follow=True, interval=0, raw=True,
-            on_terminal=lambda *args: completed.append(args), client=client,
+            "job",
+            API_SETTINGS,
+            cursor=timestamp,
+            follow=True,
+            interval=0,
+            raw=True,
+            on_terminal=lambda *args: completed.append(args),
+            client=client,
         )
     assert calls == [{"since": timestamp}, {"after": "0"}]
-    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == [first, heartbeat, done]
+    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == [
+        first,
+        heartbeat,
+        done,
+    ]
     assert completed == [("DONE", done["snapshot"])]
 
 
@@ -557,8 +586,14 @@ def test_history_gap_exits_without_silently_replaying_hooks(in_band, capsys):
     with httpx.Client(base_url="http://api", transport=httpx.MockTransport(handle)) as client:
         with pytest.raises(typer.Exit) as exc:
             mdwb_cli._watch_events_with_fallback(
-                "job", API_SETTINGS, cursor=None, after=0, follow=True, interval=0,
-                raw=True, client=client,
+                "job",
+                API_SETTINGS,
+                cursor=None,
+                after=0,
+                follow=True,
+                interval=0,
+                raw=True,
+                client=client,
             )
     assert exc.value.exit_code == 1
     streams = capsys.readouterr()

@@ -125,7 +125,11 @@ def get_redis_settings(config: QueueConfig | None = None) -> RedisSettings:
 
 @contextmanager
 def capture_writer_lock(
-    db_path: Path, job_id: str, *, retry_delay: int, transport: bool = False,
+    db_path: Path,
+    job_id: str,
+    *,
+    retry_delay: int,
+    transport: bool = False,
 ) -> Generator[BinaryIO]:
     """Fence capture writers across worker processes sharing a run database.
 
@@ -292,7 +296,8 @@ def _queued_crawl_request(
     if options.setdefault("url", seed_url) != seed_url:
         raise ValueError("Crawl URL disagrees with request_options")
     for field, value in (
-        ("max_depth", max_depth), ("max_pages", max_pages),
+        ("max_depth", max_depth),
+        ("max_pages", max_pages),
         ("domain_allowlist", domain_allowlist),
     ):
         if value is not None and options.setdefault(field, value) != value:
@@ -324,14 +329,21 @@ async def process_crawl_job(
     from app.auth import queued_owner
     from app.crawler import CrawlOrchestrator
     from app.jobs import (
-        JobManager, _await_admitted_task, _await_thread_write, _capture_admission,
+        JobManager,
+        _await_admitted_task,
+        _await_thread_write,
+        _capture_admission,
         build_signed_webhook_sender,
     )
 
     if not isinstance(job_id, str) or not job_id or ctx["job_id"] != job_id:
         raise ValueError("Arq identity does not match the crawl job ID")
     request = _queued_crawl_request(
-        seed_url, max_depth, domain_allowlist, max_pages=max_pages, request_options=request_options,
+        seed_url,
+        max_depth,
+        domain_allowlist,
+        max_pages=max_pages,
+        request_options=request_options,
     )
     key = _queued_crawl_key(job_id)
     with queued_owner(owner):
@@ -352,11 +364,13 @@ async def process_crawl_job(
                 await asyncio.sleep(0.1)
         except asyncio.CancelledError:
             if job_id in ctx.get("_capture_aborting_jobs", ()):
+
                 async def abort() -> None:
                     # Admission can have committed before cancellation prevented
                     # its return. Recover its key instead of losing that parent.
                     receipt = await _await_thread_write(
-                        manager.store.fetch_capture_admission, owner=owner,
+                        manager.store.fetch_capture_admission,
+                        owner=owner,
                         admission=_capture_admission(key, "crawl", request),
                     )
                     if receipt is not None:
@@ -377,8 +391,11 @@ async def process_crawl_job(
             f"Crawl {job_id} ended as {result['status']} after {result['failed']} failed captures"
         )
     return {
-        "status": "success", "job_id": job_id, "crawl_id": crawl_id,
-        "seed_url": seed_url, "result": result,
+        "status": "success",
+        "job_id": job_id,
+        "crawl_id": crawl_id,
+        "seed_url": seed_url,
+        "result": result,
     }
 
 
@@ -677,20 +694,30 @@ class SharedCaptureWorker(Worker):
                 floor = tries
                 receipt_only = False
                 if isinstance(previous, bytes) and previous.startswith(_DELIVERY_PREFIX):
-                    suffix = previous[len(_DELIVERY_PREFIX):]
-                    if len(suffix) != 24 or await asyncio.to_thread(store.dispatch_backend, job_id) != "redis":
+                    suffix = previous[len(_DELIVERY_PREFIX) :]
+                    if (
+                        len(suffix) != 24
+                        or await asyncio.to_thread(store.dispatch_backend, job_id) != "redis"
+                    ):
                         return
                     floor = max(tries, int.from_bytes(suffix[:8], "big"))
                     if floor >= self.max_tries:
                         # Publishing an already committed result consumes no
                         # capture retry, even after repeated receipt loss.
                         run = await asyncio.to_thread(store.fetch_run, job_id)
-                        receipt_only = run is not None and run.status in {"DONE", "FAILED", "CANCELLED"}
+                        receipt_only = run is not None and run.status in {
+                            "DONE",
+                            "FAILED",
+                            "CANCELLED",
+                        }
                 elif previous is not None:
                     if not (
-                        isinstance(previous, bytes) and previous.startswith(_ATTEMPT_PREFIX)
+                        isinstance(previous, bytes)
+                        and previous.startswith(_ATTEMPT_PREFIX)
                         and len(previous) == len(_ATTEMPT_PREFIX) + 32
-                        and await asyncio.to_thread(_abandoned_capture_attempt, store, job_id, previous)
+                        and await asyncio.to_thread(
+                            _abandoned_capture_attempt, store, job_id, previous
+                        )
                     ):
                         return
                 score = await pipe.zscore(self.queue_name, job_id)
@@ -737,7 +764,9 @@ class SharedCaptureWorker(Worker):
             await asyncio.to_thread(fence.__exit__, None, None, None)
 
     def _track_receipt(
-        self, job_id: str, operation: CoroutineType[Any, Any, None],
+        self,
+        job_id: str,
+        operation: CoroutineType[Any, Any, None],
     ) -> CoroutineType[Any, Any, None]:
         # Arq shields the receipt independently of run_job. Register before
         # returning its coroutine so cancellation cannot miss a pending receipt.
@@ -757,7 +786,9 @@ class SharedCaptureWorker(Worker):
     def finish_job(self, job_id: str, *args: Any, **kwargs: Any) -> CoroutineType[Any, Any, None]:
         return self._track_receipt(job_id, super().finish_job(job_id, *args, **kwargs))
 
-    def finish_failed_job(self, job_id: str, result_data: bytes | None) -> CoroutineType[Any, Any, None]:
+    def finish_failed_job(
+        self, job_id: str, result_data: bytes | None
+    ) -> CoroutineType[Any, Any, None]:
         return self._track_receipt(job_id, self._finish_failed_job(job_id, result_data))
 
     async def _finish_failed_job(self, job_id: str, result_data: bytes | None) -> None:
@@ -766,27 +797,35 @@ class SharedCaptureWorker(Worker):
         try:
             receipt = (
                 deserialize_result(result_data, deserializer=self.job_deserializer)
-                if result_data is not None else None
+                if result_data is not None
+                else None
             )
         except DeserializationError:
             receipt = None
         if (
-            store is not None and receipt is not None and receipt.success is False
-            and receipt.job_id == job_id and receipt.queue_name == self.queue_name
+            store is not None
+            and receipt is not None
+            and receipt.success is False
+            and receipt.job_id == job_id
+            and receipt.queue_name == self.queue_name
             and isinstance(receipt.result, asyncio.CancelledError)
             and isinstance(receipt.function, str)
-            and getattr(self.functions.get(receipt.function), "coroutine", None) is process_crawl_job
+            and getattr(self.functions.get(receipt.function), "coroutine", None)
+            is process_crawl_job
         ):
             from app.jobs import _await_admitted_task
 
-            await _await_admitted_task(asyncio.create_task(
-                self._finish_aborted_crawl(job_id, receipt, result_data)
-            ))
+            await _await_admitted_task(
+                asyncio.create_task(self._finish_aborted_crawl(job_id, receipt, result_data))
+            )
             return
         if store is not None and await asyncio.to_thread(store.dispatch_backend, job_id) == "redis":
             if (
-                receipt is not None and not receipt.success and receipt.job_id == job_id
-                and receipt.function == "<unknown>" and isinstance(receipt.result, JobExecutionFailed)
+                receipt is not None
+                and not receipt.success
+                and receipt.job_id == job_id
+                and receipt.function == "<unknown>"
+                and isinstance(receipt.result, JobExecutionFailed)
                 and receipt.result.args == ("job expired",)
             ):
                 # The queue member outlives Arq's payload TTL. Release the
@@ -800,8 +839,14 @@ class SharedCaptureWorker(Worker):
                 if saved is not None:
                     owner, options, key = saved
                     await self.pool.enqueue_job(
-                        "capture", job_id=job_id, url=options["url"], request_options=options,
-                        cache_key=key, owner=owner, _job_id=job_id, _queue_name=self.queue_name,
+                        "capture",
+                        job_id=job_id,
+                        url=options["url"],
+                        request_options=options,
+                        cache_key=key,
+                        owner=owner,
+                        _job_id=job_id,
+                        _queue_name=self.queue_name,
                     )
                     self.jobs_failed -= 1
                     self.jobs_retried += 1
@@ -815,40 +860,55 @@ class SharedCaptureWorker(Worker):
         await super().finish_failed_job(job_id, result_data)
 
     async def _finish_aborted_crawl(
-        self, job_id: str, receipt: JobResult, result_data: bytes | None,
+        self,
+        job_id: str,
+        receipt: JobResult,
+        result_data: bytes | None,
     ) -> None:
         """Commit exact-owner crawl cancellation before acknowledging Arq's abort."""
         from inspect import signature
 
         from app.auth import queued_owner
         from app.crawler import CrawlOrchestrator
-        from app.jobs import JobManager, _await_thread_write, _capture_admission, build_signed_webhook_sender
+        from app.jobs import (
+            JobManager,
+            _await_thread_write,
+            _capture_admission,
+            build_signed_webhook_sender,
+        )
 
         # Arq consumed this marker before calling finish_failed_job. Retain it
         # until both durable cancellation and the Redis receipt succeed; a DB
         # failure or interrupted receipt must not turn the retry into execution.
         await self.pool.zadd(abort_jobs_ss, {job_id: timestamp_ms()})
         bound = signature(process_crawl_job).bind(
-            {"job_id": job_id}, *receipt.args, **receipt.kwargs,
+            {"job_id": job_id},
+            *receipt.args,
+            **receipt.kwargs,
         )
         bound.apply_defaults()
         arguments = bound.arguments
         if arguments["job_id"] != job_id:
             raise ValueError("Arq identity does not match the crawl job ID")
         request = _queued_crawl_request(
-            arguments["seed_url"], arguments["max_depth"], arguments["domain_allowlist"],
-            max_pages=arguments["max_pages"], request_options=arguments["request_options"],
+            arguments["seed_url"],
+            arguments["max_depth"],
+            arguments["domain_allowlist"],
+            max_pages=arguments["max_pages"],
+            request_options=arguments["request_options"],
         )
         owner = arguments["owner"]
         store = self.ctx["capture_store"]
         with queued_owner(owner):
             saved = await _await_thread_write(
-                store.fetch_capture_admission, owner=owner,
+                store.fetch_capture_admission,
+                owner=owner,
                 admission=_capture_admission(_queued_crawl_key(job_id), "crawl", request),
             )
             if saved is not None:
                 manager = JobManager(
-                    store=store, job_timeout_seconds=self.ctx["capture_timeout"],
+                    store=store,
+                    job_timeout_seconds=self.ctx["capture_timeout"],
                     webhook_sender=build_signed_webhook_sender(get_settings().webhook_secret),
                 )
                 crawler = CrawlOrchestrator(job_manager=manager)
@@ -903,7 +963,8 @@ class SharedCaptureWorker(Worker):
 
     async def start_jobs(self, job_ids: list[bytes]) -> None:
         candidates = [
-            job_id for job_id in job_ids
+            job_id
+            for job_id in job_ids
             if job_id.decode() not in self.tasks or self.tasks[job_id.decode()].done()
         ]
         rotation = self._priority_rotation

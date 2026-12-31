@@ -194,7 +194,9 @@ def test_table_header_trim_skips_leading_blank_lines_and_comments() -> None:
 def test_dom_assist_overlays_low_confidence_line() -> None:
     tiles = [_tile(0, 0)]
     overlays = [
-        DomTextOverlay(text="Revenue Q4", normalized="revenue q4", source="figcaption", y=10, height=20)
+        DomTextOverlay(
+            text="Revenue Q4", normalized="revenue q4", source="figcaption", y=10, height=20
+        )
     ]
     chunk = "Revenue Q4???"
 
@@ -229,7 +231,9 @@ def test_dom_assist_hyphen_break_merges_lines() -> None:
 def test_dom_assist_preserves_list_prefix() -> None:
     tiles = [_tile(0, 0)]
     overlays = [
-        DomTextOverlay(text="Revenue Growth", normalized="revenue growth", source="li", y=10, height=20)
+        DomTextOverlay(
+            text="Revenue Growth", normalized="revenue growth", source="li", y=10, height=20
+        )
     ]
     chunk = "- Revenue Growth???"
 
@@ -241,8 +245,12 @@ def test_dom_assist_preserves_list_prefix() -> None:
 def test_dom_assist_queue_consumes_duplicate_normalized_entries() -> None:
     tiles = [_tile(0, 0), _tile(1, 400)]
     overlays = [
-        DomTextOverlay(text="Revenue Growth", normalized="revenue growth", source="h2", y=10, height=20),
-        DomTextOverlay(text="Revenue Growth!!", normalized="revenue growth", source="h2", y=410, height=20),
+        DomTextOverlay(
+            text="Revenue Growth", normalized="revenue growth", source="h2", y=10, height=20
+        ),
+        DomTextOverlay(
+            text="Revenue Growth!!", normalized="revenue growth", source="h2", y=410, height=20
+        ),
     ]
     chunks = ["## Revenue-\n growth", "## Revenue-\n growth"]
 
@@ -256,7 +264,9 @@ def test_dom_assist_queue_consumes_duplicate_normalized_entries() -> None:
 def test_dom_assist_skips_code_fence_blocks() -> None:
     tiles = [_tile(0, 0)]
     overlays = [
-        DomTextOverlay(text="Function foo", normalized="function foo", source="code", y=10, height=20)
+        DomTextOverlay(
+            text="Function foo", normalized="function foo", source="code", y=10, height=20
+        )
     ]
     chunk = """```
 function foo???
@@ -405,9 +415,9 @@ def test_dom_assist_uses_the_same_document_region_at_every_dpr(dpr, source) -> N
     if source.startswith("snapshot"):
         css_attrs = 'data-mdwb-css-y="650" data-mdwb-css-h="40"' if source == "snapshot" else ""
         overlays = extract_dom_text_overlays(
-            f'<h2 {css_attrs} '
+            f"<h2 {css_attrs} "
             f'data-mdwb-src-y="{650 * dpr}" data-mdwb-src-h="{40 * dpr}">'
-            'Revenue Growth</h2>'
+            "Revenue Growth</h2>"
         )
     else:
         box: dict[str, object] = {"text": "Revenue Growth", "source": "h2"}
@@ -493,12 +503,14 @@ def test_continued_tables_preserve_rendered_cells_extraction_and_source_tiles() 
     assert isinstance(html, str)
     soup = BeautifulSoup(html, "html.parser")
     rows = [
-        [cell.get_text(strip=True) for cell in row.select("td")]
-        for row in soup.select("tbody tr")
+        [cell.get_text(strip=True) for cell in row.select("td")] for row in soup.select("tbody tr")
     ]
     expected = [
-        ["2024 Q1", "105.60"], ["2024 Q2", "106.60"], ["2025 Q1", "105.61"],
-        ["2025 Q2", "106.61"], ["2026 Q1", "107.61"],
+        ["2024 Q1", "105.60"],
+        ["2024 Q2", "106.60"],
+        ["2025 Q1", "105.61"],
+        ["2025 Q2", "106.61"],
+        ["2026 Q1", "107.61"],
     ]
     assert len(soup.select("table")) == 1
     assert rows == expected
@@ -520,7 +532,8 @@ def test_intervening_tile_ends_table_and_overlap_context(intervening: str) -> No
         _tile(2, 200, top_sha="b"),
     ]
     markdown = stitch_markdown(
-        [header + "| A | 10 |", intervening, header + "| B | 20 |"], tiles,
+        [header + "| A | 10 |", intervening, header + "| B | 20 |"],
+        tiles,
     ).markdown
     assert markdown.count(header) == 2
     assert "table-header-trimmed" not in markdown
@@ -528,10 +541,13 @@ def test_intervening_tile_ends_table_and_overlap_context(intervening: str) -> No
 
 def test_similar_table_labels_with_distinct_years_are_separate() -> None:
     tiles = [_tile(0, 0, bottom_sha="a"), _tile(1, 100, top_sha="a")]
-    output = stitch_markdown([
-        "| Department | Annual revenue 2024 |\n| --- | --- |\n| Finance | 20 |",
-        "| Department | Annual revenue 2025 |\n| --- | --- |\n| Finance | 21 |",
-    ], tiles).markdown
+    output = stitch_markdown(
+        [
+            "| Department | Annual revenue 2024 |\n| --- | --- |\n| Finance | 20 |",
+            "| Department | Annual revenue 2025 |\n| --- | --- |\n| Finance | 21 |",
+        ],
+        tiles,
+    ).markdown
     assert "Annual revenue 2025" in output
     assert "table-header-trimmed" not in output
 
@@ -556,7 +572,9 @@ def test_whole_line_dom_repair_cannot_replace_table_cells() -> None:
         height=10,
     )
     result = stitch_markdown(
-        ["| A | B |\n| --- | --- |\n" + row], [tile], dom_overlays=[overlay],
+        ["| A | B |\n| --- | --- |\n" + row],
+        [tile],
+        dom_overlays=[overlay],
     )
     assert row in result.markdown
     assert result.dom_assists == []
@@ -572,14 +590,20 @@ def test_code_fence_spanning_tiles_keeps_literal_text_and_citable_sources() -> N
         "Revenue???\n```\n~~~~~\n###### Article heading",
     ]
     overlay = DomTextOverlay(
-        text="Revenue", normalized="revenue", source="caption", y=5, height=10,
+        text="Revenue",
+        normalized="revenue",
+        source="caption",
+        y=5,
+        height=10,
     )
     result = stitch_markdown(chunks, tiles, dom_overlays=[overlay])
     html = mistune.create_markdown(escape=False)(result.markdown)
     assert isinstance(html, str)
     soup = BeautifulSoup(html, "html.parser")
     assert [block.get_text() for block in soup.select("pre > code.language-python")] == [
-        "##### Literal heading\n~~~\n~~~ shorter fence\n", "null\n", "Revenue???\n```\n",
+        "##### Literal heading\n~~~\n~~~ shorter fence\n",
+        "null\n",
+        "Revenue???\n```\n",
     ]
     assert strip_markdown_comments(result.markdown).strip().split("\n\n")[0] == (
         "~~~~python\n##### Literal heading\n~~~\n~~~ shorter fence\nnull\nRevenue???\n```\n~~~~"
@@ -606,7 +630,9 @@ def test_fuzzy_overlap_cannot_discard_distinct_code_or_indentation() -> None:
     first = "if account.balance >= threshold:\n    handle_transaction(account)"
     second = "if account.balance <= threshold:\n        handle_transaction(account)"
     result = stitch_markdown(
-        ["```python\n" + first, second + "\n```"], tiles, deduplicate_overlaps=True,
+        ["```python\n" + first, second + "\n```"],
+        tiles,
+        deduplicate_overlaps=True,
     )
     html = mistune.create_markdown(escape=False)(result.markdown)
     assert isinstance(html, str)
@@ -625,7 +651,8 @@ def test_stitch_closes_final_code_before_generated_appendix() -> None:
 
 @pytest.mark.parametrize(("opener", "closer"), [("$$", "$$"), (r"\[", r"\]")])
 def test_display_math_continuations_preserve_changed_operators_and_sources(
-    opener: str, closer: str,
+    opener: str,
+    closer: str,
 ) -> None:
     tiles = [_tile(0, 0, bottom_sha="same"), _tile(1, 400, top_sha="same")]
     for index, tile in enumerate(tiles):
@@ -634,7 +661,8 @@ def test_display_math_continuations_preserve_changed_operators_and_sources(
     second = "f(x) = numerator - correction\ng(x) = denominator - correction"
     result = stitch_markdown(
         [opener + "\n" + first, second + "\n" + closer],
-        tiles, deduplicate_overlaps=True,
+        tiles,
+        deduplicate_overlaps=True,
     )
 
     # Similar-looking equations can express different facts. The shared pixel
@@ -643,7 +671,8 @@ def test_display_math_continuations_preserve_changed_operators_and_sources(
     assert second in result.markdown
     assert sum(event.lines_removed for event in result.dedup_events) == 0
     evidence = _source_evidence(
-        result.markdown, known_sources={(tile.index, tile.sha256) for tile in tiles},
+        result.markdown,
+        known_sources={(tile.index, tile.sha256) for tile in tiles},
     )
     for index, equations in enumerate((first, second)):
         for equation in equations.splitlines():
@@ -678,13 +707,15 @@ def test_inline_literal_overlap_keeps_distinct_operators(wrap: str) -> None:
 
 @pytest.mark.parametrize(("opener", "closer"), [("$$", "$$"), (r"\[", r"\]")])
 def test_display_math_still_deduplicates_identical_interior_lines(
-    opener: str, closer: str,
+    opener: str,
+    closer: str,
 ) -> None:
     tiles = [_tile(0, 0, bottom_sha="same"), _tile(1, 400, top_sha="same")]
     repeated = "f(x) = numerator + correction\ng(x) = denominator + correction"
     result = stitch_markdown(
         [opener + "\n" + repeated, repeated + "\nh(x) = total\n" + closer],
-        tiles, deduplicate_overlaps=True,
+        tiles,
+        deduplicate_overlaps=True,
     )
     for equation in repeated.splitlines():
         assert result.markdown.count(equation) == 1
@@ -698,7 +729,8 @@ def test_deduplication_cannot_remove_an_unpaired_math_delimiter() -> None:
     # to match the next expression's opening delimiter and first TeX line.
     result = stitch_markdown(
         ["$$\nx = c\n$$\nShared label", "$$\nShared label\nx = d\n$$"],
-        tiles, deduplicate_overlaps=True,
+        tiles,
+        deduplicate_overlaps=True,
     )
     assert result.markdown.count("$$") == 4
     assert "$$\nShared label\nx = d\n$$" in result.markdown
@@ -708,17 +740,30 @@ def test_deduplication_cannot_remove_an_unpaired_math_delimiter() -> None:
 def test_dom_assist_cannot_replace_math_or_inline_code_with_plain_text() -> None:
     tile = _tile(0, 0)
     lines = [
-        "$$", "R3venue = total", "$$",
-        "Use `R3venue`", "Use ``R3venue ` literal``", "Use $R3venue$", r"Use \(R3venue\)",
+        "$$",
+        "R3venue = total",
+        "$$",
+        "Use `R3venue`",
+        "Use ``R3venue ` literal``",
+        "Use $R3venue$",
+        r"Use \(R3venue\)",
         "R3venue",
     ]
     overlays = [
         DomTextOverlay(
-            text=text, normalized=normalize_heading_text(text), source="paragraph", y=5, height=10,
+            text=text,
+            normalized=normalize_heading_text(text),
+            source="paragraph",
+            y=5,
+            height=10,
         )
         for text in [
-            "Revenue = total", "Use Revenue", "Use Revenue ` literal",
-            "Use Revenue", "Use Revenue", "Revenue",
+            "Revenue = total",
+            "Use Revenue",
+            "Use Revenue ` literal",
+            "Use Revenue",
+            "Use Revenue",
+            "Revenue",
         ]
     ]
     result = stitch_markdown(["\n".join(lines)], [tile], dom_overlays=overlays)
@@ -732,11 +777,17 @@ def test_dom_assist_cannot_replace_math_or_inline_code_with_plain_text() -> None
 def test_currency_and_unmatched_inline_delimiters_do_not_disable_prose_repair(price: str) -> None:
     overlays = [
         DomTextOverlay(
-            text="Revenue", normalized="revenue", source="paragraph", y=5, height=10,
+            text="Revenue",
+            normalized="revenue",
+            source="paragraph",
+            y=5,
+            height=10,
         ),
     ]
     result = stitch_markdown(
-        [f"Quoted cost: {price}.\nR3venue"], [_tile(0, 0)], dom_overlays=overlays,
+        [f"Quoted cost: {price}.\nR3venue"],
+        [_tile(0, 0)],
+        dom_overlays=overlays,
     )
     assert f"Quoted cost: {price}." in result.markdown
     assert result.markdown.endswith("\nRevenue")
@@ -746,8 +797,12 @@ def test_currency_and_unmatched_inline_delimiters_do_not_disable_prose_repair(pr
 @pytest.mark.parametrize("price", ["$20 or $30", r"\$20 or \$30", "$unclosed"])
 def test_currency_and_unmatched_dollars_keep_normal_prose_deduplication(price: str) -> None:
     tiles = [_tile(0, 0, bottom_sha="same"), _tile(1, 400, top_sha="same")]
-    first = f"Plans cost {price} depending on the subscription.\nRegular membership renews annually."
-    second = f"Plans cost {price} depending on the subscrlption.\nRegular membership renews annually."
+    first = (
+        f"Plans cost {price} depending on the subscription.\nRegular membership renews annually."
+    )
+    second = (
+        f"Plans cost {price} depending on the subscrlption.\nRegular membership renews annually."
+    )
     result = stitch_markdown([first, second], tiles, deduplicate_overlaps=True)
     assert first in result.markdown
     assert "subscrlption" not in result.markdown
@@ -756,7 +811,11 @@ def test_currency_and_unmatched_dollars_keep_normal_prose_deduplication(price: s
 
 def test_display_math_state_preserves_continuation_and_ends_before_article_heading() -> None:
     result = stitch_markdown(
-        ["\\[\n\\begin{aligned}\n##### Literal formula", "null", "\\end{aligned}\n\\]\n###### Article"],
+        [
+            "\\[\n\\begin{aligned}\n##### Literal formula",
+            "null",
+            "\\end{aligned}\n\\]\n###### Article",
+        ],
         [_tile(0, 0), _tile(1, 400), _tile(2, 800)],
     )
     assert "##### Literal formula" in result.markdown
@@ -769,7 +828,8 @@ def test_display_math_state_preserves_continuation_and_ends_before_article_headi
 
 def test_math_markers_in_code_do_not_protect_following_article_prose() -> None:
     result = stitch_markdown(
-        ["```text\n$$\n\\[\n```\n###### Article"], [_tile(0, 0)],
+        ["```text\n$$\n\\[\n```\n###### Article"],
+        [_tile(0, 0)],
     )
     assert "```text\n$$\n\\[\n```" in result.markdown
     assert result.markdown.endswith("\n## Article")
@@ -777,10 +837,14 @@ def test_math_markers_in_code_do_not_protect_following_article_prose() -> None:
 
 def test_inline_literal_heading_can_still_follow_the_dom_outline() -> None:
     result = stitch_markdown(
-        ["###### Use `reader()` or $f(x)$"], [_tile(0, 0)],
-        dom_headings=[DomHeading(
-            text="Use `reader()` or $f(x)$", level=3,
-            normalized=normalize_heading_text("Use `reader()` or $f(x)$"),
-        )],
+        ["###### Use `reader()` or $f(x)$"],
+        [_tile(0, 0)],
+        dom_headings=[
+            DomHeading(
+                text="Use `reader()` or $f(x)$",
+                level=3,
+                normalized=normalize_heading_text("Use `reader()` or $f(x)$"),
+            )
+        ],
     )
     assert result.markdown.endswith("### Use `reader()` or $f(x)$")

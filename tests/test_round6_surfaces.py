@@ -122,9 +122,7 @@ def test_summary_quotes_the_published_article(client: TestClient, delete_store: 
     assert body["embedding_model"] == "hash-bucket-v1"
 
 
-def test_summary_without_links_or_published_source(
-    client: TestClient, delete_store: Store
-) -> None:
+def test_summary_without_links_or_published_source(client: TestClient, delete_store: Store) -> None:
     """Missing links are no obstacle; a missing publication receipt is."""
     _seed_summary_run(delete_store)
     delete_store.update_status(job_id="abc", status="DONE")
@@ -282,16 +280,30 @@ def test_replay_creates_new_job_with_same_url(
 
 @pytest.mark.parametrize("operation", ["rerun", "replay"])
 def test_recapture_uses_durable_request_before_first_manifest(
-    client: TestClient, delete_store: Store, monkeypatch: pytest.MonkeyPatch, operation: str,
+    client: TestClient,
+    delete_store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
 ) -> None:
     admitted = main_mod.JobCreateRequest(
-        url="https://example.com/report", profile_id="research", viewport_width=800,
-        viewport_height=1400, device_scale_factor=3, long_side_px=900, color_scheme="dark",
-        semantic_post_enabled=True, semantic_post_max_chars=4000, tags=["old"],
+        url="https://example.com/report",
+        profile_id="research",
+        viewport_width=800,
+        viewport_height=1400,
+        device_scale_factor=3,
+        long_side_px=900,
+        color_scheme="dark",
+        semantic_post_enabled=True,
+        semantic_post_max_chars=4000,
+        tags=["old"],
     )
     delete_store.reserve_dispatch(
-        job_id="reserved", owner=None, request=admitted.model_dump(mode="json"),
-        cache_key="recorded-key", snapshot={}, limit=3,
+        job_id="reserved",
+        owner=None,
+        request=admitted.model_dump(mode="json"),
+        cache_key="recorded-key",
+        snapshot={},
+        limit=3,
     )
     snapshot = main_mod.JOB_MANAGER.get_snapshot("reserved")
     assert snapshot is not None and snapshot["tags"] == ["old"]
@@ -305,9 +317,13 @@ def test_recapture_uses_durable_request_before_first_manifest(
     monkeypatch.setattr(main_mod.JOB_MANAGER, "create_job", collect)
     expected = admitted.model_dump(mode="json")
     if operation == "replay":
-        response = client.post("/jobs/reserved/replay", json={
-            "reuse_cache": False, "profile_id": "alternate",
-        })
+        response = client.post(
+            "/jobs/reserved/replay",
+            json={
+                "reuse_cache": False,
+                "profile_id": "alternate",
+            },
+        )
         expected["profile_id"] = "alternate"
     else:
         response = client.post("/jobs/reserved/rerun")
@@ -318,7 +334,8 @@ def test_recapture_uses_durable_request_before_first_manifest(
 
 
 def test_batch_admission_error_never_submits_a_url_twice(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     admitted = []
 
@@ -806,7 +823,8 @@ def test_r6_cli_metrics_combines_two_endpoints(monkeypatch: pytest.MonkeyPatch) 
 
 
 async def test_public_reprocess_recovers_frozen_capture_after_source_removal(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Exercise public admission, durable recovery, and independent source retention."""
     import copy
@@ -869,12 +887,18 @@ async def test_public_reprocess_recovers_frozen_capture_after_source_removal(
 
     try:
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test",
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
         ) as client:
-            created = await client.post("/jobs", json={
-                "url": url, "reuse_cache": False, "semantic_post_enabled": True,
-                "tags": ["frozen-invoice"],
-            })
+            created = await client.post(
+                "/jobs",
+                json={
+                    "url": url,
+                    "reuse_cache": False,
+                    "semantic_post_enabled": True,
+                    "tags": ["frozen-invoice"],
+                },
+            )
             assert created.status_code == 202, created.text
             source_id = created.json()["id"]
             failed = await terminal(client, source_id)
@@ -883,9 +907,13 @@ async def test_public_reprocess_recovers_frozen_capture_after_source_removal(
             digest = failed["manifest"]["source_checkpoint_sha256"]
             original_manifest = storage.read_manifest(source_id)
 
-            response = await client.post(f"/jobs/{source_id}/reprocess", json={
-                "semantic_post_enabled": False, "semantic_post_max_chars": 4096,
-            })
+            response = await client.post(
+                f"/jobs/{source_id}/reprocess",
+                json={
+                    "semantic_post_enabled": False,
+                    "semantic_post_max_chars": 4096,
+                },
+            )
             assert response.status_code == 202, response.text
             receipt = response.json()
             target_id = receipt["new_job_id"]
@@ -927,7 +955,10 @@ async def test_public_reprocess_recovers_frozen_capture_after_source_removal(
             assert manifest["request_options"]["semantic_post_enabled"] is False
             assert manifest["request_options"]["semantic_post_max_chars"] == 4096
             assert "Invoice 7319." in recovered_store.read_markdown(target_id)
-            assert recovered_store.dom_snapshot_path(job_id=target_id).read_bytes() == source.dom_snapshot
+            assert (
+                recovered_store.dom_snapshot_path(job_id=target_id).read_bytes()
+                == source.dom_snapshot
+            )
             assert captures == [url]
             assert len(ocr_requests) == 3
     finally:

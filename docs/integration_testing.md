@@ -307,7 +307,7 @@ custom_test = TestCase(
     expected_tiles_min=2,
     expected_markdown_patterns=[r"Expected Content"],
     validation_level=ValidationLevel.THOROUGH,
-    tags={"custom", "specific"}
+    tags={"custom", "specific"},
 )
 ```
 
@@ -325,7 +325,7 @@ async def _validate_custom(self, test_case: TestCase, data: Dict[str, Any]) -> V
         expected="expected_value",
         actual="actual_value",
         message="Validation message",
-        severity="info"
+        severity="info",
     )
 ```
 

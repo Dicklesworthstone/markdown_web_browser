@@ -153,7 +153,7 @@ def find_exact_prefix_match(prev_tail: list[str], curr_head: list[str]) -> int:
 
     # Start from end of prev_tail and beginning of curr_head
     for i in range(1, max_compare + 1):
-        if prev_tail[-i] == curr_head[i-1]:
+        if prev_tail[-i] == curr_head[i - 1]:
             match_count += 1
         else:
             break
@@ -196,8 +196,8 @@ def find_overlap_via_sequence_matching(
             continue
 
         # Calculate similarity ratio for this block
-        block_prev = prev_tail[i:i+size]
-        block_curr = curr_head[j:j+size]
+        block_prev = prev_tail[i : i + size]
+        block_curr = curr_head[j : j + size]
         similarity = SequenceMatcher(None, block_prev, block_curr).ratio()
 
         if similarity >= min_similarity:
@@ -230,7 +230,7 @@ def find_overlap_fuzzy(
     # Compare from boundary
     for i in range(1, max_compare + 1):
         prev_line = prev_tail[-i].strip()
-        curr_line = curr_head[i-1].strip()
+        curr_line = curr_head[i - 1].strip()
 
         if not prev_line or not curr_line:
             continue
@@ -448,7 +448,7 @@ def _find_exact_boundary_match(prev_tail: list[str], curr_head: list[str]) -> in
 
     # Compare from boundary: prev_tail[-1] vs curr_head[0], prev_tail[-2] vs curr_head[1], etc.
     for i in range(max_compare):
-        prev_line = prev_tail[-(i+1)].rstrip()
+        prev_line = prev_tail[-(i + 1)].rstrip()
         curr_line = curr_head[i].rstrip()
 
         if prev_line == curr_line:
@@ -488,8 +488,8 @@ def _find_overlap_sequence_matching(
             continue
 
         # Calculate block similarity
-        block_prev = prev_tail[i:i+size]
-        block_curr = curr_head[j:j+size]
+        block_prev = prev_tail[i : i + size]
+        block_curr = curr_head[j : j + size]
 
         # Line-by-line similarity
         total_similarity = 0.0
@@ -520,7 +520,7 @@ def _find_overlap_fuzzy(
 
     # Compare from boundary
     for i in range(max_compare):
-        prev_line = prev_tail[-(i+1)].strip()
+        prev_line = prev_tail[-(i + 1)].strip()
         curr_line = curr_head[i].strip()
 
         # Skip empty lines
@@ -680,6 +680,7 @@ If performance becomes an issue:
 ```python
 # app/settings.py
 
+
 class DeduplicationSettings(BaseModel):
     """Overlap deduplication configuration."""
 
@@ -730,6 +731,7 @@ MDWB_DEDUP_MAX_SEARCH_WINDOW=40
 
 ```python
 # tests/test_deduplication.py
+
 
 def test_exact_match_deduplication():
     """Test exact line matching removes duplicates."""

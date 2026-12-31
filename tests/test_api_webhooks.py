@@ -122,7 +122,8 @@ async def real_webhook_api(tmp_path, monkeypatch, operator_network_settings):
         ocr=replace(operator_network_settings.ocr, local_url=""),
     )
     manager = JobManager(
-        store=store, runner=_fake_runner,
+        store=store,
+        runner=_fake_runner,
         webhook_sender=build_signed_webhook_sender(settings.webhook_secret),
     )
     monkeypatch.setattr(app_main, "store", store)
@@ -130,7 +131,9 @@ async def real_webhook_api(tmp_path, monkeypatch, operator_network_settings):
     monkeypatch.setattr(app_main, "settings", settings)
     monkeypatch.setattr(jobs_module, "global_settings", settings)
     try:
-        async with AsyncClient(transport=ASGITransport(app=app_main.app), base_url="http://api.local") as client:
+        async with AsyncClient(
+            transport=ASGITransport(app=app_main.app), base_url="http://api.local"
+        ) as client:
             yield client, store, manager
     finally:
         await manager.shutdown()
@@ -139,7 +142,9 @@ async def real_webhook_api(tmp_path, monkeypatch, operator_network_settings):
 
 def _completed_job(store, job_id, *, state="DONE", owner=None, journal=True):
     store.allocate_run(
-        job_id=job_id, url="https://example.com/completion", owner=owner,
+        job_id=job_id,
+        url="https://example.com/completion",
+        owner=owner,
         started_at=datetime.now(timezone.utc),
     )
     if owner is not None:
@@ -148,13 +153,21 @@ def _completed_job(store, job_id, *, state="DONE", owner=None, journal=True):
             session.commit()
     store.update_status(job_id=job_id, status=state, finished_at=datetime.now(timezone.utc))
     if journal:
-        return store.append_job_event(job_id=job_id, owner=owner, entry={
-            "event": "snapshot", "timestamp": "2026-12-11T01:02:03+00:00",
-            "snapshot": {
-                "id": job_id, "url": "https://example.com/completion", "state": state,
-                "progress": {"done": 7, "total": 7}, "tags": ["original-completion"],
+        return store.append_job_event(
+            job_id=job_id,
+            owner=owner,
+            entry={
+                "event": "snapshot",
+                "timestamp": "2026-12-11T01:02:03+00:00",
+                "snapshot": {
+                    "id": job_id,
+                    "url": "https://example.com/completion",
+                    "state": state,
+                    "progress": {"done": 7, "total": 7},
+                    "tags": ["original-completion"],
+                },
             },
-        })
+        )
     return None
 
 
@@ -163,15 +176,17 @@ def _assert_signed_completion(request, delivery, event):
     assert request["headers"]["x-mdwb-delivery-id"] == delivery.id
     assert hmac.compare_digest(
         request["headers"]["x-mdwb-signature"],
-        "v1=" + hmac.new(
-            b"controlled-late-webhook-secret", request["body"], hashlib.sha256
-        ).hexdigest(),
+        "v1="
+        + hmac.new(b"controlled-late-webhook-secret", request["body"], hashlib.sha256).hexdigest(),
     )
     assert "authorization" not in request["headers"]
     assert "x-api-key" not in request["headers"]
     assert json.loads(request["body"]) == {
-        "delivery_id": delivery.id, "job_id": delivery.job_id, "state": delivery.state,
-        "event_sequence": event["sequence"], "timestamp": event["timestamp"],
+        "delivery_id": delivery.id,
+        "job_id": delivery.job_id,
+        "state": delivery.state,
+        "event_sequence": event["sequence"],
+        "timestamp": event["timestamp"],
         "snapshot": event["snapshot"],
     }
 
@@ -189,16 +204,21 @@ async def test_cache_hit_webhook_catches_up_once_with_original_signed_completion
     job_id = job["id"]
     await manager.flush_events()
     original = next(
-        event for event in store.read_job_events(job_id, owner=None)
+        event
+        for event in store.read_job_events(job_id, owner=None)
         if event.get("event") == "snapshot" and event["snapshot"]["state"] == "DONE"
     )
-    assert (await client.post(f"/jobs/{job_id}/tags", json={"tags": ["later-metadata"]})).status_code == 200
+    assert (
+        await client.post(f"/jobs/{job_id}/tags", json={"tags": ["later-metadata"]})
+    ).status_code == 200
     await manager.flush_events()
     async with _controlled_http() as (url, received):
-        responses = await asyncio.gather(*(
-            client.post(f"/jobs/{job_id}/webhooks", json={"url": url, "events": states})
-            for states in (["DONE", "FAILED"], ["FAILED", "DONE", "DONE"], ["DONE", "FAILED"])
-        ))
+        responses = await asyncio.gather(
+            *(
+                client.post(f"/jobs/{job_id}/webhooks", json={"url": url, "events": states})
+                for states in (["DONE", "FAILED"], ["FAILED", "DONE", "DONE"], ["DONE", "FAILED"])
+            )
+        )
         assert all(response.status_code == 202 for response in responses)
         assert responses[0].json() == {"job_id": job_id, "registered": True}
         await manager.wait_for_webhooks(timeout_s=3)
@@ -208,7 +228,9 @@ async def test_cache_hit_webhook_catches_up_once_with_original_signed_completion
         assert total == 1 and rows[0].status == "delivered" and rows[0].attempts == 1
         _assert_signed_completion(received[0], rows[0], original)
 
-        assert (await client.post(f"/jobs/{job_id}/tags", json={"tags": ["after-delivery"]})).status_code == 200
+        assert (
+            await client.post(f"/jobs/{job_id}/tags", json={"tags": ["after-delivery"]})
+        ).status_code == 200
         await manager.wait_for_webhooks(timeout_s=3)
         receipts = await client.get(f"/jobs/{job_id}/webhooks/deliveries")
         assert receipts.status_code == 200 and receipts.json()["total"] == 1
@@ -231,12 +253,18 @@ async def test_cold_terminal_webhook_registration_wakes_signed_delivery(real_web
         delivery = store.list_webhook_deliveries(job_id)[0][0]
         assert delivery.status == "delivered" and delivery.owner_key is None
         _assert_signed_completion(received[0], delivery, original)
-        assert [event for event in store.read_job_events(job_id, owner=None) if event["event"] == "snapshot"] == [original]
+        assert [
+            event
+            for event in store.read_job_events(job_id, owner=None)
+            if event["event"] == "snapshot"
+        ] == [original]
 
 
 async def test_terminal_signed_callback_preserves_persisted_owner(real_webhook_api, monkeypatch):
     client, store, manager = real_webhook_api
-    settings = replace(app_main.settings, REQUIRE_API_KEY=True, NETWORK_TRUSTED_OWNERS=("owner:alice",))
+    settings = replace(
+        app_main.settings, REQUIRE_API_KEY=True, NETWORK_TRUSTED_OWNERS=("owner:alice",)
+    )
     monkeypatch.setattr(app_main, "settings", settings)
     monkeypatch.setattr(jobs_module, "global_settings", settings)
     with store.session() as session:
@@ -244,7 +272,8 @@ async def test_terminal_signed_callback_preserves_persisted_owner(real_webhook_a
     original = _completed_job(store, "owned-terminal", owner="owner:alice")
     async with _controlled_http() as (url, received):
         response = await client.post(
-            "/jobs/owned-terminal/webhooks", headers={settings.API_KEY_HEADER: alice},
+            "/jobs/owned-terminal/webhooks",
+            headers={settings.API_KEY_HEADER: alice},
             json={"url": url},
         )
         assert response.status_code == 202
@@ -267,7 +296,8 @@ async def test_deleted_terminal_job_cannot_register_from_stale_snapshot(real_web
     assert store.delete_run(job_id)
     assert store.read_local_admission(job_id=job_id, owner=None) is None
     response = await client.post(
-        f"/jobs/{job_id}/webhooks", json={"url": "https://example.com/no-callback", "events": ["DONE"]}
+        f"/jobs/{job_id}/webhooks",
+        json={"url": "https://example.com/no-callback", "events": ["DONE"]},
     )
     assert response.status_code == 404
     assert manager._pending_webhooks == {} and manager._webhooks == {}
@@ -280,13 +310,16 @@ async def test_registration_replays_only_matching_terminal_state(real_webhook_ap
         job_id="active-job", url="https://example.com/active", started_at=datetime.now(timezone.utc)
     )
     entry = {
-        "event": "snapshot", "timestamp": "2026-12-11T01:02:03+00:00",
+        "event": "snapshot",
+        "timestamp": "2026-12-11T01:02:03+00:00",
         "snapshot": {"state": "OCR_WAITING", "progress": {"done": 1, "total": 3}},
     }
     store.append_job_event(job_id="active-job", owner=None, entry=entry)
     async with _controlled_http() as (url, received):
         for job_id, events in (("failed-job", ["DONE"]), ("active-job", ["OCR_WAITING"])):
-            response = await client.post(f"/jobs/{job_id}/webhooks", json={"url": url, "events": events})
+            response = await client.post(
+                f"/jobs/{job_id}/webhooks", json={"url": url, "events": events}
+            )
             assert response.status_code == 202
             assert store.list_webhook_deliveries(job_id) == ([], 0)
         current = store.append_job_event(job_id="active-job", owner=None, entry=entry)
@@ -296,7 +329,9 @@ async def test_registration_replays_only_matching_terminal_state(real_webhook_ap
         _assert_signed_completion(received[0], delivery, current)
 
 
-async def test_terminal_registration_refuses_full_outbox_atomically_and_can_retry(real_webhook_api, monkeypatch):
+async def test_terminal_registration_refuses_full_outbox_atomically_and_can_retry(
+    real_webhook_api, monkeypatch
+):
     client, store, manager = real_webhook_api
     _completed_job(store, "occupied-job")
     original = _completed_job(store, "waiting-job")
@@ -304,7 +339,9 @@ async def test_terminal_registration_refuses_full_outbox_atomically_and_can_retr
     async with _controlled_http() as (url, received):
         store.register_webhook(job_id="occupied-job", url=url, events=["DONE"])
         assert store.pending_webhook_deliveries() == 1
-        response = await client.post("/jobs/waiting-job/webhooks", json={"url": url, "events": ["DONE"]})
+        response = await client.post(
+            "/jobs/waiting-job/webhooks", json={"url": url, "events": ["DONE"]}
+        )
         assert response.status_code == 503
         assert response.headers["retry-after"] == "1"
         assert response.json()["detail"] == "webhook-backlog-full"
@@ -314,41 +351,60 @@ async def test_terminal_registration_refuses_full_outbox_atomically_and_can_retr
 
         manager.start_webhook_dispatcher()
         await manager.wait_for_webhooks(timeout_s=3)
-        retried = await client.post("/jobs/waiting-job/webhooks", json={"url": url, "events": ["DONE"]})
+        retried = await client.post(
+            "/jobs/waiting-job/webhooks", json={"url": url, "events": ["DONE"]}
+        )
         assert retried.status_code == 202
         await manager.wait_for_webhooks(timeout_s=3)
         assert len(received) == 2
         delivery = store.list_webhook_deliveries("waiting-job")[0][0]
         _assert_signed_completion(received[1], delivery, original)
         monkeypatch.setattr(store_module, "WEBHOOK_BACKLOG_LIMIT", 0)
-        duplicate = await client.post("/jobs/waiting-job/webhooks", json={"url": url, "events": ["DONE", "DONE"]})
+        duplicate = await client.post(
+            "/jobs/waiting-job/webhooks", json={"url": url, "events": ["DONE", "DONE"]}
+        )
         assert duplicate.status_code == 202
         assert len(store.list_webhooks("waiting-job")) == 1
         assert store.list_webhook_deliveries("waiting-job")[1] == 1
 
 
-async def test_terminal_registration_without_journal_refuses_until_history_commits(real_webhook_api):
+async def test_terminal_registration_without_journal_refuses_until_history_commits(
+    real_webhook_api,
+):
     client, store, manager = real_webhook_api
     _completed_job(store, "missing-history", journal=False)
     async with _controlled_http() as (url, received):
-        response = await client.post("/jobs/missing-history/webhooks", json={"url": url, "events": ["DONE"]})
+        response = await client.post(
+            "/jobs/missing-history/webhooks", json={"url": url, "events": ["DONE"]}
+        )
         assert response.status_code == 503
         assert response.headers["retry-after"] == "1"
         assert response.json()["detail"] == "terminal-event-unavailable"
         assert store.list_webhooks("missing-history") == []
         assert store.list_webhook_deliveries("missing-history") == ([], 0)
-        original = store.append_job_event(job_id="missing-history", owner=None, entry={
-            "event": "snapshot", "timestamp": "2026-12-11T01:02:03+00:00",
-            "snapshot": {"state": "DONE", "id": "missing-history"},
-        })
-        retried = await client.post("/jobs/missing-history/webhooks", json={"url": url, "events": ["DONE"]})
+        original = store.append_job_event(
+            job_id="missing-history",
+            owner=None,
+            entry={
+                "event": "snapshot",
+                "timestamp": "2026-12-11T01:02:03+00:00",
+                "snapshot": {"state": "DONE", "id": "missing-history"},
+            },
+        )
+        retried = await client.post(
+            "/jobs/missing-history/webhooks", json={"url": url, "events": ["DONE"]}
+        )
         assert retried.status_code == 202
         await manager.wait_for_webhooks(timeout_s=3)
         assert len(received) == 1
-        _assert_signed_completion(received[0], store.list_webhook_deliveries("missing-history")[0][0], original)
+        _assert_signed_completion(
+            received[0], store.list_webhook_deliveries("missing-history")[0][0], original
+        )
 
 
-async def test_terminal_subscription_rolls_back_when_delivery_commit_fails(real_webhook_api, monkeypatch):
+async def test_terminal_subscription_rolls_back_when_delivery_commit_fails(
+    real_webhook_api, monkeypatch
+):
     client, store, manager = real_webhook_api
     original = _completed_job(store, "atomic-registration")
     enqueue = store._enqueue_webhooks_in_session
@@ -365,7 +421,9 @@ async def test_terminal_subscription_rolls_back_when_delivery_commit_fails(real_
         assert store.list_webhooks("atomic-registration") == []
         assert store.list_webhook_deliveries("atomic-registration") == ([], 0)
         assert store.read_job_events("atomic-registration", owner=None) == [original]
-        response = await client.post("/jobs/atomic-registration/webhooks", json={"url": url, "events": ["DONE"]})
+        response = await client.post(
+            "/jobs/atomic-registration/webhooks", json={"url": url, "events": ["DONE"]}
+        )
         assert response.status_code == 202
         await manager.wait_for_webhooks(timeout_s=3)
         assert len(received) == 1
@@ -375,7 +433,9 @@ async def test_terminal_subscription_rolls_back_when_delivery_commit_fails(real_
 async def test_registration_completion_race_owns_one_original_delivery(real_webhook_api, order):
     client, store, manager = real_webhook_api
     job_id = "racing-completion"
-    store.allocate_run(job_id=job_id, url="https://example.com/race", started_at=datetime.now(timezone.utc))
+    store.allocate_run(
+        job_id=job_id, url="https://example.com/race", started_at=datetime.now(timezone.utc)
+    )
     barrier = Barrier(2)
     registered, completed = Event(), Event()
 
@@ -384,14 +444,20 @@ async def test_registration_completion_race_owns_one_original_delivery(real_webh
         if order == "registration-first":
             assert registered.wait(3)
         store.update_status(job_id=job_id, status="DONE")
-        event = store.append_job_event(job_id=job_id, owner=None, entry={
-            "event": "snapshot", "timestamp": "2026-12-11T01:02:03+00:00",
-            "snapshot": {"state": "DONE", "id": job_id},
-        })
+        event = store.append_job_event(
+            job_id=job_id,
+            owner=None,
+            entry={
+                "event": "snapshot",
+                "timestamp": "2026-12-11T01:02:03+00:00",
+                "snapshot": {"state": "DONE", "id": job_id},
+            },
+        )
         completed.set()
         return event
 
     async with _controlled_http() as (url, received):
+
         def register():
             barrier.wait(timeout=3)
             if order == "completion-first":
@@ -405,7 +471,9 @@ async def test_registration_completion_race_owns_one_original_delivery(real_webh
                 registered.set()
 
         original, _ = await asyncio.gather(asyncio.to_thread(complete), asyncio.to_thread(register))
-        response = await client.post(f"/jobs/{job_id}/webhooks", json={"url": url, "events": ["DONE"]})
+        response = await client.post(
+            f"/jobs/{job_id}/webhooks", json={"url": url, "events": ["DONE"]}
+        )
         assert response.status_code == 202
         await manager.wait_for_webhooks(timeout_s=3)
         assert len(store.list_webhooks(job_id)) == 1
@@ -417,7 +485,9 @@ async def test_registration_completion_race_owns_one_original_delivery(real_webh
 
 @pytest.mark.parametrize("old_status", ["delivered", "cancelled"])
 @pytest.mark.parametrize("same_url", [False, True])
-async def test_unsubscribe_then_subscribe_has_new_identity_and_preserves_receipts(real_webhook_api, old_status, same_url):
+async def test_unsubscribe_then_subscribe_has_new_identity_and_preserves_receipts(
+    real_webhook_api, old_status, same_url
+):
     client, store, manager = real_webhook_api
     original = _completed_job(store, "resubscribed-job")
     async with _controlled_http() as (url, received):
@@ -429,7 +499,9 @@ async def test_unsubscribe_then_subscribe_has_new_identity_and_preserves_receipt
         old_receipt = store.list_webhook_deliveries("resubscribed-job")[0][0]
         assert old_receipt.status == old_status
         callback = url if same_url else f"{url}/new-subscription"
-        response = await client.post("/jobs/resubscribed-job/webhooks", json={"url": callback, "events": ["DONE"]})
+        response = await client.post(
+            "/jobs/resubscribed-job/webhooks", json={"url": callback, "events": ["DONE"]}
+        )
         assert response.status_code == 202
         await manager.wait_for_webhooks(timeout_s=3)
         hook = store.list_webhooks("resubscribed-job")[0]
@@ -445,9 +517,13 @@ async def test_unsubscribe_then_subscribe_has_new_identity_and_preserves_receipt
 
 
 @pytest.mark.parametrize("revoke", [False, True])
-async def test_terminal_registration_rechecks_owner_inside_write(real_webhook_api, monkeypatch, revoke):
+async def test_terminal_registration_rechecks_owner_inside_write(
+    real_webhook_api, monkeypatch, revoke
+):
     client, store, manager = real_webhook_api
-    settings = replace(app_main.settings, REQUIRE_API_KEY=True, NETWORK_TRUSTED_OWNERS=("owner:alice",))
+    settings = replace(
+        app_main.settings, REQUIRE_API_KEY=True, NETWORK_TRUSTED_OWNERS=("owner:alice",)
+    )
     monkeypatch.setattr(app_main, "settings", settings)
     monkeypatch.setattr(jobs_module, "global_settings", settings)
     with store.session() as session:
@@ -471,13 +547,15 @@ async def test_terminal_registration_rechecks_owner_inside_write(real_webhook_ap
 
     async with _controlled_http() as (url, received):
         forbidden = await client.post(
-            "/jobs/private-completion/webhooks", headers={settings.API_KEY_HEADER: bob},
+            "/jobs/private-completion/webhooks",
+            headers={settings.API_KEY_HEADER: bob},
             json={"url": url, "events": ["DONE"]},
         )
         assert forbidden.status_code == 404
         monkeypatch.setattr(store, "register_webhook", revoke_before_write)
         refused = await client.post(
-            "/jobs/private-completion/webhooks", headers={settings.API_KEY_HEADER: alice},
+            "/jobs/private-completion/webhooks",
+            headers={settings.API_KEY_HEADER: alice},
             json={"url": url, "events": ["DONE"]},
         )
         assert refused.status_code == 404
@@ -488,7 +566,9 @@ async def test_terminal_registration_rechecks_owner_inside_write(real_webhook_ap
 
 
 @pytest.mark.parametrize("shutdown", [False, True])
-async def test_terminal_registration_retains_writer_until_cancellation_drains(real_webhook_api, monkeypatch, shutdown):
+async def test_terminal_registration_retains_writer_until_cancellation_drains(
+    real_webhook_api, monkeypatch, shutdown
+):
     client, store, manager = real_webhook_api
     original = _completed_job(store, "held-registration")
     entered, release, finished = Event(), Event(), Event()
@@ -506,9 +586,11 @@ async def test_terminal_registration_retains_writer_until_cancellation_drains(re
     request = None
     async with _controlled_http() as (url, received):
         try:
-            request = asyncio.create_task(client.post(
-                "/jobs/held-registration/webhooks", json={"url": url, "events": ["DONE"]}
-            ))
+            request = asyncio.create_task(
+                client.post(
+                    "/jobs/held-registration/webhooks", json={"url": url, "events": ["DONE"]}
+                )
+            )
             assert await asyncio.to_thread(entered.wait, 2)
             assert manager._admission_tasks
             if shutdown:
@@ -542,7 +624,9 @@ async def test_terminal_registration_retains_writer_until_cancellation_drains(re
             else:
                 await manager.wait_for_webhooks(timeout_s=3)
             assert len(received) == 1
-            _assert_signed_completion(received[0], store.list_webhook_deliveries("held-registration")[0][0], original)
+            _assert_signed_completion(
+                received[0], store.list_webhook_deliveries("held-registration")[0][0], original
+            )
         finally:
             release.set()
             if request is not None:

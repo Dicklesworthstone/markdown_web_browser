@@ -17,7 +17,8 @@ from app.queue import JobPriority, JobQueue, QueueConfig, create_arq_worker
 
 
 async def test_crawl_delivery_recovers_one_owner_scoped_parent_and_rejects_changed_options(
-    tmp_path, monkeypatch,
+    tmp_path,
+    monkeypatch,
 ):
     from app import jobs
     from app.auth import current_owner
@@ -31,9 +32,16 @@ async def test_crawl_delivery_recovers_one_owner_scoped_parent_and_rejects_chang
     owner = "owner:queued-crawl"
     job_id = "one-queued-crawl"
     request = CrawlRequest(
-        url="https://example.com/", max_pages=2, max_depth=1, max_concurrency=2,
-        domain_allowlist=["example.com"], respect_robots_txt=False, crawl_delay_ms=0,
-        reuse_cache=False, priority="high", capture_mode="auto",
+        url="https://example.com/",
+        max_pages=2,
+        max_depth=1,
+        max_concurrency=2,
+        domain_allowlist=["example.com"],
+        respect_robots_txt=False,
+        crawl_delay_ms=0,
+        reuse_cache=False,
+        priority="high",
+        capture_mode="auto",
         ocr_policy="olmOCR-2-7B-1025",
     )
     options = request.model_dump(mode="json")
@@ -50,10 +58,16 @@ async def test_crawl_delivery_recovers_one_owner_scoped_parent_and_rejects_chang
     monkeypatch.setattr(store, "read_links", links)
 
     async def deliver(*, active_owner=owner, body=options):
-        return await asyncio.wait_for(process_crawl_job(
-            {"job_id": job_id, "job_try": 1, "capture_store": store, "capture_timeout": 30},
-            job_id, str(request.url), request_options=body, owner=active_owner,
-        ), 10)
+        return await asyncio.wait_for(
+            process_crawl_job(
+                {"job_id": job_id, "job_try": 1, "capture_store": store, "capture_timeout": 30},
+                job_id,
+                str(request.url),
+                request_options=body,
+                owner=active_owner,
+            ),
+            10,
+        )
 
     try:
         first = await deliver()
@@ -84,7 +98,9 @@ async def test_crawl_delivery_recovers_one_owner_scoped_parent_and_rejects_chang
         await store.aclose()
 
 
-async def test_interrupted_crawl_delivery_resumes_the_same_parent_and_child_ids(tmp_path, monkeypatch):
+async def test_interrupted_crawl_delivery_resumes_the_same_parent_and_child_ids(
+    tmp_path, monkeypatch
+):
     from app import jobs
     from app.auth import current_owner
     from app.crawl_store import CrawlStore
@@ -97,8 +113,12 @@ async def test_interrupted_crawl_delivery_resumes_the_same_parent_and_child_ids(
     owner = "owner:interrupted-crawl"
     job_id = "interrupted-queue-crawl"
     options = {
-        "url": "https://example.com/", "max_pages": 3, "max_depth": 1,
-        "respect_robots_txt": False, "crawl_delay_ms": 0, "reuse_cache": False,
+        "url": "https://example.com/",
+        "max_pages": 3,
+        "max_depth": 1,
+        "respect_robots_txt": False,
+        "crawl_delay_ms": 0,
+        "reuse_cache": False,
     }
     entered = asyncio.Event()
     calls = []
@@ -112,15 +132,27 @@ async def test_interrupted_crawl_delivery_resumes_the_same_parent_and_child_ids(
         return await _fake_runner(**kwargs)
 
     def links(active_store, child_id):
-        return [{"href": "/a"}, {"href": "/b"}] if active_store.fetch_run(child_id).url.endswith("/") else []
+        return (
+            [{"href": "/a"}, {"href": "/b"}]
+            if active_store.fetch_run(child_id).url.endswith("/")
+            else []
+        )
 
     monkeypatch.setattr(jobs, "execute_capture_job", capture)
     monkeypatch.setattr(Store, "read_links", links)
 
     def deliver(active_store, attempt):
         return process_crawl_job(
-            {"job_id": job_id, "job_try": attempt, "capture_store": active_store, "capture_timeout": 30},
-            job_id, options["url"], request_options=options, owner=owner,
+            {
+                "job_id": job_id,
+                "job_try": attempt,
+                "capture_store": active_store,
+                "capture_timeout": 30,
+            },
+            job_id,
+            options["url"],
+            request_options=options,
+            owner=owner,
         )
 
     attempt = asyncio.create_task(deliver(store, 1))
@@ -146,7 +178,9 @@ async def test_interrupted_crawl_delivery_resumes_the_same_parent_and_child_ids(
         assert result["crawl_id"] == crawl_id
         assert result["result"]["completed"] == 3 and result["result"]["failed"] == 0
         assert [url for url, _, _ in calls] == [
-            "https://example.com/", "https://example.com/a", "https://example.com/a",
+            "https://example.com/",
+            "https://example.com/a",
+            "https://example.com/a",
             "https://example.com/b",
         ]
         assert calls[1][1] == calls[2][1] == active_id
@@ -163,7 +197,9 @@ async def test_interrupted_crawl_delivery_resumes_the_same_parent_and_child_ids(
             await reopened.aclose()
 
 
-async def test_cancelled_crawl_delivery_cannot_restart_or_be_reported_as_success(tmp_path, monkeypatch):
+async def test_cancelled_crawl_delivery_cannot_restart_or_be_reported_as_success(
+    tmp_path, monkeypatch
+):
     from app import jobs
     from app.auth import queued_owner
     from app.crawler import CrawlOrchestrator
@@ -188,7 +224,9 @@ async def test_cancelled_crawl_delivery_cannot_restart_or_be_reported_as_success
     def deliver():
         return process_crawl_job(
             {"job_id": job_id, "job_try": 1, "capture_store": store, "capture_timeout": 30},
-            job_id, "https://example.com/", owner=owner,
+            job_id,
+            "https://example.com/",
+            owner=owner,
             request_options={"respect_robots_txt": False, "crawl_delay_ms": 0},
         )
 
@@ -218,7 +256,8 @@ async def test_cancelled_crawl_delivery_cannot_restart_or_be_reported_as_success
 
 
 async def test_crawl_worker_abort_persists_intent_and_repeated_cancel_drains_children(
-    tmp_path, monkeypatch,
+    tmp_path,
+    monkeypatch,
 ):
     from app import jobs
     from app.crawl_store import CrawlStore
@@ -243,14 +282,20 @@ async def test_crawl_worker_abort_persists_intent_and_repeated_cancel_drains_chi
 
     monkeypatch.setattr(jobs, "execute_capture_job", capture)
     ctx = {
-        **worker.ctx, "job_id": job_id, "job_try": 1,
-        "capture_store": store, "capture_timeout": 30,
+        **worker.ctx,
+        "job_id": job_id,
+        "job_try": 1,
+        "capture_store": store,
+        "capture_timeout": 30,
     }
     assert ctx["_capture_aborting_jobs"] is worker.aborting_tasks
 
     def deliver():
         return process_crawl_job(
-            ctx, job_id, "https://example.com/", owner=owner,
+            ctx,
+            job_id,
+            "https://example.com/",
+            owner=owner,
             request_options={"respect_robots_txt": False, "crawl_delay_ms": 0},
         )
 
@@ -292,7 +337,12 @@ class _AbortRedis:
     """
 
     def __init__(self, job_id, args, kwargs):
-        from arq.constants import abort_jobs_ss, in_progress_key_prefix, job_key_prefix, retry_key_prefix
+        from arq.constants import (
+            abort_jobs_ss,
+            in_progress_key_prefix,
+            job_key_prefix,
+            retry_key_prefix,
+        )
         from arq.jobs import serialize_job
         from arq.utils import timestamp_ms
 
@@ -302,7 +352,8 @@ class _AbortRedis:
             in_progress_key_prefix + job_id: b"owned-delivery",
         }
         self.sorted_sets = {
-            abort_jobs_ss: {job_id: timestamp_ms()}, "queue:normal": {job_id: timestamp_ms()},
+            abort_jobs_ss: {job_id: timestamp_ms()},
+            "queue:normal": {job_id: timestamp_ms()},
         }
         self.rearmed = 0
 
@@ -351,7 +402,11 @@ class _AbortRedis:
             assert kwargs == {"start": 0, "end": -1}
             return [member.encode() for member in sorted(members, key=members.get)]
         if command == "zremrangebyscore":
-            selected = [member for member, score in members.items() if kwargs["min"] <= score <= kwargs["max"]]
+            selected = [
+                member
+                for member, score in members.items()
+                if kwargs["min"] <= score <= kwargs["max"]
+            ]
             for member in selected:
                 members.pop(member)
             return len(selected)
@@ -370,7 +425,16 @@ class _AbortPipeline:
         pass
 
     def __getattr__(self, name):
-        assert name in {"get", "incr", "expire", "delete", "set", "zrem", "zrange", "zremrangebyscore"}
+        assert name in {
+            "get",
+            "incr",
+            "expire",
+            "delete",
+            "set",
+            "zrem",
+            "zrange",
+            "zremrangebyscore",
+        }
 
         def queue(*args, **kwargs):
             self.commands.append((name, args, kwargs))
@@ -384,7 +448,9 @@ class _AbortPipeline:
 
 def _abort_worker(store, job_id, args, kwargs):
     worker = create_arq_worker(
-        QueueConfig(job_timeout=30), handle_signals=False, on_shutdown=None,
+        QueueConfig(job_timeout=30),
+        handle_signals=False,
+        on_shutdown=None,
         ctx={"capture_store": store},
     )
     pool = _AbortRedis(job_id, args, kwargs)
@@ -394,16 +460,25 @@ def _abort_worker(store, job_id, args, kwargs):
 
 def _assert_abort_receipt(pool, job_id):
     from arq.constants import (
-        abort_jobs_ss, in_progress_key_prefix, job_key_prefix, result_key_prefix, retry_key_prefix,
+        abort_jobs_ss,
+        in_progress_key_prefix,
+        job_key_prefix,
+        result_key_prefix,
+        retry_key_prefix,
     )
     from arq.jobs import deserialize_result
 
     result = deserialize_result(pool.values[result_key_prefix + job_id])
     assert result.job_id == job_id and result.function == "crawl" and result.success is False
     assert isinstance(result.result, asyncio.CancelledError)
-    assert all(prefix + job_id not in pool.values for prefix in (
-        job_key_prefix, retry_key_prefix, in_progress_key_prefix,
-    ))
+    assert all(
+        prefix + job_id not in pool.values
+        for prefix in (
+            job_key_prefix,
+            retry_key_prefix,
+            in_progress_key_prefix,
+        )
+    )
     assert job_id not in pool.sorted_sets[abort_jobs_ss]
     assert job_id not in pool.sorted_sets["queue:normal"]
 
@@ -418,9 +493,15 @@ async def paused_queued_crawl(tmp_path, monkeypatch):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     owner, job_id = "owner:prestart-abort", "prestart-abort"
     args = (job_id, "https://example.com/", 1, ["example.com"])
-    kwargs = {"owner": owner, "max_pages": 2, "request_options": {
-        "respect_robots_txt": False, "crawl_delay_ms": 0, "reuse_cache": False,
-    }}
+    kwargs = {
+        "owner": owner,
+        "max_pages": 2,
+        "request_options": {
+            "respect_robots_txt": False,
+            "crawl_delay_ms": 0,
+            "reuse_cache": False,
+        },
+    }
     entered = asyncio.Event()
     calls = []
 
@@ -502,7 +583,9 @@ async def test_prestart_abort_cannot_cancel_a_different_admission(paused_queued_
         await worker.close()
 
 
-async def test_prestart_abort_retains_intent_when_cancellation_write_fails(paused_queued_crawl, monkeypatch):
+async def test_prestart_abort_retains_intent_when_cancellation_write_fails(
+    paused_queued_crawl, monkeypatch
+):
     from arq.constants import abort_jobs_ss, job_key_prefix, result_key_prefix
     from app.crawl_store import CrawlStore
 
@@ -545,14 +628,21 @@ async def test_prestart_abort_with_no_admission_creates_no_work(tmp_path):
         await asyncio.wait_for(worker.run_job(args[0], 1), 10)
         _assert_abort_receipt(pool, args[0])
         with store.engine.connect() as connection:
-            assert connection.exec_driver_sql("SELECT count(*) FROM capture_admission_receipts").scalar_one() == 0
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM capture_admission_receipts"
+                ).scalar_one()
+                == 0
+            )
             assert connection.exec_driver_sql("SELECT count(*) FROM runs").scalar_one() == 0
     finally:
         await worker.close()
         await store.aclose()
 
 
-async def test_prestart_abort_preserves_an_already_completed_crawl(paused_queued_crawl, monkeypatch):
+async def test_prestart_abort_preserves_an_already_completed_crawl(
+    paused_queued_crawl, monkeypatch
+):
     from app import jobs
     from app.crawl_store import CrawlStore
     from app.queue import process_crawl_job
@@ -595,16 +685,23 @@ async def test_redis_worker_refuses_a_capture_reserved_for_local_execution(tmp_p
     monkeypatch.setattr(jobs, "execute_capture_job", must_not_capture)
     with queued_owner(owner):
         store.reserve_dispatch(
-            job_id=job_id, owner=owner, request=options, cache_key="local-config",
+            job_id=job_id,
+            owner=owner,
+            request=options,
+            cache_key="local-config",
             snapshot={"id": job_id, "url": request.url, "state": "QUEUED"},
-            limit=4, backend="local",
+            limit=4,
+            backend="local",
         )
     before = store.read_job_events(job_id, owner=owner)
     try:
         with pytest.raises(ValueError, match="admission"):
             await process_capture_job(
                 {"job_id": job_id, "job_try": 1, "capture_store": store, "capture_timeout": 30},
-                job_id, request.url, request_options=options, owner=owner,
+                job_id,
+                request.url,
+                request_options=options,
+                owner=owner,
             )
         record = store.fetch_run(job_id)
         assert record is not None and record.status == "QUEUED"
@@ -615,7 +712,9 @@ async def test_redis_worker_refuses_a_capture_reserved_for_local_execution(tmp_p
         await store.aclose()
 
 
-async def test_direct_worker_keeps_its_writer_while_remote_cancellation_drains(tmp_path, monkeypatch):
+async def test_direct_worker_keeps_its_writer_while_remote_cancellation_drains(
+    tmp_path, monkeypatch
+):
     from arq import Retry
     from app import jobs
     from app.queue import process_capture_job
@@ -641,7 +740,9 @@ async def test_direct_worker_keeps_its_writer_while_remote_cancellation_drains(t
     def deliver():
         return process_capture_job(
             {"job_id": job_id, "job_try": 1, "capture_store": store, "capture_timeout": 30},
-            job_id, url, request_options={"url": url, "reuse_cache": False},
+            job_id,
+            url,
+            request_options={"url": url, "reuse_cache": False},
         )
 
     attempt = asyncio.create_task(deliver())
@@ -715,7 +816,9 @@ async def redis_queue(tmp_path):
 
 
 @pytest.mark.parametrize("keep_result", [0, 60])
-async def test_worker_rebuilds_expired_delivery_from_reserved_request(redis_queue, tmp_path, monkeypatch, keep_result):
+async def test_worker_rebuilds_expired_delivery_from_reserved_request(
+    redis_queue, tmp_path, monkeypatch, keep_result
+):
     from dataclasses import replace
 
     from arq.constants import job_key_prefix, retry_key_prefix
@@ -729,7 +832,10 @@ async def test_worker_rebuilds_expired_delivery_from_reserved_request(redis_queu
     api = jobs.JobManager(store=store, dispatch_queue=redis_queue)
     owner = "owner:delivery-expiry"
     options = JobCreateRequest(
-        url="https://example.com/expired", viewport_width=704, tags=["preserved"], reuse_cache=False,
+        url="https://example.com/expired",
+        viewport_width=704,
+        tags=["preserved"],
+        reuse_cache=False,
         priority="high",
     )
     with queued_owner(owner):
@@ -757,7 +863,9 @@ async def test_worker_rebuilds_expired_delivery_from_reserved_request(redis_queu
     monkeypatch.setattr(jobs, "execute_capture_job", capture)
     monkeypatch.setattr(storage, "build_store", lambda: storage.Store(config))
     worker = create_arq_worker(
-        replace(redis_queue.config, keep_result=keep_result), handle_signals=False, poll_delay=0.02,
+        replace(redis_queue.config, keep_result=keep_result),
+        handle_signals=False,
+        poll_delay=0.02,
         priority=JobPriority.HIGH,
         capacity_db_path=store.db_path,
     )
@@ -772,9 +880,10 @@ async def test_worker_rebuilds_expired_delivery_from_reserved_request(redis_queu
         for job_id, state in ((good, "DONE"), (cancelled, "CANCELLED"), (exhausted, "FAILED")):
             run = store.fetch_run(job_id)
             assert run is not None and run.status == state
-        assert [event.get("snapshot", {}).get("state") for event in store.read_job_events(
-            good, owner=owner
-        )].count("DONE") == 1
+        assert [
+            event.get("snapshot", {}).get("state")
+            for event in store.read_job_events(good, owner=owner)
+        ].count("DONE") == 1
         failure = store.read_job_events(exhausted, owner=owner)[-1]["snapshot"]
         assert failure["state"] == "FAILED" and "rejected" in failure["error"]
         if keep_result:
@@ -802,8 +911,12 @@ async def test_worker_health_requires_a_consumer_for_each_selected_queue(redis_q
     try:
         for priority in priorities:
             worker = create_arq_worker(
-                config, [probe], priority=priority, handle_signals=False,
-                capacity_db_path=tmp_path / "runs.db", poll_delay=0.02,
+                config,
+                [probe],
+                priority=priority,
+                handle_signals=False,
+                capacity_db_path=tmp_path / "runs.db",
+                poll_delay=0.02,
             )
             workers.append(worker)
             tasks.append(asyncio.create_task(worker.async_run()))
@@ -909,14 +1022,17 @@ async def _run_fixture_worker(port: int, root: Path, max_jobs: int = 1, boundary
         poll_delay=0.02,
     )
     if boundary == "claim":
+
         async def pause_claim(job_id, score):
             (root / "at-boundary").write_text("claimed")
             await asyncio.Event().wait()
+
         worker.run_job = pause_claim
 
     # Hold the actual receipt below the transport wrapper, then cancel Arq's
     # waiter to exercise its shielded result-write path.
     from arq.worker import Worker
+
     finish = Worker.finish_job
 
     async def receipt(self, job_id, *args, **kwargs):
@@ -1184,7 +1300,9 @@ async def test_registered_worker_delivers_persisted_signed_callback_before_exit(
 
 
 async def test_public_priority_routes_survive_receipt_replay_and_redis_recovery(
-    redis_queue, tmp_path, monkeypatch,
+    redis_queue,
+    tmp_path,
+    monkeypatch,
 ):
     from dataclasses import replace
     from unittest.mock import AsyncMock
@@ -1199,7 +1317,9 @@ async def test_public_priority_routes_survive_receipt_replay_and_redis_recovery(
     from app.store import StorageConfig, Store
 
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
-    manager = JobManager(store=store, dispatch_queue=redis_queue, max_active_jobs=4, max_waiting_jobs=60)
+    manager = JobManager(
+        store=store, dispatch_queue=redis_queue, max_active_jobs=4, max_waiting_jobs=60
+    )
     crawler = CrawlOrchestrator(job_manager=manager)
     owner = "owner:priority-test"
     monkeypatch.setattr(api, "store", store)
@@ -1207,7 +1327,9 @@ async def test_public_priority_routes_survive_receipt_replay_and_redis_recovery(
     monkeypatch.setattr(api, "_crawler", crawler)
     monkeypatch.setattr(api, "settings", replace(api.settings, REQUIRE_API_KEY=True))
     with store.session() as session:
-        key, _ = create_api_key(session, name="priority-test", owner="priority-test", rate_limit=1000)
+        key, _ = create_api_key(
+            session, name="priority-test", owner="priority-test", rate_limit=1000
+        )
     pool = await redis_queue.get_pool()
 
     async def assert_priority(job_id, priority):
@@ -1217,16 +1339,23 @@ async def test_public_priority_routes_survive_receipt_replay_and_redis_recovery(
             while await pool.zscore(f"queue:{priority}", job_id) is None:
                 await asyncio.sleep(0.02)
         for candidate in ("critical", "high", "normal", "low"):
-            assert (await pool.zscore(f"queue:{candidate}", job_id) is not None) == (candidate == priority)
+            assert (await pool.zscore(f"queue:{candidate}", job_id) is not None) == (
+                candidate == priority
+            )
 
     try:
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=api.app), base_url="http://test",
+            transport=httpx.ASGITransport(app=api.app),
+            base_url="http://test",
             headers={api.settings.API_KEY_HEADER: key},
         ) as client:
             jobs = {}
             for priority in ("critical", "high", "normal", "low"):
-                payload = {"url": f"https://example.com/{priority}", "priority": priority, "reuse_cache": False}
+                payload = {
+                    "url": f"https://example.com/{priority}",
+                    "priority": priority,
+                    "reuse_cache": False,
+                }
                 headers = {"Idempotency-Key": f"priority-{priority}"}
                 response = await client.post("/jobs", json=payload, headers=headers)
                 assert response.status_code == 202, response.text
@@ -1236,7 +1365,9 @@ async def test_public_priority_routes_survive_receipt_replay_and_redis_recovery(
                 repeated = await client.post("/jobs", json=payload, headers=headers)
                 assert repeated.status_code == 202 and repeated.json()["id"] == job_id
                 changed = await client.post(
-                    "/jobs", json={**payload, "priority": "low" if priority != "low" else "high"}, headers=headers,
+                    "/jobs",
+                    json={**payload, "priority": "low" if priority != "low" else "high"},
+                    headers=headers,
                 )
                 assert changed.status_code == 409
                 if priority == "normal":
@@ -1247,10 +1378,17 @@ async def test_public_priority_routes_survive_receipt_replay_and_redis_recovery(
             # Rebuild a lost delivery and a request accepted during a transport outage.
             await pool.delete(job_key_prefix + jobs["high"])
             await pool.zrem("queue:high", jobs["high"])
-            with patch.object(redis_queue, "enqueue", AsyncMock(side_effect=ConnectionError("offline"))):
-                offline = await client.post("/jobs", json={
-                    "url": "https://example.com/offline", "priority": "low", "reuse_cache": False,
-                })
+            with patch.object(
+                redis_queue, "enqueue", AsyncMock(side_effect=ConnectionError("offline"))
+            ):
+                offline = await client.post(
+                    "/jobs",
+                    json={
+                        "url": "https://example.com/offline",
+                        "priority": "low",
+                        "reuse_cache": False,
+                    },
+                )
                 assert offline.status_code == 202, offline.text
             await manager.recover_dispatches()
             await assert_priority(jobs["high"], "high")
@@ -1259,10 +1397,13 @@ async def test_public_priority_routes_survive_receipt_replay_and_redis_recovery(
             for keyed, priority in ((False, "critical"), (True, "low")):
                 payload = {
                     "urls": [f"https://example.com/batch-{keyed}-{n}" for n in range(2)],
-                    "priority": priority, "reuse_cache": False,
+                    "priority": priority,
+                    "reuse_cache": False,
                 }
                 response = await client.post(
-                    "/jobs/batch", json=payload, headers={"Idempotency-Key": "priority-batch"} if keyed else {},
+                    "/jobs/batch",
+                    json=payload,
+                    headers={"Idempotency-Key": "priority-batch"} if keyed else {},
                 )
                 assert response.status_code == 202, response.text
                 batch = response.json()
@@ -1278,8 +1419,13 @@ async def test_public_priority_routes_survive_receipt_replay_and_redis_recovery(
 
             for priority in ("normal", "high"):
                 payload = {
-                    "url": f"https://example.com/crawl-{priority}", "max_depth": 0, "max_pages": 1,
-                    "respect_robots_txt": False, "crawl_delay_ms": 0, "reuse_cache": False, "priority": priority,
+                    "url": f"https://example.com/crawl-{priority}",
+                    "max_depth": 0,
+                    "max_pages": 1,
+                    "respect_robots_txt": False,
+                    "crawl_delay_ms": 0,
+                    "reuse_cache": False,
+                    "priority": priority,
                 }
                 headers = {"Idempotency-Key": f"priority-crawl-{priority}"}
                 response = await client.post("/jobs/crawl", json=payload, headers=headers)
@@ -1287,7 +1433,9 @@ async def test_public_priority_routes_survive_receipt_replay_and_redis_recovery(
                 crawl_id = response.json()["crawl_id"]
                 repeated = await client.post("/jobs/crawl", json=payload, headers=headers)
                 assert repeated.status_code == 202 and repeated.json()["crawl_id"] == crawl_id
-                changed = await client.post("/jobs/crawl", json={**payload, "priority": "low"}, headers=headers)
+                changed = await client.post(
+                    "/jobs/crawl", json={**payload, "priority": "low"}, headers=headers
+                )
                 assert changed.status_code == 409
                 saved = CrawlStore(store).get(crawl_id, owner=owner)
                 assert saved is not None and saved.options.get("priority", "normal") == priority
@@ -1295,7 +1443,9 @@ async def test_public_priority_routes_survive_receipt_replay_and_redis_recovery(
                     while True:
                         response = await client.get(f"/crawl/{crawl_id}")
                         assert response.status_code == 200, response.text
-                        children = [row["job_id"] for row in response.json()["results"] if row.get("job_id")]
+                        children = [
+                            row["job_id"] for row in response.json()["results"] if row.get("job_id")
+                        ]
                         if children and store.fetch_dispatch(children[0], owner=owner) is not None:
                             break
                         await asyncio.sleep(0.02)
@@ -1312,9 +1462,14 @@ async def test_public_priority_routes_survive_receipt_replay_and_redis_recovery(
                     )
                     assert response.status_code == 202, response.text
                     await assert_priority(response.json()["new_job_id"], override or "high")
-            manifest = {"url": "https://example.com/manifest", "request_options": {
-                "url": "https://example.com/manifest", "priority": "critical", "reuse_cache": False,
-            }}
+            manifest = {
+                "url": "https://example.com/manifest",
+                "request_options": {
+                    "url": "https://example.com/manifest",
+                    "priority": "critical",
+                    "reuse_cache": False,
+                },
+            }
             for override in (None, "normal"):
                 body = {"manifest": manifest, **({"priority": override} if override else {})}
                 response = await client.post("/replay", json=body)
@@ -1323,7 +1478,9 @@ async def test_public_priority_routes_survive_receipt_replay_and_redis_recovery(
                 events = store.read_job_events(response.json()["id"], owner=owner)
                 assert events[-1]["event"] == "replay_request"
                 assert store.read_job_events(response.json()["id"], owner=None) == []
-            rejected = await client.post("/jobs", json={"url": "https://example.com/bad", "priority": "urgent"})
+            rejected = await client.post(
+                "/jobs", json={"url": "https://example.com/bad", "priority": "urgent"}
+            )
             assert rejected.status_code == 422
     finally:
         await crawler.shutdown()
@@ -1424,7 +1581,9 @@ async def test_api_redis_dispatch_recovers_admission_and_enforces_shared_capacit
 
 
 @pytest.mark.parametrize("case", ["legacy", "different-attempt", "normal-exit"])
-async def test_live_transport_receipts_are_not_reclaimed_with_a_free_writer(redis_queue, tmp_path, case):
+async def test_live_transport_receipts_are_not_reclaimed_with_a_free_writer(
+    redis_queue, tmp_path, case
+):
     from arq.constants import in_progress_key_prefix
     from app.jobs import JobManager
     from app.queue import capture_writer_lock
@@ -1463,11 +1622,21 @@ async def test_live_transport_receipts_are_not_reclaimed_with_a_free_writer(redi
         await store.aclose()
 
 
-@pytest.mark.parametrize(("boundary", "retries"), [
-    ("capture", 0), ("capture", 1), ("claim", 0), ("claim", 1), ("receipt", 0), ("receipt", 1),
-    ("receipt-repeat", 0),
-])
-async def test_replacement_recovers_only_a_dead_capture_attempt(redis_queue, tmp_path, monkeypatch, boundary, retries):
+@pytest.mark.parametrize(
+    ("boundary", "retries"),
+    [
+        ("capture", 0),
+        ("capture", 1),
+        ("claim", 0),
+        ("claim", 1),
+        ("receipt", 0),
+        ("receipt", 1),
+        ("receipt-repeat", 0),
+    ],
+)
+async def test_replacement_recovers_only_a_dead_capture_attempt(
+    redis_queue, tmp_path, monkeypatch, boundary, retries
+):
     from dataclasses import replace
     from datetime import datetime, timezone
 
@@ -1484,18 +1653,31 @@ async def test_replacement_recovers_only_a_dead_capture_attempt(redis_queue, tmp
     repeat_receipt = boundary == "receipt-repeat"
     if repeat_receipt:
         boundary = "receipt"
-    url = "https://example.com/worker-test" if boundary == "receipt" else "https://example.com/interrupted"
-    request = JobCreateRequest(url=url, profile_id="reading",
-                               viewport_width=704, semantic_post_enabled=True, reuse_cache=False)
+    url = (
+        "https://example.com/worker-test"
+        if boundary == "receipt"
+        else "https://example.com/interrupted"
+    )
+    request = JobCreateRequest(
+        url=url,
+        profile_id="reading",
+        viewport_width=704,
+        semantic_post_enabled=True,
+        reuse_cache=False,
+    )
     with queued_owner(owner):
         job_id = (await manager.create_job(request))["id"]
     await manager.shutdown()
     pool = await redis_queue.get_pool()
     key = in_progress_key_prefix + job_id
     calls = []
-    fixture = storage.Store(storage.StorageConfig(tmp_path / "replacement-input", tmp_path / "replacement.db"))
+    fixture = storage.Store(
+        storage.StorageConfig(tmp_path / "replacement-input", tmp_path / "replacement.db")
+    )
     try:
-        fixture.allocate_run(job_id="source", url=request.url, started_at=datetime.now(timezone.utc))
+        fixture.allocate_run(
+            job_id="source", url=request.url, started_at=datetime.now(timezone.utc)
+        )
         screenshot, _ = await _fake_runner(job_id="source", url=request.url, store=fixture)
     finally:
         await fixture.aclose()
@@ -1512,8 +1694,12 @@ async def test_replacement_recovers_only_a_dead_capture_attempt(redis_queue, tmp
     monkeypatch.setattr(jobs, "capture_tiles", capture)
     monkeypatch.setattr(jobs, "_run_ocr_pipeline", ocr)
     monkeypatch.setattr(storage, "build_store", lambda: storage.Store(config))
-    peer = create_arq_worker(replace(redis_queue.config, max_jobs=2, max_retries=retries),
-                             handle_signals=False, burst=True, poll_delay=0.02)
+    peer = create_arq_worker(
+        replace(redis_queue.config, max_jobs=2, max_retries=retries),
+        handle_signals=False,
+        burst=True,
+        poll_delay=0.02,
+    )
     receipt_writes = 0
     if repeat_receipt:
         from arq.worker import Worker
@@ -1539,10 +1725,15 @@ async def test_replacement_recovers_only_a_dead_capture_attempt(redis_queue, tmp
 
     monkeypatch.setattr(peer, "_start_capture_attempt", observe)
     child = await asyncio.create_subprocess_exec(
-        sys.executable, "-c", "import asyncio,sys; from pathlib import Path; "
+        sys.executable,
+        "-c",
+        "import asyncio,sys; from pathlib import Path; "
         "from tests.test_worker_queue import _run_fixture_worker; "
         "asyncio.run(_run_fixture_worker(int(sys.argv[1]), Path(sys.argv[2]), 2, sys.argv[3]))",
-        str(redis_queue.config.redis_port), str(tmp_path), boundary, cwd=Path(__file__).resolve().parents[1],
+        str(redis_queue.config.redis_port),
+        str(tmp_path),
+        boundary,
+        cwd=Path(__file__).resolve().parents[1],
     )
     service = None
     try:
@@ -1551,8 +1742,10 @@ async def test_replacement_recovers_only_a_dead_capture_attempt(redis_queue, tmp
                 assert child.returncode is None
                 if boundary != "capture" and (tmp_path / "at-boundary").exists():
                     break
-                if boundary == "capture" and any(e.get("snapshot", {}).get("state") == "NAVIGATING"
-                                                  for e in store.read_job_events(job_id, owner=owner)):
+                if boundary == "capture" and any(
+                    e.get("snapshot", {}).get("state") == "NAVIGATING"
+                    for e in store.read_job_events(job_id, owner=owner)
+                ):
                     break
                 await asyncio.sleep(0.05)
         original = await pool.get(key)
@@ -1578,7 +1771,9 @@ async def test_replacement_recovers_only_a_dead_capture_attempt(redis_queue, tmp
             if expected == "DONE":
                 assert "Invoice 7319." in store.read_markdown(job_id)
                 assert (await redis_queue.get_job_result(job_id))["job_id"] == job_id
-        states = [e.get("snapshot", {}).get("state") for e in store.read_job_events(job_id, owner=owner)]
+        states = [
+            e.get("snapshot", {}).get("state") for e in store.read_job_events(job_id, owner=owner)
+        ]
         assert [s for s in states if s in {"DONE", "FAILED", "CANCELLED"}] == [expected]
         assert await pool.zcard(peer.queue_name) == 0
     finally:
@@ -1593,7 +1788,10 @@ async def test_replacement_recovers_only_a_dead_capture_attempt(redis_queue, tmp
 
 @pytest.mark.parametrize("cancel_before_crash", [False, True])
 async def test_cancel_killed_redis_worker_releases_durable_capacity(
-    redis_queue, tmp_path, monkeypatch, cancel_before_crash,
+    redis_queue,
+    tmp_path,
+    monkeypatch,
+    cancel_before_crash,
 ):
     from dataclasses import replace
 
@@ -1605,31 +1803,39 @@ async def test_cancel_killed_redis_worker_releases_durable_capacity(
     from app.store import StorageConfig, Store
 
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
-    manager = JobManager(store=store, dispatch_queue=redis_queue, max_active_jobs=1, max_waiting_jobs=0)
+    manager = JobManager(
+        store=store, dispatch_queue=redis_queue, max_active_jobs=1, max_waiting_jobs=0
+    )
     monkeypatch.setattr(api, "JOB_MANAGER", manager)
     monkeypatch.setattr(api, "store", store)
     monkeypatch.setattr(api, "settings", replace(api.settings, REQUIRE_API_KEY=True))
     with store.session() as session:
         key, _ = create_api_key(session, name="worker", owner="worker-test")
     payload = {
-        "url": "https://example.com/interrupted", "profile_id": "reading",
-        "viewport_width": 704, "semantic_post_enabled": True, "reuse_cache": False,
+        "url": "https://example.com/interrupted",
+        "profile_id": "reading",
+        "viewport_width": 704,
+        "semantic_post_enabled": True,
+        "reuse_cache": False,
     }
     child = None
     try:
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=api.app), base_url="http://test",
+            transport=httpx.ASGITransport(app=api.app),
+            base_url="http://test",
             headers={api.settings.API_KEY_HEADER: key},
         ) as client:
             submitted = await client.post("/jobs", json=payload)
             assert submitted.status_code == 202, submitted.text
             job_id = submitted.json()["id"]
             child = await asyncio.create_subprocess_exec(
-                sys.executable, "-c",
+                sys.executable,
+                "-c",
                 "import asyncio,sys; from pathlib import Path; "
                 "from tests.test_worker_queue import _run_fixture_worker; "
                 "asyncio.run(_run_fixture_worker(int(sys.argv[1]), Path(sys.argv[2])))",
-                str(redis_queue.config.redis_port), str(tmp_path),
+                str(redis_queue.config.redis_port),
+                str(tmp_path),
                 cwd=Path(__file__).resolve().parents[1],
             )
             async with asyncio.timeout(30):
@@ -1668,9 +1874,10 @@ async def test_cancel_killed_redis_worker_releases_durable_capacity(
             assert final.json()["state"] == "CANCELLED"
             assert final.json()["error"] == reason["reason"]
             await manager.recover_dispatches()
-            states = [e.get("snapshot", {}).get("state") for e in store.read_job_events(
-                job_id, owner="owner:worker-test"
-            )]
+            states = [
+                e.get("snapshot", {}).get("state")
+                for e in store.read_job_events(job_id, owner="owner:worker-test")
+            ]
             assert states.count("CANCELLED") == 1
             assert (await client.post("/jobs", json=payload)).status_code == 202
     finally:

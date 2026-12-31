@@ -17,7 +17,13 @@ import mistune
 from PIL import Image, ImageDraw, ImageFont
 import pytest
 
-from app.citations import CitationError, _code_band, _literal_span_bounds, _ocr_line_band, inline_markdown_links
+from app.citations import (
+    CitationError,
+    _code_band,
+    _literal_span_bounds,
+    _ocr_line_band,
+    inline_markdown_links,
+)
 from app.stitch import stitch_markdown
 from app.tesseract import (
     TesseractError,
@@ -64,7 +70,11 @@ async def test_real_engine_reads_pages_blanks_and_rejects_missing_languages():
     assert "483 dollars" in text
     assert "\n\nAnother good line" in text
     recognized = await recognize_tile(
-        png(), executable="tesseract", language="eng", timeout_seconds=10, include_layout=True,
+        png(),
+        executable="tesseract",
+        language="eng",
+        timeout_seconds=10,
+        include_layout=True,
     )
     assert "Invoice number 7359" in recognized.markdown
     assert (recognized.layout["width"], recognized.layout["height"]) == (720, 340)
@@ -72,7 +82,11 @@ async def test_real_engine_reads_pages_blanks_and_rejects_missing_languages():
     assert 19 <= invoice["top"] < 45 and invoice["top"] + invoice["height"] < 75
     assert invoice["left"] >= 32 and invoice["width"] < 600
     empty = await recognize_tile(
-        png(blank=True), executable="tesseract", language="eng", timeout_seconds=10, include_layout=True,
+        png(blank=True),
+        executable="tesseract",
+        language="eng",
+        timeout_seconds=10,
+        include_layout=True,
     )
     assert empty.markdown == "" and empty.layout["lines"] == []
     assert not await recognize_tile(
@@ -93,11 +107,14 @@ def tsv(*rows: str) -> bytes:
     return (header + "\n1\t1\t0\t0\t0\t0\t0\t0\t720\t340\t-1\t\n" + "\n".join(rows) + "\n").encode()
 
 
-@pytest.mark.parametrize("ink,photo,gray", [
-    ((51, 102, 204), True, True),  # a link beside a dark photo
-    ((51, 102, 204), False, False),
-    ((0, 0, 0), False, False),
-])
+@pytest.mark.parametrize(
+    "ink,photo,gray",
+    [
+        ((51, 102, 204), True, True),  # a link beside a dark photo
+        ((51, 102, 204), False, False),
+        ((0, 0, 0), False, False),
+    ],
+)
 async def test_colored_text_is_read_beside_a_dark_photo(ink, photo, gray):
     if not shutil.which("tesseract"):
         pytest.skip("Optional local Tesseract unavailable")
@@ -110,7 +127,14 @@ async def test_colored_text_is_read_beside_a_dark_photo(ink, photo, gray):
         shades = random.Random(7)
         for x in range(700, 1200, 10):
             for y in range(0, 600, 10):
-                draw.rectangle((x, y, x + 9, y + 9), fill=(shades.randrange(10, 50), shades.randrange(50, 90), shades.randrange(60, 100)))
+                draw.rectangle(
+                    (x, y, x + 9, y + 9),
+                    fill=(
+                        shades.randrange(10, 50),
+                        shades.randrange(50, 90),
+                        shades.randrange(60, 100),
+                    ),
+                )
     out = BytesIO()
     page.save(out, "PNG")
     picture = out.getvalue()
@@ -130,16 +154,27 @@ async def test_colored_words_of_dark_code_are_read_on_a_light_page():
     draw.text((40, 30), "This function tells who may sail", font=font, fill="black")
     draw.rectangle((40, 100, 1000, 440), fill=(39, 40, 34))
     draw.rectangle((40, 260, 1000, 319), fill=(72, 77, 91))  # a marked line
-    for number, (keyword, rest) in enumerate([
-        ("export default function", "sail(crew) {"), ("const", "ready = crew.length"),
-        ("switch", "(ready) {"), ("return", "harbour"),
-    ]):
+    for number, (keyword, rest) in enumerate(
+        [
+            ("export default function", "sail(crew) {"),
+            ("const", "ready = crew.length"),
+            ("switch", "(ready) {"),
+            ("return", "harbour"),
+        ]
+    ):
         draw.text((80, 120 + 72 * number), keyword, font=font, fill=pink)
-        draw.text((100 + draw.textlength(keyword, font=font), 120 + 72 * number), rest, font=font, fill=white)
+        draw.text(
+            (100 + draw.textlength(keyword, font=font), 120 + 72 * number),
+            rest,
+            font=font,
+            fill=white,
+        )
     shades = random.Random(7)
     for x in range(1100, 1400, 10):
         for y in range(500, 900, 10):
-            draw.rectangle((x, y, x + 9, y + 9), fill=tuple(shades.randrange(0, 100) for _ in range(3)))
+            draw.rectangle(
+                (x, y, x + 9, y + 9), fill=tuple(shades.randrange(0, 100) for _ in range(3))
+            )
     out = BytesIO()
     page.save(out, "PNG")
     picture = out.getvalue()
@@ -173,10 +208,36 @@ async def test_paragraphs_with_dotted_or_dashed_lines_below_words_are_read():
                 below.append((x, top, end, top + 2))
             x = end + 12
 
-    write(40, 30, ("The", 0, 0), ("path", 2, 2), ("function expects at least two arguments, and the", 0, 0))
-    write(40, 74, ("harbour", 2, 2), ("function allows referencing", 0, 0), ("other", 2, 2), ("sailors. Whenever a boat", 0, 0))
-    write(40, 118, ("leaves, it chops off whatever part of the rope is", 0, 0), ("left", 2, 2), ("over.", 0, 0))
-    code = [("FROM", "crew"), ("WORKDIR", "boat"), ("ENV", "harbour"), ("RUN", "sail"), ("COPY", "ropes"), ("EXPOSE", "deck")]
+    write(
+        40,
+        30,
+        ("The", 0, 0),
+        ("path", 2, 2),
+        ("function expects at least two arguments, and the", 0, 0),
+    )
+    write(
+        40,
+        74,
+        ("harbour", 2, 2),
+        ("function allows referencing", 0, 0),
+        ("other", 2, 2),
+        ("sailors. Whenever a boat", 0, 0),
+    )
+    write(
+        40,
+        118,
+        ("leaves, it chops off whatever part of the rope is", 0, 0),
+        ("left", 2, 2),
+        ("over.", 0, 0),
+    )
+    code = [
+        ("FROM", "crew"),
+        ("WORKDIR", "boat"),
+        ("ENV", "harbour"),
+        ("RUN", "sail"),
+        ("COPY", "ropes"),
+        ("EXPOSE", "deck"),
+    ]
     for number, (keyword, rest) in enumerate(code):
         write(60, 360 + 60 * number, (keyword, 6, 4), (rest, 0, 0))
     draw.text((40, 200), "Chapter one .................... 7", font=font, fill="black")
@@ -206,8 +267,14 @@ async def test_lines_of_brackets_are_read_and_other_lone_signs_stay_as_they_are(
     if not shutil.which("tesseract"):
         pytest.skip("Optional local Tesseract unavailable")
     code = [
-        (0, "function leave(boat) {"), (1, "if (boat.ready) {"), (2, "boat.sail();"), (1, "}"), (0, "}"),
-        (0, "crew.forEach((sailor) => {"), (1, "sailor.wave();"), (0, "});"),
+        (0, "function leave(boat) {"),
+        (1, "if (boat.ready) {"),
+        (2, "boat.sail();"),
+        (1, "}"),
+        (0, "}"),
+        (0, "crew.forEach((sailor) => {"),
+        (1, "sailor.wave();"),
+        (0, "});"),
     ]
     page = Image.new("RGB", (1400, 900), "white")
     draw = ImageDraw.Draw(page)
@@ -222,7 +289,11 @@ async def test_lines_of_brackets_are_read_and_other_lone_signs_stay_as_they_are(
     out = BytesIO()
     page.save(out, "PNG")
     found = await recognize_tile(
-        out.getvalue(), executable="tesseract", language="eng", timeout_seconds=30, include_layout=True,
+        out.getvalue(),
+        executable="tesseract",
+        language="eng",
+        timeout_seconds=30,
+        include_layout=True,
     )
     lines = [(line["left"], recognized_text(line["text"])) for line in found.layout["lines"]]
     left = [text for x, text in lines if x < 700]
@@ -238,39 +309,65 @@ def test_signs_are_only_taken_over_if_they_are_brackets_and_apart_from_the_text(
         {"text": text, "left": 40, "top": top, "width": 200, "height": height, "words": [[40, 200]]}
         for text, top in (("sail\\(\\)", 40), ("3", 80), ("wave\\(\\)", 200))
     ]
-    before = TesseractResult("sail\\(\\)\n3\n\nwave\\(\\)", {
-        "schema": "mdwb.ocr-layout.v1", "width": 400, "height": 300, "lines": lines,
-    })
+    before = TesseractResult(
+        "sail\\(\\)\n3\n\nwave\\(\\)",
+        {
+            "schema": "mdwb.ocr-layout.v1",
+            "width": 400,
+            "height": 300,
+            "lines": lines,
+        },
+    )
     sheet = png()  # Only its size counts here.
 
     def words(*found):
-        return tsv(*(
-            f"5\t1\t1\t1\t{number}\t1\t{left}\t{top}\t{width}\t20\t90\t{text}"
-            for number, (left, top, width, text) in enumerate(found, 1)
-        ))
+        return tsv(
+            *(
+                f"5\t1\t1\t1\t{number}\t1\t{left}\t{top}\t{width}\t20\t90\t{text}"
+                for number, (left, top, width, text) in enumerate(found, 1)
+            )
+        )
 
     signs = [
         _Sign((20, 80, 30, 105), 1, missed=False, place=(300, 10, 310, 60)),
         _Sign((20, 120, 30, 145), 1, missed=True, place=(300, 70, 310, 120)),
         _Sign((20, 240, 30, 265), 2, missed=True, place=(300, 130, 310, 180)),
     ]
-    after = _add_brackets(before, words((300, 20, 10, "}"), (300, 80, 10, "]"), (298, 140, 12, "}")), sheet, signs)
+    after = _add_brackets(
+        before, words((300, 20, 10, "}"), (300, 80, 10, "]"), (298, 140, 12, "}")), sheet, signs
+    )
     assert after.markdown == "sail\\(\\)\n}\n\\]\n\nwave\\(\\)\n}"
     assert [line["top"] for line in after.layout["lines"]] == [40, 80, 120, 200, 240]
     # A digit stays, and a word that begins in the text before the sign may hold a bracket of that text.
-    assert _add_brackets(before, words((300, 20, 10, "3"), (250, 80, 60, "x)}"), (300, 140, 10, "a")), sheet, signs) is before
+    assert (
+        _add_brackets(
+            before,
+            words((300, 20, 10, "3"), (250, 80, 60, "x)}"), (300, 140, 10, "a")),
+            sheet,
+            signs,
+        )
+        is before
+    )
 
 
 def test_tsv_preserves_reading_order_paragraphs_literal_text_and_word_union():
-    result = _parse_tsv(tsv(
-        "5\t1\t1\t1\t1\t1\t32\t19\t180\t30\t95.2\tInvoice",
-        "5\t1\t1\t1\t1\t2\t225\t20\t90\t28\t87\t7359",
-        "5\t1\t1\t1\t2\t1\t32\t70\t180\t30\t90\t**total**",
-        "5\t1\t2\t1\t1\t1\t32\t220\t180\t30\t90\t# Heading",
-    ), 720, 340)
+    result = _parse_tsv(
+        tsv(
+            "5\t1\t1\t1\t1\t1\t32\t19\t180\t30\t95.2\tInvoice",
+            "5\t1\t1\t1\t1\t2\t225\t20\t90\t28\t87\t7359",
+            "5\t1\t1\t1\t2\t1\t32\t70\t180\t30\t90\t**total**",
+            "5\t1\t2\t1\t1\t1\t32\t220\t180\t30\t90\t# Heading",
+        ),
+        720,
+        340,
+    )
     assert result.markdown == "Invoice 7359\n\\*\\*total\\*\\*\n\n\\# Heading"
     assert result.layout["lines"][0] == {
-        "text": "Invoice 7359", "left": 32, "top": 19, "width": 283, "height": 30,
+        "text": "Invoice 7359",
+        "left": 32,
+        "top": 19,
+        "width": 283,
+        "height": 30,
         "words": [[32, 180, 95], [225, 90, 87]],
     }
     validate_layout(result.layout, result.markdown)
@@ -282,8 +379,14 @@ def test_tsv_preserves_reading_order_paragraphs_literal_text_and_word_union():
     # Captures from before words had it don't say how sure Tesseract was.
     validate_layout(with_words([[32, 180], [225, 90]]), result.markdown)
     for words in (
-        [[32, 180]], [[31, 180], [225, 90]], [[32, 180], [225, 91]], [[32, 0], [225, 90]], [[32], [225, 90]], "ab",
-        [[32, 180, 95.5], [225, 90, 87]], [[32, 180, 95, 1], [225, 90, 87]],
+        [[32, 180]],
+        [[31, 180], [225, 90]],
+        [[32, 180], [225, 91]],
+        [[32, 0], [225, 90]],
+        [[32], [225, 90]],
+        "ab",
+        [[32, 180, 95.5], [225, 90, 87]],
+        [[32, 180, 95, 1], [225, 90, 87]],
     ):
         with pytest.raises(TesseractError, match="evidence"):
             validate_layout(with_words(words), result.markdown)
@@ -294,16 +397,19 @@ def test_tsv_preserves_reading_order_paragraphs_literal_text_and_word_union():
         validate_layout(result.layout, "An unrelated transcription")
 
 
-@pytest.mark.parametrize("row", [
-    "5\t1\t1\t1\t1\t1\t700\t19\t180\t30\t90\toutside",
-    "5\t1\t1\t1\t1\t1\t32\t330\t180\t30\t90\toutside",
-    "5\t1\t1\t1\t1\t1\t-1\t19\t180\t30\t90\tnegative",
-    "5\t1\t1\t1\t1\t1\t32\t19\t180\t30\tnan\tinvalid",
-    "5\t2\t1\t1\t1\t1\t32\t19\t180\t30\t90\twrong page",
-    "5\t1\t0\t1\t1\t1\t32\t19\t180\t30\t90\tno block",
-    "5\t1\t1\t1\t1\t1\t32\t19\t180\t30\t90\tbad\tcolumn",
-    "unexpected columns",
-])
+@pytest.mark.parametrize(
+    "row",
+    [
+        "5\t1\t1\t1\t1\t1\t700\t19\t180\t30\t90\toutside",
+        "5\t1\t1\t1\t1\t1\t32\t330\t180\t30\t90\toutside",
+        "5\t1\t1\t1\t1\t1\t-1\t19\t180\t30\t90\tnegative",
+        "5\t1\t1\t1\t1\t1\t32\t19\t180\t30\tnan\tinvalid",
+        "5\t2\t1\t1\t1\t1\t32\t19\t180\t30\t90\twrong page",
+        "5\t1\t0\t1\t1\t1\t32\t19\t180\t30\t90\tno block",
+        "5\t1\t1\t1\t1\t1\t32\t19\t180\t30\t90\tbad\tcolumn",
+        "unexpected columns",
+    ],
+)
 def test_tsv_rejects_invalid_or_out_of_bounds_evidence(row):
     with pytest.raises(TesseractError):
         _parse_tsv(tsv(row), 720, 340)
@@ -313,16 +419,32 @@ def test_tsv_refuses_conflicting_pages_and_reused_line_identifiers():
     with pytest.raises(TesseractError, match="dimensions"):
         _parse_tsv(tsv(), 721, 340)
     with pytest.raises(TesseractError, match="order"):
-        _parse_tsv(tsv(
-            "5\t1\t1\t1\t1\t1\t32\t19\t180\t30\t90\tfirst",
-            "5\t1\t1\t1\t2\t1\t32\t70\t180\t30\t90\tsecond",
-            "5\t1\t1\t1\t1\t2\t225\t19\t90\t30\t90\treordered",
-        ), 720, 340)
+        _parse_tsv(
+            tsv(
+                "5\t1\t1\t1\t1\t1\t32\t19\t180\t30\t90\tfirst",
+                "5\t1\t1\t1\t2\t1\t32\t70\t180\t30\t90\tsecond",
+                "5\t1\t1\t1\t1\t2\t225\t19\t90\t30\t90\treordered",
+            ),
+            720,
+            340,
+        )
 
 
 def test_code_gets_back_every_character_that_was_escaped():
     chosen = random.Random(7)
-    parts = [*r"\`*_[]~|#+-=.):;&<>@$!(){}'" + '"', "&lt;", "&#46;", "$$", "http://", "www.", "1.", "2)", "a", " ", "\n"]
+    parts = [
+        *r"\`*_[]~|#+-=.):;&<>@$!(){}'" + '"',
+        "&lt;",
+        "&#46;",
+        "$$",
+        "http://",
+        "www.",
+        "1.",
+        "2)",
+        "a",
+        " ",
+        "\n",
+    ]
     for _ in range(3000):
         text = "".join(chosen.choices(parts, k=chosen.randint(1, 12)))
         markdown = _literal_markdown(text.encode())
@@ -330,11 +452,15 @@ def test_code_gets_back_every_character_that_was_escaped():
 
 
 def test_ocr_line_citation_requires_unique_literal_text_and_verified_geometry():
-    result = _parse_tsv(tsv(
-        "5\t1\t1\t1\t1\t1\t32\t19\t360\t30\t95\thttps://example.test",
-        "5\t1\t1\t1\t2\t1\t32\t70\t180\t30\t90\tTotal 58",
-        "5\t1\t2\t1\t1\t1\t32\t220\t180\t30\t90\tTotal 58",
-    ), 720, 340)
+    result = _parse_tsv(
+        tsv(
+            "5\t1\t1\t1\t1\t1\t32\t19\t360\t30\t95\thttps://example.test",
+            "5\t1\t1\t1\t2\t1\t32\t70\t180\t30\t90\tTotal 58",
+            "5\t1\t2\t1\t1\t1\t32\t220\t180\t30\t90\tTotal 58",
+        ),
+        720,
+        340,
+    )
     tile = {"index": 0, "sha256": "a" * 64, "width": 720, "height": 340}
     layout: dict[str, Any] = {"tile_index": 0, "tile_sha256": tile["sha256"], **result.layout}
     assert _ocr_line_band("example.test", tile, [layout]) == (19, 49)
@@ -351,12 +477,16 @@ def test_ocr_line_citation_requires_unique_literal_text_and_verified_geometry():
         _ocr_line_band("example.test", tile, [{**layout, "tile_sha256": "b" * 64}])
     assert mismatch.value.code == "source_mismatch"
     # Code is written without escapes and with its indentation.
-    code = _parse_tsv(tsv(
-        "5\t1\t1\t1\t1\t1\t32\t19\t100\t30\t95\trow_ids[0]",
-        "5\t1\t1\t1\t1\t2\t200\t19\t100\t30\t95\t=",
-        "5\t1\t1\t1\t1\t3\t320\t19\t100\t30\t95\t<none>",
-        "5\t1\t1\t1\t2\t1\t32\t70\t180\t30\t90\treturn",
-    ), 720, 340)
+    code = _parse_tsv(
+        tsv(
+            "5\t1\t1\t1\t1\t1\t32\t19\t100\t30\t95\trow_ids[0]",
+            "5\t1\t1\t1\t1\t2\t200\t19\t100\t30\t95\t=",
+            "5\t1\t1\t1\t1\t3\t320\t19\t100\t30\t95\t<none>",
+            "5\t1\t1\t1\t2\t1\t32\t70\t180\t30\t90\treturn",
+        ),
+        720,
+        340,
+    )
     layout = {"tile_index": 0, "tile_sha256": tile["sha256"], **code.layout}
     assert _ocr_line_band("    row_ids[0]   = <none>", tile, [layout], code=True) == (19, 49)
     assert _ocr_line_band("row_ids[0] = <none>", tile, [layout]) is None
@@ -364,41 +494,68 @@ def test_ocr_line_citation_requires_unique_literal_text_and_verified_geometry():
     assert _ocr_line_band("<none>\nraise", tile, [layout], code=True) is None
     assert _ocr_line_band("&lt;none", tile, [layout], code=True) is None
     # Lines of code from the page have the place the page gives them.
-    located = {**tile, "source_y_offset": 1000, "viewport_y_offset": 900, "scale_y": 1, "device_scale_factor": 2, "height": 340}
+    located = {
+        **tile,
+        "source_y_offset": 1000,
+        "viewport_y_offset": 900,
+        "scale_y": 1,
+        "device_scale_factor": 2,
+        "height": 340,
+    }
     box = {
-        "css_box": {"x": 0, "y": 1010, "width": 300, "height": 160}, "viewport_y_offset": 0, "last_viewport_y_offset": 900,
+        "css_box": {"x": 0, "y": 1010, "width": 300, "height": 160},
+        "viewport_y_offset": 0,
+        "last_viewport_y_offset": 900,
         "lines": [
-            [10, 0, 90, 15, "if ready:"], [30, 20, 90, 15, '    say("on")'], [30, 40, 90, 15, '    say("on")  # twice'],
+            [10, 0, 90, 15, "if ready:"],
+            [30, 20, 90, 15, '    say("on")'],
+            [30, 40, 90, 15, '    say("on")  # twice'],
             [10, 200, 90, 15, "below this tile"],
         ],
     }
     assert _code_band('ready:\n    say("on")', located, [box]) == (20, 90)
     assert _code_band("say( 'on' )", located, [box]) is None
-    assert _code_band("# twice", located, [box, dict(box)]) == (100, 130)  # The same place, noted twice.
+    assert _code_band("# twice", located, [box, dict(box)]) == (
+        100,
+        130,
+    )  # The same place, noted twice.
     for span, other in (
         ('say("on")', box),  # It is there twice.
-        ("below this tile", box), ("# twice", {**box, "last_viewport_y_offset": 800}),  # not in this screenshot
-        ("# twice", {**box, "lines": [["10", 0, 90, 15, "# twice"]]}), ("# twice", {**box, "lines": None}),
+        ("below this tile", box),
+        ("# twice", {**box, "last_viewport_y_offset": 800}),  # not in this screenshot
+        ("# twice", {**box, "lines": [["10", 0, 90, 15, "# twice"]]}),
+        ("# twice", {**box, "lines": None}),
     ):
         assert _code_band(span, located, [other]) is None, span
     # A quotation from a wrapped paragraph covers its lines, also when a divided word was joined.
-    prose = _parse_tsv(tsv(
-        "5\t1\t1\t1\t1\t1\t32\t19\t360\t30\t95\tThe pier lease ends on the se-",
-        "5\t1\t1\t1\t2\t1\t32\t70\t180\t30\t90\tcond of May",
-        "5\t1\t1\t1\t3\t1\t32\t120\t180\t30\t90\tunless renewed.",
-        "5\t1\t2\t1\t1\t1\t32\t220\t180\t30\t90\tcond of May",
-        "5\t1\t2\t1\t2\t1\t32\t270\t180\t30\t90\tunless cancelled.",
-    ), 720, 340)
+    prose = _parse_tsv(
+        tsv(
+            "5\t1\t1\t1\t1\t1\t32\t19\t360\t30\t95\tThe pier lease ends on the se-",
+            "5\t1\t1\t1\t2\t1\t32\t70\t180\t30\t90\tcond of May",
+            "5\t1\t1\t1\t3\t1\t32\t120\t180\t30\t90\tunless renewed.",
+            "5\t1\t2\t1\t1\t1\t32\t220\t180\t30\t90\tcond of May",
+            "5\t1\t2\t1\t2\t1\t32\t270\t180\t30\t90\tunless cancelled.",
+        ),
+        720,
+        340,
+    )
     layout = {"tile_index": 0, "tile_sha256": tile["sha256"], **prose.layout}
     assert _ocr_line_band("ends on the second of May", tile, [layout]) == (19, 100)
-    assert _ocr_line_band("lease ends on the second of May unless renewed", tile, [layout]) == (19, 150)
+    assert _ocr_line_band("lease ends on the second of May unless renewed", tile, [layout]) == (
+        19,
+        150,
+    )
     assert _ocr_line_band("of May unless", tile, [layout]) is None  # It is there twice.
     assert _ocr_line_band("ends on the third of May", tile, [layout]) is None
     # The Markdown separates words as the page does, the recognized line can differ.
-    spaced = _parse_tsv(tsv(
-        "5\t1\t1\t1\t1\t1\t32\t19\t360\t30\t95\tacitizen of Denmark",
-        "5\t1\t1\t1\t2\t1\t32\t70\t180\t30\t90\ta citizen of Poland",
-    ), 720, 340)
+    spaced = _parse_tsv(
+        tsv(
+            "5\t1\t1\t1\t1\t1\t32\t19\t360\t30\t95\tacitizen of Denmark",
+            "5\t1\t1\t1\t2\t1\t32\t70\t180\t30\t90\ta citizen of Poland",
+        ),
+        720,
+        340,
+    )
     layout = {"tile_index": 0, "tile_sha256": tile["sha256"], **spaced.layout}
     assert _ocr_line_band("a citizen of Denmark", tile, [layout]) == (19, 49)
     assert _ocr_line_band("a citizen of", tile, [layout]) is None  # It is there twice as well.

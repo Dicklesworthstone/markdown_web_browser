@@ -427,7 +427,9 @@ def test_native_policy_selects_provider_over_local_backend(alias, provider, mode
     "provider,model",
     [("openai", "gpt-6-luna"), ("anthropic", "claude-haiku-5-5"), ("gemini", "gemini-4-hydrogen")],
 )
-def test_native_environment_defaults_and_secret_free_metadata(tmp_path, monkeypatch, provider, model):
+def test_native_environment_defaults_and_secret_free_metadata(
+    tmp_path, monkeypatch, provider, model
+):
     from app.settings import get_settings
 
     config = tmp_path / "native.env"
@@ -504,7 +506,11 @@ async def test_native_policy_and_mandatory_focr_keep_distinct_routing(alias, pro
     assert local.ocr.model == "unlimited-ocr"
     assert local.ocr.min_concurrency == local.ocr.max_concurrency == 1
     assert resolve_ocr_backend_defaults(local.ocr) == (
-        "focr", "focr-batch", "cpu", ("focr",), "franken_ocr",
+        "focr",
+        "focr-batch",
+        "cpu",
+        ("focr",),
+        "franken_ocr",
     )
     assert resolve_ocr_backend(local).backend_id == "focr"
     assert resolve_ocr_backend_defaults(replace(local.ocr, remote_provider=provider))[0] == "focr"

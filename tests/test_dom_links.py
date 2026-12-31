@@ -16,9 +16,12 @@ from app.dom_links import (
 
 def test_observed_links_keep_their_original_targets_and_anchor_metadata() -> None:
     first = {
-        "tag": "a", "text": "Read more", "href": "article",
+        "tag": "a",
+        "text": "Read more",
+        "href": "article",
         "resolved_href": "https://example.com/first/article",
-        "document_url": "https://example.com/feed", "rel": "NoFollow noopener",
+        "document_url": "https://example.com/feed",
+        "rel": "NoFollow noopener",
         "target": "_blank",
     }
     links = extract_links_from_dom_boxes(
@@ -52,12 +55,16 @@ def test_observed_fragments_use_the_document_url_at_observation_time() -> None:
     links = extract_links_from_dom_boxes(
         [
             {
-                "tag": "a", "text": "Local", "href": "#local",
+                "tag": "a",
+                "text": "Local",
+                "href": "#local",
                 "document_url": "https://example.com/earlier#top",
                 "resolved_href": "https://example.com/earlier#local",
             },
             {
-                "tag": "a", "text": "Another document via base", "href": "#remote",
+                "tag": "a",
+                "text": "Another document via base",
+                "href": "#remote",
                 "document_url": "https://example.com/earlier",
                 "resolved_href": "https://example.com/other#remote",
             },
@@ -69,8 +76,11 @@ def test_observed_fragments_use_the_document_url_at_observation_time() -> None:
     )
 
     assert [link.href for link in links] == [
-        "#local", "https://example.com/other#remote", "#legacy",
-        "mailto:help@example.com", "tel:+15551234",
+        "#local",
+        "https://example.com/other#remote",
+        "#legacy",
+        "mailto:help@example.com",
+        "tel:+15551234",
     ]
 
 
@@ -83,13 +93,21 @@ def test_hash_routes_keep_their_observed_document_and_html_base() -> None:
         base_url=document,
     )
     assert [link.href for link in links] == ["https://example.com/manual/#/intro", "#section"]
-    observed = extract_links_from_dom_boxes([
-        {"tag": "a", "href": "#!article", "document_url": document,
-         "resolved_href": "https://example.com/start#!article"},
-        {"tag": "a", "href": "#/older", "document_url": "https://example.com/old"},
-    ], base_url="https://example.com/current")
+    observed = extract_links_from_dom_boxes(
+        [
+            {
+                "tag": "a",
+                "href": "#!article",
+                "document_url": document,
+                "resolved_href": "https://example.com/start#!article",
+            },
+            {"tag": "a", "href": "#/older", "document_url": "https://example.com/old"},
+        ],
+        base_url="https://example.com/current",
+    )
     assert [link.href for link in observed] == [
-        "https://example.com/start#!article", "https://example.com/old#/older",
+        "https://example.com/start#!article",
+        "https://example.com/old#/older",
     ]
 
 
@@ -103,28 +121,52 @@ def test_incomplete_http_links_do_not_discard_valid_anchors_and_forms() -> None:
         base_url="https://example.com/",
     )
     assert {item.href for item in links} == {
-        "https://example.com/first", "https://example.com/search", "https://example.com/last",
+        "https://example.com/first",
+        "https://example.com/search",
+        "https://example.com/last",
     }
 
 
-@pytest.mark.parametrize("resolved", [
-    None, "", "relative", "javascript:alert(1)", "data:text/plain,hello",
-    "vbscript:run()", "https://", "https://[", "https://example.com/a\nb",
-    "https://example.com/" + "a" * 16_384,
-])
+@pytest.mark.parametrize(
+    "resolved",
+    [
+        None,
+        "",
+        "relative",
+        "javascript:alert(1)",
+        "data:text/plain,hello",
+        "vbscript:run()",
+        "https://",
+        "https://[",
+        "https://example.com/a\nb",
+        "https://example.com/" + "a" * 16_384,
+    ],
+)
 def test_observed_invalid_targets_cannot_fall_back_to_an_invented_link(resolved) -> None:
-    assert extract_links_from_dom_boxes(
-        [{"tag": "a", "text": "Looks valid", "href": "/valid", "resolved_href": resolved}],
-        base_url="https://example.com/",
-    ) == []
+    assert (
+        extract_links_from_dom_boxes(
+            [{"tag": "a", "text": "Looks valid", "href": "/valid", "resolved_href": resolved}],
+            base_url="https://example.com/",
+        )
+        == []
+    )
 
 
 @pytest.mark.parametrize("raw", ["#a\nb", "#" + "a" * 16_384])
 def test_invalid_raw_fragment_cannot_replace_a_valid_resolved_target(raw: str) -> None:
-    assert extract_links_from_dom_boxes([{
-        "tag": "a", "href": raw, "resolved_href": "https://example.com/#safe",
-        "document_url": "https://example.com/",
-    }]) == []
+    assert (
+        extract_links_from_dom_boxes(
+            [
+                {
+                    "tag": "a",
+                    "href": raw,
+                    "resolved_href": "https://example.com/#safe",
+                    "document_url": "https://example.com/",
+                }
+            ]
+        )
+        == []
+    )
 
 
 def test_extract_links_from_markdown_parses_basic_links() -> None:
@@ -225,17 +267,25 @@ def test_dom_overlay_coordinates_preserve_the_recorded_space() -> None:
     css, physical = overlays_from_dom_boxes(boxes)
 
     assert (css.y, css.height, css.x, css.width, css.coordinate_space) == (
-        650, 40, 12, 100, "css_document"
+        650,
+        40,
+        12,
+        100,
+        "css_document",
     )
     assert (physical.y, physical.height, physical.x, physical.width, physical.coordinate_space) == (
-        1300, 80, 24, 200, "screenshot_document"
+        1300,
+        80,
+        24,
+        200,
+        "screenshot_document",
     )
 
 
 def test_dom_snapshot_never_mixes_css_positions_with_physical_heights() -> None:
     overlays = extract_dom_text_overlays(
         '<h2 data-mdwb-css-y="650" data-mdwb-src-y="1300" data-mdwb-src-h="80">'
-        'Incomplete CSS box</h2>'
+        "Incomplete CSS box</h2>"
     )
 
     assert len(overlays) == 1
@@ -286,7 +336,9 @@ def test_extract_links_from_dom_resolves_relative_urls_and_appends_links_appendi
     ]
 
     # OCR emitted placeholder [Getting Started](Getting Started) and relative [Pricing](pricing.html)
-    raw_md = "# Welcome\n\nRead [Getting Started](Getting-Started) or check [Pricing](pricing.html)."
+    raw_md = (
+        "# Welcome\n\nRead [Getting Started](Getting-Started) or check [Pricing](pricing.html)."
+    )
     resolved_md = resolve_markdown_links(
         raw_md,
         base_url="https://example.com/guide/index.html",
@@ -304,27 +356,52 @@ def test_extract_links_from_dom_resolves_relative_urls_and_appends_links_appendi
     final_md = append_links_appendix(resolved_md, blended)
 
     assert "## Links Appendix" in final_md
-    assert "<!-- links-appendix: total=2, matched=2, mismatched=0, dom_only=0, ocr_only=0 -->" in final_md
-    assert "- [Getting Started](https://example.com/docs/getting-started) — source: DOM+OCR (✓)" in final_md
-
+    assert (
+        "<!-- links-appendix: total=2, matched=2, mismatched=0, dom_only=0, ocr_only=0 -->"
+        in final_md
+    )
+    assert (
+        "- [Getting Started](https://example.com/docs/getting-started) — source: DOM+OCR (✓)"
+        in final_md
+    )
 
 
 def test_capture_only_rewrites_actual_link_destinations_and_preserves_bytes() -> None:
     from app.dom_links import resolve_and_extract_markdown_links
 
-    document = "\r\n".join([
-        "See [**Report**](<annual (final).pdf> 'source title') and [units](data_(v2).csv).",
-        "", "``[`code`](inert.csv)`` and \\[escaped](ignored.csv).",
-        "", "    [indented](no.md)",
-        "", "> ~~~~md", "> [fenced](none.md)", "> ~~~", "> [still fenced](none-2.md)", "> ~~~~",
-        "", "<!-- [comment](ghost.md) -->",
-        "", "<div>", "[HTML block](hidden.md)", "</div>",
-        "", "![image](cover.png)", "",
-    ])
-    expected = document.replace("<annual (final).pdf>", "<https://site.example/annual%20(final).pdf>").replace(
-        "(data_(v2).csv)", r"(https://site.example/data_\(v2\).csv)",
+    document = "\r\n".join(
+        [
+            "See [**Report**](<annual (final).pdf> 'source title') and [units](data_(v2).csv).",
+            "",
+            "``[`code`](inert.csv)`` and \\[escaped](ignored.csv).",
+            "",
+            "    [indented](no.md)",
+            "",
+            "> ~~~~md",
+            "> [fenced](none.md)",
+            "> ~~~",
+            "> [still fenced](none-2.md)",
+            "> ~~~~",
+            "",
+            "<!-- [comment](ghost.md) -->",
+            "",
+            "<div>",
+            "[HTML block](hidden.md)",
+            "</div>",
+            "",
+            "![image](cover.png)",
+            "",
+        ]
     )
-    resolved, records = resolve_and_extract_markdown_links(document, base_url="https://site.example/")
+    expected = document.replace(
+        "<annual (final).pdf>", "<https://site.example/annual%20(final).pdf>"
+    ).replace(
+        "(data_(v2).csv)",
+        r"(https://site.example/data_\(v2\).csv)",
+    )
+    resolved, records = resolve_and_extract_markdown_links(
+        document, base_url="https://site.example/"
+    )
     assert resolved == expected
     assert [(record.text, record.href) for record in records] == [
         ("Report", "https://site.example/annual%20(final).pdf"),
@@ -337,16 +414,20 @@ def test_same_label_anchors_resolve_by_observed_href_and_refuse_ambiguous_placeh
 
     base = "https://site.example/manual/"
     dom = extract_links_from_dom(
-        '<base href="/catalog/"><a href="apple">Read more</a><a href="pear">Read more</a>', base_url=base,
+        '<base href="/catalog/"><a href="apple">Read more</a><a href="pear">Read more</a>',
+        base_url=base,
     )
     source = "[Read more](pear), [Read more](apple), [Read more](./plum), [Read more](Read-more)"
     markdown, records = resolve_and_extract_markdown_links(source, dom_links=dom, base_url=base)
     assert [record.href for record in records] == [
-        "https://site.example/catalog/pear", "https://site.example/catalog/apple",
+        "https://site.example/catalog/pear",
+        "https://site.example/catalog/apple",
         "https://site.example/manual/plum",
     ]
     assert markdown.endswith("[Read more](Read-more)")
-    assert "catalog/apple" in markdown and markdown.index("catalog/pear") < markdown.index("catalog/apple")
+    assert "catalog/apple" in markdown and markdown.index("catalog/pear") < markdown.index(
+        "catalog/apple"
+    )
 
 
 def test_observed_href_preserves_spaces_and_query_delimiters() -> None:
@@ -354,11 +435,20 @@ def test_observed_href_preserves_spaces_and_query_delimiters() -> None:
 
     href = "annual report?kind=A&fee=$5"
     target = "https://site.example/catalog/annual%20report?kind=A&fee=$5"
-    observed = extract_links_from_dom_boxes([{
-        "tag": "a", "text": "Download", "href": href, "resolved_href": target,
-    }])
+    observed = extract_links_from_dom_boxes(
+        [
+            {
+                "tag": "a",
+                "text": "Download",
+                "href": href,
+                "resolved_href": target,
+            }
+        ]
+    )
     markdown, records = resolve_and_extract_markdown_links(
-        f'[Download](<{href}> "CSV")', dom_links=observed, base_url="https://site.example/manual/",
+        f'[Download](<{href}> "CSV")',
+        dom_links=observed,
+        base_url="https://site.example/manual/",
     )
     assert markdown == f'[Download](<{target}> "CSV")'
     assert [record.href for record in records] == [target]
@@ -372,7 +462,9 @@ def test_literal_appendix_does_not_suppress_real_appendix_or_reharvest_it() -> N
     saved = append_links_appendix(article, records)
     assert saved.startswith(article + "\n\n## Links Appendix\n")
     assert append_links_appendix(saved, records) == saved
-    assert [record.href for record in extract_links_from_markdown(saved)] == ["https://site.example/"]
+    assert [record.href for record in extract_links_from_markdown(saved)] == [
+        "https://site.example/"
+    ]
 
 
 def test_crawl_only_follows_links_rendered_inside_one_markdown_block() -> None:
@@ -389,7 +481,12 @@ def test_crawl_only_follows_links_rendered_inside_one_markdown_block() -> None:
     )
     resolved, records = resolve_and_extract_markdown_links(source, base_url="https://example.org/")
     expected = source
-    targets = [("Real", "heading"), ("valid quote", "quoted"), ("valid item", "listed"), ("soft wrap", "wrapped")]
+    targets = [
+        ("Real", "heading"),
+        ("valid quote", "quoted"),
+        ("valid item", "listed"),
+        ("soft wrap", "wrapped"),
+    ]
     for _, href in targets:
         expected = expected.replace(f"({href})", f"(https://example.org/{href})")
     assert resolved == expected
@@ -401,17 +498,29 @@ def test_crawl_only_follows_links_rendered_inside_one_markdown_block() -> None:
 def test_used_reference_definitions_rewrite_once_and_keep_source_order_and_titles() -> None:
     from app.dom_links import resolve_and_extract_markdown_links
 
-    source = "\r\n".join([
-        "[before]: ../first", "",
-        "[**First**][BEFORE], [Named][], [Named], and [second use][named].",
-        "An [ordinary](inline) link and [Nested][inside] follow.",
-        "", '> [inside]: files/v2_(final).pdf "keep me"',
-        "", '[named]: <annual report.pdf> "original title"',
-        "", "[named]: ignored-duplicate", "[unused]: unused", "[image]: only-image.png",
-        "", "![image][] and `[literal][unused]` and [undefined].",
-        "", "## Links Appendix", "<!-- links-appendix: total=1 -->",
-        "- [generated][unused]", "",
-    ])
+    source = "\r\n".join(
+        [
+            "[before]: ../first",
+            "",
+            "[**First**][BEFORE], [Named][], [Named], and [second use][named].",
+            "An [ordinary](inline) link and [Nested][inside] follow.",
+            "",
+            '> [inside]: files/v2_(final).pdf "keep me"',
+            "",
+            '[named]: <annual report.pdf> "original title"',
+            "",
+            "[named]: ignored-duplicate",
+            "[unused]: unused",
+            "[image]: only-image.png",
+            "",
+            "![image][] and `[literal][unused]` and [undefined].",
+            "",
+            "## Links Appendix",
+            "<!-- links-appendix: total=1 -->",
+            "- [generated][unused]",
+            "",
+        ]
+    )
     base = "https://site.example/docs/"
     expected = source
     for raw, resolved in [
@@ -436,14 +545,24 @@ def test_used_reference_definitions_rewrite_once_and_keep_source_order_and_title
 def test_reference_only_article_respects_shared_definition_and_observed_base() -> None:
     from app.dom_links import resolve_and_extract_markdown_links
 
-    dom = extract_links_from_dom_boxes([{
-        "tag": "a", "text": "News", "href": "article", "resolved_href": "https://site.example/new/article",
-    }])
+    dom = extract_links_from_dom_boxes(
+        [
+            {
+                "tag": "a",
+                "text": "News",
+                "href": "article",
+                "resolved_href": "https://site.example/new/article",
+            }
+        ]
+    )
     source = "[News][ref] and [Morning news][ref].\n\n[ref]: article"
-    markdown, records = resolve_and_extract_markdown_links(source, base_url="https://site.example/old/", dom_links=dom)
+    markdown, records = resolve_and_extract_markdown_links(
+        source, base_url="https://site.example/old/", dom_links=dom
+    )
     assert markdown == source.replace(": article", ": https://site.example/new/article")
     assert [(link.text, link.href) for link in records] == [
-        ("News", "https://site.example/new/article"), ("Morning news", "https://site.example/new/article"),
+        ("News", "https://site.example/new/article"),
+        ("Morning news", "https://site.example/new/article"),
     ]
 
 
@@ -471,14 +590,16 @@ def test_explicit_autolinks_only_contribute_rendered_article_anchors() -> None:
 def test_metadata_rejects_unsupported_canonical_and_unrelated_publication_claims():
     from app.dom_links import parse_dom_snapshot, retained_source_metadata, source_identity
 
-    identity = source_identity("https://start.example/a", {"navigation": {"document_url": "https://news.example/final"}})
-    dom = b'''<html lang="not a language"><head><link rel="canonical" href="ftp://mirror.example/issue">
+    identity = source_identity(
+        "https://start.example/a", {"navigation": {"document_url": "https://news.example/final"}}
+    )
+    dom = b"""<html lang="not a language"><head><link rel="canonical" href="ftp://mirror.example/issue">
       <meta property="og:title" content="Fallback title"><meta property="article:published_time" content="2025-02-29">
       <meta property="article:modified_time" content="2025-03-22">
       <script type="application/ld+json">{"@context":"https://schema.org","@graph":[
         {"@type":"Article","url":"https://other.example/story","@id":"#other","datePublished":"2001-01-01"},
         {"@type":"Article","@id":"#unrelated","datePublished":"2003-01-01"}
-      ]}</script></head><body><time datetime="1990-01-01">Comment</time></body></html>'''
+      ]}</script></head><body><time datetime="1990-01-01">Comment</time></body></html>"""
     source = retained_source_metadata(parse_dom_snapshot(dom), dom, identity)
     assert source["title"] == "Fallback title"
     assert source["declarations"] == {"title": 'meta[property="og:title"]'}
@@ -488,12 +609,18 @@ def test_metadata_rejects_unsupported_canonical_and_unrelated_publication_claims
     assert source["published_at"] == "2001-01-01"
     assert source["declarations"]["published_at"] == "JSON-LD datePublished"
 
-    old = source_identity("https://start.example/a", {"navigation": {"response_url": "https://intermediate.example/"}})
+    old = source_identity(
+        "https://start.example/a", {"navigation": {"response_url": "https://intermediate.example/"}}
+    )
     assert old == {"requested_url": "https://start.example/a"}
     relative = b'<html><head><link rel="canonical" href="relative"></head></html>'
-    assert "canonical_url" not in retained_source_metadata(parse_dom_snapshot(relative), relative, old)
+    assert "canonical_url" not in retained_source_metadata(
+        parse_dom_snapshot(relative), relative, old
+    )
     unsupported = relative.replace(b"<head>", b'<head><base href="ftp://archive.example/">')
-    assert "canonical_url" not in retained_source_metadata(parse_dom_snapshot(unsupported), unsupported, identity)
+    assert "canonical_url" not in retained_source_metadata(
+        parse_dom_snapshot(unsupported), unsupported, identity
+    )
 
 
 def test_large_publisher_declarations_stay_in_the_dom_and_out_of_manifests():
@@ -504,14 +631,32 @@ def test_large_publisher_declarations_stay_in_the_dom_and_out_of_manifests():
     url = "https://news.example/article"
     oversized = "x" * (1024 * 1024)
     document = (
-        '<html><head><title>' + oversized + '</title><link rel="canonical" href="' + url + oversized + '">'
-        '<script type="application/ld+json">' + json.dumps({
-            "@context": "https://schema.org", "@type": "Article", "url": url,
-            "datePublished": "2024-12-29", "articleBody": oversized,
-        }) + '</script></head><body></body></html>'
+        "<html><head><title>"
+        + oversized
+        + '</title><link rel="canonical" href="'
+        + url
+        + oversized
+        + '">'
+        '<script type="application/ld+json">'
+        + json.dumps(
+            {
+                "@context": "https://schema.org",
+                "@type": "Article",
+                "url": url,
+                "datePublished": "2024-12-29",
+                "articleBody": oversized,
+            }
+        )
+        + "</script></head><body></body></html>"
     ).encode()
     identity = source_identity(url, {"navigation": {"document_url": url}})
     result = retained_source_metadata(parse_dom_snapshot(document), document, identity)
-    assert result == {**identity, "dom_artifact": "artifact/dom.html", "dom_sha256": hashlib.sha256(document).hexdigest()}
+    assert result == {
+        **identity,
+        "dom_artifact": "artifact/dom.html",
+        "dom_sha256": hashlib.sha256(document).hexdigest(),
+    }
     assert len(json.dumps(result)) < 512 and document.count(oversized.encode()) == 3
-    assert "document_url" not in source_identity(url, {"navigation": {"document_url": url + oversized}})
+    assert "document_url" not in source_identity(
+        url, {"navigation": {"document_url": url + oversized}}
+    )

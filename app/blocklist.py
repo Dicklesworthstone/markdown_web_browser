@@ -33,7 +33,9 @@ class BlocklistConfig:
         return tuple(deduped.keys())
 
     def css_for_url(self, url: str) -> str:
-        return ";".join(f"{selector}{{display:none!important}}" for selector in self.selectors_for_url(url))
+        return ";".join(
+            f"{selector}{{display:none!important}}" for selector in self.selectors_for_url(url)
+        )
 
 
 async def apply_blocklist(page: Page, *, url: str, config: BlocklistConfig) -> dict[str, int]:

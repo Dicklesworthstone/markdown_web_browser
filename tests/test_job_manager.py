@@ -126,8 +126,11 @@ async def _fake_runner(
             {"tile_index": 1, "position": "bottom", "hash": "bbb222"},
         ],
         profile_id=getattr(config, "profile_id", None),
-        profile_state_sha256=(config.profile_snapshot.revision
-                              if config is not None and config.profile_snapshot else None),
+        profile_state_sha256=(
+            config.profile_snapshot.revision
+            if config is not None and config.profile_snapshot
+            else None
+        ),
         cache_seed=getattr(config, "cache_seed", None),
         cache_key=getattr(config, "cache_key", None),
         backend_id="olmocr-remote-openai",
@@ -202,14 +205,21 @@ async def test_capture_source_survives_ocr_failure_and_remains_inspectable(tmp_p
             await manager._tasks[job_id]
         checkpoint = storage.capture_source_digest(job_id=job_id, owner=None)
         assert checkpoint is not None and len(checkpoint) == 64
-        for snapshot in (manager.get_snapshot(job_id), JobManager(store=storage).get_snapshot(job_id)):
+        for snapshot in (
+            manager.get_snapshot(job_id),
+            JobManager(store=storage).get_snapshot(job_id),
+        ):
             assert snapshot is not None and snapshot["state"] == "FAILED"
-            assert snapshot["artifacts"][0]["sha256"] == hashlib.sha256(_FIXTURE_TILE_PNG).hexdigest()
+            assert (
+                snapshot["artifacts"][0]["sha256"] == hashlib.sha256(_FIXTURE_TILE_PNG).hexdigest()
+            )
             assert snapshot["manifest"]["source_checkpoint_sha256"] == checkpoint
         await storage.aclose()
         cold = Store(config)
         restored = JobManager(store=cold).get_snapshot(job_id)
-        assert restored is not None and restored["manifest"]["source_checkpoint_sha256"] == checkpoint
+        assert (
+            restored is not None and restored["manifest"]["source_checkpoint_sha256"] == checkpoint
+        )
         record = cold.fetch_run(job_id)
         assert record is not None
         relative_path = restored["artifacts"][0]["path"]
@@ -295,7 +305,9 @@ async def test_interrupted_capture_resumes_saved_pixels_in_a_fresh_attempt(tmp_p
         assert resumed_store.capture_source_digest(job_id=job_id, owner=None) == digest
         assert resumed_store.read_manifest(job_id)["source_checkpoint_sha256"] == digest
         assert "Invoice 7319." in resumed_store.read_markdown(job_id)
-        assert (original_root / "artifact" / "tiles" / "tile_0000.png").read_bytes() == _FIXTURE_TILE_PNG
+        assert (
+            original_root / "artifact" / "tiles" / "tile_0000.png"
+        ).read_bytes() == _FIXTURE_TILE_PNG
     finally:
         release.set()
         await manager.shutdown()
@@ -307,7 +319,9 @@ async def test_interrupted_capture_resumes_saved_pixels_in_a_fresh_attempt(tmp_p
 
 
 @pytest.mark.parametrize("changed", ["source", "request", "settings", "ocr-endpoint"])
-async def test_capture_source_corruption_and_identity_changes_never_recapture(tmp_path, monkeypatch, changed):
+async def test_capture_source_corruption_and_identity_changes_never_recapture(
+    tmp_path, monkeypatch, changed
+):
     from app.store import CaptureSourceCheckpoint
     from sqlmodel import Session
 
@@ -329,7 +343,11 @@ async def test_capture_source_corruption_and_identity_changes_never_recapture(tm
     try:
         with pytest.raises(RuntimeError, match="controlled provider refusal"):
             await jobs_module.execute_capture_job(
-                job_id="refused", url=url, store=storage, config=config, request=request,
+                job_id="refused",
+                url=url,
+                store=storage,
+                config=config,
+                request=request,
             )
         if changed == "source":
             with Session(storage.engine) as session:
@@ -343,14 +361,23 @@ async def test_capture_source_corruption_and_identity_changes_never_recapture(tm
             config = jobs_module._build_capture_config(request, jobs_module.global_settings)
         elif changed == "ocr-endpoint":
             settings = jobs_module.global_settings
-            monkeypatch.setattr(jobs_module, "global_settings", replace(
-                settings, ocr=replace(settings.ocr, server_url="https://new-deployment.example/v1"),
-            ))
+            monkeypatch.setattr(
+                jobs_module,
+                "global_settings",
+                replace(
+                    settings,
+                    ocr=replace(settings.ocr, server_url="https://new-deployment.example/v1"),
+                ),
+            )
         elif changed == "settings":
-            monkeypatch.setattr(jobs_module, "global_settings", replace(
-                jobs_module.global_settings,
-                browser=replace(jobs_module.global_settings.browser, tile_overlap_px=121),
-            ))
+            monkeypatch.setattr(
+                jobs_module,
+                "global_settings",
+                replace(
+                    jobs_module.global_settings,
+                    browser=replace(jobs_module.global_settings.browser, tile_overlap_px=121),
+                ),
+            )
 
         def refuse_work(*args, **kwargs):
             raise AssertionError("Rejected evidence must not reach browser or OCR")
@@ -359,13 +386,19 @@ async def test_capture_source_corruption_and_identity_changes_never_recapture(tm
         monkeypatch.setattr(jobs_module, "_run_ocr_pipeline", refuse_work)
         with pytest.raises(ValueError, match="checkpoint|identity"):
             await jobs_module.execute_capture_job(
-                job_id="refused", url=url, store=storage, config=config, request=request,
+                job_id="refused",
+                url=url,
+                store=storage,
+                config=config,
+                request=request,
             )
     finally:
         await storage.aclose()
 
 
-async def test_cancellation_drains_source_checkpoint_and_exposes_evidence_before_ocr(tmp_path, monkeypatch):
+async def test_cancellation_drains_source_checkpoint_and_exposes_evidence_before_ocr(
+    tmp_path, monkeypatch
+):
     url = "https://example.com/source-cancellation"
     source = await _checkpoint_fixture(tmp_path, url)
     entered, release = Event(), Event()
@@ -407,7 +440,9 @@ async def test_cancellation_drains_source_checkpoint_and_exposes_evidence_before
         assert snapshot["manifest"]["source_checkpoint_sha256"]
         assert snapshot["artifacts"][0]["sha256"] == hashlib.sha256(_FIXTURE_TILE_PNG).hexdigest()
         assert storage.dom_snapshot_path(job_id=job_id).read_bytes() == source.dom_snapshot
-        assert all(entry.get("snapshot", {}).get("state") != "DONE" for entry in manager.get_events(job_id))
+        assert all(
+            entry.get("snapshot", {}).get("state") != "DONE" for entry in manager.get_events(job_id)
+        )
     finally:
         release.set()
         if task is not None:
@@ -416,9 +451,13 @@ async def test_cancellation_drains_source_checkpoint_and_exposes_evidence_before
         await storage.aclose()
 
 
-@pytest.mark.parametrize("backend", ["hash-bucket-v1", "openai-compatible", "sentence-transformers"])
+@pytest.mark.parametrize(
+    "backend", ["hash-bucket-v1", "openai-compatible", "sentence-transformers"]
+)
 async def test_capture_indexing_uses_configured_backend_and_default_semantic_search(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
 ) -> None:
     from contextlib import nullcontext
     import hashlib
@@ -461,58 +500,85 @@ async def test_capture_indexing_uses_configured_backend_and_default_semantic_sea
     reopened = None
     try:
         result, _ = await _fake_runner(job_id=job_id, url=url, store=storage)
-        markdown = "# Authentication\nAPI keys protect requests.\n\n# Billing\nPlans include invoices."
+        markdown = (
+            "# Authentication\nAPI keys protect requests.\n\n# Billing\nPlans include invoices."
+        )
         jobs_module._persist_capture_artifacts(
-            storage=storage, job_id=job_id, url=url, capture_result=result,
-            markdown=markdown, ocr_links=[],
+            storage=storage,
+            job_id=job_id,
+            url=url,
+            capture_result=result,
+            markdown=markdown,
+            ocr_links=[],
         )
         storage.update_status(job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc))
         if backend != "hash-bucket-v1":
-            assert batches == [[
-                "Authentication\nAPI keys protect requests.", "Billing\nPlans include invoices.",
-            ]]
+            assert batches == [
+                [
+                    "Authentication\nAPI keys protect requests.",
+                    "Billing\nPlans include invoices.",
+                ]
+            ]
         reopened = Store(config)
         run = reopened.fetch_run(job_id)
         assert run is not None
         dim = 1536 if backend == "hash-bucket-v1" else 384
         assert (run.embedding_model, run.embedding_dim) == (backend, dim)
         persisted = reopened.read_manifest(job_id)
-        manifest = ManifestMetadata.model_validate({
-            "environment": settings.manifest_environment(playwright_version=persisted["playwright_version"]),
-            **persisted,
-        })
+        manifest = ManifestMetadata.model_validate(
+            {
+                "environment": settings.manifest_environment(
+                    playwright_version=persisted["playwright_version"]
+                ),
+                **persisted,
+            }
+        )
         assert manifest.embedding_requested_model == backend
         assert manifest.embedding_status == "indexed"
         assert (manifest.embedding_model, manifest.embedding_dim, manifest.sections_embedded) == (
-            backend, dim, 2,
+            backend,
+            dim,
+            2,
         )
         with reopened.session() as session:
-            rows = session.connection().exec_driver_sql(
-                "SELECT model, dim FROM section_embedding_meta WHERE run_id = ?", (job_id,),
-            ).all()
+            rows = (
+                session.connection()
+                .exec_driver_sql(
+                    "SELECT model, dim FROM section_embedding_meta WHERE run_id = ?",
+                    (job_id,),
+                )
+                .all()
+            )
         assert [tuple(row) for row in rows] == [(backend, dim), (backend, dim)]
         monkeypatch.setattr(main, "store", reopened)
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=main.app), base_url="http://test",
+            transport=httpx.ASGITransport(app=main.app),
+            base_url="http://test",
         ) as client:
             discovery = (await client.get("/embedders")).json()
             assert discovery["capture_default"] == backend
             assert discovery["default"] == "hash-bucket-v1"
             response = await client.post(
-                "/jobs/search", json={"query": "API keys", "mode": "vector", "job_id": job_id},
+                "/jobs/search",
+                json={"query": "API keys", "mode": "vector", "job_id": job_id},
             )
             assert response.status_code == 200, response.text
             payload = response.json()
             assert payload["model"] == backend and payload["dimension"] == dim
             assert payload["matches"] and not payload["partial"]
             for hit in payload["matches"]:
-                assert hit["quote"] == markdown[hit["match_start"]:hit["match_end"]]
+                assert hit["quote"] == markdown[hit["match_start"] : hit["match_end"]]
                 assert hit["markdown_sha256"] == hashlib.sha256(markdown.encode()).hexdigest()
             if backend != "hash-bucket-v1":
-                explicit = await client.post("/jobs/search", json={
-                    "query": "API keys", "mode": "vector", "job_id": job_id,
-                    "model": "hash-bucket-v1",
-                })
+                explicit = await client.post(
+                    "/jobs/search",
+                    json={
+                        "query": "API keys",
+                        "mode": "vector",
+                        "job_id": job_id,
+                        "model": "hash-bucket-v1",
+                    },
+                )
                 assert explicit.status_code == 200, explicit.text
                 assert explicit.json()["model"] == "hash-bucket-v1"
                 assert explicit.json()["matches"] == []
@@ -522,14 +588,22 @@ async def test_capture_indexing_uses_configured_backend_and_default_semantic_sea
         # real; SemanticEmbedder above is a controlled provider contract fixture.
         cli_client = TestClient(main.app)
         monkeypatch.setattr(mdwb_cli, "_client", lambda *args, **kwargs: nullcontext(cli_client))
-        monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *args, **kwargs: nullcontext(cli_client))
+        monkeypatch.setattr(
+            mdwb_cli, "_client_ctx", lambda *args, **kwargs: nullcontext(cli_client)
+        )
         try:
             runner = CliRunner()
             for prefix in ([], ["agent"]):
                 for mode in ("vector", "hybrid"):
                     arguments = [
-                        *prefix, "search", "API keys", "--mode", mode,
-                        "--job-id", job_id, "--json",
+                        *prefix,
+                        "search",
+                        "API keys",
+                        "--mode",
+                        mode,
+                        "--job-id",
+                        job_id,
+                        "--json",
                     ]
                     default = runner.invoke(mdwb_cli.cli, arguments)
                     assert default.exit_code == 0, default.output
@@ -544,17 +618,26 @@ async def test_capture_indexing_uses_configured_backend_and_default_semantic_sea
                     assert result["incompatible"] == 0
                     for hit in result["matches"]:
                         assert hit["job_id"] == job_id and hit["vector_rank"] is not None
-                        assert hit["quote"] == markdown[hit["match_start"]:hit["match_end"]]
-                        assert hit["markdown_sha256"] == hashlib.sha256(markdown.encode()).hexdigest()
+                        assert hit["quote"] == markdown[hit["match_start"] : hit["match_end"]]
+                        assert (
+                            hit["markdown_sha256"] == hashlib.sha256(markdown.encode()).hexdigest()
+                        )
 
                     # Explicit --model remains authoritative, including when it
                     # selects an incompatible space. Hybrid may keep a lexical
                     # match, but cannot invent a vector rank or complete status.
-                    override = runner.invoke(mdwb_cli.cli, [
-                        *arguments, "--model", "hash-bucket-v1",
-                    ])
+                    override = runner.invoke(
+                        mdwb_cli.cli,
+                        [
+                            *arguments,
+                            "--model",
+                            "hash-bucket-v1",
+                        ],
+                    )
                     incompatible = backend != "hash-bucket-v1"
-                    assert override.exit_code == (2 if prefix and incompatible else 0), override.output
+                    assert override.exit_code == (2 if prefix and incompatible else 0), (
+                        override.output
+                    )
                     explicit = json.loads(override.stdout)
                     if prefix:
                         AgentEnvelope.model_validate(explicit)
@@ -579,7 +662,9 @@ async def test_capture_indexing_uses_configured_backend_and_default_semantic_sea
 
 
 async def test_failed_capture_indexing_preserves_markdown_and_reports_committed_outcome(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     import app.embedders as embedders
     from app.embeddings import embedding_space_id
@@ -602,13 +687,24 @@ async def test_failed_capture_indexing_preserves_markdown_and_reports_committed_
         storage.write_markdown(job_id=job_id, content="# Obsolete\nOld searchable content.\n")
         previous = storage.fetch_run(job_id)
         assert previous is not None
-        assert manager._cache_record_reusable(previous.model_copy(update={
-            "status": "DONE", "finished_at": datetime.now(timezone.utc),
-        }))
-        monkeypatch.setattr(jobs_module, "global_settings", replace(
-            jobs_module.global_settings,
-            embedders=replace(jobs_module.global_settings.embedders, default_model="openai-compatible"),
-        ))
+        assert manager._cache_record_reusable(
+            previous.model_copy(
+                update={
+                    "status": "DONE",
+                    "finished_at": datetime.now(timezone.utc),
+                }
+            )
+        )
+        monkeypatch.setattr(
+            jobs_module,
+            "global_settings",
+            replace(
+                jobs_module.global_settings,
+                embedders=replace(
+                    jobs_module.global_settings.embedders, default_model="openai-compatible"
+                ),
+            ),
+        )
         monkeypatch.setitem(embedders._EMBEDDERS, "openai-compatible", BrokenEmbedder())
         markdown = "# Current\nThe new capture remains readable."
 
@@ -620,14 +716,27 @@ async def test_failed_capture_indexing_preserves_markdown_and_reports_committed_
 
         monkeypatch.setattr(jobs_module, "capture_tiles", capture)
         monkeypatch.setattr(jobs_module, "_run_ocr_pipeline", ocr)
-        monkeypatch.setattr(jobs_module, "append_warning_log", lambda **kwargs: warnings_logged.append(
-            [warning.code for warning in kwargs["manifest"].warnings]
-        ))
-        monkeypatch.setattr(jobs_module.metrics, "observe_manifest_metrics", lambda manifest: observed.append((
-            manifest.embedding_status, [warning.code for warning in manifest.warnings],
-            storage.read_markdown(job_id),
-        )))
-        completed, artifacts = await jobs_module.execute_capture_job(job_id=job_id, url=url, store=storage)
+        monkeypatch.setattr(
+            jobs_module,
+            "append_warning_log",
+            lambda **kwargs: warnings_logged.append(
+                [warning.code for warning in kwargs["manifest"].warnings]
+            ),
+        )
+        monkeypatch.setattr(
+            jobs_module.metrics,
+            "observe_manifest_metrics",
+            lambda manifest: observed.append(
+                (
+                    manifest.embedding_status,
+                    [warning.code for warning in manifest.warnings],
+                    storage.read_markdown(job_id),
+                )
+            ),
+        )
+        completed, artifacts = await jobs_module.execute_capture_job(
+            job_id=job_id, url=url, store=storage
+        )
         storage.update_status(job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc))
         assert completed is result and artifacts
         assert storage.read_markdown(job_id) == markdown
@@ -640,13 +749,20 @@ async def test_failed_capture_indexing_preserves_markdown_and_reports_committed_
         assert run is not None and (run.embedding_model, run.embedding_dim) == (None, None)
         assert not manager._cache_record_reusable(run)
         with storage.session() as session:
-            count = session.connection().exec_driver_sql(
-                "SELECT COUNT(*) FROM section_embedding_meta WHERE run_id = ?", (job_id,),
-            ).scalar_one()
+            count = (
+                session.connection()
+                .exec_driver_sql(
+                    "SELECT COUNT(*) FROM section_embedding_meta WHERE run_id = ?",
+                    (job_id,),
+                )
+                .scalar_one()
+            )
         assert count == 1  # A provider failure did not destructively replace the old index.
         query = old_embedder.embed("Old searchable content")
         response = await retrieve(
-            storage, RetrievalRequest(query="Old searchable content", mode="vector"), owner=None,
+            storage,
+            RetrievalRequest(query="Old searchable content", mode="vector"),
+            owner=None,
             query_vector=query,
             embedding_space=embedding_space_id("hash-bucket-v1", old_embedder, dim=len(query)),
         )
@@ -663,7 +779,9 @@ async def test_failed_capture_indexing_preserves_markdown_and_reports_committed_
 
 @pytest.mark.parametrize("markdown", ["", " \n\t", "[hidden]: https://metadata.example/only"])
 async def test_empty_capture_indexing_clears_old_vectors_without_loading_a_provider(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, markdown: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    markdown: str,
 ) -> None:
     import app.embedders as embedders
 
@@ -671,10 +789,16 @@ async def test_empty_capture_indexing_clears_old_vectors_without_loading_a_provi
     job_id, url = "empty-index", "https://example.com/empty"
     storage.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
     monkeypatch.setattr(jobs_module, "append_warning_log", lambda **kwargs: None)
-    monkeypatch.setattr(jobs_module, "global_settings", replace(
-        jobs_module.global_settings,
-        embedders=replace(jobs_module.global_settings.embedders, default_model="openai-compatible"),
-    ))
+    monkeypatch.setattr(
+        jobs_module,
+        "global_settings",
+        replace(
+            jobs_module.global_settings,
+            embedders=replace(
+                jobs_module.global_settings.embedders, default_model="openai-compatible"
+            ),
+        ),
+    )
     try:
         result, _ = await _fake_runner(job_id=job_id, url=url, store=storage)
         storage.write_markdown(job_id=job_id, content="# Old\nPreviously indexed text.\n")
@@ -684,8 +808,12 @@ async def test_empty_capture_indexing_clears_old_vectors_without_loading_a_provi
 
         monkeypatch.setattr(embedders, "get_embedder", unexpected_model)
         jobs_module._persist_capture_artifacts(
-            storage=storage, job_id=job_id, url=url, capture_result=result,
-            markdown=markdown, ocr_links=[],
+            storage=storage,
+            job_id=job_id,
+            url=url,
+            capture_result=result,
+            markdown=markdown,
+            ocr_links=[],
         )
         assert storage.read_markdown(job_id) == markdown
         manifest = storage.read_manifest(job_id)
@@ -695,9 +823,14 @@ async def test_empty_capture_indexing_clears_old_vectors_without_loading_a_provi
         run = storage.fetch_run(job_id)
         assert run is not None and (run.embedding_model, run.embedding_dim) == (None, None)
         with storage.session() as session:
-            count = session.connection().exec_driver_sql(
-                "SELECT COUNT(*) FROM section_embedding_meta WHERE run_id = ?", (job_id,),
-            ).scalar_one()
+            count = (
+                session.connection()
+                .exec_driver_sql(
+                    "SELECT COUNT(*) FROM section_embedding_meta WHERE run_id = ?",
+                    (job_id,),
+                )
+                .scalar_one()
+            )
         assert count == 0
     finally:
         await storage.aclose()
@@ -710,11 +843,18 @@ def test_capture_cache_identity_tracks_embedding_space_but_not_credentials() -> 
     def seed(active):
         return jobs_module._build_cache_seed(config=config, settings=active)
 
-    local = replace(settings, embedders=replace(settings.embedders, default_model="sentence-transformers"))
-    remote = replace(settings, embedders=replace(
-        settings.embedders, default_model="openai-compatible",
-        openai_base_url="https://provider.example/v1", openai_embedding_model="semantic-v1",
-    ))
+    local = replace(
+        settings, embedders=replace(settings.embedders, default_model="sentence-transformers")
+    )
+    remote = replace(
+        settings,
+        embedders=replace(
+            settings.embedders,
+            default_model="openai-compatible",
+            openai_base_url="https://provider.example/v1",
+            openai_embedding_model="semantic-v1",
+        ),
+    )
     assert len({seed(settings), seed(local), seed(remote)}) == 3
     for change in (
         {"openai_embedding_model": "semantic-v2"},
@@ -722,16 +862,24 @@ def test_capture_cache_identity_tracks_embedding_space_but_not_credentials() -> 
         {"openai_base_url": "https://provider.example/another-deployment/v1"},
     ):
         assert seed(replace(remote, embedders=replace(remote.embedders, **change))) != seed(remote)
-    rotated = replace(remote, embedders=replace(
-        remote.embedders, openai_api_key="rotated-key",
-        openai_base_url="https://user:secret@provider.example/v1/?credential=rotated#secret",
-    ))
+    rotated = replace(
+        remote,
+        embedders=replace(
+            remote.embedders,
+            openai_api_key="rotated-key",
+            openai_base_url="https://user:secret@provider.example/v1/?credential=rotated#secret",
+        ),
+    )
     assert seed(rotated) == seed(remote)
 
 
-@pytest.mark.parametrize("backend", ["hash-bucket-v1", "openai-compatible", "sentence-transformers", "invalid"])
+@pytest.mark.parametrize(
+    "backend", ["hash-bucket-v1", "openai-compatible", "sentence-transformers", "invalid"]
+)
 def test_capture_embedding_setting_validates_supported_backends(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
 ) -> None:
     from app.settings import get_settings
 
@@ -747,13 +895,22 @@ def test_capture_embedding_setting_validates_supported_backends(
         get_settings.cache_clear()
 
 
-@pytest.mark.parametrize(("markdown", "section_count"), [
-    ("Introductory paragraph.\n\n# Earlier articles\nRead more.\n\n## Last article\nLast.\n", 3),
-    ("[hidden]: https://metadata.example/only\n", 0),
-    ("See [Read more](last). A literal `[example](https://site.example/manual-only)`.\n", 1),
-])
+@pytest.mark.parametrize(
+    ("markdown", "section_count"),
+    [
+        (
+            "Introductory paragraph.\n\n# Earlier articles\nRead more.\n\n## Last article\nLast.\n",
+            3,
+        ),
+        ("[hidden]: https://metadata.example/only\n", 0),
+        ("See [Read more](last). A literal `[example](https://site.example/manual-only)`.\n", 1),
+    ],
+)
 async def test_persisted_sweep_links_survive_virtualized_dom_and_expand_crawl(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, markdown: str, section_count: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    markdown: str,
+    section_count: int,
 ) -> None:
     """Real artifacts, SQLite indexing and crawler; browser observations are authored fixtures."""
     from app.crawler import CrawlConfig, CrawlOrchestrator
@@ -773,23 +930,31 @@ async def test_persisted_sweep_links_survive_virtualized_dom_and_expand_crawl(
         )
         result.dom_overlay = [
             {
-                "tag": "a", "text": "Read more", "href": "article",
+                "tag": "a",
+                "text": "Read more",
+                "href": "article",
                 "resolved_href": "https://site.example/earlier/article",
                 "document_url": "https://site.example/feed",
             },
             {
-                "tag": "a", "text": "Read more", "href": "article",
+                "tag": "a",
+                "text": "Read more",
+                "href": "article",
                 "resolved_href": "https://site.example/later/article",
                 "document_url": "https://site.example/feed",
             },
             {
-                "tag": "a", "text": "Last", "href": "last",
+                "tag": "a",
+                "text": "Last",
+                "href": "last",
                 "resolved_href": "https://site.example/latest/last",
                 "document_url": document_url,
             },
             {"tag": "a", "text": "", "href": "/cover"},
             {
-                "tag": "a", "text": "Same document", "href": "#toc",
+                "tag": "a",
+                "text": "Same document",
+                "href": "#toc",
                 "resolved_href": "https://site.example/feed#toc",
                 "document_url": "https://site.example/feed",
             },
@@ -799,8 +964,12 @@ async def test_persisted_sweep_links_survive_virtualized_dom_and_expand_crawl(
             {"tag": "p", "text": "https://site.example/guessed", "href": "/guessed"},
         ]
         jobs_module._persist_capture_artifacts(
-            storage=store, job_id=job_id, url=requested_url,
-            capture_result=result, markdown=markdown, ocr_links=[],
+            storage=store,
+            job_id=job_id,
+            url=requested_url,
+            capture_result=result,
+            markdown=markdown,
+            ocr_links=[],
         )
 
         persisted = store.read_links(job_id)
@@ -812,14 +981,21 @@ async def test_persisted_sweep_links_survive_virtualized_dom_and_expand_crawl(
             "https://site.example/latest/last",
             "https://site.example/cover",
         ]
-        assert hrefs == [*expected_pages, "#toc", "https://outside.example/article", "mailto:help@site.example"]
+        assert hrefs == [
+            *expected_pages,
+            "#toc",
+            "https://outside.example/article",
+            "mailto:help@site.example",
+        ]
         last = next(link for link in persisted if link["href"] == expected_pages[2])
         assert last["text"] == "Last article"
         assert last["rel"] == ["noopener"] and last["target"] == "_blank"
         saved_markdown = store.read_markdown(job_id)
-        assert saved_markdown.startswith(markdown.replace(
-            "[Read more](last)", "[Read more](https://site.example/latest/last)"
-        ).rstrip())
+        assert saved_markdown.startswith(
+            markdown.replace(
+                "[Read more](last)", "[Read more](https://site.example/latest/last)"
+            ).rstrip()
+        )
         assert "## Links Appendix" in saved_markdown
         assert all(target in saved_markdown for target in expected_pages)
         assert "guessed" not in saved_markdown and "javascript:" not in saved_markdown
@@ -828,27 +1004,46 @@ async def test_persisted_sweep_links_survive_virtualized_dom_and_expand_crawl(
         candidates = await crawler._extract_links(job_id=job_id, base_url=requested_url)
         assert candidates == [*expected_pages, "https://outside.example/article"]
         config = CrawlConfig(seed_url=requested_url, domain_allowlist=["site.example"])
-        assert [target for target in candidates if crawler._should_crawl(target, config, 1)] == expected_pages
+        assert [
+            target for target in candidates if crawler._should_crawl(target, config, 1)
+        ] == expected_pages
         assert not any(crawler._should_crawl(target, config, 2) for target in candidates)
 
         with store.session() as session:
-            actual_sections = session.connection().exec_driver_sql(
-                "SELECT COUNT(*) FROM section_embeddings WHERE run_id = :run_id",
-                {"run_id": job_id},
-            ).scalar_one()
+            actual_sections = (
+                session.connection()
+                .exec_driver_sql(
+                    "SELECT COUNT(*) FROM section_embeddings WHERE run_id = :run_id",
+                    {"run_id": job_id},
+                )
+                .scalar_one()
+            )
         assert store.read_manifest(job_id)["sections_embedded"] == actual_sections == section_count
     finally:
         store.engine.dispose()
 
 
-@pytest.mark.parametrize(("markdown", "non_web_targets"), [
-    pytest.param("[Install][guide] or [read the guide][guide].\n\n[guide]: installation\n[unused]: secret",
-                 (), id="reference-definition"),
-    pytest.param("Open <https://site.example/manual/installation> or email <help@site.example>. "
-                 "Skip `<https://code.example/>`.", ("mailto:help@site.example",), id="explicit-autolinks"),
-])
+@pytest.mark.parametrize(
+    ("markdown", "non_web_targets"),
+    [
+        pytest.param(
+            "[Install][guide] or [read the guide][guide].\n\n[guide]: installation\n[unused]: secret",
+            (),
+            id="reference-definition",
+        ),
+        pytest.param(
+            "Open <https://site.example/manual/installation> or email <help@site.example>. "
+            "Skip `<https://code.example/>`.",
+            ("mailto:help@site.example",),
+            id="explicit-autolinks",
+        ),
+    ],
+)
 async def test_markdown_capture_persists_anchors_and_crawls_only_web_targets(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, markdown: str, non_web_targets: tuple[str, ...],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    markdown: str,
+    non_web_targets: tuple[str, ...],
 ) -> None:
     from app.crawler import CrawlOrchestrator
 
@@ -863,16 +1058,25 @@ async def test_markdown_capture_persists_anchors_and_crawls_only_web_targets(
         result.dom_snapshot = b"<main>Read the manual</main>"
         result.dom_overlay = []
         jobs_module._persist_capture_artifacts(
-            storage=store, job_id=job_id, url=url, capture_result=result, markdown=markdown, ocr_links=[],
+            storage=store,
+            job_id=job_id,
+            url=url,
+            capture_result=result,
+            markdown=markdown,
+            ocr_links=[],
         )
         saved = store.read_markdown(job_id)
-        assert saved.startswith(markdown.replace(": installation", f": {target}") + "\n\n## Links Appendix")
+        assert saved.startswith(
+            markdown.replace(": installation", f": {target}") + "\n\n## Links Appendix"
+        )
         links = store.read_links(job_id)
         assert isinstance(links, list)
         assert [(link["source"], link["href"]) for link in links] == [
             ("OCR", href) for href in (target, *non_web_targets)
         ]
-        assert await CrawlOrchestrator(store=store)._extract_links(job_id=job_id, base_url=url) == [target]
+        assert await CrawlOrchestrator(store=store)._extract_links(job_id=job_id, base_url=url) == [
+            target
+        ]
     finally:
         await store.aclose()
 
@@ -964,9 +1168,12 @@ async def test_job_route_runs_explicit_focr_batches_and_never_reuses_unverified_
                 assert f"Invoice run {expected}" in store.read_markdown(job_id)
                 cache_keys.append(manifest["cache_key"])
             assert cache_keys[0] == cache_keys[1]
-            assert jobs_module.request_from_manifest(
-                {"url": url, "backend_id": "focr", "request_options": {"ocr_policy": None}}
-            ).ocr_policy == "focr"
+            assert (
+                jobs_module.request_from_manifest(
+                    {"url": url, "backend_id": "focr", "request_options": {"ocr_policy": None}}
+                ).ocr_policy
+                == "focr"
+            )
             with pytest.raises(ValueError, match="local focr captures only"):
                 settings_for_policy(settings_for_policy(cfg, "focr"), "olmOCR-2-7B-1025")
             assert settings_for_policy(cfg, None).ocr.backend == "auto"
@@ -988,7 +1195,9 @@ async def test_manifest_preserves_provider_model_identity_and_substitution_warni
     from app.schemas import ManifestOCRBatch
 
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
-    store.allocate_run(job_id="identity", url="https://example.com", started_at=datetime.now(timezone.utc))
+    store.allocate_run(
+        job_id="identity", url="https://example.com", started_at=datetime.now(timezone.utc)
+    )
     capture_result, _ = await _fake_runner(
         job_id="identity", url="https://example.com", store=store
     )
@@ -1256,7 +1465,9 @@ async def test_cache_clones_retain_their_own_priority_after_restart(tmp_path, mo
     from app.queue import JobQueue
 
     settings = jobs_module.global_settings
-    monkeypatch.setattr(jobs_module, "global_settings", replace(settings, ocr=replace(settings.ocr, local_url="")))
+    monkeypatch.setattr(
+        jobs_module, "global_settings", replace(settings, ocr=replace(settings.ocr, local_url=""))
+    )
     config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
     store = Store(config)
 
@@ -1276,14 +1487,23 @@ async def test_cache_clones_retain_their_own_priority_after_restart(tmp_path, mo
     clones = []
     try:
         with queued_owner("owner:alice"):
-            source = await source_manager.create_job(JobCreateRequest(
-                url="https://example.com/priority-cache", priority="high", reuse_cache=False,
-            ))
+            source = await source_manager.create_job(
+                JobCreateRequest(
+                    url="https://example.com/priority-cache",
+                    priority="high",
+                    reuse_cache=False,
+                )
+            )
             await source_manager._tasks[source["id"]]
             for priority in ("normal", "low"):
-                clone = await manager.create_job(JobCreateRequest(url=source["url"], priority=priority))
+                clone = await manager.create_job(
+                    JobCreateRequest(url=source["url"], priority=priority)
+                )
                 assert clone["state"] == "DONE" and clone["cache_hit"]
-                assert clone["cache_source_job_id"] in {source["id"], *(item[0]["id"] for item in clones)}
+                assert clone["cache_source_job_id"] in {
+                    source["id"],
+                    *(item[0]["id"] for item in clones),
+                }
                 assert clone["id"] != source["id"]
                 assert store.dispatch_backend(job_id=clone["id"]) == "local"
                 assert store.read_manifest(clone["id"])["request_options"]["priority"] == "high"
@@ -1297,7 +1517,10 @@ async def test_cache_clones_retain_their_own_priority_after_restart(tmp_path, mo
                 snapshot = recovered.get_snapshot(clone["id"])
                 assert snapshot is not None and snapshot["state"] == "DONE"
                 replay = await main._request_for_recapture(
-                    clone["id"], snapshot, owner="owner:alice", reuse_cache=False,
+                    clone["id"],
+                    snapshot,
+                    owner="owner:alice",
+                    reuse_cache=False,
                 )
                 assert replay.priority == priority
                 assert replay.reuse_cache is False
@@ -1312,7 +1535,9 @@ async def test_cache_clones_retain_their_own_priority_after_restart(tmp_path, mo
 
 
 @pytest.mark.parametrize("boundary", ["before-capture", "after-capture"])
-async def test_cleanup_waits_for_durable_owner_without_cancelling_it(tmp_path, monkeypatch, boundary):
+async def test_cleanup_waits_for_durable_owner_without_cancelling_it(
+    tmp_path, monkeypatch, boundary
+):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     captured = []
 
@@ -1353,9 +1578,14 @@ async def test_cleanup_waits_for_durable_owner_without_cancelling_it(tmp_path, m
     if boundary == "after-capture":
         allow_execution.set()
     try:
-        await manager.ensure_crawl_child(job_id, JobCreateRequest(
-            url="https://example.com/cleanup", reuse_cache=False, priority="high",
-        ))
+        await manager.ensure_crawl_child(
+            job_id,
+            JobCreateRequest(
+                url="https://example.com/cleanup",
+                reuse_cache=False,
+                priority="high",
+            ),
+        )
         await asyncio.wait_for(execution_entered.wait(), 5)
         wrapper = manager._dispatch_tasks[job_id]
         if boundary == "before-capture":
@@ -1405,13 +1635,19 @@ async def test_cleanup_waits_for_durable_owner_without_cancelling_it(tmp_path, m
         await store.aclose()
 
 
-@pytest.mark.parametrize("artifact", ["out.md", "links.json", "artifact/artifacts.json", "artifact/tiles/tile_0000.png"])
+@pytest.mark.parametrize(
+    "artifact", ["out.md", "links.json", "artifact/artifacts.json", "artifact/tiles/tile_0000.png"]
+)
 @pytest.mark.parametrize("missing", [False, True])
-async def test_damaged_evidence_falls_back_to_intact_capture_then_recaptures(tmp_path, monkeypatch, artifact, missing):
+async def test_damaged_evidence_falls_back_to_intact_capture_then_recaptures(
+    tmp_path, monkeypatch, artifact, missing
+):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     monkeypatch.setattr(jobs_module, "append_warning_log", lambda **kwargs: None)
     settings = jobs_module.global_settings
-    monkeypatch.setattr(jobs_module, "global_settings", replace(settings, ocr=replace(settings.ocr, local_url="")))
+    monkeypatch.setattr(
+        jobs_module, "global_settings", replace(settings, ocr=replace(settings.ocr, local_url=""))
+    )
     captured = []
 
     async def runner(**kwargs):
@@ -1419,8 +1655,12 @@ async def test_damaged_evidence_falls_back_to_intact_capture_then_recaptures(tmp
         job_id = kwargs["job_id"]
         captured.append(job_id)
         artifacts = jobs_module._persist_capture_artifacts(
-            storage=store, job_id=job_id, url=kwargs["url"], capture_result=result,
-            markdown="[guide](https://example.com/guide)", ocr_links=[],
+            storage=store,
+            job_id=job_id,
+            url=kwargs["url"],
+            capture_result=result,
+            markdown="[guide](https://example.com/guide)",
+            ocr_links=[],
         )
         return result, artifacts
 
@@ -1435,7 +1675,9 @@ async def test_damaged_evidence_falls_back_to_intact_capture_then_recaptures(tmp
         for position in [1, 0]:
             record = store.fetch_run(captured[position])
             manifest = store.read_manifest(record.id)
-            assert {"out.md", "links.json", "artifact/artifacts.json"} <= manifest["artifact_sha256"].keys()
+            assert {"out.md", "links.json", "artifact/artifacts.json"} <= manifest[
+                "artifact_sha256"
+            ].keys()
             file = Path(record.cache_path) / artifact
             if missing:
                 file.rename(file.with_suffix(".missing"))
@@ -1483,30 +1725,41 @@ async def test_cache_key_respects_overrides(tmp_path: Path, monkeypatch: pytest.
     await manager._tasks[different_override["id"]]
 
 
-@pytest.mark.parametrize("first_url,second_url", [
-    ("https://example.com/app#/invoices", "https://example.com/app#/customers"),
-    ("https://example.com\\Case", "https://example.com\\case"),
-    ("https://example.com/docs", "https://example.com/docs/"),
-    ("https://example.com/?a=1&b=2", "https://example.com/?b=2&a=1"),
-    ("https://example.com/?tag=a&tag=b", "https://example.com/?tag=b&tag=a"),
-    ("https://example.com/?q=a+b", "https://example.com/?q=a%20b"),
-    ("https://example.com/?flag", "https://example.com/?flag="),
-    ("https://example.com/", "https://example.com/?"),
-    ("https://example.com/", "https://example.com/#"),
-])
+@pytest.mark.parametrize(
+    "first_url,second_url",
+    [
+        ("https://example.com/app#/invoices", "https://example.com/app#/customers"),
+        ("https://example.com\\Case", "https://example.com\\case"),
+        ("https://example.com/docs", "https://example.com/docs/"),
+        ("https://example.com/?a=1&b=2", "https://example.com/?b=2&a=1"),
+        ("https://example.com/?tag=a&tag=b", "https://example.com/?tag=b&tag=a"),
+        ("https://example.com/?q=a+b", "https://example.com/?q=a%20b"),
+        ("https://example.com/?flag", "https://example.com/?flag="),
+        ("https://example.com/", "https://example.com/?"),
+        ("https://example.com/", "https://example.com/#"),
+    ],
+)
 @pytest.mark.parametrize("async_invalidation", [False, True])
 async def test_capture_cache_preserves_browser_url_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    first_url: str, second_url: str, async_invalidation: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first_url: str,
+    second_url: str,
+    async_invalidation: bool,
 ) -> None:
     """Real cache reads and invalidation cannot substitute another browser route."""
     import json
     from app.cache import CacheManager, compute_cache_key
 
     base = jobs_module.global_settings
-    monkeypatch.setattr(jobs_module, "global_settings", replace(
-        base, ocr=replace(base.ocr, local_url=""),
-    ))
+    monkeypatch.setattr(
+        jobs_module,
+        "global_settings",
+        replace(
+            base,
+            ocr=replace(base.ocr, local_url=""),
+        ),
+    )
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     calls: list[str] = []
 
@@ -1514,7 +1767,9 @@ async def test_capture_cache_preserves_browser_url_identity(
         calls.append(kwargs["url"])
         result, artifacts = await _fake_runner(**kwargs)
         store.write_markdown(
-            job_id=kwargs["job_id"], content=f"Captured {kwargs['url']}", index_sections=False,
+            job_id=kwargs["job_id"],
+            content=f"Captured {kwargs['url']}",
+            index_sections=False,
         )
         return result, artifacts
 
@@ -1554,10 +1809,18 @@ async def test_capture_cache_preserves_browser_url_identity(
 
         # The standalone filesystem cache must preserve the same distinctions.
         options: dict[str, Any] = {
-            "viewport_width": 1280, "viewport_height": 2000, "device_scale_factor": 2,
-            "color_scheme": "light", "long_side_px": 1288, "viewport_overlap_px": 120,
-            "tile_overlap_px": 120, "scroll_settle_ms": 350, "screenshot_style_hash": "fixture",
-            "mask_selectors": [], "blocklist_selectors": [], "ocr_model": "fixture",
+            "viewport_width": 1280,
+            "viewport_height": 2000,
+            "device_scale_factor": 2,
+            "color_scheme": "light",
+            "long_side_px": 1288,
+            "viewport_overlap_px": 120,
+            "tile_overlap_px": 120,
+            "scroll_settle_ms": 350,
+            "screenshot_style_hash": "fixture",
+            "mask_selectors": [],
+            "blocklist_selectors": [],
+            "ocr_model": "fixture",
             "ocr_use_fp8": False,
         }
         keys = [compute_cache_key(url=url, **options) for url in (first_url, second_url)]
@@ -1567,7 +1830,9 @@ async def test_capture_cache_preserves_browser_url_identity(
         for key, url in zip(keys, (first_url, second_url)):
             path = filesystem.get_cache_path(key) / "manifest.json"
             path.parent.mkdir(parents=True)
-            path.write_text(json.dumps({"url": url, "finished_at": datetime.now(timezone.utc).isoformat()}))
+            path.write_text(
+                json.dumps({"url": url, "finished_at": datetime.now(timezone.utc).isoformat()})
+            )
             manifests.append(path)
             assert filesystem.is_cache_valid(key)
         assert filesystem.invalidate_url(first_url) == 1
@@ -1579,11 +1844,14 @@ async def test_capture_cache_preserves_browser_url_identity(
         await store.aclose()
 
 
-@pytest.mark.parametrize("url,expected", [
-    ("HTTPS://EXAMPLE.COM", "https://example.com/"),
-    ("https://User:Pass@EXAMPLE.COM?", "https://User:Pass@example.com/?"),
-    ("https://[FE80::1%ethX]/", "https://[fe80::1%ethX]/"),
-])
+@pytest.mark.parametrize(
+    "url,expected",
+    [
+        ("HTTPS://EXAMPLE.COM", "https://example.com/"),
+        ("https://User:Pass@EXAMPLE.COM?", "https://User:Pass@example.com/?"),
+        ("https://[FE80::1%ethX]/", "https://[fe80::1%ethX]/"),
+    ],
+)
 def test_capture_cache_url_normalizes_only_case_insensitive_authority(url, expected):
     from app.cache import normalize_capture_url
 
@@ -1614,18 +1882,26 @@ async def test_job_manager_webhook_delivery(tmp_path: Path):
 
 @pytest.mark.parametrize("late_registration", [False, True])
 async def test_webhook_outbox_recovers_committed_event_without_live_manager(
-    tmp_path: Path, late_registration: bool,
+    tmp_path: Path,
+    late_registration: bool,
 ):
     config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
     original = Store(config)
     job_id = "callback-after-crash"
-    original.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
+    original.allocate_run(
+        job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc)
+    )
     if not late_registration:
         original.register_webhook(job_id=job_id, url="https://example.com/hook", events=["DONE"])
-    original.update_status(job_id=job_id, status=JobState.DONE, finished_at=datetime.now(timezone.utc))
+    original.update_status(
+        job_id=job_id, status=JobState.DONE, finished_at=datetime.now(timezone.utc)
+    )
     event = original.append_job_event(
-        job_id=job_id, owner=None, entry={
-            "event": "snapshot", "timestamp": "2026-12-02T00:00:00+00:00",
+        job_id=job_id,
+        owner=None,
+        entry={
+            "event": "snapshot",
+            "timestamp": "2026-12-02T00:00:00+00:00",
             "snapshot": {"id": job_id, "state": "DONE", "progress": {"done": 7, "total": 7}},
         },
     )
@@ -1652,8 +1928,11 @@ async def test_webhook_outbox_recovers_committed_event_without_live_manager(
         await manager.wait_for_webhooks()
         assert len(received) == 1
         assert received[0][1] == {
-            "delivery_id": delivery_id, "job_id": job_id, "state": "DONE",
-            "event_sequence": event["sequence"], "timestamp": event["timestamp"],
+            "delivery_id": delivery_id,
+            "job_id": job_id,
+            "state": "DONE",
+            "event_sequence": event["sequence"],
+            "timestamp": event["timestamp"],
             "snapshot": event["snapshot"],
         }
         records, _ = reopened.list_webhook_deliveries(job_id)
@@ -1670,10 +1949,18 @@ async def test_webhook_outbox_is_atomic_with_event_and_reports_overflow(tmp_path
 
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     job_id = "atomic-callback"
-    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
+    store.allocate_run(
+        job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc)
+    )
     for index in range(3):
-        store.register_webhook(job_id=job_id, url=f"https://example.com/hook/{index}", events=["DONE"])
-    entry = {"event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"}}
+        store.register_webhook(
+            job_id=job_id, url=f"https://example.com/hook/{index}", events=["DONE"]
+        )
+    entry = {
+        "event": "snapshot",
+        "timestamp": "2026-12-02T00:00:00Z",
+        "snapshot": {"state": "DONE"},
+    }
     enqueue = store._enqueue_webhooks_in_session
 
     def fail_after_enqueue(*args, **kwargs):
@@ -1699,10 +1986,14 @@ async def test_webhook_outbox_is_atomic_with_event_and_reports_overflow(tmp_path
 
 
 @pytest.mark.parametrize("failure_kind", ["http_503", "remote_protocol"])
-async def test_webhook_outbox_retries_transient_failure_with_stable_identity(tmp_path, failure_kind):
+async def test_webhook_outbox_retries_transient_failure_with_stable_identity(
+    tmp_path, failure_kind
+):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     job_id = "retry-callback"
-    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
+    store.allocate_run(
+        job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc)
+    )
     received = []
 
     async def sender(url, payload):
@@ -1730,7 +2021,9 @@ async def test_webhook_outbox_retries_transient_failure_with_stable_identity(tmp
 async def test_webhook_outbox_permanent_failures_and_unsubscribe_do_not_retry(tmp_path):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     job_id = "refused-callback"
-    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
+    store.allocate_run(
+        job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc)
+    )
     calls = []
 
     async def sender(url, payload):
@@ -1747,9 +2040,15 @@ async def test_webhook_outbox_permanent_failures_and_unsubscribe_do_not_retry(tm
         assert len(calls) == 1 and rows[0].status == "failed"
         assert rows[0].http_status == 403 and rows[0].attempts == 1
         manager.register_webhook(job_id, url="https://example.com/cancelled", events=["DONE"])
-        store.append_job_event(job_id=job_id, owner=None, entry={
-            "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"},
-        })
+        store.append_job_event(
+            job_id=job_id,
+            owner=None,
+            entry={
+                "event": "snapshot",
+                "timestamp": "2026-12-02T00:00:00Z",
+                "snapshot": {"state": "DONE"},
+            },
+        )
         manager.delete_webhook(job_id, url="https://example.com/cancelled")
         await manager.wait_for_webhooks()
         rows, total = store.list_webhook_deliveries(job_id)
@@ -1764,12 +2063,22 @@ async def test_webhook_outbox_shared_slots_bound_concurrent_managers(tmp_path):
     config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
     stores = [Store(config), Store(config)]
     job_id = "shared-callback-capacity"
-    stores[0].allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
+    stores[0].allocate_run(
+        job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc)
+    )
     for index in range(16):
-        stores[0].register_webhook(job_id=job_id, url=f"https://example.com/hook/{index}", events=["DONE"])
-    stores[0].append_job_event(job_id=job_id, owner=None, entry={
-        "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"},
-    })
+        stores[0].register_webhook(
+            job_id=job_id, url=f"https://example.com/hook/{index}", events=["DONE"]
+        )
+    stores[0].append_job_event(
+        job_id=job_id,
+        owner=None,
+        entry={
+            "event": "snapshot",
+            "timestamp": "2026-12-02T00:00:00Z",
+            "snapshot": {"state": "DONE"},
+        },
+    )
     release, full = asyncio.Event(), asyncio.Event()
     ids = []
     active = peak = 0
@@ -1814,11 +2123,19 @@ async def test_webhook_outbox_recovers_interrupted_attempt_only_after_slot_relea
 
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     job_id = "interrupted-callback"
-    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
+    store.allocate_run(
+        job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc)
+    )
     store.register_webhook(job_id=job_id, url="https://example.com/hook", events=["DONE"])
-    store.append_job_event(job_id=job_id, owner=None, entry={
-        "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"},
-    })
+    store.append_job_event(
+        job_id=job_id,
+        owner=None,
+        entry={
+            "event": "snapshot",
+            "timestamp": "2026-12-02T00:00:00Z",
+            "snapshot": {"state": "DONE"},
+        },
+    )
     received = []
 
     async def sender(url, payload):
@@ -1850,11 +2167,19 @@ async def test_webhook_outbox_retries_stop_at_limit_and_ignore_stale_acknowledge
 
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     job_id = "exhausted-callback"
-    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
+    store.allocate_run(
+        job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc)
+    )
     store.register_webhook(job_id=job_id, url="https://example.com/hook", events=["DONE"])
-    store.append_job_event(job_id=job_id, owner=None, entry={
-        "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"},
-    })
+    store.append_job_event(
+        job_id=job_id,
+        owner=None,
+        entry={
+            "event": "snapshot",
+            "timestamp": "2026-12-02T00:00:00Z",
+            "snapshot": {"state": "DONE"},
+        },
+    )
     previous_token = None
     current = 100.0
     try:
@@ -1865,12 +2190,18 @@ async def test_webhook_outbox_retries_stop_at_limit_and_ignore_stale_acknowledge
                 delivery, _ = claimed
                 assert delivery.attempts == attempt and delivery.lease_token is not None
                 if previous_token is not None:
-                    store.finish_webhook_delivery(delivery_id=delivery.id, lease_token=previous_token)
+                    store.finish_webhook_delivery(
+                        delivery_id=delivery.id, lease_token=previous_token
+                    )
                     assert store.list_webhook_deliveries(job_id)[0][0].status == "sending"
                 store.finish_webhook_delivery(
-                    delivery_id=delivery.id, lease_token=delivery.lease_token,
-                    error="http_status", retryable=True, http_status=503,
-                    retry_after=10000 if attempt == 1 else None, now=current,
+                    delivery_id=delivery.id,
+                    lease_token=delivery.lease_token,
+                    error="http_status",
+                    retryable=True,
+                    http_status=503,
+                    retry_after=10000 if attempt == 1 else None,
+                    now=current,
                 )
                 row = store.list_webhook_deliveries(job_id)[0][0]
                 if attempt < 5:
@@ -1895,13 +2226,23 @@ async def test_webhook_outbox_recovers_claim_after_real_process_death(tmp_path):
     config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
     store = Store(config)
     job_id = "process-death-callback"
-    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
+    store.allocate_run(
+        job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc)
+    )
     store.register_webhook(job_id=job_id, url="https://example.com/hook", events=["DONE"])
-    store.append_job_event(job_id=job_id, owner=None, entry={
-        "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"},
-    })
+    store.append_job_event(
+        job_id=job_id,
+        owner=None,
+        entry={
+            "event": "snapshot",
+            "timestamp": "2026-12-02T00:00:00Z",
+            "snapshot": {"state": "DONE"},
+        },
+    )
     child = await asyncio.create_subprocess_exec(
-        sys.executable, "-c", """
+        sys.executable,
+        "-c",
+        """
 import json, sys
 from pathlib import Path
 from app.store import StorageConfig, Store
@@ -1911,8 +2252,13 @@ with capture_writer_lock(store.db_path, "webhook-slot:0", retry_delay=1):
     delivery, payload = store.claim_webhook_delivery(slot=0)
     print(json.dumps(payload), flush=True)
     sys.stdin.read()
-""", str(config.cache_root), str(store.db_path), cwd=ROOT,
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+""",
+        str(config.cache_root),
+        str(store.db_path),
+        cwd=ROOT,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
     )
     received = []
 
@@ -1946,19 +2292,33 @@ async def test_webhook_outbox_new_subscription_identity_preserves_other_jobs_eve
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     try:
         for job_id in ("old-subscription", "new-subscription"):
-            store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
+            store.allocate_run(
+                job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc)
+            )
         old_hook = store.register_webhook(
             job_id="old-subscription", url="https://example.com/hook", events=["DONE"]
         )
-        entry = {"event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"}}
-        assert store.append_job_event(job_id="old-subscription", owner=None, entry=entry)["sequence"] == 0
+        entry = {
+            "event": "snapshot",
+            "timestamp": "2026-12-02T00:00:00Z",
+            "snapshot": {"state": "DONE"},
+        }
+        assert (
+            store.append_job_event(job_id="old-subscription", owner=None, entry=entry)["sequence"]
+            == 0
+        )
         assert store.delete_webhooks(job_id="old-subscription", webhook_id=old_hook.id) == 1
         new_hook = store.register_webhook(
             job_id="new-subscription", url="https://example.com/hook", events=["DONE"]
         )
         assert old_hook.id is not None and new_hook.id is not None
-        assert new_hook.id > old_hook.id, "A retained delivery must keep its original subscription identity"
-        assert store.append_job_event(job_id="new-subscription", owner=None, entry=entry)["sequence"] == 0
+        assert new_hook.id > old_hook.id, (
+            "A retained delivery must keep its original subscription identity"
+        )
+        assert (
+            store.append_job_event(job_id="new-subscription", owner=None, entry=entry)["sequence"]
+            == 0
+        )
         old_row = store.list_webhook_deliveries("old-subscription")[0][0]
         new_row = store.list_webhook_deliveries("new-subscription")[0][0]
         assert old_row.id != new_row.id
@@ -1971,25 +2331,41 @@ async def test_webhook_outbox_new_subscription_identity_preserves_other_jobs_eve
 
 
 @pytest.mark.parametrize("managed_job", [False, True])
-async def test_transient_webhook_drain_ignores_unrelated_due_and_delayed_work(tmp_path, managed_job):
+async def test_transient_webhook_drain_ignores_unrelated_due_and_delayed_work(
+    tmp_path, managed_job
+):
     import time
     from app.queue import capture_writer_lock
     from app.store import WebhookDelivery
 
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     for job_id in ("unrelated-retry", "unhooked-capture"):
-        store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
-    store.register_webhook(job_id="unrelated-retry", url="https://example.com/hook", events=["DONE"])
-    store.append_job_event(job_id="unrelated-retry", owner=None, entry={
-        "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"},
-    })
+        store.allocate_run(
+            job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc)
+        )
+    store.register_webhook(
+        job_id="unrelated-retry", url="https://example.com/hook", events=["DONE"]
+    )
+    store.append_job_event(
+        job_id="unrelated-retry",
+        owner=None,
+        entry={
+            "event": "snapshot",
+            "timestamp": "2026-12-02T00:00:00Z",
+            "snapshot": {"state": "DONE"},
+        },
+    )
     with capture_writer_lock(store.db_path, "webhook-slot:0", retry_delay=1):
         claimed = store.claim_webhook_delivery(slot=0)
         assert claimed is not None and claimed[0].lease_token is not None
         store.finish_webhook_delivery(
-            delivery_id=claimed[0].id, lease_token=claimed[0].lease_token,
-            error="http_status", retryable=True, http_status=429,
-            retry_after=300, now=time.time(),
+            delivery_id=claimed[0].id,
+            lease_token=claimed[0].lease_token,
+            error="http_status",
+            retryable=True,
+            http_status=429,
+            retry_after=300,
+            now=time.time(),
         )
     sent = []
 
@@ -2031,10 +2407,16 @@ async def test_webhook_subscription_limit_applies_before_run_allocation(tmp_path
     manager = JobManager(store=store)
     job_id = "pending-hook-limit"
     manager._snapshots[job_id] = {"id": job_id, "url": "https://example.com", "state": "QUEUED"}
-    store.append_job_event(job_id=job_id, owner=None, entry={
-        "event": "snapshot", "timestamp": "2026-12-11T01:02:03+00:00",
-        "snapshot": dict(manager._snapshots[job_id]), "data": {"local_admission": True},
-    })
+    store.append_job_event(
+        job_id=job_id,
+        owner=None,
+        entry={
+            "event": "snapshot",
+            "timestamp": "2026-12-11T01:02:03+00:00",
+            "snapshot": dict(manager._snapshots[job_id]),
+            "data": {"local_admission": True},
+        },
+    )
     try:
         for index in range(32):
             manager.register_webhook(job_id, url=f"https://example.com/hook/{index}")
@@ -2042,7 +2424,9 @@ async def test_webhook_subscription_limit_applies_before_run_allocation(tmp_path
         with pytest.raises(ValueError, match="subscription limit"):
             manager.register_webhook(job_id, url="https://example.com/overflow")
         assert len(manager._pending_webhooks[job_id]) == 32
-        store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
+        store.allocate_run(
+            job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc)
+        )
         await manager._persist_pending_webhooks(job_id)
         assert len(store.list_webhooks(job_id)) == 32
         manager.register_webhook(job_id, url="https://example.com/hook/0")
@@ -2059,7 +2443,9 @@ async def test_cold_manager_webhooks_follow_persisted_subscriptions(tmp_path: Pa
     api_store = Store(config)
     worker_store = Store(config)
     job_id = "persisted-hook-job"
-    api_store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
+    api_store.allocate_run(
+        job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc)
+    )
     api = JobManager(store=api_store)
     sent = []
 
@@ -2102,7 +2488,9 @@ async def test_cold_manager_webhooks_follow_persisted_subscriptions(tmp_path: Pa
 async def test_webhook_drain_waits_for_delivery_and_cancels_on_deadline(tmp_path: Path):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     job_id = "bounded-hook-job"
-    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
+    store.allocate_run(
+        job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc)
+    )
     started, released, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def sender(url, payload):
@@ -2151,7 +2539,9 @@ async def test_webhook_drain_cancellation_reaps_delivery(tmp_path, during_flush)
 
     store = GatedStore(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     job_id = "cancel-hook-job"
-    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
+    store.allocate_run(
+        job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc)
+    )
     started, closed = asyncio.Event(), asyncio.Event()
 
     async def sender(url, payload):
@@ -2256,7 +2646,9 @@ def test_delete_webhook_removes_records(tmp_path: Path):
     config = StorageConfig(cache_root=tmp_path / "cache", db_path=tmp_path / "runs.db")
     store = Store(config)
     job_id = "job-cleanup"
-    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
+    store.allocate_run(
+        job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc)
+    )
     store.register_webhook(job_id=job_id, url="https://example.com/webhook", events=["DONE"])
 
     deleted = store.delete_webhook(job_id, url="https://example.com/webhook")
@@ -2346,20 +2738,44 @@ async def test_cache_key_changes_when_ocr_model_differs(
     "server,local,change",
     [
         ("https://old.example/v1", None, {"server_url": "https://new.example/v1"}),
-        ("https://old.example/layout_parsing", None, {"server_url": "https://new.example/layout_parsing"}),
-        ("https://fallback.example/v1", "http://localhost:8100/v1", {"local_url": "http://localhost:8200/v1"}),
-        ("https://old.example/v1", "http://localhost:8100/v1", {"server_url": "https://new.example/v1"}),
+        (
+            "https://old.example/layout_parsing",
+            None,
+            {"server_url": "https://new.example/layout_parsing"},
+        ),
+        (
+            "https://fallback.example/v1",
+            "http://localhost:8100/v1",
+            {"local_url": "http://localhost:8200/v1"},
+        ),
+        (
+            "https://old.example/v1",
+            "http://localhost:8100/v1",
+            {"server_url": "https://new.example/v1"},
+        ),
     ],
 )
 async def test_cache_hits_require_the_same_compatible_ocr_routes(
-    tmp_path, monkeypatch, server, local, change,
+    tmp_path,
+    monkeypatch,
+    server,
+    local,
+    change,
 ):
     """Same model and browser, different provider deployment or failover route."""
     settings = jobs_module.global_settings
-    settings = replace(settings, ocr=replace(
-        settings.ocr, backend="auto", remote_provider=None, model="glm-ocr",
-        server_url=server, local_url=local, api_key="fixture-initial-secret",
-    ))
+    settings = replace(
+        settings,
+        ocr=replace(
+            settings.ocr,
+            backend="auto",
+            remote_provider=None,
+            model="glm-ocr",
+            server_url=server,
+            local_url=local,
+            api_key="fixture-initial-secret",
+        ),
+    )
     monkeypatch.setattr(jobs_module, "global_settings", settings)
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     calls = []
@@ -2380,9 +2796,14 @@ async def test_cache_hits_require_the_same_compatible_ocr_routes(
     try:
         first = await manager.create_job(request)
         await manager._tasks[first["id"]]
-        rotated = replace(settings, ocr=replace(
-            settings.ocr, api_key="fixture-rotated-secret", server_url=server + "/",
-        ))
+        rotated = replace(
+            settings,
+            ocr=replace(
+                settings.ocr,
+                api_key="fixture-rotated-secret",
+                server_url=server + "/",
+            ),
+        )
         monkeypatch.setattr(jobs_module, "global_settings", rotated)
         assert (await manager.create_job(request))["cache_hit"] is True
         assert calls == [first["id"]]
@@ -2406,18 +2827,31 @@ def test_compatible_cache_identity_uses_actual_payload_and_normalized_endpoint(m
     from app import ocr_client
 
     base = jobs_module.global_settings
-    settings = replace(base, ocr=replace(
-        base.ocr, backend="auto", remote_provider=None, local_url=None,
-        model="olmOCR-2-7B-1025-FP8", server_url="https://provider.example/v1",
-    ))
+    settings = replace(
+        base,
+        ocr=replace(
+            base.ocr,
+            backend="auto",
+            remote_provider=None,
+            local_url=None,
+            model="olmOCR-2-7B-1025-FP8",
+            server_url="https://provider.example/v1",
+        ),
+    )
     request = JobCreateRequest(url="https://example.com/wire-cache", ocr_policy=settings.ocr.model)
     config = jobs_module._build_capture_config(request, settings)
     original = jobs_module._build_cache_seed(config=config, settings=settings)
-    explicit = replace(settings, ocr=replace(
-        settings.ocr, server_url="https://provider.example/v1/chat/completions",
-    ))
+    explicit = replace(
+        settings,
+        ocr=replace(
+            settings.ocr,
+            server_url="https://provider.example/v1/chat/completions",
+        ),
+    )
     assert jobs_module._build_cache_seed(config=config, settings=explicit) == original
-    monkeypatch.setattr(ocr_client, "OLMOCR_V4_YAML_PROMPT", "Read the image in a different language.")
+    monkeypatch.setattr(
+        ocr_client, "OLMOCR_V4_YAML_PROMPT", "Read the image in a different language."
+    )
     assert jobs_module._build_cache_seed(config=config, settings=settings) != original
 
 
@@ -2866,6 +3300,7 @@ async def test_native_ocr_pipeline_persists_selected_policy_under_legacy_default
     worker = None
     try:
         if durable:
+
             async def capture(selected_config):
                 assert selected_config.ocr_policy == policy
                 assert selected_config.ocr_model == model
@@ -2900,9 +3335,14 @@ async def test_native_ocr_pipeline_persists_selected_policy_under_legacy_default
             assert (await front.create_job(request))["cache_hit"] is True
             native_dispatch_queue.enqueue.assert_awaited_once()
         else:
-            store.allocate_run(job_id=job_id, url=request.url, started_at=datetime.now(timezone.utc))
+            store.allocate_run(
+                job_id=job_id, url=request.url, started_at=datetime.now(timezone.utc)
+            )
             markdown, ocr_ms, stitch_ms, _ = await jobs_module._run_ocr_pipeline(
-                job_id=job_id, capture_result=result, request=request, config=config,
+                job_id=job_id,
+                capture_result=result,
+                request=request,
+                config=config,
                 capacity_db_path=store.db_path,
             )
             store.write_tiles(job_id=job_id, tiles=result.tiles)
@@ -3046,9 +3486,7 @@ async def test_job_manager_stage_progress_and_global_stream(tmp_path: Path):
         await manager._tasks[job_id]
 
         events = manager.get_events(job_id)
-        states_seen = [
-            e["snapshot"]["state"] for e in events if e.get("event") == "snapshot"
-        ]
+        states_seen = [e["snapshot"]["state"] for e in events if e.get("event") == "snapshot"]
         for expected_state in (
             JobState.BROWSER_STARTING.value,
             JobState.NAVIGATING.value,
@@ -3065,8 +3503,7 @@ async def test_job_manager_stage_progress_and_global_stream(tmp_path: Path):
         ocr_waiting_done = [
             e["snapshot"]["progress"]["done"]
             for e in events
-            if e.get("event") == "snapshot"
-            and e["snapshot"]["state"] == JobState.OCR_WAITING.value
+            if e.get("event") == "snapshot" and e["snapshot"]["state"] == JobState.OCR_WAITING.value
         ]
         assert ocr_waiting_done == [1, 2, 3]
 
@@ -3425,7 +3862,10 @@ async def test_runner_timeout_keeps_its_own_error(tmp_path: Path, deadline_secon
             await manager._tasks[job["id"]]
         record = store.fetch_run(job["id"])
         assert record is not None and record.status == JobState.FAILED
-        assert store.read_job_events(job["id"], owner=None)[-1]["snapshot"]["error"] == "OCR provider read timed out"
+        assert (
+            store.read_job_events(job["id"], owner=None)[-1]["snapshot"]["error"]
+            == "OCR provider read timed out"
+        )
     finally:
         await store.aclose()
 
@@ -3516,7 +3956,9 @@ async def test_cache_lifecycle_accounting_invalidation_and_clear(
     # Captures and the application lifespan must share their task-owning loop.
     async with (
         main_module.app.router.lifespan_context(main_module.app),
-        AsyncClient(transport=ASGITransport(app=main_module.app), base_url="http://testserver") as client,
+        AsyncClient(
+            transport=ASGITransport(app=main_module.app), base_url="http://testserver"
+        ) as client,
     ):
         metrics_resp = await client.get("/metrics/cache")
         assert metrics_resp.status_code == 200
@@ -3577,10 +4019,18 @@ def test_cache_key_sensitive_to_style_blocklist_prompt_semantic_and_profile_stat
     profile_state_file = _profile_storage_state_path(profiles_root, "prof1")
     profile_state_file.parent.mkdir(parents=True, exist_ok=True)
     profile_state = {
-        "cookies": [{
-            "name": "sid", "value": "111", "domain": "example.com", "path": "/",
-            "expires": -1, "httpOnly": True, "secure": True, "sameSite": "Lax",
-        }],
+        "cookies": [
+            {
+                "name": "sid",
+                "value": "111",
+                "domain": "example.com",
+                "path": "/",
+                "expires": -1,
+                "httpOnly": True,
+                "secure": True,
+                "sameSite": "Lax",
+            }
+        ],
         "origins": [],
     }
     profile_state_file.write_text(json.dumps(profile_state), encoding="utf-8")
@@ -3780,6 +4230,7 @@ async def test_inflight_duplicate_request_reuses_primary_run(
     assert stats["hits"] == 1
     assert stats["entries"] == 1
 
+
 @pytest.mark.asyncio
 async def test_capture_stage_callbacks_reach_global_and_job_streams(tmp_path: Path):
     """Controlled capture callbacks prove lifecycle wiring, not hosted OCR quality."""
@@ -3854,14 +4305,20 @@ async def test_capture_stage_callbacks_reach_global_and_job_streams(tmp_path: Pa
     assert not manager._global_subscribers and not manager._subscribers
 
 
-@pytest.mark.parametrize(("response_kind", "reason"), [
-    ("blank", "empty_markdown"),
-    ("incomplete", "incomplete_response"),
-    ("provenance", "provenance_changed"),
-    ("accepted", None),
-])
+@pytest.mark.parametrize(
+    ("response_kind", "reason"),
+    [
+        ("blank", "empty_markdown"),
+        ("incomplete", "incomplete_response"),
+        ("provenance", "provenance_changed"),
+        ("accepted", None),
+    ],
+)
 async def test_semantic_cleanup_preserves_published_evidence_and_index(
-    tmp_path, monkeypatch, response_kind, reason,
+    tmp_path,
+    monkeypatch,
+    response_kind,
+    reason,
 ):
     """A real OCR/stitch/cleanup capture keeps usable output after a bad model reply."""
     import json
@@ -3872,9 +4329,14 @@ async def test_semantic_cleanup_preserves_published_evidence_and_index(
 
     url = "https://example.com/semantic-archive"
     source = await _checkpoint_fixture(tmp_path, url)
-    source.tiles = [replace(
-        source.tiles[0], source_y_offset=0.0, viewport_y_offset=0.0, device_scale_factor=1.0,
-    )]
+    source.tiles = [
+        replace(
+            source.tiles[0],
+            source_y_offset=0.0,
+            viewport_y_offset=0.0,
+            device_scale_factor=1.0,
+        )
+    ]
     source.abandoned_tiles = []
     source.dom_snapshot = b"<html><body></body></html>"
     source.dom_overlay = []
@@ -3883,20 +4345,31 @@ async def test_semantic_cleanup_preserves_published_evidence_and_index(
     source.manifest.device_scale_factor = 1
     source.manifest.long_side_px = 100
     source.manifest.scroll_policy = replace(
-        source.manifest.scroll_policy, max_steps=1, viewport_overlap_px=0, viewport_step_px=100,
+        source.manifest.scroll_policy,
+        max_steps=1,
+        viewport_overlap_px=0,
+        viewport_step_px=100,
     )
     source.manifest.sweep_stats = replace(
-        source.manifest.sweep_stats, sweep_count=1, total_scroll_height=100,
+        source.manifest.sweep_stats,
+        sweep_count=1,
+        total_scroll_height=100,
     )
     source.manifest.seam_markers = []
     original_sentence = "Invoice 7319 reports fourty two observations."
     cleaned_sentence = "Invoice 7319 reports forty two observations."
-    ocr_markdown = f"# Sensor archive\n\n{original_sentence}\n\n[Reference](https://example.com/reference)\n"
+    ocr_markdown = (
+        f"# Sensor archive\n\n{original_sentence}\n\n[Reference](https://example.com/reference)\n"
+    )
     provider_calls = []
     semantic_inputs: list[tuple[str, float]] = []
 
     async def capture(config):
-        assert (config.viewport_width, config.viewport_height, config.device_scale_factor) == (100, 100, 1)
+        assert (config.viewport_width, config.viewport_height, config.device_scale_factor) == (
+            100,
+            100,
+            1,
+        )
         return copy.deepcopy(source)
 
     async def ocr_provider(request):
@@ -3904,7 +4377,8 @@ async def test_semantic_cleanup_preserves_published_evidence_and_index(
         assert payload["model"] == "olmOCR-2-7B-1025-FP8"
         provider_calls.append(str(request.url))
         return httpx.Response(
-            200, headers={"x-request-id": "semantic-input-ocr"},
+            200,
+            headers={"x-request-id": "semantic-input-ocr"},
             json={"model": payload["model"], "choices": [{"message": {"content": ocr_markdown}}]},
         )
 
@@ -3923,24 +4397,40 @@ async def test_semantic_cleanup_preserves_published_evidence_and_index(
             candidate = " \n\t"
         elif response_kind == "provenance":
             candidate = re.sub(r"<!-- source:[\s\S]*?-->", "", original)
-        return {"choices": [{
-            "finish_reason": "length" if response_kind == "incomplete" else "stop",
-            "message": {"content": candidate},
-        }]}
+        return {
+            "choices": [
+                {
+                    "finish_reason": "length" if response_kind == "incomplete" else "stop",
+                    "message": {"content": candidate},
+                }
+            ]
+        }
 
     settings = replace(
         jobs_module.global_settings,
         browser=replace(
             jobs_module.global_settings.browser,
-            viewport_width=100, viewport_height=100, device_scale_factor=1,
-            long_side_px=100, viewport_overlap_px=0, tile_overlap_px=0,
-            scroll_settle_ms=300, max_viewport_sweeps=1,
+            viewport_width=100,
+            viewport_height=100,
+            device_scale_factor=1,
+            long_side_px=100,
+            viewport_overlap_px=0,
+            tile_overlap_px=0,
+            scroll_settle_ms=300,
+            max_viewport_sweeps=1,
         ),
         ocr=replace(
-            jobs_module.global_settings.ocr, server_url="https://ocr.example/v1", api_key=None,
-            local_url=None, local_autostart=False, remote_provider=None,
-            model="olmOCR-2-7B-1025-FP8", backend="auto", use_fp8=True,
-            min_concurrency=1, max_concurrency=1,
+            jobs_module.global_settings.ocr,
+            server_url="https://ocr.example/v1",
+            api_key=None,
+            local_url=None,
+            local_autostart=False,
+            remote_provider=None,
+            model="olmOCR-2-7B-1025-FP8",
+            backend="auto",
+            use_fp8=True,
+            min_concurrency=1,
+            max_concurrency=1,
         ),
         embedders=replace(jobs_module.global_settings.embedders, default_model="hash-bucket-v1"),
         REQUIRE_API_KEY=False,
@@ -3964,11 +4454,18 @@ async def test_semantic_cleanup_preserves_published_evidence_and_index(
     monkeypatch.setattr(main, "store", store)
     monkeypatch.setattr(main, "JOB_MANAGER", manager)
     try:
-        job = await manager.create_job(JobCreateRequest(
-            url=url, reuse_cache=False, semantic_post_enabled=True,
-            ocr_policy="olmOCR-2-7B-1025-FP8", viewport_width=100,
-            viewport_height=100, device_scale_factor=1, long_side_px=100,
-        ))
+        job = await manager.create_job(
+            JobCreateRequest(
+                url=url,
+                reuse_cache=False,
+                semantic_post_enabled=True,
+                ocr_policy="olmOCR-2-7B-1025-FP8",
+                viewport_width=100,
+                viewport_height=100,
+                device_scale_factor=1,
+                long_side_px=100,
+            )
+        )
         job_id = job["id"]
         await asyncio.wait_for(manager._tasks[job_id], 10)
         await manager.wait_for_job_cleanup(job_id)
@@ -3984,11 +4481,15 @@ async def test_semantic_cleanup_preserves_published_evidence_and_index(
         assert "https://example.com/reference" in appendix
         assert store.resolve_artifact(job_id, "out.md").read_text() == canonical
         assert re.findall(r"<!-- source:[\s\S]*?-->", canonical) == re.findall(
-            r"<!-- source:[\s\S]*?-->", original,
+            r"<!-- source:[\s\S]*?-->",
+            original,
         )
         links = store.read_links(job_id)
         assert isinstance(links, list)
-        assert any(link["href"] == "https://example.com/reference" and link["source"] == "OCR" for link in links)
+        assert any(
+            link["href"] == "https://example.com/reference" and link["source"] == "OCR"
+            for link in links
+        )
         manifest = store.read_manifest(job_id)
         summary = manifest["semantic_post_summary"]
         assert summary["applied"] is (reason is None)
@@ -4002,23 +4503,33 @@ async def test_semantic_cleanup_preserves_published_evidence_and_index(
         assert manifest["embedding_status"] == "indexed" and manifest["sections_embedded"] >= 1
 
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=main.app), base_url="http://test",
+            transport=httpx.ASGITransport(app=main.app),
+            base_url="http://test",
         ) as client:
             public_markdown = await client.get(f"/jobs/{job_id}/result.md")
             assert public_markdown.status_code == 200 and public_markdown.text == canonical
-            search = await client.post("/jobs/search", json={
-                "query": "Invoice 7319", "mode": "vector", "model": "hash-bucket-v1", "job_id": job_id,
-            })
+            search = await client.post(
+                "/jobs/search",
+                json={
+                    "query": "Invoice 7319",
+                    "mode": "vector",
+                    "model": "hash-bucket-v1",
+                    "job_id": job_id,
+                },
+            )
             assert search.status_code == 200, search.text
             result = search.json()
             assert result["matches"] and not result["partial"]
             for hit in result["matches"]:
                 assert hit["job_id"] == job_id
                 assert hit["markdown_sha256"] == hashlib.sha256(canonical.encode()).hexdigest()
-                assert hit["quote"] == canonical[hit["match_start"]:hit["match_end"]]
-            citation = await client.post(f"/jobs/{job_id}/cite", json={
-                "span": original_sentence if reason else cleaned_sentence,
-            })
+                assert hit["quote"] == canonical[hit["match_start"] : hit["match_end"]]
+            citation = await client.post(
+                f"/jobs/{job_id}/cite",
+                json={
+                    "span": original_sentence if reason else cleaned_sentence,
+                },
+            )
             if reason:
                 assert citation.status_code == 200, citation.text
                 assert citation.json()["support"] == "tile"
@@ -4034,7 +4545,12 @@ async def test_semantic_cleanup_preserves_published_evidence_and_index(
 
 @pytest.mark.parametrize(
     "operation",
-    ["extract_headings_from_html", "extract_dom_text_overlays", "stitch_markdown", "extract_links_from_markdown"],
+    [
+        "extract_headings_from_html",
+        "extract_dom_text_overlays",
+        "stitch_markdown",
+        "extract_links_from_markdown",
+    ],
 )
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_ocr_postprocessing_keeps_health_and_stream_live_and_drains_capacity(
@@ -4082,7 +4598,9 @@ async def test_ocr_postprocessing_keeps_health_and_stream_live_and_drains_capaci
         result.manifest.url = config.url
         return result
 
-    async def fixture_ocr(*, requests, settings, on_progress, on_preview=None, checkpoint_store=None):
+    async def fixture_ocr(
+        *, requests, settings, on_progress, on_preview=None, checkpoint_store=None
+    ):
         on_progress(1, 1)
         return SubmitTilesResult(
             markdown_chunks=["# Invoice\n\nInvoice 7319: 42.\n\n[Guide](/guide)"],
@@ -4165,7 +4683,10 @@ async def test_ocr_postprocessing_keeps_health_and_stream_live_and_drains_capaci
             assert "## Invoice" in markdown
             assert "Invoice 7319: 42." in markdown
             assert "[Guide](https://example.com/guide)" in markdown
-            assert "<!-- source: tile_0000," in markdown and f"sha256={hashlib.sha256(_FIXTURE_TILE_PNG).hexdigest()}" in markdown
+            assert (
+                "<!-- source: tile_0000," in markdown
+                and f"sha256={hashlib.sha256(_FIXTURE_TILE_PNG).hexdigest()}" in markdown
+            )
             manifest = store.read_manifest(job_id)
             assert manifest["tiles_total"] == 1 and manifest["sections_embedded"] >= 1
             assert manifest["stitch_ms"] >= 0
@@ -4185,15 +4706,21 @@ async def test_ocr_postprocessing_keeps_health_and_stream_live_and_drains_capaci
         release.set()
         if iterator is not None:
             await iterator.aclose()
-        await asyncio.gather(task, *([second] if second is not None else []), return_exceptions=True)
+        await asyncio.gather(
+            task, *([second] if second is not None else []), return_exceptions=True
+        )
         await manager.shutdown()
         await store.aclose()
 
 
-async def test_stage_publication_uses_hydrated_seam_counts_without_storage_reads(tmp_path, monkeypatch):
+async def test_stage_publication_uses_hydrated_seam_counts_without_storage_reads(
+    tmp_path, monkeypatch
+):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     manager = JobManager(store=store, runner=_fake_runner)
-    job = await manager.create_job(JobCreateRequest(url="https://example.com/seams", reuse_cache=False))
+    job = await manager.create_job(
+        JobCreateRequest(url="https://example.com/seams", reuse_cache=False)
+    )
     await manager._tasks[job["id"]]
     reads = []
 
@@ -4253,7 +4780,9 @@ async def test_pending_webhook_persistence_stays_off_loop_and_drains_before_canc
     # default local HTTP admissions now allocate atomically before returning.
     snapshot = await manager._submit_job(
         JobCreateRequest(url="https://example.com/pending-hook", reuse_cache=False),
-        job_id="pending-webhook-delivery", tags=None, owner=None,
+        job_id="pending-webhook-delivery",
+        tags=None,
+        owner=None,
     )
     job_id = snapshot["id"]
     task = manager._tasks[job_id]
@@ -4317,7 +4846,9 @@ async def test_capture_artifact_write_keeps_api_responsive_and_drains_before_can
                 assert release.wait(3), "artifact barrier was not released"
                 if write_fails:
                     raise OSError("controlled artifact write failure")
-                return super().write_tiles(job_id=job_id, tiles=tiles, abandoned_tiles=abandoned_tiles)
+                return super().write_tiles(
+                    job_id=job_id, tiles=tiles, abandoned_tiles=abandoned_tiles
+                )
             finally:
                 finished.set()
 
@@ -4509,9 +5040,7 @@ async def test_failed_event_commit_refuses_admission_and_never_broadcasts_succes
         store.engine.dispose()
 
 
-async def test_status_and_history_reads_do_not_drain_pending_journal_writes(
-    tmp_path, monkeypatch
-):
+async def test_status_and_history_reads_do_not_drain_pending_journal_writes(tmp_path, monkeypatch):
     from app import main
 
     entered, release = Event(), Event()
@@ -4616,7 +5145,9 @@ async def test_restore_cancellation_cannot_resurrect_as_capturing_and_purged_run
 ):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     store.allocate_run(
-        job_id="cancelled", url="https://example.com/cancelled", started_at=datetime.now(timezone.utc)
+        job_id="cancelled",
+        url="https://example.com/cancelled",
+        started_at=datetime.now(timezone.utc),
     )
     store.update_status(job_id="cancelled", status="CAPTURING")
     store.append_job_event(
@@ -4823,7 +5354,9 @@ async def test_sse_stalled_consumer_replays_or_explicitly_reports_gap(
 
 
 @pytest.mark.parametrize("transport", ["global", "ndjson", "html"])
-async def test_live_cursor_does_not_skip_interleaved_worker_commits(tmp_path, monkeypatch, transport):
+async def test_live_cursor_does_not_skip_interleaved_worker_commits(
+    tmp_path, monkeypatch, transport
+):
     import json
     from starlette.requests import Request
     from app import main
@@ -4883,7 +5416,9 @@ async def test_ndjson_since_filter_survives_live_delivery_and_poll(tmp_path, mon
     from starlette.requests import Request
     from app import main
 
-    manager = JobManager(store=Store(StorageConfig(tmp_path / "c", tmp_path / "db")), runner=_fake_runner)
+    manager = JobManager(
+        store=Store(StorageConfig(tmp_path / "c", tmp_path / "db")), runner=_fake_runner
+    )
     monkeypatch.setattr(main, "JOB_MANAGER", manager)
     job = await manager.create_job(JobCreateRequest(url="https://example.com/", reuse_cache=False))
     job_id = job["id"]
@@ -5102,7 +5637,9 @@ async def test_cancellation_during_allocation_leaves_no_queued_ghost(tmp_path: P
     manager = JobManager(store=store, runner=_fake_runner)
     snapshot = await manager._submit_job(
         JobCreateRequest(url="https://example.com/allocation", reuse_cache=False),
-        job_id="unreserved-allocation", tags=None, owner=None,
+        job_id="unreserved-allocation",
+        tags=None,
+        owner=None,
     )
     job_id = snapshot["id"]
     task = manager._tasks[job_id]
@@ -5128,7 +5665,9 @@ async def test_allocation_failure_surfaces_without_stuck_task(tmp_path: Path):
     manager = JobManager(store=store, runner=_fake_runner)
     snapshot = await manager._submit_job(
         JobCreateRequest(url="https://example.com/failure", reuse_cache=False),
-        job_id="unreserved-allocation-failure", tags=None, owner=None,
+        job_id="unreserved-allocation-failure",
+        tags=None,
+        owner=None,
     )
     job_id = snapshot["id"]
     with pytest.raises(OSError, match="controlled allocation failure"):
@@ -5207,7 +5746,11 @@ def test_manifest_replay_preserves_capture_and_policy_options():
 def test_priority_preserves_default_request_identity_and_content_cache():
     from pydantic import ValidationError
     from app.schemas import (
-        BatchJobRequest, CrawlRequest, JobReplayRequest, JobReprocessRequest, ReplayRequest,
+        BatchJobRequest,
+        CrawlRequest,
+        JobReplayRequest,
+        JobReprocessRequest,
+        ReplayRequest,
     )
 
     url = "https://example.com/priority"
@@ -5238,7 +5781,9 @@ def test_priority_preserves_default_request_identity_and_content_cache():
         (JobReprocessRequest, {}),
     ):
         assert "priority" not in model.model_validate(body).model_dump(mode="json")
-        assert "priority" not in model.model_validate({**body, "priority": None}).model_dump(mode="json")
+        assert "priority" not in model.model_validate({**body, "priority": None}).model_dump(
+            mode="json"
+        )
         reset = model.model_validate({**body, "priority": "normal"})
         assert reset.model_dump(mode="json")["priority"] == "normal"
 
@@ -5494,14 +6039,25 @@ async def test_ocr_preview_streams_source_bound_text_before_completion_and_survi
     hold = asyncio.Event()
 
     async def controlled_ocr(*, requests, settings, on_progress, on_preview):
-        on_preview("markdown-reset", {
-            "backend_attempt": 1, "backend_id": "fixture", "total": 2,
-        })
-        on_preview("markdown-chunk", {
-            "backend_attempt": 1, "backend_id": "fixture", "request_index": 0,
-            "tile_id": requests[0].tile_id, "markdown": "# Read before completion",
-            "truncated": False,
-        })
+        on_preview(
+            "markdown-reset",
+            {
+                "backend_attempt": 1,
+                "backend_id": "fixture",
+                "total": 2,
+            },
+        )
+        on_preview(
+            "markdown-chunk",
+            {
+                "backend_attempt": 1,
+                "backend_id": "fixture",
+                "request_index": 0,
+                "tile_id": requests[0].tile_id,
+                "markdown": "# Read before completion",
+                "truncated": False,
+            },
+        )
         on_progress(1, 2)
         ready.set()
         await hold.wait()
@@ -5509,7 +6065,12 @@ async def test_ocr_preview_streams_source_bound_text_before_completion_and_survi
 
     async def runner(*, job_id, url, store, config, request):
         result, artifacts = await _fake_runner(
-            job_id=job_id, url=url, store=store, config=config, request=request, write_markdown=False
+            job_id=job_id,
+            url=url,
+            store=store,
+            config=config,
+            request=request,
+            write_markdown=False,
         )
         result.tiles = [result.tiles[0], replace(result.tiles[0], index=1, source_y_offset=100)]
         result.manifest.tiles_total = 2
@@ -5536,7 +6097,9 @@ async def test_ocr_preview_streams_source_bound_text_before_completion_and_survi
         assert preview["markdown"] == "# Read before completion"
         assert preview["completed_tiles"] == 1 and preview["total_tiles"] == 2
         tile = storage.read_artifacts(job["id"])[0]
-        source_digest = hashlib.sha256(storage.resolve_artifact(job["id"], tile["path"]).read_bytes()).hexdigest()
+        source_digest = hashlib.sha256(
+            storage.resolve_artifact(job["id"], tile["path"]).read_bytes()
+        ).hexdigest()
         assert preview["chunks"][0]["source_sha256"] == source_digest
         assert preview["chunks"][0]["source_y_offset"] == 0
         with pytest.raises(FileNotFoundError):
@@ -5575,9 +6138,15 @@ async def test_ocr_preview_streams_source_bound_text_before_completion_and_survi
         assert cancelled["state"] == "CANCELLED"
         assert cancelled["markdown"] == preview["markdown"]
         before = len(manager.get_events(job["id"]))
-        manager.report_preview(job["id"], "markdown-chunk", {
-            "generation": preview["generation"], "index": 1, "markdown": "late text",
-        })
+        manager.report_preview(
+            job["id"],
+            "markdown-chunk",
+            {
+                "generation": preview["generation"],
+                "index": 1,
+                "markdown": "late text",
+            },
+        )
         await manager.flush_events()
         assert len(manager.get_events(job["id"])) == before
         assert cancelled["final_url"] is None
@@ -5590,7 +6159,9 @@ async def test_ocr_preview_streams_source_bound_text_before_completion_and_survi
         await storage.aclose()
 
 
-async def test_source_identity_survives_redirect_persistence_restart_and_agent_watch(tmp_path, monkeypatch):
+async def test_source_identity_survives_redirect_persistence_restart_and_agent_watch(
+    tmp_path, monkeypatch
+):
     import hashlib
     import json
     from contextlib import nullcontext
@@ -5609,7 +6180,7 @@ async def test_source_identity_survives_redirect_persistence_restart_and_agent_w
         '<base href="../editions/"><link rel="alternate CANONICAL" href="edition">'
         '<meta property="article:modified_time" content="2025-04-01">'
         '<meta property="article:published_time" content="2025-03-04T10:12:00-05:00">'
-        '</head><body>Retained text</body></html>'
+        "</head><body>Retained text</body></html>"
     ).encode()
     cfg = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
     storage = Store(cfg)
@@ -5617,10 +6188,17 @@ async def test_source_identity_survives_redirect_persistence_restart_and_agent_w
     monkeypatch.setattr(jobs_module, "append_warning_log", lambda **kwargs: None)
     result, _ = await _fake_runner(job_id=job_id, url=requested, store=storage)
     result.dom_snapshot, result.document_url = dom, document
-    result.manifest.navigation = {"document_url": document, "response_url": "https://news.example/intermediate"}
+    result.manifest.navigation = {
+        "document_url": document,
+        "response_url": "https://news.example/intermediate",
+    }
     jobs_module._persist_capture_artifacts(
-        storage=storage, job_id=job_id, url=requested, capture_result=result,
-        markdown="Retained text", ocr_links=[],
+        storage=storage,
+        job_id=job_id,
+        url=requested,
+        capture_result=result,
+        markdown="Retained text",
+        ocr_links=[],
     )
     storage.update_status(job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc))
     await storage.aclose()
@@ -5632,13 +6210,19 @@ async def test_source_identity_survives_redirect_persistence_restart_and_agent_w
         persisted = reopened.read_manifest(job_id)
         source = persisted["source_metadata"]
         assert source == {
-            "requested_url": requested, "document_url": document,
+            "requested_url": requested,
+            "document_url": document,
             "canonical_url": "https://news.example/archive/editions/edition",
-            "title": "Étude & Résultats", "language": "fr-CA", "published_at": "2025-03-04T10:12:00-05:00",
-            "dom_artifact": "artifact/dom.html", "dom_sha256": hashlib.sha256(dom).hexdigest(),
+            "title": "Étude & Résultats",
+            "language": "fr-CA",
+            "published_at": "2025-03-04T10:12:00-05:00",
+            "dom_artifact": "artifact/dom.html",
+            "dom_sha256": hashlib.sha256(dom).hexdigest(),
             "declarations": {
-                "title": "head title", "canonical_url": 'link[rel~="canonical"]',
-                "language": "html[lang]", "published_at": 'meta[property="article:published_time" i]',
+                "title": "head title",
+                "canonical_url": 'link[rel~="canonical"]',
+                "language": "html[lang]",
+                "published_at": 'meta[property="article:published_time" i]',
             },
         }
         with TestClient(main.app) as client:
@@ -5647,8 +6231,12 @@ async def test_source_identity_survives_redirect_persistence_restart_and_agent_w
             assert detail.json()["source_metadata"] == source and detail.json()["url"] == requested
             evidence = client.get(f"/jobs/{job_id}/artifact/" + source["dom_artifact"])
             assert evidence.status_code == 200 and evidence.content == dom
-            monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *args, **kwargs: nullcontext(client))
-            watched = CliRunner().invoke(mdwb_cli.cli, ["agent", "watch", job_id, "--once", "--api-base", "http://test"])
+            monkeypatch.setattr(
+                mdwb_cli, "_client_ctx", lambda *args, **kwargs: nullcontext(client)
+            )
+            watched = CliRunner().invoke(
+                mdwb_cli.cli, ["agent", "watch", job_id, "--once", "--api-base", "http://test"]
+            )
             assert watched.exit_code == 0, watched.output
             assert json.loads(watched.stdout)["data"]["source_metadata"] == source
 

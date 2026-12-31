@@ -44,8 +44,11 @@ def settings():
         api_key="generic-olm-key-must-not-leave",
         max_batch_bytes=20_000_000,
         remote=RemoteOCRSettings(
-            openai_api_key="openai-test-key", anthropic_api_key="anthropic-test-key",
-            gemini_api_key="gemini-test-key", transport="httpx", max_output_tokens=1234,
+            openai_api_key="openai-test-key",
+            anthropic_api_key="anthropic-test-key",
+            gemini_api_key="gemini-test-key",
+            transport="httpx",
+            max_output_tokens=1234,
         ),
     )
 
@@ -54,44 +57,66 @@ def response_document(mode):
     common = {"id": "provider-response-id", "model": MODELS[mode]}
     if mode == "openai-responses":
         return {
-            **common, "status": "completed",
+            **common,
+            "status": "completed",
             "output": [
                 {"type": "reasoning", "summary": [{"text": "This is not the document"}]},
-                {"type": "message", "role": "assistant", "status": "completed", "content": [
-                    {"type": "output_text", "text": "# Read me"},
-                    {"type": "output_text", "text": "Body."},
-                ]},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [
+                        {"type": "output_text", "text": "# Read me"},
+                        {"type": "output_text", "text": "Body."},
+                    ],
+                },
             ],
             "usage": {
-                "input_tokens": 10, "output_tokens": 20, "total_tokens": 30,
+                "input_tokens": 10,
+                "output_tokens": 20,
+                "total_tokens": 30,
                 "input_tokens_details": {"cached_tokens": 4, "cache_write_tokens": 2},
                 "output_tokens_details": {"reasoning_tokens": 7},
             },
         }
     if mode == "anthropic-messages":
         return {
-            **common, "type": "message", "role": "assistant", "stop_reason": "end_turn",
+            **common,
+            "type": "message",
+            "role": "assistant",
+            "stop_reason": "end_turn",
             "content": [
                 {"type": "thinking", "thinking": "This is not the document", "signature": "opaque"},
-                {"type": "text", "text": "# Read me"}, {"type": "text", "text": "Body."},
+                {"type": "text", "text": "# Read me"},
+                {"type": "text", "text": "Body."},
             ],
             "usage": {
-                "input_tokens": 10, "output_tokens": 20,
-                "cache_read_input_tokens": 4, "cache_creation_input_tokens": 2,
+                "input_tokens": 10,
+                "output_tokens": 20,
+                "cache_read_input_tokens": 4,
+                "cache_creation_input_tokens": 2,
                 "output_tokens_details": {"thinking_tokens": 7},
             },
         }
     return {
-        **common, "status": "completed",
+        **common,
+        "status": "completed",
         "steps": [
             {"type": "thought", "summary": [{"type": "text", "text": "This is not the document"}]},
-            {"type": "model_output", "content": [
-                {"type": "text", "text": "# Read me"}, {"type": "text", "text": "Body."},
-            ]},
+            {
+                "type": "model_output",
+                "content": [
+                    {"type": "text", "text": "# Read me"},
+                    {"type": "text", "text": "Body."},
+                ],
+            },
         ],
         "usage": {
-            "total_input_tokens": 10, "total_output_tokens": 20, "total_thought_tokens": 7,
-            "total_cached_tokens": 4, "total_tokens": 37,
+            "total_input_tokens": 10,
+            "total_output_tokens": 20,
+            "total_thought_tokens": 7,
+            "total_cached_tokens": 4,
+            "total_tokens": 37,
         },
     }
 
@@ -103,14 +128,21 @@ async def test_native_wire_contract_and_credentials_are_isolated(settings, mode)
 
     async def handler(request):
         requests.append(request)
-        return httpx.Response(200, json=response_document(mode), headers={"x-request-id": "header-id"})
+        return httpx.Response(
+            200, json=response_document(mode), headers={"x-request-id": "header-id"}
+        )
 
     # Even an injected client must not add generic or another provider's secrets.
     async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), auth=("bad-default-user", "bad-default-secret"),
-        headers={"Authorization": "generic-default-key", "x-api-key": "wrong-anthropic",
-                 "x-goog-api-key": "wrong-gemini", "Cookie": "wrong-cookie",
-                 "Accept-Encoding": "gzip, br"},
+        transport=httpx.MockTransport(handler),
+        auth=("bad-default-user", "bad-default-secret"),
+        headers={
+            "Authorization": "generic-default-key",
+            "x-api-key": "wrong-anthropic",
+            "x-goog-api-key": "wrong-gemini",
+            "Cookie": "wrong-cookie",
+            "Accept-Encoding": "gzip, br",
+        },
     ) as client:
         result = await submit_remote_tile(
             tile_bytes=PNG, model=MODELS[mode], settings=settings, backend_mode=mode, client=client
@@ -179,10 +211,20 @@ def test_provider_keys_never_fall_back_to_generic_olm_key(settings, mode):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", MODELS)
-@pytest.mark.parametrize("key", [
-    " ", "private-key\x00", "private-key\t", "private-key\r", "private-key\n",
-    "private-key\x1f", "private-key\x7f", "private-key\u00e9", "private-key\u00a0",
-])
+@pytest.mark.parametrize(
+    "key",
+    [
+        " ",
+        "private-key\x00",
+        "private-key\t",
+        "private-key\r",
+        "private-key\n",
+        "private-key\x1f",
+        "private-key\x7f",
+        "private-key\u00e9",
+        "private-key\u00a0",
+    ],
+)
 async def test_invalid_provider_keys_fail_before_network_with_safe_env_error(settings, mode, key):
     provider = mode.split("-", 1)[0]
     settings = replace(settings, remote=replace(settings.remote, **{f"{provider}_api_key": key}))
@@ -197,7 +239,11 @@ async def test_invalid_provider_keys_fail_before_network_with_safe_env_error(set
     async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected)) as client:
         with pytest.raises(RemoteOCRError) as submit_error:
             await submit_remote_tile(
-                tile_bytes=PNG, model=MODELS[mode], settings=settings, backend_mode=mode, client=client,
+                tile_bytes=PNG,
+                model=MODELS[mode],
+                settings=settings,
+                backend_mode=mode,
+                client=client,
             )
     assert str(submit_error.value) == expected_error
     assert submit_error.value.attempts == 0 and submit_error.value.status_code is None
@@ -207,17 +253,29 @@ async def test_invalid_provider_keys_fail_before_network_with_safe_env_error(set
 @pytest.mark.parametrize("mode", MODELS)
 def test_printable_ascii_provider_keys_preserve_punctuation_and_trim_spaces(settings, mode):
     provider = mode.split("-", 1)[0]
-    settings = replace(settings, remote=replace(settings.remote, **{f"{provider}_api_key": "  key~+/=._-  "}))
+    settings = replace(
+        settings, remote=replace(settings.remote, **{f"{provider}_api_key": "  key~+/=._-  "})
+    )
     headers = remote_headers(settings=settings, backend_mode=mode)
-    header = {"openai-responses": "Authorization", "anthropic-messages": "x-api-key",
-              "gemini-interactions": "x-goog-api-key"}[mode]
+    header = {
+        "openai-responses": "Authorization",
+        "anthropic-messages": "x-api-key",
+        "gemini-interactions": "x-goog-api-key",
+    }[mode]
     assert headers[header] == ("Bearer " if mode == "openai-responses" else "") + "key~+/=._-"
 
 
-@pytest.mark.parametrize("base", [
-    "file:///tmp/provider", "https://user:secret@host/v1", "http://@host/v1",
-    "https://host/v1?key=secret", "https://host/v1#secret", "https://host:bad/v1",
-])
+@pytest.mark.parametrize(
+    "base",
+    [
+        "file:///tmp/provider",
+        "https://user:secret@host/v1",
+        "http://@host/v1",
+        "https://host/v1?key=secret",
+        "https://host/v1#secret",
+        "https://host:bad/v1",
+    ],
+)
 def test_unsafe_base_url_is_rejected_without_echoing_it(settings, base):
     settings = replace(settings, remote=replace(settings.remote, openai_base_url=base))
     with pytest.raises(RemoteOCRError) as error:
@@ -236,7 +294,9 @@ async def test_client_transport_is_explicit_and_does_not_trust_environment(setti
         assert client.follow_redirects is False
         assert isinstance(client._transport, AsupersyncTransport) is (transport == "asupersync")
     with pytest.raises(RemoteOCRError, match="transport"):
-        remote_client(settings=replace(settings, remote=replace(settings.remote, transport="automatic")))
+        remote_client(
+            settings=replace(settings, remote=replace(settings.remote, transport="automatic"))
+        )
 
 
 @pytest.mark.asyncio
@@ -273,14 +333,18 @@ async def test_invalid_native_outputs_are_not_retried(settings, mode, fault):
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         with pytest.raises(RemoteOCRError) as error:
             await submit_remote_tile(
-                tile_bytes=PNG, model=MODELS[mode], settings=settings, backend_mode=mode, client=client
+                tile_bytes=PNG,
+                model=MODELS[mode],
+                settings=settings,
+                backend_mode=mode,
+                client=client,
             )
     assert len(requests) == error.value.attempts == 1
     assert "private provider explanation" not in str(error.value)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("content", [b"not JSON secret", b"[]", b'{"status": NaN}', b'\xff'])
+@pytest.mark.parametrize("content", [b"not JSON secret", b"[]", b'{"status": NaN}', b"\xff"])
 async def test_non_json_or_non_object_responses_are_permanent_errors(settings, content):
     calls = 0
 
@@ -292,8 +356,11 @@ async def test_non_json_or_non_object_responses_are_permanent_errors(settings, c
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         with pytest.raises(RemoteOCRError) as error:
             await submit_remote_tile(
-                tile_bytes=PNG, model=MODELS["openai-responses"], settings=settings,
-                backend_mode="openai-responses", client=client,
+                tile_bytes=PNG,
+                model=MODELS["openai-responses"],
+                settings=settings,
+                backend_mode="openai-responses",
+                client=client,
             )
     assert calls == 1
     assert "secret" not in "".join(traceback.format_exception(error.value))
@@ -309,26 +376,37 @@ async def test_complete_serialized_request_budget_includes_prompt_and_utf8(setti
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         await submit_remote_tile(
-            tile_bytes=PNG, model="vision-模版", backend_mode="openai-responses",
-            client=client, settings=settings,
+            tile_bytes=PNG,
+            model="vision-模版",
+            backend_mode="openai-responses",
+            client=client,
+            settings=settings,
         )
         wire_bytes = len(calls[0].content)
         assert wire_bytes > len(PNG)
         with pytest.raises(RemoteOCRError, match="byte limit") as error:
             await submit_remote_tile(
-                tile_bytes=PNG, model="vision-模版", backend_mode="openai-responses",
-                client=client, settings=replace(settings, max_batch_bytes=wire_bytes - 1),
+                tile_bytes=PNG,
+                model="vision-模版",
+                backend_mode="openai-responses",
+                client=client,
+                settings=replace(settings, max_batch_bytes=wire_bytes - 1),
             )
         assert error.value.attempts == 0 and len(calls) == 1
         await submit_remote_tile(
-            tile_bytes=PNG, model="vision-模版", backend_mode="openai-responses",
-            client=client, settings=replace(settings, max_batch_bytes=wire_bytes),
+            tile_bytes=PNG,
+            model="vision-模版",
+            backend_mode="openai-responses",
+            client=client,
+            settings=replace(settings, max_batch_bytes=wire_bytes),
         )
         assert len(calls) == 2
 
 
 @pytest.mark.asyncio
-async def test_anthropic_image_limit_and_global_request_limit_precede_network(settings, monkeypatch):
+async def test_anthropic_image_limit_and_global_request_limit_precede_network(
+    settings, monkeypatch
+):
     async def unexpected(request):
         pytest.fail("Oversized request reached the provider")
 
@@ -336,21 +414,28 @@ async def test_anthropic_image_limit_and_global_request_limit_precede_network(se
         with pytest.raises(RemoteOCRError, match="5 MiB"):
             await submit_remote_tile(
                 tile_bytes=PNG + b"0" * remote_ocr.ANTHROPIC_MAX_IMAGE_BYTES,
-                model=MODELS["anthropic-messages"], settings=settings,
-                backend_mode="anthropic-messages", client=client,
+                model=MODELS["anthropic-messages"],
+                settings=settings,
+                backend_mode="anthropic-messages",
+                client=client,
             )
         assert remote_ocr.MAX_BODY_BYTES == 20_000_000
         monkeypatch.setattr(remote_ocr, "MAX_BODY_BYTES", 100)
         with pytest.raises(RemoteOCRError, match="byte limit"):
             await submit_remote_tile(
-                tile_bytes=PNG, model=MODELS["openai-responses"], settings=settings,
-                backend_mode="openai-responses", client=client,
+                tile_bytes=PNG,
+                model=MODELS["openai-responses"],
+                settings=settings,
+                backend_mode="openai-responses",
+                client=client,
             )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", [408, 429, 500, 503, 599])
-async def test_only_transient_http_statuses_retry_with_bounded_retry_after(settings, monkeypatch, status):
+async def test_only_transient_http_statuses_retry_with_bounded_retry_after(
+    settings, monkeypatch, status
+):
     calls, delays = [], []
 
     async def sleep(delay):
@@ -359,14 +444,19 @@ async def test_only_transient_http_statuses_retry_with_bounded_retry_after(setti
     async def handler(request):
         calls.append(request)
         if len(calls) < 3:
-            return httpx.Response(status, headers={"Retry-After": "999999"}, content=b"private error body")
+            return httpx.Response(
+                status, headers={"Retry-After": "999999"}, content=b"private error body"
+            )
         return httpx.Response(200, json=response_document("openai-responses"))
 
     monkeypatch.setattr(remote_ocr.asyncio, "sleep", sleep)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         result = await submit_remote_tile(
-            tile_bytes=PNG, model=MODELS["openai-responses"], settings=settings,
-            backend_mode="openai-responses", client=client,
+            tile_bytes=PNG,
+            model=MODELS["openai-responses"],
+            settings=settings,
+            backend_mode="openai-responses",
+            client=client,
         )
     assert len(calls) == result.attempts == 3
     assert delays == [30.0, 30.0]
@@ -379,13 +469,22 @@ async def test_permanent_http_errors_and_redirects_never_retry_or_follow(setting
 
     async def handler(request):
         calls.append(request)
-        return httpx.Response(status, headers={"Location": "https://other-provider.test/steal"}, content=b"secret response")
+        return httpx.Response(
+            status,
+            headers={"Location": "https://other-provider.test/steal"},
+            content=b"secret response",
+        )
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True) as client:
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), follow_redirects=True
+    ) as client:
         with pytest.raises(RemoteOCRError) as error:
             await submit_remote_tile(
-                tile_bytes=PNG, model=MODELS["openai-responses"], settings=settings,
-                backend_mode="openai-responses", client=client,
+                tile_bytes=PNG,
+                model=MODELS["openai-responses"],
+                settings=settings,
+                backend_mode="openai-responses",
+                client=client,
             )
     assert len(calls) == error.value.attempts == 1 and error.value.status_code == status
     assert "secret response" not in "".join(traceback.format_exception(error.value))
@@ -393,7 +492,9 @@ async def test_permanent_http_errors_and_redirects_never_retry_or_follow(setting
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["network", "http"])
-async def test_retry_exhaustion_is_bounded_and_does_not_expose_secrets(settings, monkeypatch, failure):
+async def test_retry_exhaustion_is_bounded_and_does_not_expose_secrets(
+    settings, monkeypatch, failure
+):
     calls, delays = [], []
 
     async def sleep(delay):
@@ -409,8 +510,11 @@ async def test_retry_exhaustion_is_bounded_and_does_not_expose_secrets(settings,
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         with pytest.raises(RemoteOCRError) as error:
             await submit_remote_tile(
-                tile_bytes=PNG, model=MODELS["openai-responses"], settings=settings,
-                backend_mode="openai-responses", client=client,
+                tile_bytes=PNG,
+                model=MODELS["openai-responses"],
+                settings=settings,
+                backend_mode="openai-responses",
+                client=client,
             )
     assert len(calls) == error.value.attempts == 3 and delays == [1.0, 2.0]
     rendered = "".join(traceback.format_exception(error.value))
@@ -452,10 +556,15 @@ async def test_cancellation_closes_active_exchange_without_retry(settings, phase
             closed.set()
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        task = asyncio.create_task(submit_remote_tile(
-            tile_bytes=PNG, model=MODELS["openai-responses"], settings=settings,
-            backend_mode="openai-responses", client=client,
-        ))
+        task = asyncio.create_task(
+            submit_remote_tile(
+                tile_bytes=PNG,
+                model=MODELS["openai-responses"],
+                settings=settings,
+                backend_mode="openai-responses",
+                client=client,
+            )
+        )
         await asyncio.wait_for(started.wait(), 2)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -483,21 +592,29 @@ async def test_streamed_response_limit_closes_body_and_is_not_retried(settings, 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         with pytest.raises(RemoteOCRError, match="response exceeds"):
             await submit_remote_tile(
-                tile_bytes=PNG, model=MODELS["openai-responses"], settings=settings,
-                backend_mode="openai-responses", client=client,
+                tile_bytes=PNG,
+                model=MODELS["openai-responses"],
+                settings=settings,
+                backend_mode="openai-responses",
+                client=client,
             )
     assert len(calls) == 1 and closed
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", MODELS)
-@pytest.mark.parametrize("headers", [
-    pytest.param([("Content-Encoding", "gzip")], id="gzip"),
-    pytest.param([("Content-Encoding", "deflate")], id="deflate"),
-    pytest.param([("Content-Encoding", "br")], id="brotli"),
-    pytest.param([("Content-Encoding", "private-encoding")], id="unknown"),
-    pytest.param([("Content-Encoding", "identity"), ("Content-Encoding", "gzip")], id="stacked"),
-])
+@pytest.mark.parametrize(
+    "headers",
+    [
+        pytest.param([("Content-Encoding", "gzip")], id="gzip"),
+        pytest.param([("Content-Encoding", "deflate")], id="deflate"),
+        pytest.param([("Content-Encoding", "br")], id="brotli"),
+        pytest.param([("Content-Encoding", "private-encoding")], id="unknown"),
+        pytest.param(
+            [("Content-Encoding", "identity"), ("Content-Encoding", "gzip")], id="stacked"
+        ),
+    ],
+)
 async def test_encoded_responses_close_before_body_read_without_retry(settings, mode, headers):
     calls, reads, closed = [], [], []
 
@@ -516,7 +633,11 @@ async def test_encoded_responses_close_before_body_read_without_retry(settings, 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         with pytest.raises(RemoteOCRError, match="identity content encoding") as error:
             await submit_remote_tile(
-                tile_bytes=PNG, model=MODELS[mode], settings=settings, backend_mode=mode, client=client,
+                tile_bytes=PNG,
+                model=MODELS[mode],
+                settings=settings,
+                backend_mode=mode,
+                client=client,
             )
     assert len(calls) == error.value.attempts == 1 and error.value.status_code == 200
     assert reads == [] and closed == [True]
@@ -529,12 +650,18 @@ async def test_encoded_responses_close_before_body_read_without_retry(settings, 
 async def test_explicit_identity_content_encoding_is_accepted(settings, mode):
     async def handler(request):
         return httpx.Response(
-            200, headers={"Content-Encoding": "Identity"}, json=response_document(mode),
+            200,
+            headers={"Content-Encoding": "Identity"},
+            json=response_document(mode),
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         result = await submit_remote_tile(
-            tile_bytes=PNG, model=MODELS[mode], settings=settings, backend_mode=mode, client=client,
+            tile_bytes=PNG,
+            model=MODELS[mode],
+            settings=settings,
+            backend_mode=mode,
+            client=client,
         )
     assert result.markdown == "# Read me\nBody." and result.attempts == 1
 
@@ -609,7 +736,11 @@ async def native_ocr_server(mode):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", MODELS)
 async def test_submit_tiles_native_runtime_provider_loopback(
-    settings, mode, native_ocr_runtime, native_ocr_server, monkeypatch,
+    settings,
+    mode,
+    native_ocr_runtime,
+    native_ocr_server,
+    monkeypatch,
 ):
     """Exercise the actual runtime and wire protocol, without any paid provider call."""
     from app.ocr_client import OCRRequest, reset_circuit_breakers, submit_tiles
@@ -617,14 +748,27 @@ async def test_submit_tiles_native_runtime_provider_loopback(
     origin, requests = native_ocr_server
     provider = mode.split("-", 1)[0]
     remote = replace(
-        settings.remote, transport="asupersync", runtime_binary=native_ocr_runtime, timeout_s=10,
-        openai_base_url=f"{origin}/native/v1", anthropic_base_url=f"{origin}/native/v1",
+        settings.remote,
+        transport="asupersync",
+        runtime_binary=native_ocr_runtime,
+        timeout_s=10,
+        openai_base_url=f"{origin}/native/v1",
+        anthropic_base_url=f"{origin}/native/v1",
         gemini_base_url=f"{origin}/native/v1beta",
     )
-    cfg = replace(get_settings(), ocr=replace(
-        settings, model=MODELS[mode], remote_provider=provider, remote=remote,
-        min_concurrency=1, max_concurrency=1, local_url=None, server_url=f"{origin}/unexpected-generic",
-    ))
+    cfg = replace(
+        get_settings(),
+        ocr=replace(
+            settings,
+            model=MODELS[mode],
+            remote_provider=provider,
+            remote=remote,
+            min_concurrency=1,
+            max_concurrency=1,
+            local_url=None,
+            server_url=f"{origin}/unexpected-generic",
+        ),
+    )
     real_spawn = asyncio.create_subprocess_exec
     spawned = []
 
@@ -638,23 +782,29 @@ async def test_submit_tiles_native_runtime_provider_loopback(
     reset_circuit_breakers()
     async with asyncio.timeout(20):
         result = await submit_tiles(
-            requests=[OCRRequest(tile_id="loopback-tile", tile_bytes=PNG)], settings=cfg,
+            requests=[OCRRequest(tile_id="loopback-tile", tile_bytes=PNG)],
+            settings=cfg,
         )
     assert len(spawned) == 1
     assert spawned[0][0] == (native_ocr_runtime, "http") and spawned[0][1].returncode == 0
     assert len(requests) == 1
     request = requests[0]
     assert request["method"] == "POST"
-    assert request["path"] == {
-        "openai-responses": "/native/v1/responses",
-        "anthropic-messages": "/native/v1/messages",
-        "gemini-interactions": "/native/v1beta/interactions",
-    }[mode]
+    assert (
+        request["path"]
+        == {
+            "openai-responses": "/native/v1/responses",
+            "anthropic-messages": "/native/v1/messages",
+            "gemini-interactions": "/native/v1beta/interactions",
+        }[mode]
+    )
     headers, body = request["headers"], json.loads(request["body"])
     assert headers["host"] == origin.removeprefix("http://")
     assert headers["user-agent"].startswith("markdown_web_browser/")
     assert "(+https://github.com/Dicklesworthstone/markdown_web_browser)" in headers["user-agent"]
-    assert headers["accept-encoding"] == "identity" and headers["content-type"] == "application/json"
+    assert (
+        headers["accept-encoding"] == "identity" and headers["content-type"] == "application/json"
+    )
     assert "generic-olm-key" not in str(headers) and "cookie" not in headers
     assert body["model"] == MODELS[mode] and "temperature" not in body
     if mode == "openai-responses":
@@ -667,7 +817,10 @@ async def test_submit_tiles_native_runtime_provider_loopback(
         assert body["store"] is False and body["reasoning"] == {"effort": "low"}
         assert body["max_output_tokens"] == 1234
     elif mode == "anthropic-messages":
-        assert headers["x-api-key"] == "anthropic-test-key" and headers["anthropic-version"] == "2023-06-01"
+        assert (
+            headers["x-api-key"] == "anthropic-test-key"
+            and headers["anthropic-version"] == "2023-06-01"
+        )
         assert "authorization" not in headers and "x-goog-api-key" not in headers
         image, text = body["messages"][0]["content"]
         assert text == {"type": "text", "text": remote_ocr.OCR_PROMPT}
@@ -675,7 +828,10 @@ async def test_submit_tiles_native_runtime_provider_loopback(
         encoded = image["source"]["data"]
         assert body["max_tokens"] == 1234 and body["output_config"] == {"effort": "low"}
     else:
-        assert headers["x-goog-api-key"] == "gemini-test-key" and headers["api-revision"] == "2026-05-20"
+        assert (
+            headers["x-goog-api-key"] == "gemini-test-key"
+            and headers["api-revision"] == "2026-05-20"
+        )
         assert "authorization" not in headers and "x-api-key" not in headers
         text, image = body["input"]
         assert text == {"type": "text", "text": remote_ocr.OCR_PROMPT}
@@ -693,7 +849,12 @@ async def test_submit_tiles_native_runtime_provider_loopback(
     assert batch.requested_model == MODELS[mode] and batch.served_model == result.served_model
     assert batch.status_code == 200 and batch.attempts == 1 and batch.latency_ms >= 0
     assert batch.payload_bytes == len(request["body"])
-    expected_usage = {"input_tokens": 10, "output_tokens": 20, "reasoning_tokens": 7, "cached_input_tokens": 4}
+    expected_usage = {
+        "input_tokens": 10,
+        "output_tokens": 20,
+        "reasoning_tokens": 7,
+        "cached_input_tokens": 4,
+    }
     if mode != "gemini-interactions":
         expected_usage["cache_creation_input_tokens"] = 2
     if mode != "anthropic-messages":

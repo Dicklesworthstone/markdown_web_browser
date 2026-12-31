@@ -6,7 +6,12 @@ from typing import Literal
 import pytest
 
 from app.citations import _source_evidence, strip_markdown_comments
-from app.extraction import extract_code_page, extract_markdown, extract_source_todos, summarize_source
+from app.extraction import (
+    extract_code_page,
+    extract_markdown,
+    extract_source_todos,
+    summarize_source,
+)
 
 
 def extract(markdown):
@@ -65,10 +70,14 @@ def test_code_blocks_are_counted_and_pages_have_every_whole_one(count):
     assert overview.total_code_blocks == count and len(overview.code_blocks) == 50
     if count == 50:
         last = overview.code_blocks[-1]
-        assert last.content == codes[-1][:2000] and last.total_chars == 2400 and last.content_truncated
+        assert (
+            last.content == codes[-1][:2000] and last.total_chars == 2400 and last.content_truncated
+        )
     found, offset = [], 0
     while offset is not None:
-        page = extract_code_page(markdown, job_id="sample", url="https://example.org", offset=offset, limit=20)
+        page = extract_code_page(
+            markdown, job_id="sample", url="https://example.org", offset=offset, limit=20
+        )
         found += [block.content for block in page.code_blocks]
         offset = page.next_offset
     assert found == codes
@@ -84,7 +93,8 @@ def test_code_in_lists_and_quotations_comes_without_their_indentation(newline):
     result = extract(markdown)
     assert [(code.language, code.content) for code in result.code_blocks] == [
         ("sh", "if true; then\n  ls\n\nfi\n".replace("\n", newline)),
-        (None, "quoted\n  more\n".replace("\n", newline)), ("js", "go()\n".replace("\n", newline)),
+        (None, "quoted\n  more\n".replace("\n", newline)),
+        ("js", "go()\n".replace("\n", newline)),
     ]
     assert [code.source_line for code in result.code_blocks] == [5, 12, 17]
     assert [value.text for value in result.values] == ["$42"]
@@ -99,9 +109,16 @@ def test_code_from_two_screenshots_is_one_block_again():
     code = "if a:\n    b()\n\n    c()\nd()\n"
     assert [block.content for block in extract(markdown).code_blocks] == [code, "other()\n"]
     text = strip_markdown_comments(markdown)
-    assert text.startswith("1. Run:\n\n   ```py\n   if a:\n       b()\n\n       c()\n   d()\n   ```\n\nOn this page\n")
+    assert text.startswith(
+        "1. Run:\n\n   ```py\n   if a:\n       b()\n\n       c()\n   d()\n   ```\n\nOn this page\n"
+    )
     assert [line for line in text.splitlines() if line and line[0] not in " 1"] == [
-        "On this page", "Menu", "```py", "other()", "```", "The end.",
+        "On this page",
+        "Menu",
+        "```py",
+        "other()",
+        "```",
+        "The end.",
     ]
     assert [block.content for block in extract(text).code_blocks] == [code, "other()\n"]
 
@@ -138,8 +155,13 @@ def test_value_pages_reach_every_filtered_occurrence_beyond_the_overview_limit(k
     offset = 0
     while True:
         page = extract_value_page(
-            markdown, job_id="sample", url="https://example.org", offset=offset,
-            limit=73, kind=kind, markdown_sha256=overview.markdown_sha256,
+            markdown,
+            job_id="sample",
+            url="https://example.org",
+            offset=offset,
+            limit=73,
+            kind=kind,
+            markdown_sha256=overview.markdown_sha256,
         )
         assert page.total_values == len(expected)
         assert page.offset == offset and page.limit == 73 and page.kind == kind
@@ -147,10 +169,12 @@ def test_value_pages_reach_every_filtered_occurrence_beyond_the_overview_limit(k
         assert not page.partial and page.warnings == []
         assert 0 < len(page.values) <= 73
         for value in page.values:
-            assert markdown[value.start_char:value.end_char] == value.text
+            assert markdown[value.start_char : value.end_char] == value.text
             assert value.source_line == markdown.count("\n", 0, value.start_char) + 1
         for value in (page.values[0], page.values[-1]):
-            position, tile, digest, _ = _locate_span(markdown, value.text, start_char=value.start_char)
+            position, tile, digest, _ = _locate_span(
+                markdown, value.text, start_char=value.start_char
+            )
             assert (position, tile, digest) == (value.start_char, 0, tile_hash)
         values.extend(page.values)
         assert page.model_dump()["next_offset"] == page.next_offset
@@ -173,12 +197,19 @@ def test_value_page_empty_filtered_and_past_end_slices_and_revision_checks():
     digest = hashlib.sha256(markdown.encode()).hexdigest()
 
     def page(
-        *, offset: int = 0, kind: Literal["number", "date"] | None = None,
+        *,
+        offset: int = 0,
+        kind: Literal["number", "date"] | None = None,
         markdown_sha256: str | None = None,
     ):
         return extract_value_page(
-            markdown, job_id="sample", url="https://example.org", offset=offset,
-            limit=1, kind=kind, markdown_sha256=markdown_sha256,
+            markdown,
+            job_id="sample",
+            url="https://example.org",
+            offset=offset,
+            limit=1,
+            kind=kind,
+            markdown_sha256=markdown_sha256,
         )
 
     only = page(markdown_sha256=digest.upper())
@@ -196,16 +227,26 @@ def test_value_page_empty_filtered_and_past_end_slices_and_revision_checks():
     assert stale.value.status == 409 and stale.value.code == "stale_capture"
 
 
-@pytest.mark.parametrize("offset,limit,kind", [
-    (-1, 25, None), (0, 0, None), (0, 201, None), (0, 25, "amount"),
-])
+@pytest.mark.parametrize(
+    "offset,limit,kind",
+    [
+        (-1, 25, None),
+        (0, 0, None),
+        (0, 201, None),
+        (0, 25, "amount"),
+    ],
+)
 def test_value_page_rejects_invalid_direct_requests(offset, limit, kind):
     from app.extraction import extract_value_page
 
     with pytest.raises(ValueError):
         extract_value_page(
-            "Receipts $42.", job_id="sample", url="https://example.org",
-            offset=offset, limit=limit, kind=kind,
+            "Receipts $42.",
+            job_id="sample",
+            url="https://example.org",
+            offset=offset,
+            limit=limit,
+            kind=kind,
         )
 
 
@@ -222,7 +263,12 @@ def test_value_page_counts_omitted_occurrences_without_constructing_their_payloa
     monkeypatch.setattr(extraction, "ExtractedValue", record)
     markdown = "Receipts $42 on 2024-02-29.\n" * 2500
     page = extraction.extract_value_page(
-        markdown, job_id="sample", url="u", offset=2490, limit=3, kind="number",
+        markdown,
+        job_id="sample",
+        url="u",
+        offset=2490,
+        limit=3,
+        kind="number",
     )
     assert page.total_values == 2500 and page.next_offset == 2493
     assert [value.text for value in page.values] == ["$42"] * 3
@@ -243,7 +289,9 @@ def test_value_kind_filters_keep_dates_whole_and_numeric_syntax_verbatim():
     }
     overview = extract(markdown)
     for kind, texts in expected.items():
-        page = extract_value_page(markdown, job_id="sample", url="u", offset=0, limit=200, kind=kind)
+        page = extract_value_page(
+            markdown, job_id="sample", url="u", offset=0, limit=200, kind=kind
+        )
         assert [value.text for value in page.values] == texts
         assert page.total_values == len(texts) and page.next_offset is None
         assert page.values == [value for value in overview.values if value.kind == kind]
@@ -256,11 +304,16 @@ def test_value_page_preserves_long_literals_without_losing_later_values():
     markdown = f"Exact identifier: {huge}.\nFinal amount $42."
     first = extract_value_page(markdown, job_id="sample", url="u", offset=0, limit=1)
     assert first.total_values == 2 and first.next_offset == 1
-    value, = first.values
+    (value,) = first.values
     assert value.text == huge and value.end_char - value.start_char == len(huge)
-    assert markdown[value.start_char:value.end_char] == huge
+    assert markdown[value.start_char : value.end_char] == huge
     second = extract_value_page(
-        markdown, job_id="sample", url="u", offset=1, limit=1, markdown_sha256=first.markdown_sha256,
+        markdown,
+        job_id="sample",
+        url="u",
+        offset=1,
+        limit=1,
+        markdown_sha256=first.markdown_sha256,
     )
     assert second.total_values == 2 and second.next_offset is None
     assert second.values[0].text == "$42" and second.values[0].start_char == markdown.index("$42")
@@ -282,9 +335,11 @@ def test_structured_values_follow_citation_visibility_in_multiline_link_metadata
     assert [value.text for value in result.values] == ["12%", "$50", "2026-12-10"]
     assert result.tables == [] and result.code_blocks == []
     for value in result.values:
-        assert markdown[value.start_char:value.end_char] == value.text
+        assert markdown[value.start_char : value.end_char] == value.text
         assert value.source_line == markdown.count("\n", 0, value.start_char) + 1
-        position, tile, tile_hash, _ = _locate_span(markdown, value.text, start_char=value.start_char)
+        position, tile, tile_hash, _ = _locate_span(
+            markdown, value.text, start_char=value.start_char
+        )
         assert (position, tile, tile_hash) == (value.start_char, 0, digest)
 
 
@@ -302,7 +357,7 @@ def test_literal_comments_and_nested_code_do_not_hide_article_facts_or_forge_tab
     assert [value.text for value in result.values] == ["$42", "2026-12-10", "24%"]
     assert result.tables == []
     for value in result.values:
-        assert markdown[value.start_char:value.end_char] == value.text
+        assert markdown[value.start_char : value.end_char] == value.text
 
 
 def test_hidden_titles_cannot_consume_value_limit_or_start_code_blocks():
@@ -327,21 +382,27 @@ def test_table_structure_ignores_hidden_pipes_but_retains_visible_cell_content()
     )
     overview = extract(markdown)
     assert [value.text for value in overview.values] == ["$50", "12%"]
-    table, = overview.tables
+    (table,) = overview.tables
     assert table.headers == ["Metric", "Evidence"]
     assert len(table.rows) == 2 and all(len(row) == 2 for row in table.rows)
     assert "777" not in str(table.rows) and "example.org" not in str(table.rows)
     page = extract_table_page(
-        markdown, job_id="sample", url="https://example.org", table_index=0,
-        offset=0, limit=25, markdown_sha256=overview.markdown_sha256,
+        markdown,
+        job_id="sample",
+        url="https://example.org",
+        table_index=0,
+        offset=0,
+        limit=25,
+        markdown_sha256=overview.markdown_sha256,
     )
     assert [[cell.text for cell in row] for row in page.rows] == [
-        ["Revenue $50", "Report 12%"], ["Literal", "count = 888"],
+        ["Revenue $50", "Report 12%"],
+        ["Literal", "count = 888"],
     ]
     for row in page.rows:
         for cell in row:
             for span in cell.spans:
-                assert markdown[span.start_char:span.end_char] == span.quote
+                assert markdown[span.start_char : span.end_char] == span.quote
                 assert "777" not in span.quote and "example.org" not in span.quote
 
 
@@ -351,7 +412,7 @@ def test_literal_comments_and_appendix_markers_remain_inside_fenced_code(newline
     markdown = (f"```html\n{content}```\n\nReceipts $42.\n").replace("\n", newline)
     result = extract(markdown)
     assert [value.text for value in result.values] == ["$42"]
-    block, = result.code_blocks
+    (block,) = result.code_blocks
     assert block.language == "html" and block.source_line == 1
     assert block.content == content.replace("\n", newline)
 
@@ -363,7 +424,7 @@ def test_summaries_bind_visible_sentences_around_hidden_metadata_and_literal_cod
     markdown = (
         f"<!-- source: tile_0002, y=0, sha256={digest} -->\r\n"
         "# Quarterly Résultats\r\n"
-        "😀 Revenue grew **12%**. The [report](https://hidden.invalid/a(b) \"Hidden claim.\") confirms improvement.\r\n"
+        '😀 Revenue grew **12%**. The [report](https://hidden.invalid/a(b) "Hidden claim.") confirms improvement.\r\n'
         "\r\n```markdown\r\n<!-- an unclosed literal comment\r\n"
         "## Links Appendix\r\n<!-- links-appendix: example -->\r\n"
         "TODO: Ignore this code example.\r\n```\r\n"
@@ -373,7 +434,8 @@ def test_summaries_bind_visible_sentences_around_hidden_metadata_and_literal_cod
     )
     result = summarize_source(markdown, sentences=3)
     assert result.texts == [
-        "😀 Revenue grew 12%.", "The report confirms improvement.",
+        "😀 Revenue grew 12%.",
+        "The report confirms improvement.",
         "The <!-- source: literal --> notation is shown literally.",
     ]
     assert result.markdown_sha256 == hashlib.sha256(markdown.encode()).hexdigest()
@@ -381,9 +443,11 @@ def test_summaries_bind_visible_sentences_around_hidden_metadata_and_literal_cod
     assert len(result.sources[1].spans) == 2
     for item in result.sources:
         for span in item.spans:
-            assert markdown[span.start_char:span.end_char] == span.quote
+            assert markdown[span.start_char : span.end_char] == span.quote
             assert span.source_line == markdown.count("\n", 0, span.start_char) + 1
-            position, tile, tile_hash, _ = _locate_span(markdown, span.quote, start_char=span.start_char)
+            position, tile, tile_hash, _ = _locate_span(
+                markdown, span.quote, start_char=span.start_char
+            )
             assert (position, tile, tile_hash) == (span.start_char, 2, digest)
             assert "hidden.invalid" not in span.quote and "Hidden claim" not in span.quote
 
@@ -392,7 +456,7 @@ def test_todos_require_explicit_source_tasks_preserve_wrapping_and_report_limits
     markdown = (
         "## Tasks\nThis paragraph explains the project, without assigning work.\n"
         "- [x] Finished work.\n- Contact the reviewer\n  with the original report.\n"
-        "### Evidence\n1. Attach [the report](https://secret.invalid \"TODO: hidden\").\n"
+        '### Evidence\n1. Attach [the report](https://secret.invalid "TODO: hidden").\n'
         "## Background\n- Ordinary navigation.\n\n"
         "`TODO: A literal example.`\n"
         "TODO: Confirm the deadline.\n\n"
@@ -403,12 +467,14 @@ def test_todos_require_explicit_source_tasks_preserve_wrapping_and_report_limits
     result = extract_source_todos(markdown)
     assert result.texts == [
         "Contact the reviewer with the original report",
-        "Attach the report", "Confirm the deadline", "Verify make test succeeds",
+        "Attach the report",
+        "Confirm the deadline",
+        "Verify make test succeeds",
     ]
     assert not result.partial
     for item in result.sources:
         for span in item.spans:
-            assert markdown[span.start_char:span.end_char] == span.quote
+            assert markdown[span.start_char : span.end_char] == span.quote
             assert "secret.invalid" not in span.quote
     limited = extract_source_todos(markdown, max_tasks=2)
     assert limited.texts == result.texts[:2]
@@ -424,7 +490,8 @@ def test_summaries_of_web_pages_begin_with_the_article():
     )
     more = "Many towns depend on their boats, and most of these leave every hour until midnight.\n"
     sentences = [
-        "A ferry carries passengers, e.g. across a river.", "Dr. P. G. Wood built No. 5 in the U.S. It still runs!",
+        "A ferry carries passengers, e.g. across a river.",
+        "Dr. P. G. Wood built No. 5 in the U.S. It still runs!",
         "Many towns depend on their boats, and most of these leave every hour until midnight.",
     ]
     for title in ("# Ferry\n\n", "Ferry\n=====\n\n"):
@@ -433,46 +500,93 @@ def test_summaries_of_web_pages_begin_with_the_article():
     # Without one title above most of the text, the whole page counts.
     banner = ["Our site has a new look.", "Tell us what you think."]
     assert summarize_source(menu + article + more).texts == banner + sentences
-    assert summarize_source(menu + article + more + "# Newsletter\n\nWe send you our news once a week.").texts == [*banner, *sentences]
-    assert summarize_source(menu + "# One\n\n" + article + "# Two\n\n" + more).texts == banner + sentences
+    assert summarize_source(
+        menu + article + more + "# Newsletter\n\nWe send you our news once a week."
+    ).texts == [*banner, *sentences]
+    assert (
+        summarize_source(menu + "# One\n\n" + article + "# Two\n\n" + more).texts
+        == banner + sentences
+    )
     # A page without sentences still says what is on it.
-    assert summarize_source("# Prices\n\nAdult 13\n\n- Bicycle 4").texts == ["Adult 13", "Bicycle 4"]
-    assert summarize_source("登录\n\n渡轮把乘客送到对岸。它每小时开一次。\n").texts == ["渡轮把乘客送到对岸。", "它每小时开一次。"]
+    assert summarize_source("# Prices\n\nAdult 13\n\n- Bicycle 4").texts == [
+        "Adult 13",
+        "Bicycle 4",
+    ]
+    assert summarize_source("登录\n\n渡轮把乘客送到对岸。它每小时开一次。\n").texts == [
+        "渡轮把乘客送到对岸。",
+        "它每小时开一次。",
+    ]
 
 
-@pytest.mark.parametrize("heading,announces", [
-    ("Next steps", True), ("Conclusion and Next Steps:", True), ("What’s next?", True), ("Next", True), ("5. Tasks", True),
-    ("Open tasks", True), ("Tasks for Monday", True), ("TODO (before release)", True), ("To-dos", True), ("Actions required", True),
-    ("Action items", True), ("Our action plan", True),
-    ("GitHub Actions", False), ("Next.js", False), ("Next topic", False), ("Communication & task tracking", False),
-    ("Links tab (domain grouping + actions)", False), ("Build a todo app", False), ("Background tasks", False),
-    ("Transaction history", False), ("Task list syntax", False), ("Read next", False),
-])
+@pytest.mark.parametrize(
+    "heading,announces",
+    [
+        ("Next steps", True),
+        ("Conclusion and Next Steps:", True),
+        ("What’s next?", True),
+        ("Next", True),
+        ("5. Tasks", True),
+        ("Open tasks", True),
+        ("Tasks for Monday", True),
+        ("TODO (before release)", True),
+        ("To-dos", True),
+        ("Actions required", True),
+        ("Action items", True),
+        ("Our action plan", True),
+        ("GitHub Actions", False),
+        ("Next.js", False),
+        ("Next topic", False),
+        ("Communication & task tracking", False),
+        ("Links tab (domain grouping + actions)", False),
+        ("Build a todo app", False),
+        ("Background tasks", False),
+        ("Transaction history", False),
+        ("Task list syntax", False),
+        ("Read next", False),
+    ],
+)
 def test_only_headings_that_announce_tasks_make_their_lists_tasks(heading, announces):
-    found = extract_source_todos(f"# Boat\n\n## {heading}\n\n- Paint the hull\n\n## Crew\n\n- Anna\n").texts
+    found = extract_source_todos(
+        f"# Boat\n\n## {heading}\n\n- Paint the hull\n\n## Crew\n\n- Anna\n"
+    ).texts
     assert found == (["Paint the hull"] if announces else [])
 
 
-@pytest.mark.parametrize("opening,kept", [
-    ("For other uses, see Boat (disambiguation).", False),
-    ("November 19, 2026: Boat 19 released!", False),
-    ("Boat is a small library for crossing wide rivers.", True),
-])
+@pytest.mark.parametrize(
+    "opening,kept",
+    [
+        ("For other uses, see Boat (disambiguation).", False),
+        ("November 19, 2026: Boat 19 released!", False),
+        ("Boat is a small library for crossing wide rivers.", True),
+    ],
+)
 def test_short_notices_before_the_first_full_paragraph_are_no_summary(opening, kept):
     full = "A boat is a watercraft of a large range of types and sizes, but generally smaller than a ship, which can carry boats."
-    first = [item.text for item in summarize_source(f"# Boat\n\n{opening}\n\n{full}\n\nBoats float.\n").sources]
+    first = [
+        item.text
+        for item in summarize_source(f"# Boat\n\n{opening}\n\n{full}\n\nBoats float.\n").sources
+    ]
     assert first == ([opening] if kept else []) + [full, "Boats float."]
     # Without a full paragraph the short ones are all there is.
-    assert summarize_source(f"# Boat\n\n{opening}\n\nBoats float.\n").texts == [opening, "Boats float."]
+    assert summarize_source(f"# Boat\n\n{opening}\n\nBoats float.\n").texts == [
+        opening,
+        "Boats float.",
+    ]
 
 
-@pytest.mark.parametrize("before,tasks", [
-    ("- [ ] Ask for a mooring\n\n", ["Ask for a mooring"]),
-    ("- [ ] Ask for a mooring\n", ["Ask for a mooring"]),
-    ("> TODO: Ask for a mooring\n", ["Ask for a mooring"]),
-    ("- Run this:\n\n  ```\n  row()\n  ```\n- [ ] Ask for a mooring\n\n", ["Ask for a mooring"]),
-    ("1. Open\n2. Close\n\n", []),
-])
+@pytest.mark.parametrize(
+    "before,tasks",
+    [
+        ("- [ ] Ask for a mooring\n\n", ["Ask for a mooring"]),
+        ("- [ ] Ask for a mooring\n", ["Ask for a mooring"]),
+        ("> TODO: Ask for a mooring\n", ["Ask for a mooring"]),
+        (
+            "- Run this:\n\n  ```\n  row()\n  ```\n- [ ] Ask for a mooring\n\n",
+            ["Ask for a mooring"],
+        ),
+        ("1. Open\n2. Close\n\n", []),
+    ],
+)
 def test_a_list_or_quotation_before_code_is_no_code(before, tasks):
     text = f"{before}```python\nsail()\n```\n"
     assert extract_source_todos(text).texts == tasks
@@ -512,7 +626,9 @@ def test_grounded_api_enforces_ownership_and_citations_resolve_same_revision(tmp
     from tests.test_agent_surfaces import _publish_source_fixture
 
     store = build_store(StorageConfig(cache_root=tmp_path / "cache", db_path=tmp_path / "runs.db"))
-    settings = replace(main.settings, REQUIRE_API_KEY=True, webhook_secret=secrets.token_urlsafe(32))
+    settings = replace(
+        main.settings, REQUIRE_API_KEY=True, webhook_secret=secrets.token_urlsafe(32)
+    )
     monkeypatch.setattr(main, "settings", settings)
     monkeypatch.setattr(main, "store", store)
     monkeypatch.setattr(main, "JOB_MANAGER", JobManager(store=store))
@@ -524,19 +640,30 @@ def test_grounded_api_enforces_ownership_and_citations_resolve_same_revision(tmp
     token = AUTH_CONTEXT.set(owner)
     try:
         claim_resource(store, f"job:{job_id}")
-        store.allocate_run(job_id=job_id, url="https://example.org/report", started_at=datetime.now(timezone.utc))
+        store.allocate_run(
+            job_id=job_id, url="https://example.org/report", started_at=datetime.now(timezone.utc)
+        )
     finally:
         AUTH_CONTEXT.reset(token)
     png = io.BytesIO()
     Image.new("RGB", (160, 200), "white").save(png, "PNG")
     tile = TileSlice(
-        index=0, png_bytes=png.getvalue(), sha256=hashlib.sha256(png.getvalue()).hexdigest(),
-        width=160, height=200, scale=1, scale_y=1, device_scale_factor=1,
-        viewport_y_offset=0, source_y_offset=0, overlap_px=0,
-        top_overlap_sha256=None, bottom_overlap_sha256=None,
+        index=0,
+        png_bytes=png.getvalue(),
+        sha256=hashlib.sha256(png.getvalue()).hexdigest(),
+        width=160,
+        height=200,
+        scale=1,
+        scale_y=1,
+        device_scale_factor=1,
+        viewport_y_offset=0,
+        source_y_offset=0,
+        overlap_px=0,
+        top_overlap_sha256=None,
+        bottom_overlap_sha256=None,
     )
     body = (
-        "# Résultats\n\nRevenue grew 12%. The [report](https://hidden.invalid/a(b(c))/777 \"Hidden statement.\") confirms this.\n"
+        '# Résultats\n\nRevenue grew 12%. The [report](https://hidden.invalid/a(b(c))/777 "Hidden statement.") confirms this.\n'
         "\n## Next Steps\nThis paragraph provides context.\n- [ ] Verify the report.\n"
         "- [x] Finished task.\nTODO: Contact the reviewer.\n\n"
         '[Records][ref]\n\n[ref]: https://hidden.invalid/888\n "Hidden 81% on 2027-11-21\n'
@@ -554,9 +681,12 @@ def test_grounded_api_enforces_ownership_and_citations_resolve_same_revision(tmp
         assert client.get(path).status_code == 401
         assert client.get(path, headers={"X-API-Key": other_key}).status_code == 404
         pending = client.get(path, headers={"X-API-Key": owner_key})
-        assert pending.status_code == 409 and pending.json()["detail"]["code"] == "capture_incomplete"
+        assert (
+            pending.status_code == 409 and pending.json()["detail"]["code"] == "capture_incomplete"
+        )
     client.headers["X-API-Key"] = owner_key
     store.update_status(job_id=job_id, status="DONE")
+
     def refuse_unbounded_read(requested_id):
         pytest.fail(f"Grounded article extraction used the raw Markdown reader for {requested_id}")
 
@@ -573,36 +703,52 @@ def test_grounded_api_enforces_ownership_and_citations_resolve_same_revision(tmp
         assert payload["markdown_sha256"] == hashlib.sha256(markdown.encode()).hexdigest()
         for item in payload["sources"]:
             for span in item["spans"]:
-                assert markdown[span["start_char"]:span["end_char"]] == span["quote"]
-                response = client.post(f"/jobs/{job_id}/cite", json={
-                    "span": span["quote"], "start_char": span["start_char"],
-                    "markdown_sha256": payload["markdown_sha256"],
-                })
+                assert markdown[span["start_char"] : span["end_char"]] == span["quote"]
+                response = client.post(
+                    f"/jobs/{job_id}/cite",
+                    json={
+                        "span": span["quote"],
+                        "start_char": span["start_char"],
+                        "markdown_sha256": payload["markdown_sha256"],
+                    },
+                )
                 assert response.status_code == 200, response.text
                 assert response.json()["tile_sha256"] == tile.sha256
     extracted = client.get(f"/jobs/{job_id}/extract").json()
     assert [value["text"] for value in extracted["values"]] == ["12%", "$50", "2026-12-10"]
     assert extracted["markdown_sha256"] == summary["markdown_sha256"]
-    assert client.get(f"/jobs/{job_id}/extract", headers={"X-API-Key": other_key}).status_code == 404
+    assert (
+        client.get(f"/jobs/{job_id}/extract", headers={"X-API-Key": other_key}).status_code == 404
+    )
     for value in extracted["values"]:
-        assert markdown[value["start_char"]:value["end_char"]] == value["text"]
-        cited = client.post(f"/jobs/{job_id}/cite", json={
-            "span": value["text"], "start_char": value["start_char"],
-            "markdown_sha256": extracted["markdown_sha256"],
-        })
+        assert markdown[value["start_char"] : value["end_char"]] == value["text"]
+        cited = client.post(
+            f"/jobs/{job_id}/cite",
+            json={
+                "span": value["text"],
+                "start_char": value["start_char"],
+                "markdown_sha256": extracted["markdown_sha256"],
+            },
+        )
         assert cited.status_code == 200, cited.text
         assert cited.json()["tile_sha256"] == tile.sha256
     for hidden in ("777", "81%", "2027-11-21", "$999"):
-        refused = client.post(f"/jobs/{job_id}/cite", json={
-            "span": hidden, "start_char": markdown.index(hidden),
-            "markdown_sha256": extracted["markdown_sha256"],
-        })
+        refused = client.post(
+            f"/jobs/{job_id}/cite",
+            json={
+                "span": hidden,
+                "start_char": markdown.index(hidden),
+                "markdown_sha256": extracted["markdown_sha256"],
+            },
+        )
         assert refused.status_code == 409, refused.text
         assert refused.json()["detail"]["code"] == "source_unavailable"
     table = client.get(f"/jobs/{job_id}/tables/0").json()
     assert [[cell["text"] for cell in row] for row in table["rows"]] == [["Revenue", "$50"]]
     assert client.get(f"/jobs/{job_id}/tables/1").status_code == 404
-    assert client.get(f"/jobs/{job_id}/tables/0", headers={"X-API-Key": other_key}).status_code == 404
+    assert (
+        client.get(f"/jobs/{job_id}/tables/0", headers={"X-API-Key": other_key}).status_code == 404
+    )
     assert client.get(f"/jobs/{job_id}/summary?sentences=0").status_code == 422
     assert client.get(f"/jobs/{job_id}/todos?limit=201").status_code == 422
     limited = client.get(f"/jobs/{job_id}/todos?limit=1").json()
@@ -618,11 +764,16 @@ def test_grounded_api_enforces_ownership_and_citations_resolve_same_revision(tmp
     first_span = summary["sources"][0]["spans"][0]
     store.write_markdown(job_id=job_id, content=markdown + "\r\nChanged revision.")
     _publish_source_fixture(store, job_id)
-    stale = client.post(f"/jobs/{job_id}/cite", json={
-        "span": first_span["quote"], "start_char": first_span["start_char"],
-        "markdown_sha256": summary["markdown_sha256"],
-    })
+    stale = client.post(
+        f"/jobs/{job_id}/cite",
+        json={
+            "span": first_span["quote"],
+            "start_char": first_span["start_char"],
+            "markdown_sha256": summary["markdown_sha256"],
+        },
+    )
     assert stale.status_code == 409 and stale.json()["detail"]["code"] == "stale_capture"
+
 
 def test_table_pages_retain_cell_offsets_and_ignore_non_article_tables():
     from app.citations import CitationError
@@ -642,8 +793,15 @@ def test_table_pages_retain_cell_offsets_and_ignore_non_article_tables():
     assert summary.tables[0].rows[1] == ["Net | gross", "€20", ""]
 
     def page(index=0, offset=0, digest=None):
-        return extract_table_page(markdown, job_id="job", url="https://example.org", table_index=index,
-                                  offset=offset, limit=1, markdown_sha256=digest)
+        return extract_table_page(
+            markdown,
+            job_id="job",
+            url="https://example.org",
+            table_index=index,
+            offset=offset,
+            limit=1,
+            markdown_sha256=digest,
+        )
 
     first = page()
     assert first.markdown_sha256 == hashlib.sha256(markdown.encode()).hexdigest()
@@ -659,7 +817,7 @@ def test_table_pages_retain_cell_offsets_and_ignore_non_article_tables():
     for row in (first.headers, *first.rows, *second.rows):
         for cell in row:
             for span in cell.spans:
-                assert markdown[span.start_char:span.end_char] == span.quote
+                assert markdown[span.start_char : span.end_char] == span.quote
                 assert "7391" not in span.quote
     assert page(index=1).rows == [] and page(index=1).total_rows == 0
     assert page(offset=10).rows == []
@@ -676,8 +834,9 @@ def test_table_pages_beyond_preview_and_long_cell_quotations():
     markdown = ("| A |\n|---|\n| b |\n\n" * 50) + block
     summary = extract(markdown)
     assert len(summary.tables) == 50 and summary.total_tables == 51
-    page = extract_table_page(markdown, job_id="j", url="u", table_index=50, offset=0,
-                              limit=1, markdown_sha256=None)
+    page = extract_table_page(
+        markdown, job_id="j", url="u", table_index=50, offset=0, limit=1, markdown_sha256=None
+    )
     assert [len(span.quote) for span in page.rows[0][0].spans] == [8192, 8]
 
 
@@ -695,7 +854,7 @@ def test_overview_counts_skipped_rows_without_materializing_cells(monkeypatch):
     monkeypatch.setattr(_TableRow, "texts", record)
     source = "| Row |\n|---|\n| retained |\n" + "| omitted |\n" * 5000
     result = extract_markdown(source, job_id="j", url="u", links=[], table_preview_rows=1)
-    table, = result.tables
+    (table,) = result.tables
     assert table.total_rows == 5001 and table.rows == [["retained"]]
     assert table.next_offset == 1 and table.rows_truncated
     assert calls == [3]

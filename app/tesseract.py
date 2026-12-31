@@ -57,24 +57,37 @@ def validate_layout(layout: Any, markdown: str) -> None:
         raise invalid
     for line in lines:
         # Published evidence has no word positions; they only help to assemble the text.
-        if not isinstance(line, dict) or set(line) - {"words"} != {"text", "left", "top", "width", "height"}:
+        if not isinstance(line, dict) or set(line) - {"words"} != {
+            "text",
+            "left",
+            "top",
+            "width",
+            "height",
+        }:
             raise invalid
         if (
-            not isinstance(line["text"], str) or not line["text"].strip()
+            not isinstance(line["text"], str)
+            or not line["text"].strip()
             or any(char in line["text"] for char in "\r\n\t\x00")
             or any(type(line[key]) is not int for key in ("left", "top", "width", "height"))
-            or min(line["left"], line["top"]) < 0 or min(line["width"], line["height"]) <= 0
+            or min(line["left"], line["top"]) < 0
+            or min(line["width"], line["height"]) <= 0
             or line["left"] + line["width"] > layout["width"]
             or line["top"] + line["height"] > layout["height"]
         ):
             raise invalid
         words = line.get("words")
         if words is not None and (
-            not isinstance(words, list) or len(words) != len(line["text"].split())
+            not isinstance(words, list)
+            or len(words) != len(line["text"].split())
             # Its left end, its width and how sure Tesseract was, which older captures don't have.
             or any(
-                not isinstance(word, list) or len(word) not in (2, 3) or any(type(value) is not int for value in word)
-                or word[0] < line["left"] or word[1] <= 0 or word[0] + word[1] > line["left"] + line["width"]
+                not isinstance(word, list)
+                or len(word) not in (2, 3)
+                or any(type(value) is not int for value in word)
+                or word[0] < line["left"]
+                or word[1] <= 0
+                or word[0] + word[1] > line["left"] + line["width"]
                 for word in words
             )
         ):
@@ -100,10 +113,13 @@ def _parse_tsv(output: bytes, width: int, height: int) -> TesseractResult:
         confidence = float(values[10])
         text = values[11].strip()
         if (
-            not 1 <= level <= 5 or page != 1
+            not 1 <= level <= 5
+            or page != 1
             or min(block, paragraph, line, word, left, top, w, h) < 0
-            or left + w > width or top + h > height
-            or not math.isfinite(confidence) or not -1 <= confidence <= 100
+            or left + w > width
+            or top + h > height
+            or not math.isfinite(confidence)
+            or not -1 <= confidence <= 100
             or "\t" in text
         ):
             raise TesseractError("Tesseract word geometry is outside the source image")
@@ -131,7 +147,11 @@ def _parse_tsv(output: bytes, width: int, height: int) -> TesseractResult:
         right = max(word[1] + word[3] for word in words)
         bottom = max(word[2] + word[4] for word in words)
         line: dict[str, Any] = {
-            "text": text, "left": left, "top": top, "width": right - left, "height": bottom - top,
+            "text": text,
+            "left": left,
+            "top": top,
+            "width": right - left,
+            "height": bottom - top,
         }
         if len(text.split()) == len(words):
             line["words"] = [[word[1], word[3], word[5]] for word in words]
@@ -276,7 +296,8 @@ def _tessdata(binary: str, languages: set[str]) -> Path:
     folders = ("tessdata", "tesseract-ocr/4.00/tessdata", "tesseract/tessdata")
     top_level = {name for name in languages if "/" not in name}
     matches = [
-        folder for folder in (share / name for name in folders)
+        folder
+        for folder in (share / name for name in folders)
         if {path.stem for path in folder.glob("*.traineddata")} == top_level
     ]
     if len(matches) != 1:
@@ -421,20 +442,23 @@ def _dark_areas(image: Any) -> list[tuple[_Box, np.ndarray]]:
         if rows < 3 or columns < 10 or len(y) < 0.7 * rows * columns:
             continue
         top, left = max(0, int(y.min()) - 1) * cell, max(0, int(x.min()) - 1) * cell
-        area = dark[top:(int(y.max()) + 2) * cell, left:(int(x.max()) + 2) * cell]
+        area = dark[top : (int(y.max()) + 2) * cell, left : (int(x.max()) + 2) * cell]
         lines = np.flatnonzero(area.mean(axis=1) > 0.5)
         if not lines.size:
             continue
-        area = area[lines[0]:lines[-1] + 1]
+        area = area[lines[0] : lines[-1] + 1]
         sides = np.flatnonzero(area.mean(axis=0) > 0.5)
         if not sides.size:
             continue
         box = (
-            left + int(sides[0]), top + int(lines[0]), left + int(sides[-1]) + 1, top + int(lines[-1]) + 1,
+            left + int(sides[0]),
+            top + int(lines[0]),
+            left + int(sides[-1]) + 1,
+            top + int(lines[-1]) + 1,
         )
         # Every row has its own color, as a menu or a marked line of code can differ from what is
         # around it. The rows beside it decide where the strokes of letters fill most of a row.
-        sample = pixels[box[1]:box[3], box[0]:box[2]:8]
+        sample = pixels[box[1] : box[3], box[0] : box[2] : 8]
         ground = np.pad(np.median(sample, axis=1), ((7, 7), (0, 0)), mode="edge")
         ground = np.median(np.lib.stride_tricks.sliding_window_view(ground, 15, axis=0), axis=2)
         ground = ground.astype(np.uint8)[:, None]
@@ -470,25 +494,34 @@ def _dotted_lines(image: Any) -> tuple[np.ndarray, np.ndarray]:
     alone = np.pad(alone, ((0, 0), (1, 1))).ravel()[starts + 1]
     widths, steps = ends - starts, np.diff(starts)
     alike = (
-        (steps >= 3) & (steps <= 13) & (np.maximum(widths[1:], widths[:-1]) <= 9) & (np.abs(np.diff(widths)) <= 2)
+        (steps >= 3)
+        & (steps <= 13)
+        & (np.maximum(widths[1:], widths[:-1]) <= 9)
+        & (np.abs(np.diff(widths)) <= 2)
     )
     even = alike[1:] & alike[:-1] & (np.abs(np.diff(steps)) <= 1)
     last = (-1, 0)
-    for first, stop in np.flatnonzero(np.diff(even, prepend=False, append=False)).reshape(-1, 2).tolist():
+    for first, stop in (
+        np.flatnonzero(np.diff(even, prepend=False, append=False)).reshape(-1, 2).tolist()
+    ):
         row, left = divmod(int(starts[first]), thin.shape[1])
         right = left + int(ends[stop + 1] - starts[first])
         if stop - first < 2 or right - left < 28 or letters[row, left:right].mean() > 0.2:
             continue
-        if alone[first:stop + 2].mean() < 0.7:
+        if alone[first : stop + 2].mean() < 0.7:
             continue
-        above = letters[max(0, row - 18):row, left:right].any(axis=0).mean()
-        below = letters[row + 1:row + 8, left:right].any(axis=0).mean()
-        tiny = right - left >= 40 and widths[first:stop + 2].max() <= 3 and steps[first:stop + 1].max() <= 6
+        above = letters[max(0, row - 18) : row, left:right].any(axis=0).mean()
+        below = letters[row + 1 : row + 8, left:right].any(axis=0).mean()
+        tiny = (
+            right - left >= 40
+            and widths[first : stop + 2].max() <= 3
+            and steps[first : stop + 1].max() <= 6
+        )
         if below > 0.2 or not tiny and above < 0.1:
             continue
         # The end of a "p" or "g" can interrupt it.
         begin = last[1] if last[0] == row and left - last[1] <= 40 else max(0, left - 2)
-        lines[row, begin:right + 2] = True
+        lines[row, begin : right + 2] = True
         last = (row, right)
     return lines & ~letters, paper.numpy()
 
@@ -555,7 +588,9 @@ class _Sign:
 
 def _runs(ink: np.ndarray, axis: int) -> list[tuple[int, int]]:
     """Where the columns (axis 0) or rows (axis 1) with ink begin and end."""
-    edges = np.flatnonzero(np.diff(ink.any(axis=axis).astype(np.int8), prepend=0, append=0)).tolist()
+    edges = np.flatnonzero(
+        np.diff(ink.any(axis=axis).astype(np.int8), prepend=0, append=0)
+    ).tolist()
     return list(zip(edges[::2], edges[1::2], strict=True))
 
 
@@ -564,11 +599,12 @@ def _marks(area: np.ndarray, height: float) -> list[_Box]:
     ink = np.abs(area.astype(np.int16) - int(np.median(area))) > 60
     for lines, longest in ((ink, 4 * height), (ink.T, 1.6 * height)):
         for number in np.flatnonzero(np.count_nonzero(lines, axis=1) > longest).tolist():
-            for start, stop in _runs(lines[number:number + 1], 0):
+            for start, stop in _runs(lines[number : number + 1], 0):
                 if stop - start > longest:
                     lines[number, start:stop] = False
     return [
-        (left, top, right, bottom) for left, right in _runs(ink, 0)
+        (left, top, right, bottom)
+        for left, right in _runs(ink, 0)
         for top, bottom in _runs(ink[:, left:right], 1)
     ]
 
@@ -577,15 +613,21 @@ def _lone_signs(gray: np.ndarray, lines: list[dict[str, Any]]) -> list[_Sign]:
     """Find short signs that stand alone below a recognized line, and lines read as one."""
     height = float(np.median([line["height"] for line in lines]))
     boxes: list[_Box] = [
-        (line["left"], line["top"], line["left"] + line["width"], line["top"] + line["height"]) for line in lines
+        (line["left"], line["top"], line["left"] + line["width"], line["top"] + line["height"])
+        for line in lines
     ]
     signs = [
-        _Sign(box, number, missed=False) for number, (line, box) in enumerate(zip(lines, boxes, strict=True))
-        if line["width"] <= 3.5 * height and len(text := recognized_text(line["text"])) <= 3
+        _Sign(box, number, missed=False)
+        for number, (line, box) in enumerate(zip(lines, boxes, strict=True))
+        if line["width"] <= 3.5 * height
+        and len(text := recognized_text(line["text"])) <= 3
         and not _BRACKETS.fullmatch(text)
     ]
     for left, above, right, bottom in boxes:  # grows by the signs found
-        start, stop = max(0, int(left - 8 * height)), min(gray.shape[1], int(max(right, left + 8 * height)))
+        start, stop = (
+            max(0, int(left - 8 * height)),
+            min(gray.shape[1], int(max(right, left + 8 * height))),
+        )
         top, end = bottom + 2, int(min(gray.shape[0], bottom + 3.2 * height))
         if end - top < 0.8 * height or bottom - above > 3 * height:
             continue
@@ -594,36 +636,58 @@ def _lone_signs(gray: np.ndarray, lines: list[dict[str, Any]]) -> list[_Sign]:
         paper = np.median(area)
         for box in boxes:
             if box[1] < end and box[3] > top and box[0] < stop and box[2] > start:
-                area[max(0, box[1] - 2 - top):box[3] + 2 - top, max(0, box[0] - 2 - start):box[2] + 2 - start] = paper
+                area[
+                    max(0, box[1] - 2 - top) : box[3] + 2 - top,
+                    max(0, box[0] - 2 - start) : box[2] + 2 - start,
+                ] = paper
         marks = _marks(area, height)
         for mark in marks:
             if (
-                mark[1] == 0 or mark[3] == end - top or mark[2] - mark[0] > 0.9 * height
+                mark[1] == 0
+                or mark[3] == end - top
+                or mark[2] - mark[0] > 0.9 * height
                 or not 0.6 * height <= mark[3] - mark[1] <= 1.5 * height
             ):
                 continue
             row = [
-                other for other in marks if other[1] < mark[3] and other[3] > mark[1]
-                and other[0] < mark[2] + 4 * height and other[2] > mark[0] - 4 * height
+                other
+                for other in marks
+                if other[1] < mark[3]
+                and other[3] > mark[1]
+                and other[0] < mark[2] + 4 * height
+                and other[2] > mark[0] - 4 * height
             ]
             found = (
-                start + min(other[0] for other in row), top + min(other[1] for other in row),
-                start + max(other[2] for other in row), top + max(other[3] for other in row),
+                start + min(other[0] for other in row),
+                top + min(other[1] for other in row),
+                start + max(other[2] for other in row),
+                top + max(other[3] for other in row),
             )
             if (
-                found[2] - found[0] > 3.5 * height or found[3] - found[1] > 2 * height or found[3] >= gray.shape[0] - 2
+                found[2] - found[0] > 3.5 * height
+                or found[3] - found[1] > 2 * height
+                or found[3] >= gray.shape[0] - 2
                 # It isn't alone in its line, or is known already.
                 or any(
-                    box[1] < found[3] - 2 and box[3] > found[1] + 2
-                    and box[0] < found[2] + 4 * height and box[2] > found[0] - 4 * height for box in boxes
+                    box[1] < found[3] - 2
+                    and box[3] > found[1] + 2
+                    and box[0] < found[2] + 4 * height
+                    and box[2] > found[0] - 4 * height
+                    for box in boxes
                 )
             ):
                 continue
             boxes.append(found)
-            before = max((
-                (box[3], -number) for number, box in enumerate(boxes[:len(lines)])
-                if box[3] <= found[1] + 2 and box[0] < found[2] + 8 * height and box[2] > found[0] - 8 * height
-            ), default=None)
+            before = max(
+                (
+                    (box[3], -number)
+                    for number, box in enumerate(boxes[: len(lines)])
+                    if box[3] <= found[1] + 2
+                    and box[0] < found[2] + 8 * height
+                    and box[2] > found[0] - 8 * height
+                ),
+                default=None,
+            )
             if before:
                 signs.append(_Sign(found, -before[1], missed=True))
     return signs
@@ -647,10 +711,10 @@ def _in_context(png: bytes, lines: list[dict[str, Any]]) -> tuple[bytes, list[_S
     def cut(left: int, right: int, middle: float, size: int) -> np.ndarray:
         """Take a piece out of the picture as black ink on white paper."""
         top = max(0, int(middle - size / 2))
-        area = gray[top:top + size, left:right]
+        area = gray[top : top + size, left:right]
         ink = np.abs(area.astype(np.int16) - int(np.median(area)))
         paper = np.full((size, right - left), 255, np.uint8)
-        paper[:area.shape[0]] = 255 - ink * 255 // max(1, int(ink.max()))
+        paper[: area.shape[0]] = 255 - ink * 255 // max(1, int(ink.max()))
         return paper
 
     signs: list[_Sign] = []
@@ -658,21 +722,36 @@ def _in_context(png: bytes, lines: list[dict[str, Any]]) -> tuple[bytes, list[_S
     top = edge
     for sign in _lone_signs(gray, lines):
         left, upper, right, lower = sign.box
-        above = max((
-            line for line in lines
-            if len(line["text"]) >= 4 and upper - 5 * height < line["top"] and line["top"] + line["height"] <= upper + 3
-            and line["left"] < right + 9 * height and line["left"] + line["width"] > left - 9 * height
-        ), key=lambda line: line["top"], default=None)
+        above = max(
+            (
+                line
+                for line in lines
+                if len(line["text"]) >= 4
+                and upper - 5 * height < line["top"]
+                and line["top"] + line["height"] <= upper + 3
+                and line["left"] < right + 9 * height
+                and line["left"] + line["width"] > left - 9 * height
+            ),
+            key=lambda line: line["top"],
+            default=None,
+        )
         size = lower - upper + 2 * edge
         if above is None or top + size + edge > 4096:
             continue
         end = above["left"] + above["width"]
-        words = [word[0] for word in above.get("words", []) if word[0] + word[1] > end - 14 * height]
+        words = [
+            word[0] for word in above.get("words", []) if word[0] + word[1] > end - 14 * height
+        ]
         begin = max(0, min(words, default=max(above["left"], int(end - 14 * height))) - 2)
         text = cut(begin, min(gray.shape[1], end + 2), above["top"] + above["height"] / 2, size)
-        row = np.concatenate([
-            text, np.full((size, space), 255, np.uint8), cut(left, right, (upper + lower) / 2, size),
-        ], axis=1)
+        row = np.concatenate(
+            [
+                text,
+                np.full((size, space), 255, np.uint8),
+                cut(left, right, (upper + lower) / 2, size),
+            ],
+            axis=1,
+        )
         sign.place = (edge + text.shape[1] + space, top, edge + row.shape[1], top + size)
         signs.append(sign)
         rows.append(row)
@@ -682,11 +761,15 @@ def _in_context(png: bytes, lines: list[dict[str, Any]]) -> tuple[bytes, list[_S
         return None
     sheet = np.full((top, width), 255, np.uint8)
     for row, sign in zip(rows, signs, strict=True):
-        sheet[sign.place[1]:sign.place[3], edge:edge + row.shape[1]] = row
-    return vips.Image.new_from_array(sheet).copy(interpretation="b-w").pngsave_buffer(compression=1), signs
+        sheet[sign.place[1] : sign.place[3], edge : edge + row.shape[1]] = row
+    return vips.Image.new_from_array(sheet).copy(interpretation="b-w").pngsave_buffer(
+        compression=1
+    ), signs
 
 
-def _add_brackets(result: TesseractResult, output: bytes, sheet: bytes, signs: list[_Sign]) -> TesseractResult:
+def _add_brackets(
+    result: TesseractResult, output: bytes, sheet: bytes, signs: list[_Sign]
+) -> TesseractResult:
     """Put the signs that turned out to be brackets into the text, at their place."""
     read = _parse_tsv(output, *struct.unpack_from("!II", sheet, 16)).layout["lines"]
     lines = result.layout["lines"]
@@ -695,9 +778,12 @@ def _add_brackets(result: TesseractResult, output: bytes, sheet: bytes, signs: l
     for sign in signs:
         left, top, right, bottom = sign.place
         words = [
-            (start, word) for line in read
+            (start, word)
+            for line in read
             if "words" in line and top <= line["top"] + line["height"] / 2 <= bottom
-            for word, (start, size, *_) in zip(recognized_text(line["text"]).split(), line["words"], strict=False)
+            for word, (start, size, *_) in zip(
+                recognized_text(line["text"]).split(), line["words"], strict=False
+            )
             if start < right and start + size > left
         ]
         text = "".join(word for _, word in words)
@@ -706,8 +792,12 @@ def _add_brackets(result: TesseractResult, output: bytes, sheet: bytes, signs: l
             continue
         left, top, right, bottom = sign.box
         entry: dict[str, Any] = {
-            "text": _literal_markdown(text.encode()), "left": left, "top": top,
-            "width": right - left, "height": bottom - top, "words": [[left, right - left]],
+            "text": _literal_markdown(text.encode()),
+            "left": left,
+            "top": top,
+            "width": right - left,
+            "height": bottom - top,
+            "words": [[left, right - left]],
         }
         if sign.missed:
             added.setdefault(sign.line, []).append(entry)
@@ -723,7 +813,10 @@ def _add_brackets(result: TesseractResult, output: bytes, sheet: bytes, signs: l
             markdown.append(row)
             continue
         number = next(numbers)
-        entries = [changed.get(number, lines[number]), *sorted(added.get(number, []), key=lambda entry: entry["top"])]
+        entries = [
+            changed.get(number, lines[number]),
+            *sorted(added.get(number, []), key=lambda entry: entry["top"]),
+        ]
         complete += entries
         markdown += [entry["text"] for entry in entries]
     result = TesseractResult("\n".join(markdown), {**result.layout, "lines": complete})
@@ -733,15 +826,25 @@ def _add_brackets(result: TesseractResult, output: bytes, sheet: bytes, signs: l
 
 @overload
 async def recognize_tile(
-    png: bytes, *, executable: str, language: str, timeout_seconds: float,
-    inherited_fds: tuple[int, ...] = (), include_layout: Literal[False] = False,
+    png: bytes,
+    *,
+    executable: str,
+    language: str,
+    timeout_seconds: float,
+    inherited_fds: tuple[int, ...] = (),
+    include_layout: Literal[False] = False,
 ) -> str: ...
 
 
 @overload
 async def recognize_tile(
-    png: bytes, *, executable: str, language: str, timeout_seconds: float,
-    inherited_fds: tuple[int, ...] = (), include_layout: Literal[True],
+    png: bytes,
+    *,
+    executable: str,
+    language: str,
+    timeout_seconds: float,
+    inherited_fds: tuple[int, ...] = (),
+    include_layout: Literal[True],
 ) -> TesseractResult: ...
 
 
@@ -776,8 +879,12 @@ async def recognize_tile(
             output = await _command(binary, args, inherited_fds, png)
             if include_layout:
                 result = await asyncio.to_thread(_parse_tsv, output, width, height)
-                if again := await loop.run_in_executor(_GET_READY, _in_context, png, result.layout["lines"]):
-                    output = await _command(binary, (*args[:-1], "--psm", "6", "tsv"), inherited_fds, again[0])
+                if again := await loop.run_in_executor(
+                    _GET_READY, _in_context, png, result.layout["lines"]
+                ):
+                    output = await _command(
+                        binary, (*args[:-1], "--psm", "6", "tsv"), inherited_fds, again[0]
+                    )
                     result = await asyncio.to_thread(_add_brackets, result, output, *again)
                 return result
             return await asyncio.to_thread(_literal_markdown, output)

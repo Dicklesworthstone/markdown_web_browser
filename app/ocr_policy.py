@@ -64,7 +64,9 @@ def resolve_model_policy(name: str) -> OCRModelPolicy:
             local_templates = {"focr": "focr-native", "tesseract": "tesseract-tsv"}
             expected_prompt = local_templates.get(policy.key, "olmocr_v4")
             if policy.prompt_template != expected_prompt and not (
-                policy.key not in local_templates and native_remote and policy.prompt_template == "generic_ocr"
+                policy.key not in local_templates
+                and native_remote
+                and policy.prompt_template == "generic_ocr"
             ):
                 raise ValueError(f"OCR prompt {policy.prompt_template} is not implemented")
             return policy

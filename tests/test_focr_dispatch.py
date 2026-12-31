@@ -24,7 +24,12 @@ async def test_default_local_ocr_survives_dispatch_and_replay(executable, tmp_pa
     worker = replace(
         settings,
         browser=replace(settings.browser, long_side_px=1024),
-        ocr=replace(settings.ocr, backend="auto", focr_model="unlimited-ocr", focr_executable=str(executable)),
+        ocr=replace(
+            settings.ocr,
+            backend="auto",
+            focr_model="unlimited-ocr",
+            focr_executable=str(executable),
+        ),
     )
     local = replace(worker, ocr=worker.ocr.for_focr())
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
@@ -115,9 +120,13 @@ async def test_partial_local_decode_cannot_publish_or_finish_capture(
     settings = get_settings()
     settings = replace(
         settings,
-        storage=replace(settings.storage, db_path=tmp_path / "runs.db", cache_root=tmp_path / "cache"),
+        storage=replace(
+            settings.storage, db_path=tmp_path / "runs.db", cache_root=tmp_path / "cache"
+        ),
         ocr=replace(
-            settings.ocr, backend="auto", focr_model="unlimited-ocr",
+            settings.ocr,
+            backend="auto",
+            focr_model="unlimited-ocr",
             focr_executable=str(executable),
         ),
     )
@@ -127,9 +136,13 @@ async def test_partial_local_decode_cannot_publish_or_finish_capture(
     url = "https://example.com/complete-local-invoice"
     store.allocate_run(job_id="source-fixture", url=url, started_at=datetime.now(timezone.utc))
     captured, _ = await _fake_runner(job_id="source-fixture", url=url, store=store)
-    captured.tiles.append(replace(
-        captured.tiles[0], index=1, source_y_offset=100,
-    ))
+    captured.tiles.append(
+        replace(
+            captured.tiles[0],
+            index=1,
+            source_y_offset=100,
+        )
+    )
     captured.manifest.tiles_total = 2
     captured.manifest.cft_version = settings.browser.cft_version
     capture_count = 0
@@ -156,7 +169,9 @@ async def test_partial_local_decode_cannot_publish_or_finish_capture(
         chunks = [event for event in events if event.get("event") == "markdown-chunk"]
         assert len(chunks) == 1
         snapshots = [event["snapshot"] for event in events if event.get("event") == "snapshot"]
-        assert all(snapshot["state"] not in {"STITCHING", "PERSISTING", "DONE"} for snapshot in snapshots)
+        assert all(
+            snapshot["state"] not in {"STITCHING", "PERSISTING", "DONE"} for snapshot in snapshots
+        )
         assert all(snapshot.get("progress", {}).get("done", 0) <= 1 for snapshot in snapshots)
         preview = store.read_markdown_preview(bad["id"])
         assert preview["state"] == "FAILED" and preview["completed_tiles"] == 1
@@ -169,25 +184,33 @@ async def test_partial_local_decode_cannot_publish_or_finish_capture(
         complete = store.fetch_run(good["id"])
         assert complete is not None and complete.status == "DONE"
         markdown = store.read_markdown(good["id"])
-        assert all(hashlib.sha256(tile.png_bytes).hexdigest() in markdown for tile in captured.tiles)
+        assert all(
+            hashlib.sha256(tile.png_bytes).hexdigest() in markdown for tile in captured.tiles
+        )
         assert capture_count == 2
         preview = store.read_markdown_preview(good["id"])
         assert preview["state"] == "DONE" and preview["completed_tiles"] == 2
-        assert all(tile["finish_reason"] == "stop" for tile in
-                   store.read_manifest(good["id"])["ocr_local_service"]["tiles"])
+        assert all(
+            tile["finish_reason"] == "stop"
+            for tile in store.read_manifest(good["id"])["ocr_local_service"]["tiles"]
+        )
     finally:
         await manager.shutdown()
         await store.aclose()
 
 
 async def test_focr_recovery_reopens_sqlite_and_reuses_pixels_and_complete_rows(
-    executable, tmp_path, monkeypatch,
+    executable,
+    tmp_path,
+    monkeypatch,
 ):
     """A failed process keeps real durable rows; reopening storage retries only the missing image."""
     settings = get_settings()
     settings = replace(
         settings,
-        storage=replace(settings.storage, db_path=tmp_path / "runs.db", cache_root=tmp_path / "cache"),
+        storage=replace(
+            settings.storage, db_path=tmp_path / "runs.db", cache_root=tmp_path / "cache"
+        ),
         ocr=replace(settings.ocr, focr_model="unlimited-ocr", focr_executable=str(executable)),
     )
     monkeypatch.setattr(jobs, "global_settings", settings)
@@ -219,12 +242,18 @@ async def test_focr_recovery_reopens_sqlite_and_reuses_pixels_and_complete_rows(
     store = Store(storage_config)
     monkeypatch.setenv("MDWB_FOCR_TEST_MODE", "success")
     try:
-        recovered, _ = await jobs.execute_capture_job(job_id=job_id, url=url, store=store, request=request)
+        recovered, _ = await jobs.execute_capture_job(
+            job_id=job_id, url=url, store=store, request=request
+        )
         assert captured_count == 1
         assert recovered.manifest.capture_reused is True
         assert recovered.manifest.ocr_reused_tiles == 1
         assert recovered.manifest.ocr_local_service["reused_tiles"] == 1
-        assert [len(json.loads(line)) for line in (tmp_path / "observed.calls").read_text().splitlines()] == [2, 1]
-        assert hashlib.sha256(captured.tiles[0].png_bytes).hexdigest() in store.read_markdown(job_id)
+        assert [
+            len(json.loads(line)) for line in (tmp_path / "observed.calls").read_text().splitlines()
+        ] == [2, 1]
+        assert hashlib.sha256(captured.tiles[0].png_bytes).hexdigest() in store.read_markdown(
+            job_id
+        )
     finally:
         await store.aclose()

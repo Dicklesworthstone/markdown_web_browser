@@ -17,8 +17,14 @@ from app.worker_capacity import SharedResourceCapacity
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = (
-    "namespace.yaml", "configmap.yaml", "secret.yaml.template", "deployment.yaml",
-    "deployment-worker.yaml", "redis.yaml", "service.yaml", "hpa.yaml",
+    "namespace.yaml",
+    "configmap.yaml",
+    "secret.yaml.template",
+    "deployment.yaml",
+    "deployment-worker.yaml",
+    "redis.yaml",
+    "service.yaml",
+    "hpa.yaml",
 )
 
 
@@ -58,10 +64,7 @@ def _backing_path(resources, deployment: str, path: str) -> tuple[str, Path]:
     pod = _pod(resources, deployment)
     volumes = {item["name"]: item for item in pod["volumes"]}
     mounts = pod["containers"][0]["volumeMounts"]
-    selected = [
-        mount for mount in mounts
-        if Path(path).is_relative_to(Path(mount["mountPath"]))
-    ]
+    selected = [mount for mount in mounts if Path(path).is_relative_to(Path(mount["mountPath"]))]
     assert selected, f"{deployment}: {path} is not persisted"
     mount = max(selected, key=lambda item: len(item["mountPath"]))
     assert not mount.get("readOnly") and not mount.get("subPath")
@@ -101,9 +104,15 @@ def test_manifests_select_the_actual_redis_queue_backend(resources, monkeypatch,
 
 def test_api_and_workers_share_one_node_and_every_durable_path(resources):
     web, worker = (_pod(resources, name) for name in ("mdwb-web", "mdwb-worker"))
-    assert web["nodeSelector"] == worker["nodeSelector"] == {
-        "mdwb-storage": "true", "kubernetes.io/os": "linux", "kubernetes.io/arch": "amd64",
-    }
+    assert (
+        web["nodeSelector"]
+        == worker["nodeSelector"]
+        == {
+            "mdwb-storage": "true",
+            "kubernetes.io/os": "linux",
+            "kubernetes.io/arch": "amd64",
+        }
+    )
     for pod in (web, worker):
         assert pod["securityContext"]["runAsNonRoot"] is True
         assert pod["securityContext"]["runAsUser"] == 1000
@@ -147,7 +156,8 @@ def test_manifest_layout_makes_worker_artifacts_and_capacity_visible_to_api(reso
     leases = []
     try:
         worker.allocate_run(
-            job_id="from-worker", url="https://example.com/docs",
+            job_id="from-worker",
+            url="https://example.com/docs",
             started_at=datetime.now(timezone.utc),
         )
         worker.write_markdown(job_id="from-worker", content="# Shared\nCaptured by a worker.\n")
@@ -183,7 +193,8 @@ def test_health_probes_match_public_routes_and_worker_entrypoint(resources):
         if isinstance(decorator, ast.Call)
         and isinstance(decorator.func, ast.Attribute)
         and decorator.func.attr == "get"
-        and decorator.args and isinstance(decorator.args[0], ast.Constant)
+        and decorator.args
+        and isinstance(decorator.args[0], ast.Constant)
     }
     web = _pod(resources, "mdwb-web")["containers"][0]
     assert web["livenessProbe"]["httpGet"]["path"] == "/health/live"

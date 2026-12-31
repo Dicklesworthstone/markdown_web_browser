@@ -19,7 +19,14 @@ from pathlib import Path
 from typing import Any, Callable, Coroutine, List, Literal, Sequence
 
 from playwright.async_api import (
-    Browser, BrowserContext, CDPSession, ElementHandle, Error as PlaywrightError, Page, Request, Response,
+    Browser,
+    BrowserContext,
+    CDPSession,
+    ElementHandle,
+    Error as PlaywrightError,
+    Page,
+    Request,
+    Response,
     async_playwright,
 )
 from pydantic import TypeAdapter
@@ -33,7 +40,11 @@ from app.capture_warnings import (
     collect_capture_warnings,
 )
 from app.egress import (
-    PAGE_UNREACHABLE, EgressDenied, EgressProxy, network_policy, validate_network_url,
+    PAGE_UNREACHABLE,
+    EgressDenied,
+    EgressProxy,
+    network_policy,
+    validate_network_url,
 )
 from app.schemas import CaptureMode, uses_pdf_capture
 from app.profiles import (
@@ -143,7 +154,9 @@ class ScrollPolicy:
     viewport_overlap_px: int
     viewport_step_px: int
     inner_scrollport: tuple[int, int] | None = None  # visible top/bottom in CSS viewport pixels
-    inner_scrollport_rect: tuple[int, int, int, int] | None = None  # left/top/right/bottom, CSS viewport pixels
+    inner_scrollport_rect: tuple[int, int, int, int] | None = (
+        None  # left/top/right/bottom, CSS viewport pixels
+    )
     capture_scope: Literal["document", "reading_pane"] = "document"
 
 
@@ -268,7 +281,9 @@ def capture_metadata_checklist(manifest: CaptureManifest) -> dict[str, Any]:
         "playwright_version": manifest.playwright_version,
         "screenshot_style_hash": manifest.screenshot_style_hash,
         "ocr_model": manifest.ocr_model or manifest.selected_ocr_policy,
-        "ocr_policy": manifest.selected_ocr_policy or manifest.requested_ocr_policy or manifest.ocr_model,
+        "ocr_policy": manifest.selected_ocr_policy
+        or manifest.requested_ocr_policy
+        or manifest.ocr_model,
         "viewport_sweep_retries_triggered": retry_attempts > 0,
         "sweep_retry_attempts": retry_attempts,
         "sweep_shrink_events": shrink_events,
@@ -313,7 +328,8 @@ def serialize_capture_source(
             artifacts[path] = tile.png_bytes
             entry = {
                 item.name: getattr(tile, item.name)
-                for item in fields(TileSlice) if item.name != "png_bytes"
+                for item in fields(TileSlice)
+                if item.name != "png_bytes"
             }
             entry["png_path"] = path
             result.append(entry)
@@ -338,7 +354,10 @@ def serialize_capture_source(
 
 
 def _hydrate_source_tile(
-    raw: Any, artifacts: Mapping[str, bytes], *, path: str,
+    raw: Any,
+    artifacts: Mapping[str, bytes],
+    *,
+    path: str,
 ) -> TileSlice:
     expected = {item.name for item in fields(TileSlice)} - {"png_bytes"}
     if not isinstance(raw, dict) or set(raw) != expected | {"png_path"}:
@@ -351,14 +370,24 @@ def _hydrate_source_tile(
     # Check these before TileSlice.__post_init__ can replace an invalid saved
     # value with a construction-time geometry default.
     for name in (
-        "width", "height", "source_crop_width", "source_crop_height",
-        "source_width", "source_height", "css_height",
+        "width",
+        "height",
+        "source_crop_width",
+        "source_crop_height",
+        "source_width",
+        "source_height",
+        "css_height",
     ):
         if type(raw[name]) is not int or raw[name] <= 0:
             raise ValueError(f"Capture source tile has invalid {name}")
     for name in (
-        "index", "source_crop_x", "source_crop_y", "css_y_offset", "overlap_px",
-        "top_overlap_px", "bottom_overlap_px",
+        "index",
+        "source_crop_x",
+        "source_crop_y",
+        "css_y_offset",
+        "overlap_px",
+        "top_overlap_px",
+        "bottom_overlap_px",
     ):
         if type(raw[name]) is not int or raw[name] < 0:
             raise ValueError(f"Capture source tile has invalid {name}")
@@ -372,9 +401,9 @@ def _hydrate_source_tile(
             raise ValueError(f"Capture source tile has invalid {name}")
     rectangle = raw["source_rect"]
     if (
-        not isinstance(rectangle, (list, tuple)) or len(rectangle) != 4
-        or any(type(value) not in (int, float) or not math.isfinite(value)
-               for value in rectangle)
+        not isinstance(rectangle, (list, tuple))
+        or len(rectangle) != 4
+        or any(type(value) not in (int, float) or not math.isfinite(value) for value in rectangle)
         or any(value < 0 for value in rectangle[:2])
         or any(value <= 0 for value in rectangle[2:])
     ):
@@ -386,9 +415,14 @@ def _hydrate_source_tile(
         or rectangle[1] + rectangle[3] > raw["source_height"] + 1
         or abs(rectangle[2] * raw["scale_x"] - raw["width"]) > 1
         or abs(rectangle[3] * raw["scale_y"] - raw["height"]) > 1
-        or any(raw[name] > raw["height"] for name in (
-            "overlap_px", "top_overlap_px", "bottom_overlap_px",
-        ))
+        or any(
+            raw[name] > raw["height"]
+            for name in (
+                "overlap_px",
+                "top_overlap_px",
+                "bottom_overlap_px",
+            )
+        )
     ):
         raise ValueError("Capture source tile geometry is out of bounds")
     data = {name: raw[name] for name in expected}
@@ -406,13 +440,24 @@ def _hydrate_source_tile(
 
 
 def hydrate_capture_source(
-    metadata: Mapping[str, Any], artifacts: Mapping[str, bytes],
+    metadata: Mapping[str, Any],
+    artifacts: Mapping[str, bytes],
 ) -> CaptureResult:
     """Validate and restore a complete source without navigation or OCR."""
-    if set(metadata) != {
-        "schema_version", "manifest", "tiles", "abandoned_tiles",
-        "dom_snapshot_path", "dom_overlay", "document_url",
-    } or type(metadata["schema_version"]) is not int or metadata["schema_version"] != 1:
+    if (
+        set(metadata)
+        != {
+            "schema_version",
+            "manifest",
+            "tiles",
+            "abandoned_tiles",
+            "dom_snapshot_path",
+            "dom_overlay",
+            "document_url",
+        }
+        or type(metadata["schema_version"]) is not int
+        or metadata["schema_version"] != 1
+    ):
         raise ValueError("Capture source has an unsupported descriptor")
     raw_manifest = metadata["manifest"]
     if not isinstance(raw_manifest, dict) or set(raw_manifest) - {
@@ -420,12 +465,16 @@ def hydrate_capture_source(
     }:
         raise ValueError("Capture source has invalid manifest fields")
     manifest = _SOURCE_MANIFEST_ADAPTER.validate_json(
-        json.dumps(raw_manifest, allow_nan=False), strict=True,
+        json.dumps(raw_manifest, allow_nan=False),
+        strict=True,
     )
     if (
-        manifest.viewport_width <= 0 or manifest.viewport_height <= 0
-        or manifest.device_scale_factor <= 0 or manifest.long_side_px <= 0
-        or manifest.capture_ms < 0 or manifest.tiles_total < 1
+        manifest.viewport_width <= 0
+        or manifest.viewport_height <= 0
+        or manifest.device_scale_factor <= 0
+        or manifest.long_side_px <= 0
+        or manifest.capture_ms < 0
+        or manifest.tiles_total < 1
     ):
         raise ValueError("Capture source has invalid manifest geometry")
     all_paths: set[str] = set()
@@ -443,7 +492,9 @@ def hydrate_capture_source(
 
     tiles = restore_tiles("tiles", "tiles")
     abandoned_tiles = restore_tiles("abandoned_tiles", "abandoned")
-    if len(tiles) != manifest.tiles_total or [tile.index for tile in tiles] != list(range(len(tiles))):
+    if len(tiles) != manifest.tiles_total or [tile.index for tile in tiles] != list(
+        range(len(tiles))
+    ):
         raise ValueError("Capture source tile count or index sequence is invalid")
     dom_path = metadata["dom_snapshot_path"]
     dom_snapshot = None
@@ -458,12 +509,17 @@ def hydrate_capture_source(
     if document_url is not None and not isinstance(document_url, str):
         raise ValueError("Capture source document URL is invalid")
     overlay = _SOURCE_OVERLAY_ADAPTER.validate_json(
-        json.dumps(metadata["dom_overlay"], allow_nan=False), strict=True,
+        json.dumps(metadata["dom_overlay"], allow_nan=False),
+        strict=True,
     )
     validate_tiles([*tiles, *abandoned_tiles])
     return CaptureResult(
-        tiles=tiles, manifest=manifest, dom_snapshot=dom_snapshot,
-        abandoned_tiles=abandoned_tiles, dom_overlay=overlay, document_url=document_url,
+        tiles=tiles,
+        manifest=manifest,
+        dom_snapshot=dom_snapshot,
+        abandoned_tiles=abandoned_tiles,
+        dom_overlay=overlay,
+        document_url=document_url,
     )
 
 
@@ -624,12 +680,16 @@ async def capture_tiles(config: CaptureConfig) -> CaptureResult:
                     stage, since = name, time.monotonic()
                 config.report_stage(name, done, total)
 
-            capture = asyncio.create_task(_capture_tiles(replace(config, stage_callback=reached), settings))
+            capture = asyncio.create_task(
+                _capture_tiles(replace(config, stage_callback=reached), settings)
+            )
             try:
                 while not capture.done():
                     rest = since + _STAGE_LIMIT_S - time.monotonic() if stage else _STAGE_LIMIT_S
                     if rest <= 0:
-                        LOGGER.error("Capture stalled in stage %s at %s", stage, _suspended_at(capture))
+                        LOGGER.error(
+                            "Capture stalled in stage %s at %s", stage, _suspended_at(capture)
+                        )
                         raise CaptureStalledError(
                             f"The browser stopped responding {_STAGE_WORDS.get(stage, '')}, so the capture ended "
                             f"after {_STAGE_LIMIT_S:g} seconds without progress. A script on the page that never "
@@ -665,7 +725,9 @@ def _suspended_at(task: asyncio.Task[Any]) -> str:
     while inner is not None:
         frame = getattr(inner, "cr_frame", None) or getattr(inner, "gi_frame", None)
         if frame is not None:
-            places.append(f"{Path(frame.f_code.co_filename).name}:{frame.f_lineno} {frame.f_code.co_name}")
+            places.append(
+                f"{Path(frame.f_code.co_filename).name}:{frame.f_lineno} {frame.f_code.co_name}"
+            )
         inner = getattr(inner, "cr_await", None) or getattr(inner, "gi_yieldfrom", None)
     return " > ".join(places)
 
@@ -791,9 +853,12 @@ async def _capture_tiles(config: CaptureConfig, settings: Settings) -> CaptureRe
         scroll_policy=ScrollPolicy(
             settle_ms=settings.browser.scroll_settle_ms,
             max_steps=settings.browser.max_viewport_sweeps,
-            viewport_overlap_px=extra_artifacts.get("viewport_overlap_px", settings.browser.viewport_overlap_px),
+            viewport_overlap_px=extra_artifacts.get(
+                "viewport_overlap_px", settings.browser.viewport_overlap_px
+            ),
             viewport_step_px=extra_artifacts.get(
-                "viewport_step_px", max(1, config.viewport_height - settings.browser.viewport_overlap_px)
+                "viewport_step_px",
+                max(1, config.viewport_height - settings.browser.viewport_overlap_px),
             ),
             inner_scrollport=extra_artifacts.get("inner_scrollport"),
             inner_scrollport_rect=extra_artifacts.get("inner_scrollport_rect"),
@@ -808,7 +873,9 @@ async def _capture_tiles(config: CaptureConfig, settings: Settings) -> CaptureRe
         overlap_match_ratio=sweep_stats.overlap_match_ratio,
         validation_failures=validation_failures,
         profile_id=config.profile_id,
-        profile_state_sha256=(config.profile_snapshot.revision if config.profile_snapshot else None),
+        profile_state_sha256=(
+            config.profile_snapshot.revision if config.profile_snapshot else None
+        ),
         profile_state_status=profile_state_status,
         cache_seed=config.cache_seed,
         cache_key=config.cache_key,
@@ -868,7 +935,11 @@ class _DocumentTracker:
             self.commits += 1
 
     def _request(self, event: dict[str, Any]) -> None:
-        if event.get("frameId") == self.frame_id and event.get("type") == "Document" and "redirectResponse" in event:
+        if (
+            event.get("frameId") == self.frame_id
+            and event.get("type") == "Document"
+            and "redirectResponse" in event
+        ):
             loader = event["loaderId"]
             self.redirects[loader] = self.redirects.get(loader, 0) + 1
 
@@ -878,7 +949,8 @@ class _DocumentTracker:
         loader = event["loaderId"]
         response = event["response"]
         self.responses[loader] = {
-            "response_url": response["url"], "status": int(response["status"]),
+            "response_url": response["url"],
+            "status": int(response["status"]),
             "redirect_count": self.redirects.get(loader, 0),
         }
         if any(key.lower() == "x-mdwb-egress-denied" for key in response["headers"]):
@@ -1028,12 +1100,23 @@ async def _perform_viewport_sweeps(
             try:
                 await page.wait_for_load_state("domcontentloaded", timeout=30000)
                 result = await _sweep_document(
-                    page, config, viewport_overlap_px=viewport_overlap_px, tile_overlap_px=tile_overlap_px,
-                    target_long_side_px=target_long_side_px, settle_ms=settle_ms, max_steps=max_steps,
-                    mask_selectors=mask_selectors, shrink_retry_limit=shrink_retry_limit,
-                    blocklist_config=blocklist_config, warning_settings=warning_settings,
-                    _artifacts_out=artifacts, activity=activity, tracker=tracker, cutting=cutting,
-                    generation=generation, navigation=navigation,
+                    page,
+                    config,
+                    viewport_overlap_px=viewport_overlap_px,
+                    tile_overlap_px=tile_overlap_px,
+                    target_long_side_px=target_long_side_px,
+                    settle_ms=settle_ms,
+                    max_steps=max_steps,
+                    mask_selectors=mask_selectors,
+                    shrink_retry_limit=shrink_retry_limit,
+                    blocklist_config=blocklist_config,
+                    warning_settings=warning_settings,
+                    _artifacts_out=artifacts,
+                    activity=activity,
+                    tracker=tracker,
+                    cutting=cutting,
+                    generation=generation,
+                    navigation=navigation,
                 )
             except (PlaywrightError, RuntimeError):
                 if await tracker.identity() == identity:
@@ -1045,7 +1128,9 @@ async def _perform_viewport_sweeps(
                     return result
             finally:
                 await cutting.stop()
-        raise RuntimeError("The main document kept changing during capture; refusing mixed-document evidence")
+        raise RuntimeError(
+            "The main document kept changing during capture; refusing mixed-document evidence"
+        )
     finally:
         await _close(page)
 
@@ -1117,7 +1202,8 @@ class _InnerScrollport:
             await handle.dispose()
 
     async def geometry(self) -> dict[str, float]:
-        return await self.element.evaluate("""(el, [left, top, right, bottom]) => {
+        return await self.element.evaluate(
+            """(el, [left, top, right, bottom]) => {
           const rect = el.getBoundingClientRect();
           if (!el.isConnected || scrollX !== 0 || scrollY !== 0 || rect.left !== left
               || rect.right !== right || rect.width !== el.offsetWidth || rect.top + el.clientTop !== top
@@ -1127,7 +1213,9 @@ class _InnerScrollport:
           }
           return {x: el.scrollLeft, y: el.scrollTop,
                   scroll_height: innerHeight + el.scrollHeight - el.clientHeight};
-        }""", [self.left, self.top, self.right, self.bottom])
+        }""",
+            [self.left, self.top, self.right, self.bottom],
+        )
 
     async def scroll_to(self, y: float) -> None:
         await self.element.evaluate(
@@ -1227,8 +1315,13 @@ async def _sweep_document(
         return True
 
     async def cut(
-        screenshot: bytes, *, y_offset: float, skip_top_css: float, stop_css: float | None,
-        bottom_hash: str | None, fits_below: float | None,
+        screenshot: bytes,
+        *,
+        y_offset: float,
+        skip_top_css: float,
+        stop_css: float | None,
+        bottom_hash: str | None,
+        fits_below: float | None,
     ) -> None:
         """Make tiles of a screenshot. Below the row fits_below it has to show what the last one shows."""
         nonlocal previous_tile, tile_index, overlap_pairs, matching_pairs
@@ -1246,7 +1339,9 @@ async def _sweep_document(
         )
         if pane:
             for tile in new_tiles:
-                tile.coordinate_space = "CSS offsets in expanded scroll pane; screenshot physical-pixel source_rect"
+                tile.coordinate_space = (
+                    "CSS offsets in expanded scroll pane; screenshot physical-pixel source_rect"
+                )
         validate_tiles(new_tiles)
 
         # Coordinate adjacency alone does not prove overlap. A snapped
@@ -1279,8 +1374,15 @@ async def _sweep_document(
                 if tile is new_tiles[0] and fits_below is not None:
                     under_bar = fits_below - tile.source_y_offset
                     match = await asyncio.to_thread(
-                        overlap_matches, previous_tile, tile,
-                        hidden_px=max(0, math.ceil(under_bar * (tile.scale_y or tile.scale) * tile.device_scale_factor)),
+                        overlap_matches,
+                        previous_tile,
+                        tile,
+                        hidden_px=max(
+                            0,
+                            math.ceil(
+                                under_bar * (tile.scale_y or tile.scale) * tile.device_scale_factor
+                            ),
+                        ),
                     )
                     overlap_pairs += match is not None
                     matching_pairs += bool(match)
@@ -1343,7 +1445,9 @@ async def _sweep_document(
         # DOM quietness can precede hydration or a new batch of feed rows.
         # Observe actual browser requests before sampling geometry and pixels.
         if activity.pending_data and activity.remaining_data_wait > 0:
-            await activity.settle(page, min(activity.remaining_data_wait, _DATA_WAIT_PER_VIEWPORT_S))
+            await activity.settle(
+                page, min(activity.remaining_data_wait, _DATA_WAIT_PER_VIEWPORT_S)
+            )
         open_before, begun_before = set(activity.pending_data), len(activity.begun)
         # An image can change layout when its intrinsic size becomes known.
         # Measure coordinates only after waiting for the visible image requests.
@@ -1402,8 +1506,12 @@ async def _sweep_document(
                     "refusing an incomplete capture"
                 )
         covered = await _uncover_viewport(
-            page, (pane_left, pane_top, pane_right, pane_bottom), pane,
-            y_offset=y_offset, first=last_offset is None, again=again,
+            page,
+            (pane_left, pane_top, pane_right, pane_bottom),
+            pane,
+            y_offset=y_offset,
+            first=last_offset is None,
+            again=again,
         )
         if last_offset is not None and y_offset + covered.above > shown_until:
             # A bar that wasn't there before hides rows that the last screenshot didn't have.
@@ -1411,7 +1519,9 @@ async def _sweep_document(
             if went_back < 3 and back < y_offset:
                 went_back += 1
                 asked_offset = back
-                await (pane.scroll_to(back) if pane else page.evaluate(f"window.scrollTo(0, {back})"))
+                await (
+                    pane.scroll_to(back) if pane else page.evaluate(f"window.scrollTo(0, {back})")
+                )
                 await _stabilize_viewport(page, settle_ms=settle_ms)
                 continue
             covered.behind += 1
@@ -1424,7 +1534,8 @@ async def _sweep_document(
             y_offset=y_offset,
             sweep_index=sweep_count,
             dpr=float(config.device_scale_factor),
-            pane=pane, at_bottom=at_bottom,
+            pane=pane,
+            at_bottom=at_bottom,
         )
         config.report_stage("CAPTURING")
         screenshot = await page.screenshot(
@@ -1446,7 +1557,11 @@ async def _sweep_document(
             if moves < 5:
                 # The text is in its place, only the view jumped. Take this screenshot again.
                 moves += 1
-                await (pane.scroll_to(asked_offset) if pane else page.evaluate(f"window.scrollTo(0, {asked_offset})"))
+                await (
+                    pane.scroll_to(asked_offset)
+                    if pane
+                    else page.evaluate(f"window.scrollTo(0, {asked_offset})")
+                )
                 await _stabilize_viewport(page, settle_ms=settle_ms)
                 continue
             raise RuntimeError(
@@ -1476,7 +1591,8 @@ async def _sweep_document(
             css_box = box_entry.get("css_box")
             css_x, css_y = (
                 (round(float(css_box.get(side, 0))) for side in ("x", "y"))
-                if isinstance(css_box, dict) else (0, 0)
+                if isinstance(css_box, dict)
+                else (0, 0)
             )
             dedup_key = (
                 str(box_entry.get("tag") or ""),
@@ -1499,15 +1615,23 @@ async def _sweep_document(
             # Under a bar the two screenshots have no pixels in common, by which a line
             # that both show could be left out. So begin with the first hidden line.
             first_needed = max(
-                previous_tile.source_y_offset, shown_until - (2 if end_covered else viewport_overlap_px)
+                previous_tile.source_y_offset,
+                shown_until - (2 if end_covered else viewport_overlap_px),
             )
             # The bar for which this screenshot was moved up has to be in it as a whole.
-            skip_top_css = float(pane_top) if went_back else max(float(pane_top), first_needed - y_offset)
-        cutting.start(cut(
-            screenshot, y_offset=y_offset, skip_top_css=skip_top_css,
-            stop_css=capture_bottom if pane and not at_bottom else None, bottom_hash=bottom_hash,
-            fits_below=None if end_covered else y_offset + covered.above,
-        ))
+            skip_top_css = (
+                float(pane_top) if went_back else max(float(pane_top), first_needed - y_offset)
+            )
+        cutting.start(
+            cut(
+                screenshot,
+                y_offset=y_offset,
+                skip_top_css=skip_top_css,
+                stop_css=capture_bottom if pane and not at_bottom else None,
+                bottom_hash=bottom_hash,
+                fits_below=None if end_covered else y_offset + covered.above,
+            )
+        )
         last_offset = y_offset
         sweep_count += 1
 
@@ -1548,7 +1672,9 @@ async def _sweep_document(
 
         step = viewport_step
         if end_covered:
-            step = max(1.0, free_end - pane_top - min(viewport_overlap_px, (free_end - pane_top) // 2))
+            step = max(
+                1.0, free_end - pane_top - min(viewport_overlap_px, (free_end - pane_top) // 2)
+            )
         next_offset = min(
             y_offset + step,
             max(0, scroll_height - config.viewport_height),
@@ -1581,12 +1707,14 @@ async def _sweep_document(
 
     await cutting.done()
     if validation_failures:
-        warning_entries.append(CaptureWarningEntry(
-            code="visible-images-incomplete",
-            message="Some visible images were unavailable at capture time; see validation_failures.",
-            count=float(len(validation_failures)),
-            threshold=0.0,
-        ))
+        warning_entries.append(
+            CaptureWarningEntry(
+                code="visible-images-incomplete",
+                message="Some visible images were unavailable at capture time; see validation_failures.",
+                count=float(len(validation_failures)),
+                threshold=0.0,
+            )
+        )
     if doubtful_sweeps:
         # Ads and visitor counters send requests all the time. A screenshot only lacks something
         # if its place shows more now, if a request still has no answer, or if nobody can tell.
@@ -1596,34 +1724,50 @@ async def _sweep_document(
         for index, requests in doubtful_sweeps.items():
             if index not in unsettled_sweeps and (
                 requests & activity.pending_data
-                or later and index in later[1]
+                or later
+                and index in later[1]
                 or any([await _in_large_frame(page, request) for request in requests])
             ):
                 unsettled_sweeps.add(index)
-        if reached_bottom and last == sweep_count - 1 and await _scroll_height(page, pane) > scroll_height:
+        if (
+            reached_bottom
+            and last == sweep_count - 1
+            and await _scroll_height(page, pane) > scroll_height
+        ):
             unsettled_sweeps.add(last)
     if unsettled_sweeps:
-        validation_failures.append(f"Data requests were unsettled on {len(unsettled_sweeps)} viewport(s)")
-        warning_entries.append(CaptureWarningEntry(
-            code="viewport-data-pending",
-            message="Something appeared only after its place was captured, or could still have: data was on its way.",
-            count=float(len(unsettled_sweeps)),
-            threshold=0.0,
-        ))
+        validation_failures.append(
+            f"Data requests were unsettled on {len(unsettled_sweeps)} viewport(s)"
+        )
+        warning_entries.append(
+            CaptureWarningEntry(
+                code="viewport-data-pending",
+                message="Something appeared only after its place was captured, or could still have: data was on its way.",
+                count=float(len(unsettled_sweeps)),
+                threshold=0.0,
+            )
+        )
     if covered_sweeps:
-        warning_entries.append(CaptureWarningEntry(
-            code="text-covered",
-            message="Something that stays on screen, such as a dialog, lies over text that no screenshot shows without it.",
-            count=float(covered_sweeps),
-            threshold=0.0,
-        ))
+        warning_entries.append(
+            CaptureWarningEntry(
+                code="text-covered",
+                message="Something that stays on screen, such as a dialog, lies over text that no screenshot shows without it.",
+                count=float(covered_sweeps),
+                threshold=0.0,
+            )
+        )
     status = navigation.get("status")
     if isinstance(status, int) and status >= 400:
         failure = f"Main document navigation returned HTTP {status}"
         validation_failures.append(failure)
-        warning_entries.append(CaptureWarningEntry(
-            code="navigation-http-error", message=failure, count=1.0, threshold=0.0,
-        ))
+        warning_entries.append(
+            CaptureWarningEntry(
+                code="navigation-http-error",
+                message=failure,
+                count=1.0,
+                threshold=0.0,
+            )
+        )
     truncated_by_max_steps = (
         not reached_bottom
         and sweep_count >= max_steps
@@ -1679,9 +1823,13 @@ async def _sweep_document(
     _artifacts_out["viewport_overlap_px"] = viewport_overlap_px
     _artifacts_out["viewport_step_px"] = viewport_step
     _artifacts_out["inner_scrollport"] = (pane_top, pane_bottom) if pane else None
-    _artifacts_out["inner_scrollport_rect"] = (pane_left, pane_top, pane_right, pane_bottom) if pane else None
+    _artifacts_out["inner_scrollport_rect"] = (
+        (pane_left, pane_top, pane_right, pane_bottom) if pane else None
+    )
     _artifacts_out["capture_scope"] = (
-        "reading_pane" if pane and (pane_left != 0 or pane_right != config.viewport_width) else "document"
+        "reading_pane"
+        if pane and (pane_left != 0 or pane_right != config.viewport_width)
+        else "document"
     )
     _artifacts_out["abandoned_tiles"] = abandoned_tiles
     _artifacts_out["dom_overlay"] = dom_overlay_entries
@@ -1746,18 +1894,26 @@ def _system_fontconfig_bytes() -> bytes:
     def aliases(fonts: Mapping[str, Sequence[str]], attribute: str, kind: str) -> str:
         return "".join(
             f"<alias{attribute}><family>{name}</family><{kind}>"
-            + "".join(f"<family>{font}</family>" for font in choices) + f"</{kind}></alias>"
+            + "".join(f"<family>{font}</family>" for font in choices)
+            + f"</{kind}></alias>"
             for name, choices in fonts.items()
         )
 
     # Whatever names none of the generic families, like the font for system-ui, is sans-serif.
-    others = '<match target="pattern">' + "".join(
-        f'<test qual="all" name="family" compare="not_eq"><string>{name}</string></test>' for name in _GENERIC_FONTS
-    ) + '<edit name="family" mode="append_last"><string>sans-serif</string></edit></match>'
+    others = (
+        '<match target="pattern">'
+        + "".join(
+            f'<test qual="all" name="family" compare="not_eq"><string>{name}</string></test>'
+            for name in _GENERIC_FONTS
+        )
+        + '<edit name="family" mode="append_last"><string>sans-serif</string></edit></match>'
+    )
     return (
         '<?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">'
         "<fontconfig><dir>/usr/share/fonts</dir><dir>/usr/local/share/fonts</dir>"
-        + aliases(_REPLACEMENT_FONTS, ' binding="same"', "accept") + others + aliases(_GENERIC_FONTS, "", "prefer")
+        + aliases(_REPLACEMENT_FONTS, ' binding="same"', "accept")
+        + others
+        + aliases(_GENERIC_FONTS, "", "prefer")
         + f"<cachedir>{cache}</cachedir></fontconfig>"
     ).encode()
 
@@ -2000,15 +2156,21 @@ async (timeoutMs) => {
     return pending, broken, elapsed
 
 
-async def _viewport_geometry(page: Page, pane: _InnerScrollport | None = None) -> tuple[float, float, int]:
+async def _viewport_geometry(
+    page: Page, pane: _InnerScrollport | None = None
+) -> tuple[float, float, int]:
     """Read observed CSS scroll coordinates and document height together."""
-    result = await pane.geometry() if pane else await page.evaluate(
-        """
+    result = (
+        await pane.geometry()
+        if pane
+        else await page.evaluate(
+            """
 () => {
   const el = document.scrollingElement || document.documentElement || document.body;
   return { x: window.scrollX, y: window.scrollY, scroll_height: el ? el.scrollHeight : 0 };
 }
         """
+        )
     )
     if not isinstance(result, dict):
         raise ValueError("Browser did not report viewport geometry")
@@ -2524,10 +2686,17 @@ async def _harvest_viewport_dom_overlay(
   return results;
 }
         """,
-        {"yOffset": y_offset, "sweepIndex": int(sweep_index), "dpr": float(dpr),
-         "pane": pane.element if pane else None, "left": pane.left if pane else 0,
-         "top": pane.top if pane else 0, "right": pane.right if pane else 0,
-         "bottom": pane.bottom if pane else 0, "atBottom": at_bottom},
+        {
+            "yOffset": y_offset,
+            "sweepIndex": int(sweep_index),
+            "dpr": float(dpr),
+            "pane": pane.element if pane else None,
+            "left": pane.left if pane else 0,
+            "top": pane.top if pane else 0,
+            "right": pane.right if pane else 0,
+            "bottom": pane.bottom if pane else 0,
+            "atBottom": at_bottom,
+        },
     )
     if isinstance(raw, list):
         return [dict(item) for item in raw if isinstance(item, dict)]
@@ -2544,8 +2713,13 @@ class _Covered:
 
 
 async def _uncover_viewport(
-    page: Page, area: tuple[int, int, int, int], pane: _InnerScrollport | None,
-    *, y_offset: float, first: bool, again: bool,
+    page: Page,
+    area: tuple[int, int, int, int],
+    pane: _InnerScrollport | None,
+    *,
+    y_offset: float,
+    first: bool,
+    again: bool,
 ) -> _Covered:
     """Hide the bars that earlier screenshots showed whole, and find the text behind all others.
 
@@ -2732,8 +2906,16 @@ async def _uncover_viewport(
   return result;
 }
         """,
-        {"pane": pane.element if pane else None, "left": left, "top": top, "right": right, "bottom": bottom,
-         "yOffset": y_offset, "first": first, "again": again},
+        {
+            "pane": pane.element if pane else None,
+            "left": left,
+            "top": top,
+            "right": right,
+            "bottom": bottom,
+            "yOffset": y_offset,
+            "first": first,
+            "again": again,
+        },
     )
     return _Covered(**raw) if isinstance(raw, dict) else _Covered()
 
@@ -2882,7 +3064,9 @@ async def _in_large_frame(page: Page, request: Request) -> bool:
     except PlaywrightError:  # a service worker asked, or the frame is gone
         return False
     screen = page.viewport_size
-    return bool(box and screen and box["width"] * box["height"] * 5 >= screen["width"] * screen["height"])
+    return bool(
+        box and screen and box["width"] * box["height"] * 5 >= screen["width"] * screen["height"]
+    )
 
 
 def _seam_hash(value: float) -> str:
@@ -3064,7 +3248,9 @@ async def _build_context(
     except Exception:
         if config.profile_id:
             # Browser validation/restore exceptions can quote cookies or tokens.
-            raise ProfileError("unavailable", "Browser could not restore the selected profile") from None
+            raise ProfileError(
+                "unavailable", "Browser could not restore the selected profile"
+            ) from None
         raise
     return context, storage_state_path
 
@@ -3076,7 +3262,10 @@ def bind_profile_snapshot(config: CaptureConfig, profiles_root: Path) -> Profile
     owner = config.owner if config.owner is not None else current_owner()
     if config.profile_snapshot is None:
         config.profile_snapshot = read_profile(profiles_root, config.profile_id, owner=owner)
-    elif (config.profile_snapshot.profile_id, config.profile_snapshot.owner) != (config.profile_id, owner):
+    elif (config.profile_snapshot.profile_id, config.profile_snapshot.owner) != (
+        config.profile_id,
+        owner,
+    ):
         raise ProfileError("invalid_profile", "Profile snapshot does not belong to this capture")
     return config.profile_snapshot
 
@@ -3094,7 +3283,9 @@ async def _save_profile_context(
             state = await context.storage_state(indexed_db=True)
         # A cancelled to_thread call keeps writing. Drain it before releasing
         # the browser slot or completing cleanup, including repeated cancels.
-        task = asyncio.create_task(asyncio.to_thread(publish_profile, profiles_root, snapshot, state))
+        task = asyncio.create_task(
+            asyncio.to_thread(publish_profile, profiles_root, snapshot, state)
+        )
         while True:
             try:
                 published = await asyncio.shield(task)
@@ -3222,9 +3413,7 @@ def _normalize_channel(channel: str) -> str:
     return _CHANNEL_ALIASES.get(lowered, lowered)
 
 
-def _profile_storage_state_path(
-    base: Path, profile_id: str, *, owner: str | None = None
-) -> Path:
+def _profile_storage_state_path(base: Path, profile_id: str, *, owner: str | None = None) -> Path:
     return profile_state_path(base, profile_id, owner=owner)
 
 

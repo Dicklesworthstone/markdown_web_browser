@@ -59,7 +59,9 @@ async def test_redis_worker_rechecks_cache_after_queue_wait(tmp_path, monkeypatc
         result, artifacts = await _fake_runner(**kwargs)
         result.manifest.request_options = kwargs["request"].model_dump(mode="json")
         worker_store.write_manifest(job_id=job_id, manifest=result.manifest)
-        worker_store.write_markdown(job_id=job_id, content=f"# Capture {job_id}\n", index_sections=False)
+        worker_store.write_markdown(
+            job_id=job_id, content=f"# Capture {job_id}\n", index_sections=False
+        )
         return result, artifacts
 
     monkeypatch.setattr(jobs, "execute_capture_job", capture)
@@ -67,14 +69,19 @@ async def test_redis_worker_rechecks_cache_after_queue_wait(tmp_path, monkeypatc
     next_owner = "owner:other" if case == "other-owner" else owner
     source = JobCreateRequest(url="https://example.com/backlog", reuse_cache=False)
     following = JobCreateRequest(
-        url=source.url, tags=["following"], viewport_width=base.browser.viewport_width,
+        url=source.url,
+        tags=["following"],
+        viewport_width=base.browser.viewport_width,
         reuse_cache=case != "force",
     )
 
     async def deliver(job_id, request, owner):
         return await process_capture_job(
             {"job_id": job_id, "job_try": 1, "capture_store": worker_store, "capture_timeout": 30},
-            job_id, request.url, request_options=request.model_dump(mode="json"), owner=owner,
+            job_id,
+            request.url,
+            request_options=request.model_dump(mode="json"),
+            owner=owner,
         )
 
     try:
@@ -89,12 +96,16 @@ async def test_redis_worker_rechecks_cache_after_queue_wait(tmp_path, monkeypatc
             # Process death after the clone transaction but before the DONE
             # write leaves this reservation pointing at the source artifacts.
             assert store.claim_dispatch(
-                job_id=next_id, owner=owner, request=following.model_dump(mode="json"),
+                job_id=next_id,
+                owner=owner,
+                request=following.model_dump(mode="json"),
                 recover_interrupted=False,
             )
             source_record = store.fetch_run(first_id)
             assert source_record is not None
-            store.register_cached_run(job_id=next_id, source=source_record, owner=owner, pending=True)
+            store.register_cached_run(
+                job_id=next_id, source=source_record, owner=owner, pending=True
+            )
         if case in {"invalidated", "interrupted"}:
             assert store.invalidate_cache_key(source.url) >= 1
         await deliver(next_id, following, next_owner)
@@ -125,7 +136,9 @@ async def test_redis_worker_rechecks_cache_after_queue_wait(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("case", ["capture", "current-hit"])
 @pytest.mark.parametrize("changed", ["version", "settings"])
-async def test_waiting_capture_runs_with_the_settings_of_today(tmp_path, monkeypatch, case, changed):
+async def test_waiting_capture_runs_with_the_settings_of_today(
+    tmp_path, monkeypatch, case, changed
+):
     from app import jobs
     from app.auth import queued_owner
     from app.queue import process_capture_job
@@ -153,8 +166,11 @@ async def test_waiting_capture_runs_with_the_settings_of_today(tmp_path, monkeyp
     async def deliver(job_id, options, cache_key=None):
         return await process_capture_job(
             {"job_id": job_id, "job_try": 1, "capture_store": worker_store, "capture_timeout": 30},
-            job_id, options.url, request_options=options.model_dump(mode="json"),
-            owner=owner, cache_key=cache_key,
+            job_id,
+            options.url,
+            request_options=options.model_dump(mode="json"),
+            owner=owner,
+            cache_key=cache_key,
         )
 
     try:
@@ -162,9 +178,14 @@ async def test_waiting_capture_runs_with_the_settings_of_today(tmp_path, monkeyp
             if changed == "version":
                 previous.setattr(jobs, "CAPTURE_PIPELINE_VERSION", "earlier-release")
             else:
-                previous.setattr(jobs, "global_settings", replace(
-                    settings, ocr=replace(settings.ocr, server_url="https://old-ocr.example/v1"),
-                ))
+                previous.setattr(
+                    jobs,
+                    "global_settings",
+                    replace(
+                        settings,
+                        ocr=replace(settings.ocr, server_url="https://old-ocr.example/v1"),
+                    ),
+                )
             old_id = (await api.create_job(force))["id"]
             reserved_id = (await api.create_job(request))["id"]
             await deliver(old_id, force)
@@ -187,7 +208,10 @@ async def test_waiting_capture_runs_with_the_settings_of_today(tmp_path, monkeyp
         run = store.fetch_run(reserved_id)
         assert run is not None and run.status == "DONE" and run.cache_key != old.cache_key
         assert store.fetch_dispatch(reserved_id, owner=owner) == (reservation[0], run.cache_key)
-        assert store.read_manifest(reserved_id)["capture_pipeline_version"] == jobs.CAPTURE_PIPELINE_VERSION
+        assert (
+            store.read_manifest(reserved_id)["capture_pipeline_version"]
+            == jobs.CAPTURE_PIPELINE_VERSION
+        )
         assert run.cache_source_job_id == fresh_id
         assert calls == [old_id, fresh_id or reserved_id]
         await deliver(reserved_id, request, cache_key=old.cache_key)
@@ -221,13 +245,18 @@ async def test_redis_recovery_scans_past_a_page_of_live_deliveries(tmp_path):
     try:
         for job_id, backend in [
             *((f"remote-{index:03d}", "redis") for index in range(100)),
-            ("remote-last", "redis"), ("local-control", "local"),
+            ("remote-last", "redis"),
+            ("local-control", "local"),
         ]:
             request = JobCreateRequest(url=f"https://example.com/{job_id}", reuse_cache=False)
             store.reserve_dispatch(
-                job_id=job_id, owner=None, request=request.model_dump(mode="json"),
-                cache_key=job_id, snapshot={"id": job_id, "state": "QUEUED", "url": request.url},
-                backend=backend, limit=102,
+                job_id=job_id,
+                owner=None,
+                request=request.model_dump(mode="json"),
+                cache_key=job_id,
+                snapshot={"id": job_id, "state": "QUEUED", "url": request.url},
+                backend=backend,
+                limit=102,
             )
         with capture_writer_lock(store.db_path, "local-control", retry_delay=1):
             await manager.recover_dispatches()
@@ -279,9 +308,11 @@ async def test_cold_local_cancel_waits_for_real_writer_and_cannot_be_overwritten
     cold = JobManager(store=peer_store)
     task = None
     try:
-        job_id = (await owner.create_job(JobCreateRequest(
-            url="https://example.com/local-cross-process", reuse_cache=False
-        )))["id"]
+        job_id = (
+            await owner.create_job(
+                JobCreateRequest(url="https://example.com/local-cross-process", reuse_cache=False)
+            )
+        )["id"]
         task = owner._tasks[job_id]
         assert await asyncio.to_thread(entered.wait, 3)
         assert store.dispatch_backend(job_id) == "local"
@@ -317,7 +348,7 @@ async def test_cold_local_cancel_waits_for_real_writer_and_cannot_be_overwritten
         events = peer_store.read_job_events(job_id, owner=None)
         states = [event.get("snapshot", {}).get("state") for event in events]
         assert states[-1] == "CANCELLED" and "DONE" not in states
-        assert all(state in (None, "CANCELLED") for state in states[states.index("CANCELLED"):])
+        assert all(state in (None, "CANCELLED") for state in states[states.index("CANCELLED") :])
         assert sum(event["event"] == "cancellation_requested" for event in events) == 1
         assert store.dispatch_backend(job_id) == "local"
         with capture_writer_lock(peer_store.db_path, job_id, retry_delay=1):
@@ -339,11 +370,18 @@ async def test_local_cancel_and_completion_have_one_atomic_winner(tmp_path, canc
     store, peer = Store(config), Store(config)
     try:
         store.allocate_run(
-            job_id="local-order", url="https://example.com/order", started_at=datetime.now(timezone.utc)
+            job_id="local-order",
+            url="https://example.com/order",
+            started_at=datetime.now(timezone.utc),
         )
-        store.append_job_event(job_id="local-order", owner=None, entry={
-            "event": "snapshot", "snapshot": {"id": "local-order", "state": "CAPTURING"},
-        })
+        store.append_job_event(
+            job_id="local-order",
+            owner=None,
+            entry={
+                "event": "snapshot",
+                "snapshot": {"id": "local-order", "state": "CAPTURING"},
+            },
+        )
         if cancel_first:
             assert peer.request_local_cancel(job_id="local-order", owner=None, reason="cancel won")
         outcome = store.update_status(
@@ -368,15 +406,23 @@ async def test_cold_local_cancel_reaps_abandoned_writer_but_refuses_foreign_and_
     cold = JobManager(store=peer)
     try:
         store.allocate_run(
-            job_id="abandoned-local", url="https://example.com/abandoned",
+            job_id="abandoned-local",
+            url="https://example.com/abandoned",
             started_at=datetime.now(timezone.utc),
         )
         store.update_status(job_id="abandoned-local", status="CAPTURING")
-        store.append_job_event(job_id="abandoned-local", owner=None, entry={
-            "event": "snapshot", "snapshot": {
-                "id": "abandoned-local", "url": "https://example.com/abandoned", "state": "CAPTURING",
+        store.append_job_event(
+            job_id="abandoned-local",
+            owner=None,
+            entry={
+                "event": "snapshot",
+                "snapshot": {
+                    "id": "abandoned-local",
+                    "url": "https://example.com/abandoned",
+                    "state": "CAPTURING",
+                },
             },
-        })
+        )
         assert not await cold.cancel_job("unknown")
         with queued_owner("foreign"):
             assert not await cold.cancel_job("abandoned-local", reason="foreign request")
@@ -440,9 +486,11 @@ async def test_cold_local_cancel_before_claim_is_observed_before_capture(
     reopened = None
     try:
         with queued_owner("owner:allocation-owner" if authenticated else None):
-            job_id = (await owner.create_job(JobCreateRequest(
-                url="https://example.com/allocating-local", reuse_cache=False
-            )))["id"]
+            job_id = (
+                await owner.create_job(
+                    JobCreateRequest(url="https://example.com/allocating-local", reuse_cache=False)
+                )
+            )["id"]
         task = owner._tasks[job_id]
         assert await asyncio.to_thread(entered.wait, 3)
         reserved = peer.fetch_run(job_id)
@@ -456,7 +504,8 @@ async def test_cold_local_cancel_before_claim_is_observed_before_capture(
                 assert denied.status_code == 404
                 assert peer.dispatch_cancel_reason(job_id) is None
             response = await client.post(
-                f"/jobs/{job_id}/cancel", params={"reason": "cancel during allocation"},
+                f"/jobs/{job_id}/cancel",
+                params={"reason": "cancel during allocation"},
                 headers=headers,
             )
             assert response.status_code == 200, response.text
@@ -472,7 +521,9 @@ async def test_cold_local_cancel_before_claim_is_observed_before_capture(
             events = peer.read_job_events(job_id, owner=scope)
             assert events[-1]["snapshot"]["error"] == "cancel during allocation"
             assert peer.dispatch_backend(job_id) == "local"
-            assert (await client.get(f"/jobs/{job_id}", headers=headers)).json()["state"] == "CANCELLED"
+            assert (await client.get(f"/jobs/{job_id}", headers=headers)).json()[
+                "state"
+            ] == "CANCELLED"
             # Allocation is journaled atomically. Removing its metadata later
             # must not make its initial admission look pending again.
             assert store.delete_run(job_id)
@@ -518,9 +569,13 @@ async def test_local_shutdown_during_writer_acquisition_preserves_admission(tmp_
     cold = JobManager(store=peer, runner=_fake_runner)
     task = None
     try:
-        job_id = (await owner.create_job(JobCreateRequest(
-            url="https://example.com/shutdown-before-allocation", reuse_cache=False
-        )))["id"]
+        job_id = (
+            await owner.create_job(
+                JobCreateRequest(
+                    url="https://example.com/shutdown-before-allocation", reuse_cache=False
+                )
+            )
+        )["id"]
         task = owner._tasks[job_id]
         assert await asyncio.to_thread(entered.wait, 3)
         await asyncio.wait_for(owner.stop_watchdog(), 1)
@@ -635,7 +690,9 @@ async def test_batch_status_refreshes_worker_progress_and_terminal_outcomes(
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=api.app), base_url="http://test"
         ) as client:
-            created = await client.post("/jobs", json=request.model_dump(mode="json"), headers=headers)
+            created = await client.post(
+                "/jobs", json=request.model_dump(mode="json"), headers=headers
+            )
             assert created.status_code == 202, created.text
             job_id = created.json()["id"]
             payload = {"job_ids": [job_id, job_id]}
@@ -643,7 +700,8 @@ async def test_batch_status_refreshes_worker_progress_and_terminal_outcomes(
             assert waiting.status_code == 200, waiting.text
             assert [item["state"] for item in waiting.json()["statuses"]] == ["QUEUED"] * 2
             denied = await client.post(
-                "/jobs/batch/status", json=payload,
+                "/jobs/batch/status",
+                json=payload,
                 headers={api.settings.API_KEY_HEADER: foreign},
             )
             assert denied.status_code == 404
@@ -705,9 +763,12 @@ async def test_dispatch_cancel_wins_atomic_terminal_write(tmp_path, final_state)
         assert store.dispatch_cancel_reason(job_id) is None
         assert peer.request_dispatch_cancel(job_id=job_id, owner=None, reason="user stopped it")
         assert peer.request_dispatch_cancel(job_id=job_id, owner=None, reason="duplicate request")
-        assert store.update_status(
-            job_id=job_id, status=final_state, finished_at=datetime.now(timezone.utc)
-        ) == "CANCELLED"
+        assert (
+            store.update_status(
+                job_id=job_id, status=final_state, finished_at=datetime.now(timezone.utc)
+            )
+            == "CANCELLED"
+        )
         assert store.dispatch_cancel_reason(job_id) == "user stopped it"
         record = store.fetch_run(job_id)
         assert record is not None and record.status == "CANCELLED"
@@ -739,9 +800,12 @@ async def test_committed_completion_refuses_late_or_foreign_cancellation(tmp_pat
             request=request.model_dump(mode="json"),
             recover_interrupted=False,
         )
-        assert store.update_status(
-            job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc)
-        ) == "DONE"
+        assert (
+            store.update_status(
+                job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc)
+            )
+            == "DONE"
+        )
         assert not peer.request_dispatch_cancel(job_id=job_id, owner=None, reason="too late")
         assert store.dispatch_cancel_reason(job_id) is None
         assert store.update_status(job_id=job_id, status="FAILED") == "DONE"
@@ -922,12 +986,9 @@ async def test_api_limits_capture_work_and_cancels_waiting_run(tmp_path, monkeyp
             waiting_id = waiting.json()["id"]
             waiting_task = manager._tasks[waiting_id]
             async with asyncio.timeout(4):
-                while (
-                    not manager._state_is(waiting_id, JobState.QUEUED)
-                    or not any(
-                        event.get("snapshot", {}).get("state") == "BROWSER_STARTING"
-                        for event in manager.get_events(waiting_id)
-                    )
+                while not manager._state_is(waiting_id, JobState.QUEUED) or not any(
+                    event.get("snapshot", {}).get("state") == "BROWSER_STARTING"
+                    for event in manager.get_events(waiting_id)
                 ):
                     await asyncio.sleep(0.01)
             waiting_run = store.fetch_run(waiting_id)
@@ -944,7 +1005,10 @@ async def test_api_limits_capture_work_and_cancels_waiting_run(tmp_path, monkeyp
                 await waiting_task
             cancelled_run = store.fetch_run(waiting_id)
             assert cancelled_run is not None and cancelled_run.status == "CANCELLED"
-            assert store.read_job_events(waiting_id, owner=None)[-1]["snapshot"]["state"] == "CANCELLED"
+            assert (
+                store.read_job_events(waiting_id, owner=None)[-1]["snapshot"]["state"]
+                == "CANCELLED"
+            )
             assert entered == [first_id]
             retry = await submit("excess")
             assert retry.status_code == 202
@@ -1304,7 +1368,7 @@ async def test_shutdown_during_immediate_cache_clone_resumes_the_same_job(tmp_pa
     shutdown = None
     try:
         assert await asyncio.to_thread(committed.wait, 3)
-        clone_id, = clone_ids
+        (clone_id,) = clone_ids
         shutdown = asyncio.create_task(manager.shutdown())
         await asyncio.sleep(0)
         assert not shutdown.done() and not attempt.done()
@@ -1557,7 +1621,9 @@ async def test_local_durable_cancel_finalizes_abandoned_child_only_after_writer_
         job_id = (await api.create_job(request))["id"]
         with capture_writer_lock(store.db_path, job_id, retry_delay=1):
             assert store.claim_dispatch(
-                job_id=job_id, owner=None, request=request.model_dump(mode="json"),
+                job_id=job_id,
+                owner=None,
+                request=request.model_dump(mode="json"),
                 recover_interrupted=False,
             )
             assert await peer.cancel_job(job_id, reason="stop abandoned capture")
@@ -1644,7 +1710,9 @@ async def test_repeated_durable_cancellation_drains_reason_read_and_publishes_te
 
 
 @pytest.mark.parametrize("cancel_requested", [False, True], ids=["restart", "user-cancel"])
-async def test_shutdown_preserves_durable_capture_intent_and_event_history(tmp_path, cancel_requested):
+async def test_shutdown_preserves_durable_capture_intent_and_event_history(
+    tmp_path, cancel_requested
+):
     """A service restart may interrupt execution but must not invent cancellation."""
     from app.queue import capture_writer_lock
 
@@ -1812,9 +1880,11 @@ async def test_watchdog_waits_for_native_writer_before_terminal_local_outcome(
     cold = JobManager(store=peer)
     task = watchdog = None
     try:
-        job_id = (await owner.create_job(JobCreateRequest(
-            url="https://example.com/watchdog-native-drain", reuse_cache=False
-        )))["id"]
+        job_id = (
+            await owner.create_job(
+                JobCreateRequest(url="https://example.com/watchdog-native-drain", reuse_cache=False)
+            )
+        )["id"]
         task = owner._tasks[job_id]
         assert await asyncio.to_thread(entered.wait, 3)
         if accepted_cancel:

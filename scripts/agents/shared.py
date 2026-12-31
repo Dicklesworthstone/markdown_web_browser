@@ -180,7 +180,9 @@ def extract_todos(
 ) -> list[str]:
     """Use the same explicit task selection as GET /jobs/{id}/todos."""
     return extract_source_todos(
-        markdown, max_tasks=max_tasks, heading_keywords=heading_keywords,
+        markdown,
+        max_tasks=max_tasks,
+        heading_keywords=heading_keywords,
     ).texts
 
 

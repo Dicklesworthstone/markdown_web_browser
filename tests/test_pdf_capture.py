@@ -25,14 +25,24 @@ LOCAL = NetworkPolicy(("127.0.0.1/32",))
 
 def _cookie(name="session", value="profile-secret", **overrides):
     return {
-        "name": name, "value": value, "domain": "example.org", "path": "/",
-        "expires": -1, "httpOnly": True, "secure": False, "sameSite": "Lax", **overrides,
+        "name": name,
+        "value": value,
+        "domain": "example.org",
+        "path": "/",
+        "expires": -1,
+        "httpOnly": True,
+        "secure": False,
+        "sameSite": "Lax",
+        **overrides,
     }
 
 
 def _profile(root, cookies, *, origins=None):
     import_profile(
-        root, "work", {"cookies": cookies, "origins": origins or []}, expected_revision=None,
+        root,
+        "work",
+        {"cookies": cookies, "origins": origins or []},
+        expected_revision=None,
     )
     return read_profile(root, "work")
 
@@ -49,30 +59,50 @@ def _cookie_values(request):
     # no semicolons, so inspect the actual name=value request fields directly.
     return dict(
         field.strip().split("=", 1)
-        for field in request.headers.get("cookie", "").split(";") if field.strip()
+        for field in request.headers.get("cookie", "").split(";")
+        if field.strip()
     )
 
 
 def test_profile_cookie_scope_expiry_secure_and_path_boundaries(tmp_path):
-    session = pdf_capture._PDFCookies(_profile(tmp_path, [
-        _cookie("host", domain="files.example.org", path="/private"),
-        _cookie("domain", domain=".example.org"),
-        _cookie("secure", domain="files.example.org", secure=True),
-        _cookie("wrong-path", domain="files.example.org", path="/private-only"),
-        _cookie("expired", domain="files.example.org", expires=0),
-        _cookie("other", domain="other.test"),
-        _cookie("partitioned", domain="files.example.org", partitionKey="https://example.org"),
-    ]))
-    assert set(_cookie_values(_request(session, "https://files.example.org/private/report.pdf"))) == {
-        "host", "domain", "secure",
+    session = pdf_capture._PDFCookies(
+        _profile(
+            tmp_path,
+            [
+                _cookie("host", domain="files.example.org", path="/private"),
+                _cookie("domain", domain=".example.org"),
+                _cookie("secure", domain="files.example.org", secure=True),
+                _cookie("wrong-path", domain="files.example.org", path="/private-only"),
+                _cookie("expired", domain="files.example.org", expires=0),
+                _cookie("other", domain="other.test"),
+                _cookie(
+                    "partitioned", domain="files.example.org", partitionKey="https://example.org"
+                ),
+            ],
+        )
+    )
+    assert set(
+        _cookie_values(_request(session, "https://files.example.org/private/report.pdf"))
+    ) == {
+        "host",
+        "domain",
+        "secure",
     }
-    assert set(_cookie_values(_request(session, "http://files.example.org/private/report.pdf"))) == {
-        "host", "domain",
+    assert set(
+        _cookie_values(_request(session, "http://files.example.org/private/report.pdf"))
+    ) == {
+        "host",
+        "domain",
     }
-    assert set(_cookie_values(_request(session, "https://files.example.org/private2/report.pdf"))) == {
-        "domain", "secure",
+    assert set(
+        _cookie_values(_request(session, "https://files.example.org/private2/report.pdf"))
+    ) == {
+        "domain",
+        "secure",
     }
-    assert set(_cookie_values(_request(session, "https://sub.files.example.org/private/report.pdf"))) == {"domain"}
+    assert set(
+        _cookie_values(_request(session, "https://sub.files.example.org/private/report.pdf"))
+    ) == {"domain"}
     assert not _cookie_values(_request(session, "https://example.org.attacker.test/report.pdf"))
 
 
@@ -80,99 +110,180 @@ def test_imported_cookie_paths_use_the_same_encoded_boundaries_as_response_cooki
     session = pdf_capture._PDFCookies(_profile(tmp_path, [_cookie(path="/private%2freports/é")]))
     request = _request(session, "https://example.org/private%2Freports/%C3%A9/first.pdf")
     assert _cookie_values(request) == {"session": "profile-secret"}
-    session.receive(request, 302, httpx.Headers({"set-cookie": "redirect=nonce; Path=/private%2freports/%c3%a9"}))
-    assert _cookie_values(_request(session, "https://example.org/private%2Freports/%C3%A9/next.pdf")) == {
-        "session": "profile-secret", "redirect": "nonce",
+    session.receive(
+        request,
+        302,
+        httpx.Headers({"set-cookie": "redirect=nonce; Path=/private%2freports/%c3%a9"}),
+    )
+    assert _cookie_values(
+        _request(session, "https://example.org/private%2Freports/%C3%A9/next.pdf")
+    ) == {
+        "session": "profile-secret",
+        "redirect": "nonce",
     }
-    assert not _cookie_values(_request(session, "https://example.org/private/reports/%C3%A9/next.pdf"))
-    assert not _cookie_values(_request(session, "https://example.org/private%2Freports/%C3%A9x/next.pdf"))
+    assert not _cookie_values(
+        _request(session, "https://example.org/private/reports/%C3%A9/next.pdf")
+    )
+    assert not _cookie_values(
+        _request(session, "https://example.org/private%2Freports/%C3%A9x/next.pdf")
+    )
 
 
-@pytest.mark.parametrize(("domain", "matching", "outside"), [
-    ("localhost", "http://localhost/report.pdf", "http://localhost.local/report.pdf"),
-    ("::1", "http://[::1]/report.pdf", "http://[::2]/report.pdf"),
-    ("[::1]", "http://[::1]/report.pdf", "http://[::2]/report.pdf"),
-    (".127.0.0.1", "http://127.0.0.1/report.pdf", "http://sub.127.0.0.1/report.pdf"),
-    ("bücher.example", "https://xn--bcher-kva.example/report.pdf", "https://sub.xn--bcher-kva.example/report.pdf"),
-])
-def test_profile_cookie_host_normalization_has_no_synthetic_aliases(tmp_path, domain, matching, outside):
+@pytest.mark.parametrize(
+    ("domain", "matching", "outside"),
+    [
+        ("localhost", "http://localhost/report.pdf", "http://localhost.local/report.pdf"),
+        ("::1", "http://[::1]/report.pdf", "http://[::2]/report.pdf"),
+        ("[::1]", "http://[::1]/report.pdf", "http://[::2]/report.pdf"),
+        (".127.0.0.1", "http://127.0.0.1/report.pdf", "http://sub.127.0.0.1/report.pdf"),
+        (
+            "bücher.example",
+            "https://xn--bcher-kva.example/report.pdf",
+            "https://sub.xn--bcher-kva.example/report.pdf",
+        ),
+    ],
+)
+def test_profile_cookie_host_normalization_has_no_synthetic_aliases(
+    tmp_path, domain, matching, outside
+):
     session = pdf_capture._PDFCookies(_profile(tmp_path, [_cookie(domain=domain)]))
     request = _request(session, matching)
     assert _cookie_values(request) == {"session": "profile-secret"}
     session.receive(request, 302, httpx.Headers({"set-cookie": "redirect=nonce; Path=/"}))
-    assert _cookie_values(_request(session, matching)) == {"session": "profile-secret", "redirect": "nonce"}
+    assert _cookie_values(_request(session, matching)) == {
+        "session": "profile-secret",
+        "redirect": "nonce",
+    }
     assert not _cookie_values(_request(session, outside))
 
 
 def test_response_cookie_expiry_requires_domain_and_secure_authority(tmp_path):
-    session = pdf_capture._PDFCookies(_profile(tmp_path, [
-        _cookie("local", domain="a.example.org"),
-        _cookie("foreign", domain=".other.test"),
-        _cookie("secure", domain="a.example.org", secure=True),
-    ]))
+    session = pdf_capture._PDFCookies(
+        _profile(
+            tmp_path,
+            [
+                _cookie("local", domain="a.example.org"),
+                _cookie("foreign", domain=".other.test"),
+                _cookie("secure", domain="a.example.org", secure=True),
+            ],
+        )
+    )
     request = _request(session, "http://a.example.org/private/start")
-    session.receive(request, 302, httpx.Headers([
-        ("set-cookie", "local=; Max-Age=0; Path=/"),
-        ("set-cookie", "foreign=; Domain=.other.test; Max-Age=0; Path=/"),
-        ("set-cookie", "secure=; Max-Age=0; Path=/"),
-        ("set-cookie", "new=next-hop; Path=/private"),
-        ("set-cookie", "partition=blocked; Partitioned; Secure; Path=/"),
-    ]))
-    assert _cookie_values(_request(session, "http://a.example.org/private/finish")) == {"new": "next-hop"}
-    assert _cookie_values(_request(session, "https://a.example.org/private/finish")) == {
-        "new": "next-hop", "secure": "profile-secret",
+    session.receive(
+        request,
+        302,
+        httpx.Headers(
+            [
+                ("set-cookie", "local=; Max-Age=0; Path=/"),
+                ("set-cookie", "foreign=; Domain=.other.test; Max-Age=0; Path=/"),
+                ("set-cookie", "secure=; Max-Age=0; Path=/"),
+                ("set-cookie", "new=next-hop; Path=/private"),
+                ("set-cookie", "partition=blocked; Partitioned; Secure; Path=/"),
+            ]
+        ),
+    )
+    assert _cookie_values(_request(session, "http://a.example.org/private/finish")) == {
+        "new": "next-hop"
     }
-    assert _cookie_values(_request(session, "https://other.test/report.pdf")) == {"foreign": "profile-secret"}
+    assert _cookie_values(_request(session, "https://a.example.org/private/finish")) == {
+        "new": "next-hop",
+        "secure": "profile-secret",
+    }
+    assert _cookie_values(_request(session, "https://other.test/report.pdf")) == {
+        "foreign": "profile-secret"
+    }
 
 
 def test_response_cookies_keep_imported_domain_scopes_and_reject_new_public_suffix_scope(tmp_path):
-    session = pdf_capture._PDFCookies(_profile(tmp_path, [
-        _cookie("known-domain", domain=".example.org"),
-        _cookie("tenant-only", domain="tenant.github.io"),
-    ]))
+    session = pdf_capture._PDFCookies(
+        _profile(
+            tmp_path,
+            [
+                _cookie("known-domain", domain=".example.org"),
+                _cookie("tenant-only", domain="tenant.github.io"),
+            ],
+        )
+    )
     request = _request(session, "https://a.example.org/auth/start")
-    session.receive(request, 302, httpx.Headers([
-        ("set-cookie", "nonce=allowed; Domain=.example.org; Path=/auth"),
-        ("set-cookie", "too-wide=blocked; Domain=org; Path=/"),
-    ]))
+    session.receive(
+        request,
+        302,
+        httpx.Headers(
+            [
+                ("set-cookie", "nonce=allowed; Domain=.example.org; Path=/auth"),
+                ("set-cookie", "too-wide=blocked; Domain=org; Path=/"),
+            ]
+        ),
+    )
     assert _cookie_values(_request(session, "https://b.example.org/auth/finish")) == {
-        "known-domain": "profile-secret", "nonce": "allowed",
+        "known-domain": "profile-secret",
+        "nonce": "allowed",
     }
     request = _request(session, "https://tenant.github.io/report.pdf")
-    session.receive(request, 302, httpx.Headers([
-        ("set-cookie", "suffix=blocked; Domain=github.io; Path=/"),
-        ("set-cookie", "host=allowed; Domain=tenant.github.io; Path=/"),
-    ]))
+    session.receive(
+        request,
+        302,
+        httpx.Headers(
+            [
+                ("set-cookie", "suffix=blocked; Domain=github.io; Path=/"),
+                ("set-cookie", "host=allowed; Domain=tenant.github.io; Path=/"),
+            ]
+        ),
+    )
     assert not _cookie_values(_request(session, "https://other.github.io/report.pdf"))
     assert _cookie_values(_request(session, "https://tenant.github.io/report.pdf")) == {
-        "tenant-only": "profile-secret", "host": "allowed",
+        "tenant-only": "profile-secret",
+        "host": "allowed",
     }
 
 
 def test_strict_cookies_are_not_restored_after_cross_site_redirect(tmp_path):
-    session = pdf_capture._PDFCookies(_profile(tmp_path, [
-        _cookie("strict", domain=".example.org", sameSite="Strict", secure=True),
-        _cookie("lax", domain=".example.org", sameSite="Lax", secure=True),
-    ]))
-    assert set(_cookie_values(_request(session, "https://a.example.org/start"))) == {"strict", "lax"}
-    assert set(_cookie_values(_request(session, "https://b.example.org/report.pdf"))) == {"strict", "lax"}
+    session = pdf_capture._PDFCookies(
+        _profile(
+            tmp_path,
+            [
+                _cookie("strict", domain=".example.org", sameSite="Strict", secure=True),
+                _cookie("lax", domain=".example.org", sameSite="Lax", secure=True),
+            ],
+        )
+    )
+    assert set(_cookie_values(_request(session, "https://a.example.org/start"))) == {
+        "strict",
+        "lax",
+    }
+    assert set(_cookie_values(_request(session, "https://b.example.org/report.pdf"))) == {
+        "strict",
+        "lax",
+    }
     assert not _cookie_values(_request(session, "https://other.test/redirect"))
     assert set(_cookie_values(_request(session, "https://a.example.org/report.pdf"))) == {"lax"}
 
 
 def test_response_cookies_cannot_replace_prefixed_credentials_with_weaker_scope(tmp_path):
-    session = pdf_capture._PDFCookies(_profile(tmp_path, [
-        _cookie("__Host-session", secure=True),
-        _cookie("__Secure-session", secure=True),
-    ]))
+    session = pdf_capture._PDFCookies(
+        _profile(
+            tmp_path,
+            [
+                _cookie("__Host-session", secure=True),
+                _cookie("__Secure-session", secure=True),
+            ],
+        )
+    )
     request = _request(session, "https://example.org/start")
-    session.receive(request, 302, httpx.Headers([
-        ("set-cookie", "__Host-session=weaker; Secure; Domain=example.org; Path=/"),
-        ("set-cookie", "__Secure-session=weaker; Path=/"),
-        ("set-cookie", "partitioned=weaker; Secure; pArTiTiOnEd; Path=/"),
-    ]))
+    session.receive(
+        request,
+        302,
+        httpx.Headers(
+            [
+                ("set-cookie", "__Host-session=weaker; Secure; Domain=example.org; Path=/"),
+                ("set-cookie", "__Secure-session=weaker; Path=/"),
+                ("set-cookie", "partitioned=weaker; Secure; pArTiTiOnEd; Path=/"),
+            ]
+        ),
+    )
     assert _cookie_values(_request(session, "https://example.org/report.pdf")) == {
-        "__Host-session": "profile-secret", "__Secure-session": "profile-secret",
+        "__Host-session": "profile-secret",
+        "__Secure-session": "profile-secret",
     }
 
 
@@ -186,15 +297,21 @@ def test_pdf_cookie_header_and_response_entry_limits_are_bounded(tmp_path, monke
         session.receive(request, 302, httpx.Headers({"set-cookie": "second=secret; Path=/"}))
 
 
-@pytest.mark.parametrize("cookie", [
-    _cookie(name="bad;name"), _cookie(value="secret\r\nX-Injected: yes"),
-    _cookie(value="secret; injected=yes"), _cookie(value="secret\u0085"),
-    _cookie(domain="invalid-secret:host"), _cookie(name="__Secure-session", secure=False),
-    _cookie(name="__Host-session", domain=".example.org", secure=True),
-    _cookie(name="__Host-session", path="/private", secure=True),
-    _cookie(name="__Http-session", secure=True, httpOnly=False),
-    _cookie(sameSite="None", secure=False),
-])
+@pytest.mark.parametrize(
+    "cookie",
+    [
+        _cookie(name="bad;name"),
+        _cookie(value="secret\r\nX-Injected: yes"),
+        _cookie(value="secret; injected=yes"),
+        _cookie(value="secret\u0085"),
+        _cookie(domain="invalid-secret:host"),
+        _cookie(name="__Secure-session", secure=False),
+        _cookie(name="__Host-session", domain=".example.org", secure=True),
+        _cookie(name="__Host-session", path="/private", secure=True),
+        _cookie(name="__Http-session", secure=True, httpOnly=False),
+        _cookie(sameSite="None", secure=False),
+    ],
+)
 def test_unsafe_profile_cookies_refuse_without_credential_echo(tmp_path, cookie):
     snapshot = _profile(tmp_path, [cookie])
     with pytest.raises(ProfileError) as error:
@@ -203,13 +320,25 @@ def test_unsafe_profile_cookies_refuse_without_credential_echo(tmp_path, cookie)
     assert "secret" not in str(error.value)
 
 
-@pytest.mark.parametrize("cookies", [
-    [], [_cookie(expires=0)], [_cookie(partitionKey="https://example.org")],
-])
+@pytest.mark.parametrize(
+    "cookies",
+    [
+        [],
+        [_cookie(expires=0)],
+        [_cookie(partitionKey="https://example.org")],
+    ],
+)
 def test_pdf_profiles_require_usable_cookies_not_javascript_storage(tmp_path, cookies):
-    snapshot = _profile(tmp_path, cookies, origins=[{
-        "origin": "https://example.org", "localStorage": [{"name": "token", "value": "secret"}],
-    }])
+    snapshot = _profile(
+        tmp_path,
+        cookies,
+        origins=[
+            {
+                "origin": "https://example.org",
+                "localStorage": [{"name": "token", "value": "secret"}],
+            }
+        ],
+    )
     with pytest.raises(ProfileError, match="local storage") as error:
         pdf_capture._PDFCookies(snapshot)
     assert error.value.code == "unsupported_auth" and "secret" not in str(error.value)
@@ -217,11 +346,17 @@ def test_pdf_profiles_require_usable_cookies_not_javascript_storage(tmp_path, co
 
 @pytest.fixture
 async def origin():
-    pdf = _document(links=[
-        (1, "https://example.org/guide"), (1, "https://example.org/guide"),
-        (1, "javascript:alert(1)"), (1, "https://alice:secret@example.org/"),
-        (2, "https://example.org/guide"), (2, "more.pdf"), (2, "#page=1"),
-    ])
+    pdf = _document(
+        links=[
+            (1, "https://example.org/guide"),
+            (1, "https://example.org/guide"),
+            (1, "javascript:alert(1)"),
+            (1, "https://alice:secret@example.org/"),
+            (2, "https://example.org/guide"),
+            (2, "more.pdf"),
+            (2, "#page=1"),
+        ]
+    )
     requests = []
 
     async def handle(reader, writer):
@@ -262,7 +397,8 @@ async def origin():
             elif path == "/private/download":
                 responses[path] = (
                     b"200 OK\r\nContent-Type: application/pdf\r\n\r\n" + pdf
-                    if b"session=" in headers.lower() and b"flow=redirect-private-nonce" in headers.lower()
+                    if b"session=" in headers.lower()
+                    and b"flow=redirect-private-nonce" in headers.lower()
                     else b"403 Forbidden\r\nContent-Type: text/html\r\n\r\nSession required"
                 )
             writer.write(b"HTTP/1.1 " + responses[path])
@@ -278,11 +414,15 @@ async def origin():
 
 @pytest.mark.parametrize("auto_detect", [False, True])
 @pytest.mark.parametrize("profiled", [False, True])
-async def test_policy_applies_before_requests_and_after_redirects(origin, tmp_path, monkeypatch, auto_detect, profiled):
+async def test_policy_applies_before_requests_and_after_redirects(
+    origin, tmp_path, monkeypatch, auto_detect, profiled
+):
     url, _, requests = origin
     profile = _profile(tmp_path, [_cookie(domain="127.0.0.1")]) if profiled else None
     with pytest.raises(EgressDenied) as refused:
-        await fetch_pdf(url + "/download", NetworkPolicy(), auto_detect=auto_detect, profile=profile)
+        await fetch_pdf(
+            url + "/download", NetworkPolicy(), auto_detect=auto_detect, profile=profile
+        )
     assert requests == []
     # A tenant must not learn from the answer which private names exist.
     with pytest.raises(EgressDenied) as missing:
@@ -297,11 +437,18 @@ async def test_policy_applies_before_requests_and_after_redirects(origin, tmp_pa
         await fetch_pdf(url + "/download", LOCAL, auto_detect=auto_detect, profile=profile)
 
 
-@pytest.mark.parametrize(("path", "message"), [
-    ("/loop", "redirect loop"), ("/two", "single PDF redirect"), ("/partial", "HTTP 206"),
-    ("/large", "content length"), ("/fake", "not a PDF"), ("/encoded", "encoding"),
-    ("/short", "download failed"),
-])
+@pytest.mark.parametrize(
+    ("path", "message"),
+    [
+        ("/loop", "redirect loop"),
+        ("/two", "single PDF redirect"),
+        ("/partial", "HTTP 206"),
+        ("/large", "content length"),
+        ("/fake", "not a PDF"),
+        ("/encoded", "encoding"),
+        ("/short", "download failed"),
+    ],
+)
 async def test_reject_incomplete_or_misleading_responses(origin, path, message):
     with pytest.raises(ValueError, match=message):
         await fetch_pdf(origin[0] + path, LOCAL)
@@ -318,9 +465,7 @@ async def test_auto_detects_opaque_pdf_from_actual_bytes(origin, path):
     assert policy["mode"] == "public-plus-server-grants"
     assert redirects == int(path == "/opaque-redirect")
     # A detected PDF continues the same stream instead of downloading it again.
-    assert [p for p, _ in requests] == (
-        ["/opaque-redirect", "/download"] if redirects else [path]
-    )
+    assert [p for p, _ in requests] == (["/opaque-redirect", "/download"] if redirects else [path])
 
 
 @pytest.mark.parametrize("path", ["/html", "/fake-opaque", "/not-found", "/encoded-html", "/empty"])
@@ -328,10 +473,14 @@ async def test_auto_returns_non_pdf_responses_to_browser(origin, path):
     assert await fetch_pdf(origin[0] + path, LOCAL, auto_detect=True) is None
 
 
-@pytest.mark.parametrize(("path", "message"), [
-    ("/fake", "not a PDF"), ("/partial-pdf", "HTTP 206"),
-    ("/short", "download failed"),
-])
+@pytest.mark.parametrize(
+    ("path", "message"),
+    [
+        ("/fake", "not a PDF"),
+        ("/partial-pdf", "HTTP 206"),
+        ("/short", "download failed"),
+    ],
+)
 async def test_auto_does_not_hide_detected_pdf_failures(origin, path, message):
     with pytest.raises(ValueError, match=message):
         await fetch_pdf(origin[0] + path, LOCAL, auto_detect=True)
@@ -388,11 +537,21 @@ async def test_auto_cancellation_closes_partial_pdf_stream():
             await closed.wait()
 
 
-@pytest.mark.parametrize(("mode", "profile_id", "expected_requests"), [
-    ("auto", None, ["/html"]), ("auto", "personal", []), ("screenshot", None, []),
-])
+@pytest.mark.parametrize(
+    ("mode", "profile_id", "expected_requests"),
+    [
+        ("auto", None, ["/html"]),
+        ("auto", "personal", []),
+        ("screenshot", None, []),
+    ],
+)
 async def test_html_auto_fallback_and_profile_bypass(
-    origin, operator_network_settings, monkeypatch, mode, profile_id, expected_requests,
+    origin,
+    operator_network_settings,
+    monkeypatch,
+    mode,
+    profile_id,
+    expected_requests,
 ):
     class BrowserSelected(Exception):
         pass
@@ -402,7 +561,9 @@ async def test_html_auto_fallback_and_profile_bypass(
 
     monkeypatch.setattr(capture, "async_playwright", browser_selected)
     config = capture.CaptureConfig(
-        url=origin[0] + "/html", capture_mode=mode, profile_id=profile_id,
+        url=origin[0] + "/html",
+        capture_mode=mode,
+        profile_id=profile_id,
     )
     with pytest.raises(BrowserSelected):
         await capture._capture_tiles(config, operator_network_settings)
@@ -420,7 +581,10 @@ def test_auto_cache_identity_tracks_both_renderers(monkeypatch):
     assert jobs._build_cache_seed(config=screenshot, settings=main.settings) == screenshot_seed
     monkeypatch.setattr(pdf_capture, "renderer_version", lambda: pdf_capture.version("pypdfium2"))
     browser = replace(main.settings.browser, cft_version="chrome-131.0.0.0")
-    assert jobs._build_cache_seed(config=config, settings=replace(main.settings, browser=browser)) != baseline
+    assert (
+        jobs._build_cache_seed(config=config, settings=replace(main.settings, browser=browser))
+        != baseline
+    )
 
 
 def test_mode_and_request_identity():
@@ -454,19 +618,28 @@ async def _done(client, job_id):
 
 @pytest.mark.parametrize("mode", ["pdf", "auto"])
 async def test_profile_pdf_capture_uses_admitted_cookies_and_keeps_owner_revision_identity(
-    origin, tmp_path, monkeypatch, mode,
+    origin,
+    tmp_path,
+    monkeypatch,
+    mode,
 ):
     """Real HTTP/PDFium/Store flow with explicit fixture OCR; no external provider."""
     url, _, requests = origin
     profiles = tmp_path / "profiles"
     settings = replace(
-        main.settings, REQUIRE_API_KEY=True, API_KEY_HEADER="X-API-Key",
+        main.settings,
+        REQUIRE_API_KEY=True,
+        API_KEY_HEADER="X-API-Key",
         NETWORK_PRIVATE_CIDRS=LOCAL.private_cidrs,
         NETWORK_TRUSTED_OWNERS=("owner:alice", "owner:bob"),
         storage=replace(main.settings.storage, profiles_root=profiles),
         ocr=replace(
-            main.settings.ocr, backend="auto", model="olmOCR-2-7B-1025-FP8",
-            local_url=None, local_autostart=False, remote_provider=None,
+            main.settings.ocr,
+            backend="auto",
+            model="olmOCR-2-7B-1025-FP8",
+            local_url=None,
+            local_autostart=False,
+            remote_provider=None,
         ),
     )
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
@@ -475,7 +648,9 @@ async def test_profile_pdf_capture_uses_admitted_cookies_and_keeps_owner_revisio
     monkeypatch.setattr(main, "store", store)
     monkeypatch.setattr(jobs, "global_settings", settings)
     monkeypatch.setattr(capture, "get_settings", lambda: settings)
-    monkeypatch.setattr(capture, "async_playwright", lambda: pytest.fail("Profile PDF started a browser"))
+    monkeypatch.setattr(
+        capture, "async_playwright", lambda: pytest.fail("Profile PDF started a browser")
+    )
     manager = jobs.JobManager(store=store)
     monkeypatch.setattr(main, "JOB_MANAGER", manager)
     with store.session() as session:
@@ -487,15 +662,21 @@ async def test_profile_pdf_capture_uses_admitted_cookies_and_keeps_owner_revisio
         submissions.append([hashlib.sha256(request.tile_bytes).hexdigest() for request in requests])
         on_progress(2, 2)
         return SubmitTilesResult(
-            markdown_chunks=["First private page", "Second private page"], batches=[],
+            markdown_chunks=["First private page", "Second private page"],
+            batches=[],
             quota=OCRQuotaStatus(limit=None, used=2, threshold_ratio=0.7, warning_triggered=False),
         )
 
     original_state = {
         "cookies": [_cookie(value="alice-original-secret", domain="127.0.0.1")],
-        "origins": [{"origin": url, "localStorage": [{"name": "token", "value": "browser-only-secret"}]}],
+        "origins": [
+            {"origin": url, "localStorage": [{"name": "token", "value": "browser-only-secret"}]}
+        ],
     }
-    refreshed_state = {**original_state, "cookies": [_cookie(value="alice-refreshed-secret", domain="127.0.0.1")]}
+    refreshed_state = {
+        **original_state,
+        "cookies": [_cookie(value="alice-refreshed-secret", domain="127.0.0.1")],
+    }
     first_snapshot = None
     actual_fetch = pdf_capture.fetch_pdf
 
@@ -508,8 +689,11 @@ async def test_profile_pdf_capture_uses_admitted_cookies_and_keeps_owner_revisio
             # A browser/import can rotate login state after this job is admitted.
             # The real HTTP fetch must still use its immutable input snapshot.
             import_profile(
-                profiles, "work", refreshed_state,
-                expected_revision=snapshot.revision, owner=snapshot.owner,
+                profiles,
+                "work",
+                refreshed_state,
+                expected_revision=snapshot.revision,
+                owner=snapshot.owner,
             )
         return await actual_fetch(target, policy, **kwargs)
 
@@ -517,14 +701,24 @@ async def test_profile_pdf_capture_uses_admitted_cookies_and_keeps_owner_revisio
     monkeypatch.setattr(pdf_capture, "fetch_pdf", fetch_with_concurrent_import)
     try:
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=main.app), base_url="http://test",
+            transport=httpx.ASGITransport(app=main.app),
+            base_url="http://test",
             headers={"X-API-Key": alice},
         ) as client:
-            imported = await client.put("/profiles/work", json={"storage_state": original_state, "expected_revision": None})
+            imported = await client.put(
+                "/profiles/work", json={"storage_state": original_state, "expected_revision": None}
+            )
             assert imported.is_success, imported.text
             revision = imported.json()["revision"]
-            body = {"url": url + "/private.PDF", "capture_mode": mode, "profile_id": "work", "long_side_px": 320}
-            admitted = await client.post("/jobs", json=body, headers={"Idempotency-Key": "private-pdf"})
+            body = {
+                "url": url + "/private.PDF",
+                "capture_mode": mode,
+                "profile_id": "work",
+                "long_side_px": 320,
+            }
+            admitted = await client.post(
+                "/jobs", json=body, headers={"Idempotency-Key": "private-pdf"}
+            )
             assert admitted.is_success, admitted.text
             job_id = admitted.json()["id"]
             result = await _done(client, job_id)
@@ -537,16 +731,25 @@ async def test_profile_pdf_capture_uses_admitted_cookies_and_keeps_owner_revisio
             assert b"flow=redirect-private-nonce" in requests[1][1]
             saved = read_profile(profiles, "work", owner="owner:alice")
             assert saved.storage_state == refreshed_state and saved.revision != revision
-            citation = await client.post(f"/jobs/{job_id}/cite", json={"span": "Second private page"})
+            citation = await client.post(
+                f"/jobs/{job_id}/cite", json={"span": "Second private page"}
+            )
             assert citation.is_success and citation.json()["page_number"] == 2
             journal = store.read_job_events(job_id=job_id, owner="owner:alice")
             public = json.dumps([result, journal, citation.json()])
-            for secret in ("alice-original-secret", "alice-refreshed-secret", "redirect-private-nonce", "browser-only-secret"):
+            for secret in (
+                "alice-original-secret",
+                "alice-refreshed-secret",
+                "redirect-private-nonce",
+                "browser-only-secret",
+            ):
                 assert secret not in public
             assert first_snapshot is not None and first_snapshot.revision == revision
 
             await manager.wait_for_job_cleanup(job_id)
-            retried = await client.post("/jobs", json=body, headers={"Idempotency-Key": "private-pdf"})
+            retried = await client.post(
+                "/jobs", json=body, headers={"Idempotency-Key": "private-pdf"}
+            )
             assert retried.json()["id"] == job_id and len(requests) == 2
             refreshed = await client.post("/jobs", json=body)
             assert refreshed.is_success, refreshed.text
@@ -561,13 +764,20 @@ async def test_profile_pdf_capture_uses_admitted_cookies_and_keeps_owner_revisio
             alias = await _done(client, cached.json()["id"])
             assert alias["cache_hit"] and alias["cache_source_job_id"] == refreshed_id
             assert len(requests) == 4 and len(submissions) == 2
-            assert read_profile(profiles, "work", owner="owner:alice").storage_state == refreshed_state
+            assert (
+                read_profile(profiles, "work", owner="owner:alice").storage_state == refreshed_state
+            )
 
             client.headers["X-API-Key"] = bob
             assert (await client.get(f"/jobs/{job_id}")).status_code == 404
             assert (await client.get("/profiles/work")).status_code == 404
-            bob_state = {"cookies": [_cookie(value="bob-private-secret", domain="127.0.0.1")], "origins": []}
-            imported = await client.put("/profiles/work", json={"storage_state": bob_state, "expected_revision": None})
+            bob_state = {
+                "cookies": [_cookie(value="bob-private-secret", domain="127.0.0.1")],
+                "origins": [],
+            }
+            imported = await client.put(
+                "/profiles/work", json={"storage_state": bob_state, "expected_revision": None}
+            )
             assert imported.is_success, imported.text
             bob_job = await client.post("/jobs", json=body)
             assert bob_job.is_success, bob_job.text
@@ -582,21 +792,34 @@ async def test_profile_pdf_capture_uses_admitted_cookies_and_keeps_owner_revisio
         await store.aclose()
 
 
-@pytest.mark.parametrize(("path", "expected_requests"), [
-    ("/report.PDF?token=x", ["/report.PDF?token=x", "/download"]),
-    ("/download", ["/download"]),
-    ("/opaque-redirect", ["/opaque-redirect", "/download"]),
-])
+@pytest.mark.parametrize(
+    ("path", "expected_requests"),
+    [
+        ("/report.PDF?token=x", ["/report.PDF?token=x", "/download"]),
+        ("/download", ["/download"]),
+        ("/opaque-redirect", ["/opaque-redirect", "/download"]),
+    ],
+)
 async def test_capture_page_citation_and_reprocess_without_refetch(
-    origin, tmp_path, monkeypatch, path, expected_requests,
+    origin,
+    tmp_path,
+    monkeypatch,
+    path,
+    expected_requests,
 ):
     url, pdf, requests = origin
     settings = replace(
-        main.settings, REQUIRE_API_KEY=False, NETWORK_TRUST_LOCAL_OPERATOR=True,
+        main.settings,
+        REQUIRE_API_KEY=False,
+        NETWORK_TRUST_LOCAL_OPERATOR=True,
         NETWORK_PRIVATE_CIDRS=LOCAL.private_cidrs,
         ocr=replace(
-            main.settings.ocr, backend="auto", model="olmOCR-2-7B-1025-FP8",
-            local_url=None, local_autostart=False, remote_provider=None,
+            main.settings.ocr,
+            backend="auto",
+            model="olmOCR-2-7B-1025-FP8",
+            local_url=None,
+            local_autostart=False,
+            remote_provider=None,
         ),
     )
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
@@ -607,10 +830,16 @@ async def test_capture_page_citation_and_reprocess_without_refetch(
         submissions.append([hashlib.sha256(r.tile_bytes).hexdigest() for r in requests])
         on_progress(2, 2)
         return SubmitTilesResult(
-            markdown_chunks=["# First\n\nFirst page text\n\n[Guide](https://example.org/guide)\n\nRepeated footer",
-                             "Repeated footer\n\n# Second\n\nSecond page text"],
-            batches=[], quota=OCRQuotaStatus(
-                limit=None, used=2, threshold_ratio=0.7, warning_triggered=False,
+            markdown_chunks=[
+                "# First\n\nFirst page text\n\n[Guide](https://example.org/guide)\n\nRepeated footer",
+                "Repeated footer\n\n# Second\n\nSecond page text",
+            ],
+            batches=[],
+            quota=OCRQuotaStatus(
+                limit=None,
+                used=2,
+                threshold_ratio=0.7,
+                warning_triggered=False,
             ),
         )
 
@@ -624,7 +853,8 @@ async def test_capture_page_citation_and_reprocess_without_refetch(
     monkeypatch.setattr(jobs, "submit_tiles", submit)
     try:
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=main.app), base_url="http://test",
+            transport=httpx.ASGITransport(app=main.app),
+            base_url="http://test",
         ) as client:
             body = {"url": url + path, "capture_mode": "auto", "long_side_px": 320}
             headers = {"Idempotency-Key": "pdf-retry"}
@@ -643,7 +873,8 @@ async def test_capture_page_citation_and_reprocess_without_refetch(
             assert source["document_url"] == url + "/download"
             links = (await client.get(prefix + "/navigation?source=pdf")).json()
             assert [(item["target_url"], item["pdf_pages"]) for item in links["links"]] == [
-                ("https://example.org/guide", [1, 2]), (url + "/more.pdf", [2]),
+                ("https://example.org/guide", [1, 2]),
+                (url + "/more.pdf", [2]),
             ]
             assert [item["source"] for item in result["links"]] == ["PDF+OCR", "PDF"]
             assert result["links"][0]["pdf_pages"] == [1, 2]
@@ -673,7 +904,9 @@ async def test_capture_page_citation_and_reprocess_without_refetch(
             alias_cite = await client.post(f"/jobs/{alias}/cite", json={"span": "Second page text"})
             assert alias_cite.json()["page_number"] == 2
             assert len(requests) == len(expected_requests) and len(submissions) == 1
-            conflict = await client.post("/jobs", json={**body, "capture_mode": "screenshot"}, headers=headers)
+            conflict = await client.post(
+                "/jobs", json={**body, "capture_mode": "screenshot"}, headers=headers
+            )
             assert conflict.status_code == 409
             reprocess = await client.post(prefix + "/reprocess", json={})
             assert reprocess.is_success, reprocess.text

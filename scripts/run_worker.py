@@ -12,7 +12,11 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from arq.worker import async_check_health
 from app.queue import (
-    JobPriority, QueueConfig, create_arq_worker, get_redis_settings, run_arq_workers,
+    JobPriority,
+    QueueConfig,
+    create_arq_worker,
+    get_redis_settings,
+    run_arq_workers,
 )
 from rich.console import Console
 from rich.logging import RichHandler
@@ -49,10 +53,12 @@ async def _run_all(config: QueueConfig) -> None:
 async def _check_queues(config: QueueConfig, priorities: list[JobPriority]) -> int:
     """Use Arq's expiring consumer heartbeats for the configured Redis database."""
     redis = get_redis_settings(config)
-    checks = await asyncio.gather(*(
-        async_check_health(redis, queue_name=f"queue:{priority.name.lower()}")
-        for priority in priorities
-    ))
+    checks = await asyncio.gather(
+        *(
+            async_check_health(redis, queue_name=f"queue:{priority.name.lower()}")
+            for priority in priorities
+        )
+    )
     return int(any(checks))
 
 
@@ -66,7 +72,8 @@ def main():
         help="Queues to consume (default: all, with fair admission across ready queues)",
     )
     parser.add_argument(
-        "--check", action="store_true",
+        "--check",
+        action="store_true",
         help="Check for a live Arq heartbeat on every selected queue and exit.",
     )
     args = parser.parse_args()

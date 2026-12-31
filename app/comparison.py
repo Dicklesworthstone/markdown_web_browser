@@ -12,11 +12,20 @@ import re
 from typing import Any
 
 from app.citations import (
-    CitationError, _published_rows, _source_evidence, artifact_source_identities,
+    CitationError,
+    _published_rows,
+    _source_evidence,
+    artifact_source_identities,
 )
 from app.jobs import _parse_markdown_sections
 from app.retrieval import MAX_MARKDOWN_BYTES, _MarkdownTooLargeError, _read_markdown, _tile_hint
-from app.schemas import ArticleReadSpan, JobDiffCounts, JobDiffRequest, JobDiffResponse, JobDiffSection
+from app.schemas import (
+    ArticleReadSpan,
+    JobDiffCounts,
+    JobDiffRequest,
+    JobDiffResponse,
+    JobDiffSection,
+)
 from app.store import Store
 
 
@@ -28,7 +37,12 @@ class ComparisonCapture:
     """Bind sections and visible ranges to the same immutable text used for hashing."""
 
     def __init__(
-        self, store: Store, job_id: str, url: str, pin: str | None, include_links: bool,
+        self,
+        store: Store,
+        job_id: str,
+        url: str,
+        pin: str | None,
+        include_links: bool,
         normalize_links: Callable[[Any], list[dict[str, Any]]],
     ) -> None:
         self.job_id = job_id
@@ -44,7 +58,9 @@ class ComparisonCapture:
             raise CitationError(409, "source_mismatch", "Invalid published artifact hashes")
         try:
             # Older captures may only have the store's legacy text representation.
-            self.text = _read_markdown(store, job_id) if self.manifest else store.read_markdown(job_id)
+            self.text = (
+                _read_markdown(store, job_id) if self.manifest else store.read_markdown(job_id)
+            )
         except _MarkdownTooLargeError as exc:
             raise CitationError(413, "source_too_large", str(exc)) from exc
         data = self.text.encode("utf-8")
@@ -52,16 +68,22 @@ class ComparisonCapture:
             raise CitationError(413, "source_too_large", "Markdown exceeds the comparison limit")
         self.digest = hashlib.sha256(data).hexdigest()
         if pin and self.digest != pin.lower():
-            raise CitationError(409, "stale_capture", f"Markdown for {job_id} changed. Restart the comparison.")
+            raise CitationError(
+                409, "stale_capture", f"Markdown for {job_id} changed. Restart the comparison."
+            )
         if hashes and self.digest != hashes.get("out.md"):
-            raise CitationError(409, "source_mismatch", "Stored Markdown disagrees with the published capture")
+            raise CitationError(
+                409, "source_mismatch", "Stored Markdown disagrees with the published capture"
+            )
 
         self.links: set[str] = set()
         if include_links:
             if "links.json" in hashes:
                 raw = store.resolve_artifact(job_id, "links.json").read_bytes()
                 if hashlib.sha256(raw).hexdigest() != hashes["links.json"]:
-                    raise CitationError(409, "source_mismatch", "Link evidence disagrees with the published capture")
+                    raise CitationError(
+                        409, "source_mismatch", "Link evidence disagrees with the published capture"
+                    )
                 payload = json.loads(raw)
             else:
                 payload = store.read_links(job_id)
@@ -79,7 +101,9 @@ class ComparisonCapture:
         self.sources = artifact_source_identities(artifacts)
         self.evidence = _source_evidence(self.text, known_sources=self.sources)
         sections = _parse_markdown_sections(
-            self.text, include_preamble=True, source_evidence=self.evidence,
+            self.text,
+            include_preamble=True,
+            source_evidence=self.evidence,
         )
         self.sections = {(s["heading"].casefold(), s["occurrence"]): s for s in sections}
         self.lines = array("I", (m.end() for m in re.finditer("\n", self.text)))
@@ -101,7 +125,9 @@ class ComparisonCapture:
         start, end = visible[index]
         line = bisect_right(self.lines, position)
         start = max(start, section["start_char"], self.lines[line - 1] if line else 0)
-        end = min(end, section["end_char"], self.lines[line] if line < len(self.lines) else len(self.text))
+        end = min(
+            end, section["end_char"], self.lines[line] if line < len(self.lines) else len(self.text)
+        )
         start = max(start, min(position - limit // 2, end - limit))
         end = min(end, start + limit)
         while self.text[start].isspace():
@@ -109,7 +135,10 @@ class ComparisonCapture:
         while self.text[end - 1].isspace():
             end -= 1
         return ArticleReadSpan(
-            quote=self.text[start:end], start_char=start, end_char=end, source_line=line + 1,
+            quote=self.text[start:end],
+            start_char=start,
+            end_char=end,
+            source_line=line + 1,
             tile_index=_tile_hint(self.evidence, start, self.sources),
         )
 
@@ -119,7 +148,11 @@ class ComparisonCapture:
 
 
 def _changed_quotes(
-    before: ComparisonCapture, after: ComparisonCapture, a: _Section, b: _Section, limit: int,
+    before: ComparisonCapture,
+    after: ComparisonCapture,
+    a: _Section,
+    b: _Section,
+    limit: int,
 ) -> tuple[ArticleReadSpan | None, ArticleReadSpan | None]:
     # Stop at the first visible difference. Never align repeated text with a
     # quadratic edit matrix, or quote a hidden URL as if it were visible.
@@ -145,7 +178,9 @@ def _changed_quotes(
 
 
 def compare_captures(
-    before: ComparisonCapture, after: ComparisonCapture, request: JobDiffRequest,
+    before: ComparisonCapture,
+    after: ComparisonCapture,
+    request: JobDiffRequest,
 ) -> JobDiffResponse:
     """Count all pairs, constructing excerpts and evidence only for the requested page."""
     counts = JobDiffCounts()
@@ -163,7 +198,9 @@ def compare_captures(
             state = "added"
             counts.added += 1
         elif (a["heading"], a["level"], a["body"].rstrip("\n")) != (
-            b["heading"], b["level"], b["body"].rstrip("\n"),
+            b["heading"],
+            b["level"],
+            b["body"].rstrip("\n"),
         ):
             state = "changed"
             counts.changed += 1
@@ -173,7 +210,9 @@ def compare_captures(
             if request.changes_only:
                 continue
         total += 1
-        if total <= request.offset or (request.limit is not None and len(sections) >= request.limit):
+        if total <= request.offset or (
+            request.limit is not None and len(sections) >= request.limit
+        ):
             continue
         source_a = source_b = None
         if state != "unchanged" and quote_limit:
@@ -186,20 +225,41 @@ def compare_captures(
         body_a = a["body"] if a else ""
         body_b = b["body"] if b else ""
         section = b or before.sections[key]
-        sections.append(JobDiffSection(
-            heading=section["heading"], occurrence=key[1], anchor=section["anchor"], state=state,
-            a_chars=len(body_a), b_chars=len(body_b), a_source=source_a, b_source=source_b,
-            a_excerpt=(source_a.quote if source_a else "") if request.changes_only else body_a[:excerpt_limit],
-            b_excerpt=(source_b.quote if source_b else "") if request.changes_only else body_b[:excerpt_limit],
-        ))
+        sections.append(
+            JobDiffSection(
+                heading=section["heading"],
+                occurrence=key[1],
+                anchor=section["anchor"],
+                state=state,
+                a_chars=len(body_a),
+                b_chars=len(body_b),
+                a_source=source_a,
+                b_source=source_b,
+                a_excerpt=(source_a.quote if source_a else "")
+                if request.changes_only
+                else body_a[:excerpt_limit],
+                b_excerpt=(source_b.quote if source_b else "")
+                if request.changes_only
+                else body_b[:excerpt_limit],
+            )
+        )
     end = request.offset + len(sections)
     return JobDiffResponse(
-        a_job_id=before.job_id, b_job_id=after.job_id, a_url=before.url, b_url=after.url,
-        a_markdown_sha256=before.digest, b_markdown_sha256=after.digest,
+        a_job_id=before.job_id,
+        b_job_id=after.job_id,
+        a_url=before.url,
+        b_url=after.url,
+        a_markdown_sha256=before.digest,
+        b_markdown_sha256=after.digest,
         a_word_count=sum(1 for _ in _WORD.finditer(before.text)),
         b_word_count=sum(1 for _ in _WORD.finditer(after.text)),
-        counts=counts, sections=sections, total=total, next_offset=end if end < total else None,
-        changes_only=request.changes_only, offset=request.offset, limit=request.limit,
+        counts=counts,
+        sections=sections,
+        total=total,
+        next_offset=end if end < total else None,
+        changes_only=request.changes_only,
+        offset=request.offset,
+        limit=request.limit,
         links_a_only=sorted(before.links - after.links),
         links_b_only=sorted(after.links - before.links),
         links_common=sorted(before.links & after.links),

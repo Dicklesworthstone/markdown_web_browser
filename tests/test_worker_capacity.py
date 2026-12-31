@@ -322,7 +322,9 @@ async def test_repeated_capture_cancellation_keeps_browser_slot_until_driver_cle
 
 @pytest.mark.parametrize("finished", [True, False])
 async def test_browser_that_never_closes_neither_costs_the_result_nor_keeps_the_slot(
-    browser_capture_controls, monkeypatch, finished,
+    browser_capture_controls,
+    monkeypatch,
+    finished,
 ):
     from app import capture as capture_module
 
@@ -334,7 +336,9 @@ async def test_browser_that_never_closes_neither_costs_the_result_nor_keeps_the_
     if finished:
         control.finish.set()
     try:
-        capture = capture_module.capture_tiles(capture_module.CaptureConfig(url="https://example.com/stuck"))
+        capture = capture_module.capture_tiles(
+            capture_module.CaptureConfig(url="https://example.com/stuck")
+        )
         if finished:
             assert (await asyncio.wait_for(capture, 5)).dom_snapshot == b"fixture"
         else:
@@ -634,7 +638,11 @@ def test_global_ocr_limit_is_server_owned_and_echoed_in_manifests(tmp_path, monk
 
 @pytest.fixture
 def ocr_capacity_settings(tmp_path):
-    from app.ocr_client import reset_circuit_breakers, reset_policy_runtime_state, reset_quota_tracker
+    from app.ocr_client import (
+        reset_circuit_breakers,
+        reset_policy_runtime_state,
+        reset_quota_tracker,
+    )
     from app.settings import get_settings
 
     reset_circuit_breakers()
@@ -675,21 +683,32 @@ async def test_simultaneous_capture_submissions_obey_global_ocr_limit(ocr_capaci
         peak = max(peak, active)
         try:
             await asyncio.sleep(0.01)
-            return httpx.Response(200, json={
-                "choices": [{"message": {"content": "# Captured"}, "finish_reason": "stop"}],
-            })
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "# Captured"}, "finish_reason": "stop"}],
+                },
+            )
         finally:
             active -= 1
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
-        results = await asyncio.wait_for(asyncio.gather(*(
-            submit_tiles(
-                requests=[OCRRequest(tile_id=f"{job}-{tile}", tile_bytes=b"tile") for tile in range(6)],
-                settings=ocr_capacity_settings,
-                client=client,
-            )
-            for job in range(5)
-        )), 10)
+        results = await asyncio.wait_for(
+            asyncio.gather(
+                *(
+                    submit_tiles(
+                        requests=[
+                            OCRRequest(tile_id=f"{job}-{tile}", tile_bytes=b"tile")
+                            for tile in range(6)
+                        ],
+                        settings=ocr_capacity_settings,
+                        client=client,
+                    )
+                    for job in range(5)
+                )
+            ),
+            10,
+        )
     assert calls == 30
     assert peak == 2 and active == 0
     assert all(result.markdown_chunks == ["# Captured"] * 6 for result in results)
@@ -725,9 +744,12 @@ async def test_http_requests_and_focr_inference_share_one_ocr_budget(
     async def provider(request):
         http_entered.set()
         await release_http.wait()
-        return httpx.Response(200, json={
-            "choices": [{"message": {"content": "# HTTP"}, "finish_reason": "stop"}],
-        })
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "# HTTP"}, "finish_reason": "stop"}],
+            },
+        )
 
     async def local_batch(**kwargs):
         batch_entered.set()
@@ -739,17 +761,21 @@ async def test_http_requests_and_focr_inference_share_one_ocr_budget(
     monkeypatch.setattr("app.focr.run_focr_batch", local_batch)
     monkeypatch.setattr("app.focr.probe_focr_version", binary_version)
     async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
-        remote = asyncio.create_task(submit_tiles(
-            requests=[OCRRequest(tile_id="remote", tile_bytes=b"tile")],
-            settings=settings,
-            client=client,
-        ))
+        remote = asyncio.create_task(
+            submit_tiles(
+                requests=[OCRRequest(tile_id="remote", tile_bytes=b"tile")],
+                settings=settings,
+                client=client,
+            )
+        )
         local = None
         try:
             await asyncio.wait_for(http_entered.wait(), 2)
             local = asyncio.create_task(
                 submit_tiles(
-                    requests=[OCRRequest(tile_id=f"local-{i}", tile_bytes=b"tile") for i in range(3)],
+                    requests=[
+                        OCRRequest(tile_id=f"local-{i}", tile_bytes=b"tile") for i in range(3)
+                    ],
                     settings=local_settings,
                 )
                 if operation == "batch"
@@ -837,11 +863,13 @@ async def test_cancelled_ocr_request_retains_capacity_until_transport_drains(
             finished = True
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
-        capture = asyncio.create_task(submit_tiles(
-            requests=[OCRRequest(tile_id="cancelled", tile_bytes=b"tile")],
-            settings=settings,
-            client=client,
-        ))
+        capture = asyncio.create_task(
+            submit_tiles(
+                requests=[OCRRequest(tile_id="cancelled", tile_bytes=b"tile")],
+                settings=settings,
+                client=client,
+            )
+        )
         try:
             await asyncio.wait_for(entered.wait(), 2)
             capture.cancel()
@@ -886,10 +914,7 @@ async def test_parallel_workers_share_a_limit_under_fifty_submissions(
         finally:
             running -= 1
 
-    jobs = [
-        await redis_queue.enqueue("probe", job_id=f"shared-{index}")
-        for index in range(50)
-    ]
+    jobs = [await redis_queue.enqueue("probe", job_id=f"shared-{index}") for index in range(50)]
     workers = [
         create_arq_worker(
             config,
@@ -958,7 +983,9 @@ async def test_waiting_capacity_never_claims_a_job_or_spends_an_attempt(redis_qu
         holder.close()
 
 
-async def test_cancelled_admission_drains_and_releases_an_acquired_descriptor(tmp_path, monkeypatch):
+async def test_cancelled_admission_drains_and_releases_an_acquired_descriptor(
+    tmp_path, monkeypatch
+):
     entered, release = Event(), Event()
     original = SharedResourceCapacity.try_acquire
 
@@ -1197,7 +1224,9 @@ async def test_cancelled_startup_drains_store_construction_before_close(
         await asyncio.gather(running, return_exceptions=True)
 
 
-async def test_all_priority_supervisor_drains_every_queue_without_starving_low(redis_queue, tmp_path):
+async def test_all_priority_supervisor_drains_every_queue_without_starving_low(
+    redis_queue, tmp_path
+):
     started = []
 
     async def probe(ctx, job_id):
@@ -1207,9 +1236,7 @@ async def test_all_priority_supervisor_drains_every_queue_without_starving_low(r
 
     for priority in JobPriority:
         for index in range(4):
-            await redis_queue.enqueue(
-                "probe", job_id=f"{priority.name}-{index}", priority=priority
-            )
+            await redis_queue.enqueue("probe", job_id=f"{priority.name}-{index}", priority=priority)
     workers = await asyncio.wait_for(
         run_arq_workers(
             replace(redis_queue.config, max_jobs=1, max_browsers=1, max_retries=0),
@@ -1271,7 +1298,9 @@ async def test_capture_startup_refuses_an_unbounded_arq_factory():
         await worker_startup({"handles_capture": True})
 
 
-async def test_cancelled_timeout_write_finishes_before_capture_writer_unlocks(tmp_path, monkeypatch):
+async def test_cancelled_timeout_write_finishes_before_capture_writer_unlocks(
+    tmp_path, monkeypatch
+):
     import app.jobs as jobs_module
 
     entered, release, committed = Event(), Event(), Event()
@@ -1346,7 +1375,9 @@ async def test_watchdog_preserves_completion_committed_before_timeout(tmp_path, 
 
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     api = JobManager(store=store, dispatch_queue=cast(JobQueue, UndeliveredAbortQueue()))
-    worker = JobManager(store=store, runner=_fake_runner, job_timeout_seconds=3600, max_active_jobs=1)
+    worker = JobManager(
+        store=store, runner=_fake_runner, job_timeout_seconds=3600, max_active_jobs=1
+    )
     request = JobCreateRequest(url="https://example.com/watchdog-completion", reuse_cache=False)
     job_id = (await api.create_job(request))["id"]
     committed, release = Event(), Event()
@@ -1377,6 +1408,7 @@ async def test_watchdog_preserves_completion_committed_before_timeout(tmp_path, 
             await sleep(delay)
 
     monkeypatch.setattr(store, "update_status", gated_update)
+
     async def deliver():
         with capture_writer_lock(store.db_path, job_id, retry_delay=1):
             return await worker.run_queued_capture(job_id, request, retry=False, cache_key=None)
@@ -1423,7 +1455,9 @@ async def test_watchdog_preserves_completion_committed_before_timeout(tmp_path, 
 
 
 @pytest.mark.parametrize("terminal", ["FAILED", "CANCELLED"])
-async def test_watchdog_preserves_committed_failure_or_cancellation_reason(tmp_path, monkeypatch, terminal):
+async def test_watchdog_preserves_committed_failure_or_cancellation_reason(
+    tmp_path, monkeypatch, terminal
+):
     from datetime import datetime, timezone
     import app.jobs as jobs_module
     from app.jobs import JobManager
@@ -1432,17 +1466,24 @@ async def test_watchdog_preserves_committed_failure_or_cancellation_reason(tmp_p
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     manager = JobManager(store=store, job_timeout_seconds=1)
     job_id = f"committed-{terminal.lower()}"
-    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
+    store.allocate_run(
+        job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc)
+    )
     store.update_status(job_id=job_id, status=terminal)
     reason = "model unavailable" if terminal == "FAILED" else "cancelled by owner"
     store.append_job_event(
-        job_id=job_id, owner=None,
+        job_id=job_id,
+        owner=None,
         entry={"event": "snapshot", "snapshot": {"id": job_id, "state": terminal, "error": reason}},
     )
     manager._snapshots[job_id] = {
-        "id": job_id, "url": "https://example.com", "state": "CAPTURING", "error": None,
+        "id": job_id,
+        "url": "https://example.com",
+        "state": "CAPTURING",
+        "error": None,
     }
     manager._capture_started[job_id] = jobs_module.time.monotonic() - 2
+
     async def pending_cleanup() -> None:
         await asyncio.Event().wait()
 
@@ -1482,7 +1523,9 @@ async def test_watchdog_preserves_committed_failure_or_cancellation_reason(tmp_p
         await store.aclose()
 
 
-async def test_watchdog_actual_timeout_keeps_writer_fenced_until_cleanup_finishes(tmp_path, monkeypatch):
+async def test_watchdog_actual_timeout_keeps_writer_fenced_until_cleanup_finishes(
+    tmp_path, monkeypatch
+):
     import app.jobs as jobs_module
     from app.jobs import JobManager
     from app.schemas import JobCreateRequest
@@ -1500,7 +1543,9 @@ async def test_watchdog_actual_timeout_keeps_writer_fenced_until_cleanup_finishe
             await release.wait()
 
     manager = JobManager(store=store, runner=running, job_timeout_seconds=3600, max_active_jobs=1)
-    created = await manager.create_job(JobCreateRequest(url="https://example.com/timeout", reuse_cache=False))
+    created = await manager.create_job(
+        JobCreateRequest(url="https://example.com/timeout", reuse_cache=False)
+    )
     job_id = created["id"]
     attempt = manager._tasks[job_id]
     await asyncio.wait_for(entered.wait(), 3)
@@ -1550,7 +1595,9 @@ async def test_watchdog_actual_timeout_keeps_writer_fenced_until_cleanup_finishe
 
 @pytest.mark.parametrize("blocked_status", ["CAPTURING", "DONE"])
 async def test_shutdown_deadline_retains_admitted_native_write_and_writer_fence(
-    tmp_path, monkeypatch, blocked_status,
+    tmp_path,
+    monkeypatch,
+    blocked_status,
 ):
     from app.jobs import JobCapacityError, JobManager, JobShutdownTimeout
     from app.schemas import JobCreateRequest
@@ -1572,9 +1619,14 @@ async def test_shutdown_deadline_retains_admitted_native_write_and_writer_fence(
     monkeypatch.setattr(store, "update_status", gated_update)
     waiter = None
     try:
-        job_id = (await manager.create_job(JobCreateRequest(
-            url="https://example.com/shutdown-native-write", reuse_cache=False,
-        )))["id"]
+        job_id = (
+            await manager.create_job(
+                JobCreateRequest(
+                    url="https://example.com/shutdown-native-write",
+                    reuse_cache=False,
+                )
+            )
+        )["id"]
         capture = manager._tasks[job_id]
         assert await asyncio.to_thread(entered.wait, 3)
         waiter = asyncio.create_task(manager.shutdown(timeout_s=0.03))
@@ -1633,9 +1685,14 @@ async def test_cancelling_shutdown_waiter_preserves_shared_cleanup(tmp_path):
     manager = JobManager(store=store, runner=runner, job_timeout_seconds=0, max_active_jobs=1)
     waiter = None
     try:
-        job_id = (await manager.create_job(JobCreateRequest(
-            url="https://example.com/cancel-shutdown", reuse_cache=False,
-        )))["id"]
+        job_id = (
+            await manager.create_job(
+                JobCreateRequest(
+                    url="https://example.com/cancel-shutdown",
+                    reuse_cache=False,
+                )
+            )
+        )["id"]
         capture = manager._tasks[job_id]
         await asyncio.wait_for(entered.wait(), 3)
         waiter = asyncio.create_task(manager.shutdown(timeout_s=30))
@@ -1690,9 +1747,14 @@ async def test_shutdown_tracks_writer_release_after_capture_completed(tmp_path, 
 
     monkeypatch.setattr(jobs_module, "_try_capture_lease", gated_acquire)
     try:
-        job_id = (await manager.create_job(JobCreateRequest(
-            url="https://example.com/shutdown-unlock", reuse_cache=False,
-        )))["id"]
+        job_id = (
+            await manager.create_job(
+                JobCreateRequest(
+                    url="https://example.com/shutdown-unlock",
+                    reuse_cache=False,
+                )
+            )
+        )["id"]
         capture = manager._tasks[job_id]
         assert await asyncio.to_thread(entered.wait, 3)
         record = store.fetch_run(job_id)
@@ -1740,9 +1802,14 @@ async def test_shutdown_cancels_recovered_dispatch_once_and_drains_its_child(tmp
 
     recovered = JobManager(store=store, runner=recovered_runner, job_timeout_seconds=0)
     try:
-        job_id = (await initial.create_job(JobCreateRequest(
-            url="https://example.com/recovered-shutdown", reuse_cache=False,
-        )))["id"]
+        job_id = (
+            await initial.create_job(
+                JobCreateRequest(
+                    url="https://example.com/recovered-shutdown",
+                    reuse_cache=False,
+                )
+            )
+        )["id"]
         await asyncio.wait_for(started.wait(), 3)
         await initial.shutdown()
         await recovered.recover_dispatches()
@@ -1759,7 +1826,9 @@ async def test_shutdown_cancels_recovered_dispatch_once_and_drains_its_child(tmp
             pytest.fail("the recovered dispatch released its child's writer fence")
         release.set()
         await asyncio.wait_for(recovered.wait_closed(), 3)
-        assert recovered.shutdown_complete and not recovered._tasks and not recovered._dispatch_tasks
+        assert (
+            recovered.shutdown_complete and not recovered._tasks and not recovered._dispatch_tasks
+        )
         record = store.fetch_run(job_id)
         assert record is not None and record.status == "CAPTURING"
         assert store.dispatch_cancel_reason(job_id) is None
@@ -1773,7 +1842,8 @@ async def test_shutdown_cancels_recovered_dispatch_once_and_drains_its_child(tmp
 
 
 async def test_worker_finalizer_retains_execution_capacity_after_shutdown_deadline(
-    tmp_path, monkeypatch,
+    tmp_path,
+    monkeypatch,
 ):
     from app.jobs import JobManager
     from app.queue import _finalize_job_manager
@@ -1810,9 +1880,14 @@ async def test_worker_finalizer_retains_execution_capacity_after_shutdown_deadli
 
     finalizer = None
     try:
-        job_id = (await manager.create_job(JobCreateRequest(
-            url="https://example.com/worker-drain", reuse_cache=False,
-        )))["id"]
+        job_id = (
+            await manager.create_job(
+                JobCreateRequest(
+                    url="https://example.com/worker-drain",
+                    reuse_cache=False,
+                )
+            )
+        )["id"]
         await asyncio.wait_for(entered.wait(), 3)
         finalizer = asyncio.create_task(finish_worker())
         await asyncio.wait_for(draining.wait(), 3)

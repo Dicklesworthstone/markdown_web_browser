@@ -44,19 +44,34 @@ def saved_capture_source() -> CaptureResult:
     screenshot = (pyvips.Image.black(320, 490, bands=3) + [20, 80, 220]).cast("uchar")
     tiles = _slice_sync(screenshot.pngsave_buffer(), 24, 0, 17, 160, 2)
     manifest = CaptureManifest(
-        url="https://example.com/article#part", cft_label="controlled-fixture",
-        cft_version="chrome-130.0.6723.69", playwright_channel="chromium",
-        playwright_version=metadata.version("playwright"), browser_transport="cdp",
-        screenshot_style_hash="style", viewport_width=160, viewport_height=245,
-        device_scale_factor=2, long_side_px=160, capture_ms=10, tiles_total=len(tiles),
+        url="https://example.com/article#part",
+        cft_label="controlled-fixture",
+        cft_version="chrome-130.0.6723.69",
+        playwright_channel="chromium",
+        playwright_version=metadata.version("playwright"),
+        browser_transport="cdp",
+        screenshot_style_hash="style",
+        viewport_width=160,
+        viewport_height=245,
+        device_scale_factor=2,
+        long_side_px=160,
+        capture_ms=10,
+        tiles_total=len(tiles),
         scroll_policy=ScrollPolicy(0, 10, 24, 221),
-        sweep_stats=SweepStats(1, 300, 0, 0, 1, 1.0), user_agent="controlled-fixture",
-        shrink_retry_limit=2, blocklist_version="test", blocklist_hits={},
+        sweep_stats=SweepStats(1, 300, 0, 0, 1, 1.0),
+        user_agent="controlled-fixture",
+        shrink_retry_limit=2,
+        blocklist_version="test",
+        blocklist_hits={},
         warnings=[CaptureWarningEntry("test", "captured warning", 1, 1)],
-        overlap_match_ratio=1.0, validation_failures=[], profile_id=None,
+        overlap_match_ratio=1.0,
+        validation_failures=[],
+        profile_id=None,
     )
     return CaptureResult(
-        tiles=tiles, manifest=manifest, abandoned_tiles=[replace(tiles[0], index=12)],
+        tiles=tiles,
+        manifest=manifest,
+        abandoned_tiles=[replace(tiles[0], index=12)],
         dom_snapshot=b"<!doctype html><a href='/tail'>Captured DOM</a>",
         dom_overlay=[{"href": "/tail", "x": 12.5, "y": 24, "text": "Captured DOM"}],
         document_url="https://example.com/final/article#part",
@@ -81,12 +96,22 @@ def test_capture_source_round_trip_retains_pixels_geometry_and_typed_metadata(
     assert metadata["dom_overlay"][0]["text"] == "Captured DOM"
 
 
-@pytest.mark.parametrize("field,value", [
-    ("scale_x", 0), ("device_scale_factor", -1), ("source_crop_width", 0),
-    ("source_crop_x", 320), ("width", True), ("height", "160"),
-    ("source_rect", [0, 0, float("inf"), 10]), ("top_overlap_px", 1000),
-    ("index", 2), ("sha256", "0" * 64), ("png_path", "../../outside.png"),
-])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("scale_x", 0),
+        ("device_scale_factor", -1),
+        ("source_crop_width", 0),
+        ("source_crop_x", 320),
+        ("width", True),
+        ("height", "160"),
+        ("source_rect", [0, 0, float("inf"), 10]),
+        ("top_overlap_px", 1000),
+        ("index", 2),
+        ("sha256", "0" * 64),
+        ("png_path", "../../outside.png"),
+    ],
+)
 def test_capture_source_rejects_invalid_persisted_geometry(saved_capture_source, field, value):
     metadata, artifacts = serialize_capture_source(saved_capture_source)
     metadata["tiles"][0][field] = value
@@ -98,9 +123,13 @@ def test_capture_source_rejects_invalid_artifacts_and_nested_metadata(saved_capt
     metadata, artifacts = serialize_capture_source(saved_capture_source)
     first_path = metadata["tiles"][0]["png_path"]
     with pytest.raises(ValueError, match="checksum"):
-        hydrate_capture_source(metadata, {**artifacts, first_path: artifacts[first_path] + b"changed"})
+        hydrate_capture_source(
+            metadata, {**artifacts, first_path: artifacts[first_path] + b"changed"}
+        )
     with pytest.raises(ValueError, match="PNG"):
-        hydrate_capture_source(metadata, {key: value for key, value in artifacts.items() if key != first_path})
+        hydrate_capture_source(
+            metadata, {key: value for key, value in artifacts.items() if key != first_path}
+        )
     with pytest.raises(ValueError, match="unexpected"):
         hydrate_capture_source(metadata, {**artifacts, "unreferenced": b"unexpected"})
     metadata["manifest"]["warnings"][0]["count"] = "1"

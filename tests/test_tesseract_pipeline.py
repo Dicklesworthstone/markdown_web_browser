@@ -36,8 +36,12 @@ def local(tmp_path):
         settings,
         storage=replace(settings.storage, db_path=tmp_path / "runs.db"),
         ocr=replace(
-            settings.ocr, backend="auto", remote_provider="openai", max_concurrency=4,
-            tesseract_executable="tesseract", tesseract_language="eng",
+            settings.ocr,
+            backend="auto",
+            remote_provider="openai",
+            max_concurrency=4,
+            tesseract_executable="tesseract",
+            tesseract_language="eng",
         ),
     )
     return settings_for_policy(base, "Tesseract")
@@ -79,10 +83,17 @@ async def test_resume_binds_pixels_and_installed_engine_without_billing(local, m
         if len(calls) == 2:
             raise tesseract.TesseractError("interrupted")
         text = pixels.decode()
-        return tesseract.TesseractResult(text, {
-            "schema": "mdwb.ocr-layout.v1", "width": 100, "height": 80,
-            "lines": [{"text": text, "left": 3, "top": 12, "width": 65, "height": 20}] if text else [],
-        })
+        return tesseract.TesseractResult(
+            text,
+            {
+                "schema": "mdwb.ocr-layout.v1",
+                "width": 100,
+                "height": 80,
+                "lines": [{"text": text, "left": 3, "top": 12, "width": 65, "height": 20}]
+                if text
+                else [],
+            },
+        )
 
     monkeypatch.setattr(tesseract, "probe_identity", probe)
     monkeypatch.setattr(tesseract, "recognize_tile", recognize)
@@ -92,7 +103,9 @@ async def test_resume_binds_pixels_and_installed_engine_without_billing(local, m
 
     async def run():
         return await submit_tiles(
-            requests=requests, settings=single, checkpoint_store=checkpoint,
+            requests=requests,
+            settings=single,
+            checkpoint_store=checkpoint,
             on_progress=lambda done, total, row: progress.append((done, total, row["reused"])),
             on_preview=lambda event, row: previews.append((event, row.get("markdown"))),
         )
@@ -107,7 +120,11 @@ async def test_resume_binds_pixels_and_installed_engine_without_billing(local, m
     assert result.served_model == "tesseract:eng" and result.prompt_template == "tesseract-tsv"
     assert result.ocr_layouts[0]["lines"][0]["top"] == 12
     assert progress == [(1, 2, False), (1, 2, True), (2, 2, False)]
-    assert previews[-3:] == [("markdown-reset", None), ("markdown-chunk", "First"), ("markdown-chunk", "")]
+    assert previews[-3:] == [
+        ("markdown-reset", None),
+        ("markdown-chunk", "First"),
+        ("markdown-chunk", ""),
+    ]
     assert (await run()).reused_tiles == 2 and len(calls) == 3
     requests[1] = OCRRequest("b", b"Second")
     assert (await run()).reused_tiles == 1 and calls[-1] == b"Second"
@@ -141,10 +158,15 @@ async def test_pool_is_bounded_and_results_follow_input_order(local, monkeypatch
             second_done.set()
         active -= 1
         text = pixels.decode()
-        return tesseract.TesseractResult(text, {
-            "schema": "mdwb.ocr-layout.v1", "width": 100, "height": 80,
-            "lines": [{"text": text, "left": 3, "top": 12, "width": 65, "height": 20}],
-        })
+        return tesseract.TesseractResult(
+            text,
+            {
+                "schema": "mdwb.ocr-layout.v1",
+                "width": 100,
+                "height": 80,
+                "lines": [{"text": text, "left": 3, "top": 12, "width": 65, "height": 20}],
+            },
+        )
 
     monkeypatch.setattr(tesseract, "probe_identity", probe)
     monkeypatch.setattr(tesseract, "recognize_tile", recognize)
@@ -183,7 +205,9 @@ async def test_what_was_read_during_the_capture_is_not_read_again(local, monkeyp
     monkeypatch.setattr(tesseract, "probe_identity", probe)
     monkeypatch.setattr(tesseract, "recognize_tile", recognize)
     monkeypatch.setattr("app.ocr_client.available_cores", lambda: 6)
-    assert EarlyReader.helps(local) and not EarlyReader.helps(replace(local, ocr=replace(local.ocr, backend="auto")))
+    assert EarlyReader.helps(local) and not EarlyReader.helps(
+        replace(local, ocr=replace(local.ocr, backend="auto"))
+    )
     early, other_capture = EarlyReader(local), EarlyReader(local)
     texts = ["first", "slow 1", "slow 2", "broken", "in line"]
 
@@ -253,7 +277,9 @@ async def test_real_scanned_pdf_citation_and_frozen_reprocess(local, tmp_path, m
     pages = []
     for label in ("INVOICE 7319", "INVOICE 4826"):
         page = Image.new("RGB", (960, 640), "white")
-        ImageDraw.Draw(page).text((85, 85), label, fill="black", font=ImageFont.load_default(size=64))
+        ImageDraw.Draw(page).text(
+            (85, 85), label, fill="black", font=ImageFont.load_default(size=64)
+        )
         pages.append(page)
     pdf = BytesIO()
     pages[0].save(pdf, "PDF", save_all=True, append_images=pages[1:])
@@ -262,14 +288,18 @@ async def test_real_scanned_pdf_citation_and_frozen_reprocess(local, tmp_path, m
     async def serve(reader, writer):
         try:
             downloads.append(await reader.readuntil(b"\r\n\r\n"))
-            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\n\r\n" + pdf.getvalue())
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\n\r\n" + pdf.getvalue()
+            )
             await writer.drain()
         finally:
             writer.close()
             await writer.wait_closed()
 
     settings = replace(
-        local, REQUIRE_API_KEY=False, NETWORK_TRUST_LOCAL_OPERATOR=True,
+        local,
+        REQUIRE_API_KEY=False,
+        NETWORK_TRUST_LOCAL_OPERATOR=True,
         NETWORK_PRIVATE_CIDRS=("127.0.0.1/32",),
     )
     health = await healthcheck_ocr_backend(settings=settings)
@@ -284,10 +314,16 @@ async def test_real_scanned_pdf_citation_and_frozen_reprocess(local, tmp_path, m
     monkeypatch.setattr(jobs, "global_settings", settings)
     monkeypatch.setattr(capture, "get_settings", lambda: settings)
     try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+        ) as client:
             async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
                 port = server.sockets[0].getsockname()[1]
-                body = {"url": f"http://127.0.0.1:{port}/scans.pdf", "capture_mode": "pdf", "long_side_px": 960}
+                body = {
+                    "url": f"http://127.0.0.1:{port}/scans.pdf",
+                    "capture_mode": "pdf",
+                    "long_side_px": 960,
+                }
                 response = await client.post("/jobs", json=body)
                 assert response.is_success, response.text
                 first = response.json()["id"]
@@ -296,7 +332,10 @@ async def test_real_scanned_pdf_citation_and_frozen_reprocess(local, tmp_path, m
             manifest = store.read_manifest(first)
             assert manifest["backend_id"] == manifest["selected_ocr_policy"] == "tesseract"
             assert manifest["fallback_chain"] == ["tesseract"]
-            assert manifest["ocr_local_service"]["recognizer_sha256"] == health.local_service["recognizer_sha256"]
+            assert (
+                manifest["ocr_local_service"]["recognizer_sha256"]
+                == health.local_service["recognizer_sha256"]
+            )
             assert jobs.request_from_manifest(manifest).ocr_policy == "tesseract"
             first_text = store.read_markdown(first)
             assert first_text.index("7319") < first_text.index("4826")
@@ -310,7 +349,9 @@ async def test_real_scanned_pdf_citation_and_frozen_reprocess(local, tmp_path, m
             saved_layout = layout_path.read_bytes()
             layout_path.write_bytes(b"[]")
             changed = await client.post(f"/jobs/{first}/cite", json={"span": "4826"})
-            assert changed.status_code == 409 and changed.json()["detail"]["code"] == "source_mismatch"
+            assert (
+                changed.status_code == 409 and changed.json()["detail"]["code"] == "source_mismatch"
+            )
             layout_path.write_bytes(saved_layout)
             child = await client.post(f"/jobs/{first}/reprocess", json={"ocr_policy": "tesseract"})
             assert child.is_success, child.text
@@ -319,11 +360,16 @@ async def test_real_scanned_pdf_citation_and_frozen_reprocess(local, tmp_path, m
             assert "4826" in store.read_markdown(second) and len(downloads) == 1
             repeated = await client.post(f"/jobs/{second}/cite", json={"span": "4826"})
             assert repeated.is_success and repeated.json()["support"] == "ocr_line", repeated.text
-            assert (repeated.json()["y0_px"], repeated.json()["y1_px"]) == (evidence["y0_px"], evidence["y1_px"])
+            assert (repeated.json()["y0_px"], repeated.json()["y1_px"]) == (
+                evidence["y0_px"],
+                evidence["y1_px"],
+            )
 
             # The same engine files read a page the same way, so its capture is reused.
             again = (await client.post("/jobs", json=body)).json()
-            assert again["cache_hit"] and again["cache_source_job_id"] == first and len(downloads) == 1
+            assert (
+                again["cache_hit"] and again["cache_source_job_id"] == first and len(downloads) == 1
+            )
             cached = await client.post(f"/jobs/{again['id']}/cite", json={"span": "4826"})
             assert cached.is_success and cached.json()["support"] == "ocr_line", cached.text
 
@@ -348,7 +394,9 @@ async def test_real_scanned_pdf_citation_and_frozen_reprocess(local, tmp_path, m
 
 
 @pytest.mark.skipif(not shutil.which("tesseract"), reason="Optional local Tesseract unavailable")
-async def test_real_web_page_gives_agents_its_tasks_table_and_section_links(local, tmp_path, monkeypatch):
+async def test_real_web_page_gives_agents_its_tasks_table_and_section_links(
+    local, tmp_path, monkeypatch
+):
     article = """<!doctype html><title>Harbour</title><style>body { font: 24px/1.5 sans-serif; margin: 40px }
       td, th { border: 1px solid; padding: 10px 20px } nav { position: sticky; top: 0; background: white }</style>
       <nav><ul><li>Departures</li></ul></nav><h1>Harbour guide</h1><p>Read the notes before you board.</p>
@@ -365,15 +413,19 @@ async def test_real_web_page_gives_agents_its_tasks_table_and_section_links(loca
         try:
             await reader.readuntil(b"\r\n\r\n")
             body = article.encode()
-            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-                         b"Connection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+                b"Connection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body
+            )
             await writer.drain()
         finally:
             writer.close()
             await writer.wait_closed()
 
     settings = replace(
-        local, REQUIRE_API_KEY=False, NETWORK_TRUST_LOCAL_OPERATOR=True,
+        local,
+        REQUIRE_API_KEY=False,
+        NETWORK_TRUST_LOCAL_OPERATOR=True,
         NETWORK_PRIVATE_CIDRS=("127.0.0.1/32",),
     )
     store = Store(StorageConfig(tmp_path / "cache", settings.storage.db_path))
@@ -385,7 +437,9 @@ async def test_real_web_page_gives_agents_its_tasks_table_and_section_links(loca
     monkeypatch.setattr(jobs, "global_settings", settings)
     monkeypatch.setattr(capture, "get_settings", lambda: settings)
     try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+        ) as client:
             async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
                 site = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
                 order = []
@@ -394,26 +448,40 @@ async def test_real_web_page_gives_agents_its_tasks_table_and_section_links(loca
                     async def call(*args, **kwargs):
                         order.append(name)
                         return await function(*args, **kwargs)
+
                     return call
 
                 monkeypatch.setattr("app.ocr_client.available_cores", lambda: 4)
-                monkeypatch.setattr(tesseract, "recognize_tile", noted(tesseract.recognize_tile, "read"))
-                monkeypatch.setattr(jobs, "_run_ocr_pipeline", noted(jobs._run_ocr_pipeline, "capture over"))
-                response = await client.post("/jobs", json={"url": f"{site}/guide", "long_side_px": 1600})
+                monkeypatch.setattr(
+                    tesseract, "recognize_tile", noted(tesseract.recognize_tile, "read")
+                )
+                monkeypatch.setattr(
+                    jobs, "_run_ocr_pipeline", noted(jobs._run_ocr_pipeline, "capture over")
+                )
+                response = await client.post(
+                    "/jobs", json={"url": f"{site}/guide", "long_side_px": 1600}
+                )
                 assert response.is_success, response.text
                 job = response.json()["id"]
                 await _done(client, job)
             await manager.wait_for_job_cleanup(job)
             # The first screenshot was read before the last one was taken, and none was read twice.
-            tiles = list(store.resolve_artifact(job, "artifact/tiles/tile_0000.png").parent.glob("*.png"))
+            tiles = list(
+                store.resolve_artifact(job, "artifact/tiles/tile_0000.png").parent.glob("*.png")
+            )
             assert order[0] == "read" and order.count("read") == len(tiles) > 1, (order, tiles)
             todos = (await client.get(f"/jobs/{job}/todos")).json()
-            assert todos["todos"] == ["Renew the pier lease", "Order red paint"], store.read_markdown(job)
+            assert todos["todos"] == ["Renew the pier lease", "Order red paint"], (
+                store.read_markdown(job)
+            )
             extracted = (await client.get(f"/jobs/{job}/extract")).json()
-            assert [code["content"] for code in extracted["code_blocks"]] == ["if fog > 3:\n    stay_ashore()\n"], extracted
+            assert [code["content"] for code in extracted["code_blocks"]] == [
+                "if fog > 3:\n    stay_ashore()\n"
+            ], extracted
             [table] = extracted["tables"]
             assert (table["headers"], table["rows"]) == (
-                ["Ticket", "Weekday", "Sunday"], [["Adult", "13 dollars", "13 dollars"]],
+                ["Ticket", "Weekday", "Sunday"],
+                [["Adult", "13 dollars", "13 dollars"]],
             )
             # The menu stays on screen, so the second screenshot has it where the first has the article.
             article = store.read_markdown(job).partition("## Links Appendix")[0]
@@ -430,17 +498,31 @@ async def test_real_web_page_gives_agents_its_tasks_table_and_section_links(loca
             links = (await client.get(f"/jobs/{job}/links.json")).json()
             assert {link["href"].removeprefix(site) for link in links} >= {"/groups", "/crew"}
             assert {link["source"] for link in links} == {"DOM"}, links
-            for heading, links in (("Open tasks", []), ("Fares", [f"{site}/groups"]), ("Safety", [f"{site}/crew"])):
+            for heading, links in (
+                ("Open tasks", []),
+                ("Fares", [f"{site}/groups"]),
+                ("Safety", [f"{site}/crew"]),
+            ):
                 section = (await client.get(f"/jobs/{job}/headings/{heading}")).json()
                 assert section["outbound_links"] == links, section
             # What only helped to put the text together isn't part of the saved evidence.
             assert {box["source"] for box in store.read_dom_overlay(job)} >= {"h1", "li", "td", "a"}
             assert all(box["source"] != "block" for box in store.read_dom_overlay(job))
-            assert not any(box.get("lines") for box in store.read_dom_overlay(job) if box["source"] in ("a", "code"))
-            assert b'"words"' not in store.resolve_artifact(job, "artifact/ocr_layout.json").read_bytes()
+            assert not any(
+                box.get("lines")
+                for box in store.read_dom_overlay(job)
+                if box["source"] in ("a", "code")
+            )
+            assert (
+                b'"words"'
+                not in store.resolve_artifact(job, "artifact/ocr_layout.json").read_bytes()
+            )
             for span in (
-                "Renew the pier lease", "if fog > 3:", "    stay_ashore()",
-                "See the group prices and the top.", "Boats call open_gate() first",
+                "Renew the pier lease",
+                "if fog > 3:",
+                "    stay_ashore()",
+                "See the group prices and the top.",
+                "Boats call open_gate() first",
             ):
                 cite = await client.post(f"/jobs/{job}/cite", json={"span": span})
                 assert cite.is_success and cite.json()["support"] == "ocr_line", cite.text
@@ -448,8 +530,11 @@ async def test_real_web_page_gives_agents_its_tasks_table_and_section_links(loca
             linked = f"See the [group prices]({site}/groups) and the [top]({site}/guide#top)."
             cite = (await client.post(f"/jobs/{job}/cite", json={"span": linked})).json()
             assert cite["span"] == "See the group prices and the top."
-            assert store.read_markdown(job)[cite["start_char"]:cite["end_char"]] == cite["span"]
-            for span, problem in (("13 `dollars`", "ambiguous_span"), (linked.replace("top", "tip"), "span_not_found")):
+            assert store.read_markdown(job)[cite["start_char"] : cite["end_char"]] == cite["span"]
+            for span, problem in (
+                ("13 `dollars`", "ambiguous_span"),
+                (linked.replace("top", "tip"), "span_not_found"),
+            ):
                 cite = await client.post(f"/jobs/{job}/cite", json={"span": span})
                 assert cite.json()["detail"]["code"] == problem
     finally:

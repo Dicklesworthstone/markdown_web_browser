@@ -61,38 +61,48 @@ def test_crawl_domain_scopes_have_one_canonical_api_and_recovery_contract():
     from app.schemas import CrawlRequest
 
     domains = [
-        " EXAMPLE.com.:443 ", "example.com", "BÜCHER.de.", "xn--bcher-kva.de:8443",
-        "[2001:0DB8:0:0:0:0:0:1]:8080", "2001:db8::1", "127.1:80",
+        " EXAMPLE.com.:443 ",
+        "example.com",
+        "BÜCHER.de.",
+        "xn--bcher-kva.de:8443",
+        "[2001:0DB8:0:0:0:0:0:1]:8080",
+        "2001:db8::1",
+        "127.1:80",
     ]
     expected = ["example.com", "xn--bcher-kva.de", "[2001:db8::1]", "127.0.0.1"]
     request = CrawlRequest(url="https://example.com", domain_allowlist=domains)
     config = CrawlConfig(seed_url=str(request.url), domain_allowlist=domains)
     restored = CrawlConfig(**asdict(config))
-    assert request.domain_allowlist == config.domain_allowlist == restored.domain_allowlist == expected
+    assert (
+        request.domain_allowlist == config.domain_allowlist == restored.domain_allowlist == expected
+    )
     assert domains[0] == " EXAMPLE.com.:443 "  # Do not mutate the caller's list.
 
 
-@pytest.mark.parametrize(("domains", "url", "allowed"), [
-    (["example.com:443"], "https://docs.EXAMPLE.com.:8443/article", True),
-    (["example.com"], "https://example.com.attacker.test/article", False),
-    (["example.com"], "https://not-example.com/article", False),
-    (["BÜCHER.de."], "https://docs.xn--bcher-kva.de/article", True),
-    (["xn--bcher-kva.de"], "https://BÜCHER.de.:8443/article", True),
-    (["[2001:db8::1]:443"], "https://[2001:0DB8:0:0:0:0:0:1]:8443/article", True),
-    (["2001:db8::1"], "https://[2001:db8::2]/article", False),
-    (["[2001:db8::1]"], "https://[2001:dead::1]/article", False),
-    (["127.0.0.1"], "http://127.1:8080/article", True),
-    (["127.0.0.1"], "http://127.0.0.2/article", False),
-    (["example.com"], "https://example.com:password@attacker.test/article", False),
-    (["example.com"], "https://user@example.com/article", False),
-    (["example.com"], "https://example.com\\attacker.test/article", False),
-    ([], "https://any.example/article", True),
-    ([], "https://user:password@any.example/article", False),
-    ([], "https://example.com:0/article", False),
-    ([], "https://example.com:bad/article", False),
-    ([], "https://example..com/article", False),
-    ([], "file:///tmp/article", False),
-])
+@pytest.mark.parametrize(
+    ("domains", "url", "allowed"),
+    [
+        (["example.com:443"], "https://docs.EXAMPLE.com.:8443/article", True),
+        (["example.com"], "https://example.com.attacker.test/article", False),
+        (["example.com"], "https://not-example.com/article", False),
+        (["BÜCHER.de."], "https://docs.xn--bcher-kva.de/article", True),
+        (["xn--bcher-kva.de"], "https://BÜCHER.de.:8443/article", True),
+        (["[2001:db8::1]:443"], "https://[2001:0DB8:0:0:0:0:0:1]:8443/article", True),
+        (["2001:db8::1"], "https://[2001:db8::2]/article", False),
+        (["[2001:db8::1]"], "https://[2001:dead::1]/article", False),
+        (["127.0.0.1"], "http://127.1:8080/article", True),
+        (["127.0.0.1"], "http://127.0.0.2/article", False),
+        (["example.com"], "https://example.com:password@attacker.test/article", False),
+        (["example.com"], "https://user@example.com/article", False),
+        (["example.com"], "https://example.com\\attacker.test/article", False),
+        ([], "https://any.example/article", True),
+        ([], "https://user:password@any.example/article", False),
+        ([], "https://example.com:0/article", False),
+        ([], "https://example.com:bad/article", False),
+        ([], "https://example..com/article", False),
+        ([], "file:///tmp/article", False),
+    ],
+)
 def test_crawl_scope_uses_the_actual_canonical_host(domains, url, allowed):
     from app.crawler import CrawlConfig, CrawlOrchestrator
 
@@ -102,13 +112,32 @@ def test_crawl_scope_uses_the_actual_canonical_host(domains, url, allowed):
     assert not crawler._should_crawl(url, config, 2)
 
 
-@pytest.mark.parametrize("domain", [
-    "", " ", "https://example.com", "example.com/path", "example.com?query",
-    "example.com#fragment", "user@example.com", "example.com:password@attacker.test",
-    "example.com:0", "example.com:65536", "example.com:bad", "example.com:",
-    "[2001:db8::1]:bad", "[2001:db8::1", "[fe80::1%eth0]", "example.com\\other.test",
-    ".example.com", "example..com", "example.com..", "*.example.com", "exam\nple.com",
-])
+@pytest.mark.parametrize(
+    "domain",
+    [
+        "",
+        " ",
+        "https://example.com",
+        "example.com/path",
+        "example.com?query",
+        "example.com#fragment",
+        "user@example.com",
+        "example.com:password@attacker.test",
+        "example.com:0",
+        "example.com:65536",
+        "example.com:bad",
+        "example.com:",
+        "[2001:db8::1]:bad",
+        "[2001:db8::1",
+        "[fe80::1%eth0]",
+        "example.com\\other.test",
+        ".example.com",
+        "example..com",
+        "example.com..",
+        "*.example.com",
+        "exam\nple.com",
+    ],
+)
 def test_crawl_rejects_invalid_domain_scope_before_admission(monkeypatch, client, domain):
     from app.crawler import CrawlConfig
 
@@ -118,7 +147,8 @@ def test_crawl_rejects_invalid_domain_scope_before_admission(monkeypatch, client
 
     monkeypatch.setattr("app.main._crawler", NeverAdmit())
     response = client.post(
-        "/jobs/crawl", json={"url": "https://example.com", "domain_allowlist": [domain]},
+        "/jobs/crawl",
+        json={"url": "https://example.com", "domain_allowlist": [domain]},
     )
     assert response.status_code == 422
     with pytest.raises(ValueError, match="domain allowlist"):
@@ -141,7 +171,8 @@ def test_crawl_rejects_invalid_concurrency_before_admission(monkeypatch, client,
 
     monkeypatch.setattr("app.main._crawler", NeverAdmit())
     response = client.post(
-        "/jobs/crawl", json={"url": "https://example.com", "max_concurrency": limit},
+        "/jobs/crawl",
+        json={"url": "https://example.com", "max_concurrency": limit},
     )
     assert response.status_code == 422
 
@@ -211,38 +242,81 @@ def test_crawl_status_endpoint_returns_not_found(client: TestClient) -> None:
 
 
 @pytest.mark.parametrize("json_output", [False, True])
-@pytest.mark.parametrize(("terminal", "exit_code"), [
-    ("completed", 0), ("failed", 1), ("cancelled", 1),
-])
+@pytest.mark.parametrize(
+    ("terminal", "exit_code"),
+    [
+        ("completed", 0),
+        ("failed", 1),
+        ("cancelled", 1),
+    ],
+)
 def test_crawl_cli_stops_at_terminal_state_and_keeps_json_clean(
-    monkeypatch, json_output, terminal, exit_code,
+    monkeypatch,
+    json_output,
+    terminal,
+    exit_code,
 ):
     """Exercise the public CLI over controlled HTTP; no live capture is claimed."""
     url = "https://example.org/start"
     result_status = {"completed": "success", "failed": "failed", "cancelled": "cancelled"}[terminal]
     final = {
-        "crawl_id": "crawl-fixture", "seed_url": url, "status": terminal,
-        "started_at": "2026-01-01T00:00:00Z", "finished_at": "2026-01-01T00:01:00Z",
+        "crawl_id": "crawl-fixture",
+        "seed_url": url,
+        "status": terminal,
+        "started_at": "2026-01-01T00:00:00Z",
+        "finished_at": "2026-01-01T00:01:00Z",
         "error": "capture failed" if terminal == "failed" else None,
-        "cancel_requested": terminal == "cancelled", "max_pages": 3, "max_depth": 1,
-        "max_concurrency": 3, "active": 0,
-        "visited": 1, "completed": int(terminal == "completed"),
-        "failed": int(terminal == "failed"), "pending": 0, "queued_urls": [],
-        "source_crawl_id": None, "reused_pages": 0,
-        "results": [{
-            "url": url, "status": result_status, "job_id": "capture-fixture",
-            "depth": 0, "discovered_links": 0, "error": None,
-        }],
+        "cancel_requested": terminal == "cancelled",
+        "max_pages": 3,
+        "max_depth": 1,
+        "max_concurrency": 3,
+        "active": 0,
+        "visited": 1,
+        "completed": int(terminal == "completed"),
+        "failed": int(terminal == "failed"),
+        "pending": 0,
+        "queued_urls": [],
+        "source_crawl_id": None,
+        "reused_pages": 0,
+        "results": [
+            {
+                "url": url,
+                "status": result_status,
+                "job_id": "capture-fixture",
+                "depth": 0,
+                "discovered_links": 0,
+                "error": None,
+            }
+        ],
     }
-    snapshots = [{
-        **final, "status": "running", "finished_at": None, "error": None,
-        "visited": 0, "completed": 0, "failed": 0, "pending": 1,
-        "queued_urls": [url], "results": [],
-    }, {
-        **final, "status": "running", "finished_at": None, "error": None,
-        "visited": 1, "active": 1, "completed": 0, "failed": 0, "pending": 0,
-        "queued_urls": [], "results": [],
-    }, final]
+    snapshots = [
+        {
+            **final,
+            "status": "running",
+            "finished_at": None,
+            "error": None,
+            "visited": 0,
+            "completed": 0,
+            "failed": 0,
+            "pending": 1,
+            "queued_urls": [url],
+            "results": [],
+        },
+        {
+            **final,
+            "status": "running",
+            "finished_at": None,
+            "error": None,
+            "visited": 1,
+            "active": 1,
+            "completed": 0,
+            "failed": 0,
+            "pending": 0,
+            "queued_urls": [],
+            "results": [],
+        },
+        final,
+    ]
     calls = []
     sleeps = []
 
@@ -252,40 +326,68 @@ def test_crawl_cli_stops_at_terminal_state_and_keeps_json_clean(
             assert request.url.path == "/jobs/crawl"
             assert request.headers["Idempotency-Key"] == "crawl-cli-test"
             assert json.loads(request.content) == {
-                "url": url, "max_pages": 3, "max_depth": 1,
+                "url": url,
+                "max_pages": 3,
+                "max_depth": 1,
                 "max_concurrency": 3,
-                "domain_allowlist": ["example.org"], "respect_robots_txt": True,
-                "crawl_delay_ms": 500, "reuse_cache": False,
-                "profile_id": "research", "ocr_policy": "focr",
+                "domain_allowlist": ["example.org"],
+                "respect_robots_txt": True,
+                "crawl_delay_ms": 500,
+                "reuse_cache": False,
+                "profile_id": "research",
+                "ocr_policy": "focr",
             }
-            return httpx.Response(202, json={
-                "crawl_id": "crawl-fixture", "seed_url": url,
-                "status": "running", "queued_urls": [url],
-            })
+            return httpx.Response(
+                202,
+                json={
+                    "crawl_id": "crawl-fixture",
+                    "seed_url": url,
+                    "status": "running",
+                    "queued_urls": [url],
+                },
+            )
         assert request.method == "GET" and request.url.path == "/crawl/crawl-fixture"
         # An extra request raises immediately instead of hanging the regression.
         assert snapshots, "The CLI polled after observing a terminal crawl"
         return httpx.Response(200, json=snapshots.pop(0))
 
     settings = mdwb_cli.APISettings(
-        base_url="https://api.example", api_key=None, warning_log_path=Path("warnings"),
+        base_url="https://api.example",
+        api_key=None,
+        warning_log_path=Path("warnings"),
     )
     client = httpx.Client(transport=httpx.MockTransport(serve))
     monkeypatch.setattr(mdwb_cli, "_resolve_settings", lambda *args: settings)
     monkeypatch.setattr(mdwb_cli, "_client", lambda *args, **kwargs: client)
     monkeypatch.setattr(mdwb_cli, "time", SimpleNamespace(sleep=sleeps.append))
     arguments = [
-        "crawl", url, "--watch", "--max-pages", "3", "--domain-allowlist", "example.org",
-        "--max-concurrency", "3",
-        "--profile", "research", "--ocr-policy", "focr", "--no-cache", "--poll-interval", "0.01",
-        "--idempotency-key", "crawl-cli-test",
+        "crawl",
+        url,
+        "--watch",
+        "--max-pages",
+        "3",
+        "--domain-allowlist",
+        "example.org",
+        "--max-concurrency",
+        "3",
+        "--profile",
+        "research",
+        "--ocr-policy",
+        "focr",
+        "--no-cache",
+        "--poll-interval",
+        "0.01",
+        "--idempotency-key",
+        "crawl-cli-test",
     ]
     if json_output:
         arguments.append("--json")
     result = CliRunner().invoke(mdwb_cli.cli, arguments)
     assert result.exit_code == exit_code, result.output
     assert calls == [
-        ("POST", "/jobs/crawl"), ("GET", "/crawl/crawl-fixture"), ("GET", "/crawl/crawl-fixture"),
+        ("POST", "/jobs/crawl"),
+        ("GET", "/crawl/crawl-fixture"),
+        ("GET", "/crawl/crawl-fixture"),
         ("GET", "/crawl/crawl-fixture"),
     ]
     assert sleeps == [0.01, 0.01] and not snapshots
@@ -307,13 +409,20 @@ def test_crawl_cli_stops_at_terminal_state_and_keeps_json_clean(
         assert f"[{result_status:>7}] {url} job_id=capture-fixture" in result.stdout
 
 
-@pytest.mark.parametrize(("option", "value"), [
-    ("--max-concurrency", "0"), ("--max-concurrency", "17"),
-    ("--max-pages", "0"), ("--max-pages", "201"),
-    ("--max-depth", "-1"), ("--max-depth", "3"),
-    ("--crawl-delay-ms", "-1"), ("--crawl-delay-ms", "60001"),
-    ("--poll-interval", "0"),
-])
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("--max-concurrency", "0"),
+        ("--max-concurrency", "17"),
+        ("--max-pages", "0"),
+        ("--max-pages", "201"),
+        ("--max-depth", "-1"),
+        ("--max-depth", "3"),
+        ("--crawl-delay-ms", "-1"),
+        ("--crawl-delay-ms", "60001"),
+        ("--poll-interval", "0"),
+    ],
+)
 def test_crawl_cli_rejects_invalid_limits_before_http(monkeypatch, option, value):
     def no_client(*args, **kwargs):
         raise AssertionError("Invalid CLI limits reached HTTP admission")
@@ -325,8 +434,10 @@ def test_crawl_cli_rejects_invalid_limits_before_http(monkeypatch, option, value
 
 def test_crawl_cli_no_watch_returns_only_admission_json(monkeypatch):
     initial = {
-        "crawl_id": "crawl-fixture", "seed_url": "https://example.org/start",
-        "status": "running", "queued_urls": ["https://example.org/start"],
+        "crawl_id": "crawl-fixture",
+        "seed_url": "https://example.org/start",
+        "status": "running",
+        "queued_urls": ["https://example.org/start"],
     }
     calls = []
 
@@ -337,15 +448,24 @@ def test_crawl_cli_no_watch_returns_only_admission_json(monkeypatch):
         return httpx.Response(202, json=initial)
 
     settings = mdwb_cli.APISettings(
-        base_url="https://api.example", api_key=None, warning_log_path=Path("warnings"),
+        base_url="https://api.example",
+        api_key=None,
+        warning_log_path=Path("warnings"),
     )
     client = httpx.Client(transport=httpx.MockTransport(serve))
     monkeypatch.setattr(mdwb_cli, "_resolve_settings", lambda *args: settings)
     monkeypatch.setattr(mdwb_cli, "_client", lambda *args, **kwargs: client)
-    result = CliRunner().invoke(mdwb_cli.cli, [
-        "crawl", initial["seed_url"], "--no-watch", "--json",
-        "--idempotency-key", "crawl-cli-no-watch",
-    ])
+    result = CliRunner().invoke(
+        mdwb_cli.cli,
+        [
+            "crawl",
+            initial["seed_url"],
+            "--no-watch",
+            "--json",
+            "--idempotency-key",
+            "crawl-cli-no-watch",
+        ],
+    )
     assert result.exit_code == 0, result.output
     output = json.loads(result.stdout)
     assert output.pop("idempotency_key") == "crawl-cli-no-watch"
@@ -361,19 +481,34 @@ def test_crawl_cli_no_watch_returns_only_admission_json(monkeypatch):
 def _crawl_snapshot(status="running", *, cancel_requested=False):
     terminal = status in {"completed", "failed", "cancelled"}
     return {
-        "crawl_id": "saved-crawl", "seed_url": "https://example.org/start", "status": status,
+        "crawl_id": "saved-crawl",
+        "seed_url": "https://example.org/start",
+        "status": status,
         "started_at": "2026-01-01T00:00:00Z",
         "finished_at": "2026-01-01T00:01:00Z" if terminal else None,
         "error": "Page capture failed" if status == "failed" else None,
-        "cancel_requested": cancel_requested, "max_pages": 5, "max_depth": 2,
-        "max_concurrency": 2, "visited": 2, "completed": 1, "failed": int(status == "failed"),
-        "active": 0 if terminal else 1, "pending": 0 if terminal else 1,
+        "cancel_requested": cancel_requested,
+        "max_pages": 5,
+        "max_depth": 2,
+        "max_concurrency": 2,
+        "visited": 2,
+        "completed": 1,
+        "failed": int(status == "failed"),
+        "active": 0 if terminal else 1,
+        "pending": 0 if terminal else 1,
         "queued_urls": [] if terminal else ["https://example.org/next"],
-        "source_crawl_id": None, "reused_pages": 0,
-        "results": [{
-            "url": "https://example.org/start", "status": "success", "job_id": "saved-capture",
-            "depth": 0, "discovered_links": 1, "error": None,
-        }],
+        "source_crawl_id": None,
+        "reused_pages": 0,
+        "results": [
+            {
+                "url": "https://example.org/start",
+                "status": "success",
+                "job_id": "saved-capture",
+                "depth": 0,
+                "discovered_links": 1,
+                "error": None,
+            }
+        ],
     }
 
 
@@ -381,7 +516,9 @@ def _crawl_snapshot(status="running", *, cancel_requested=False):
 def crawl_cli_http(monkeypatch):
     """Keep the actual authenticated CLI client; substitute only its HTTP transport."""
     settings = mdwb_cli.APISettings(
-        base_url="https://api.example", api_key="test-crawl-secret", warning_log_path=Path("warnings"),
+        base_url="https://api.example",
+        api_key="test-crawl-secret",
+        warning_log_path=Path("warnings"),
     )
     monkeypatch.setattr(mdwb_cli, "_load_env_settings", lambda: settings)
     original_client = mdwb_cli._PatientClient
@@ -409,15 +546,19 @@ def crawl_cli_http(monkeypatch):
 @pytest.mark.parametrize("status", [None, "pending", "running", "completed", "failed", "cancelled"])
 @pytest.mark.parametrize("json_output", [False, True])
 def test_crawls_list_cli_preserves_catalog_and_filters(crawl_cli_http, status, json_output):
-    summary = {key: value for key, value in _crawl_snapshot(status or "running").items()
-               if key not in {"queued_urls", "results"}}
+    summary = {
+        key: value
+        for key, value in _crawl_snapshot(status or "running").items()
+        if key not in {"queued_urls", "results"}
+    }
     filters = {"status": status} if status else {}
     catalog = {"items": [summary], "total": 2 if status else 6, "filtered": 1, "filters": filters}
 
     def serve(request):
         assert request.method == "GET" and request.url.path == "/custom/v1/crawl"
         assert dict(request.url.params) == (
-            {"status": status, "limit": "1", "offset": "1"} if status
+            {"status": status, "limit": "1", "offset": "1"}
+            if status
             else {"limit": "50", "offset": "0"}
         )
         assert request.content == b""
@@ -437,38 +578,63 @@ def test_crawls_list_cli_preserves_catalog_and_filters(crawl_cli_http, status, j
         assert json.loads(result.stdout) == catalog and len(result.stdout.splitlines()) == 1
     else:
         assert f"Showing 1 of {catalog['total']} matching crawls; offset=" in result.stdout
-        assert "crawl_id=saved-crawl" in result.stdout and f"status={summary['status']}" in result.stdout
+        assert (
+            "crawl_id=saved-crawl" in result.stdout
+            and f"status={summary['status']}" in result.stdout
+        )
         assert "https://example.org/start" in result.stdout
 
 
 def test_crawls_list_cli_empty_catalog(crawl_cli_http):
-    calls, _ = crawl_cli_http(lambda request: httpx.Response(
-        200, json={"items": [], "total": 0, "filtered": 0, "filters": {}},
-    ))
+    calls, _ = crawl_cli_http(
+        lambda request: httpx.Response(
+            200,
+            json={"items": [], "total": 0, "filtered": 0, "filters": {}},
+        )
+    )
     result = CliRunner().invoke(mdwb_cli.cli, ["crawls", "list"])
     assert result.exit_code == 0 and "Showing 0 of 0 matching crawls; offset=0" in result.stdout
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize(("verb", "status"), [
-    ("show", "running"), ("show", "failed"), ("cancel", "running"),
-    ("cancel", "cancelled"), ("cancel", "completed"), ("cancel", "failed"),
-])
+@pytest.mark.parametrize(
+    ("verb", "status"),
+    [
+        ("show", "running"),
+        ("show", "failed"),
+        ("cancel", "running"),
+        ("cancel", "cancelled"),
+        ("cancel", "completed"),
+        ("cancel", "failed"),
+    ],
+)
 @pytest.mark.parametrize("json_output", [False, True])
 def test_crawls_show_and_cancel_report_observed_state(crawl_cli_http, verb, status, json_output):
-    snapshot = _crawl_snapshot(status, cancel_requested=verb == "cancel" and status in {"running", "cancelled"})
+    snapshot = _crawl_snapshot(
+        status, cancel_requested=verb == "cancel" and status in {"running", "cancelled"}
+    )
 
     def serve(request):
         assert request.method == ("POST" if verb == "cancel" else "GET")
-        assert request.url.path == "/custom/v1/crawl/saved-crawl" + ("/cancel" if verb == "cancel" else "")
+        assert request.url.path == "/custom/v1/crawl/saved-crawl" + (
+            "/cancel" if verb == "cancel" else ""
+        )
         assert not request.url.params and request.content == b""
         return httpx.Response(200, json=snapshot)
 
     calls, opened = crawl_cli_http(serve)
-    result = CliRunner().invoke(mdwb_cli.cli, [
-        "crawls", verb, "saved-crawl", "--api-base", "https://api.example/custom/v1", "--no-http2",
-        *(["--json"] if json_output else []),
-    ])
+    result = CliRunner().invoke(
+        mdwb_cli.cli,
+        [
+            "crawls",
+            verb,
+            "saved-crawl",
+            "--api-base",
+            "https://api.example/custom/v1",
+            "--no-http2",
+            *(["--json"] if json_output else []),
+        ],
+    )
     assert result.exit_code == 0, result.output
     assert len(calls) == len(opened) == 1 and opened[0].is_closed
     assert result.stderr == ""
@@ -481,27 +647,47 @@ def test_crawls_show_and_cancel_report_observed_state(crawl_cli_http, verb, stat
             if status == "running":
                 assert "[pending] https://example.org/next" in result.stdout
         elif status == "running":
-            assert "Cancellation requested" in result.stdout and "Cancellation completed" not in result.stdout
+            assert (
+                "Cancellation requested" in result.stdout
+                and "Cancellation completed" not in result.stdout
+            )
             continuation = result.stdout.split("Inspect progress with ", 1)[1].strip()
             assert shlex.split(continuation) == [
-                "mdwb", "crawls", "show", "saved-crawl", "--api-base", "https://api.example/custom/v1",
+                "mdwb",
+                "crawls",
+                "show",
+                "saved-crawl",
+                "--api-base",
+                "https://api.example/custom/v1",
                 "--no-http2",
             ]
         elif status == "cancelled":
             assert "Cancellation completed" in result.stdout
         else:
-            assert "already terminal" in result.stdout and "Cancellation completed" not in result.stdout
+            assert (
+                "already terminal" in result.stdout
+                and "Cancellation completed" not in result.stdout
+            )
 
 
 @pytest.mark.parametrize("verb", ["list", "show", "cancel"])
 @pytest.mark.parametrize("http_status", [401, 404, 503])
 def test_crawls_cli_http_errors_are_one_json_object(crawl_cli_http, verb, http_status):
-    calls, opened = crawl_cli_http(lambda request: httpx.Response(
-        http_status, json={"detail": "Internal error with test-crawl-secret"},
-    ))
-    result = CliRunner().invoke(mdwb_cli.cli, [
-        "crawls", verb, *([] if verb == "list" else ["saved-crawl"]), "--json",
-    ])
+    calls, opened = crawl_cli_http(
+        lambda request: httpx.Response(
+            http_status,
+            json={"detail": "Internal error with test-crawl-secret"},
+        )
+    )
+    result = CliRunner().invoke(
+        mdwb_cli.cli,
+        [
+            "crawls",
+            verb,
+            *([] if verb == "list" else ["saved-crawl"]),
+            "--json",
+        ],
+    )
     assert result.exit_code == 1
     assert json.loads(result.stdout)["error"]["code"] == f"http_{http_status}"
     assert len(result.stdout.splitlines()) == 1 and result.stderr == ""
@@ -509,11 +695,18 @@ def test_crawls_cli_http_errors_are_one_json_object(crawl_cli_http, verb, http_s
     assert len(calls) == len(opened) == 1 and opened[0].is_closed
 
 
-@pytest.mark.parametrize(("verb", "failure"), [
-    ("list", "transport"), ("list", "json"), ("list", "schema"),
-    ("show", "identity"), ("cancel", "status"), ("cancel", "unacknowledged"),
-    ("cancel", "false_string"),
-])
+@pytest.mark.parametrize(
+    ("verb", "failure"),
+    [
+        ("list", "transport"),
+        ("list", "json"),
+        ("list", "schema"),
+        ("show", "identity"),
+        ("cancel", "status"),
+        ("cancel", "unacknowledged"),
+        ("cancel", "false_string"),
+    ],
+)
 @pytest.mark.parametrize("json_output", [False, True])
 def test_crawls_cli_refuses_unobserved_success(crawl_cli_http, verb, failure, json_output):
     def serve(request):
@@ -533,13 +726,19 @@ def test_crawls_cli_refuses_unobserved_success(crawl_cli_http, verb, failure, js
         return httpx.Response(200, json=snapshot)
 
     calls, opened = crawl_cli_http(serve)
-    result = CliRunner().invoke(mdwb_cli.cli, [
-        "crawls", verb, *([] if verb == "list" else ["saved-crawl"]),
-        *(["--json"] if json_output else []),
-    ])
+    result = CliRunner().invoke(
+        mdwb_cli.cli,
+        [
+            "crawls",
+            verb,
+            *([] if verb == "list" else ["saved-crawl"]),
+            *(["--json"] if json_output else []),
+        ],
+    )
     assert result.exit_code == 1, result.output
     code = {
-        "transport": "unavailable", "unacknowledged": "cancel_not_acknowledged",
+        "transport": "unavailable",
+        "unacknowledged": "cancel_not_acknowledged",
         "false_string": "cancel_not_acknowledged",
     }.get(failure, "invalid_response")
     if json_output:
@@ -554,10 +753,16 @@ def test_crawls_cli_refuses_unobserved_success(crawl_cli_http, verb, failure, js
 @pytest.mark.parametrize("json_output", [False, True])
 def test_crawls_cli_malformed_api_base_is_a_clean_configuration_error(crawl_cli_http, json_output):
     calls, opened = crawl_cli_http(lambda request: pytest.fail("Invalid API URL reached HTTP"))
-    result = CliRunner().invoke(mdwb_cli.cli, [
-        "crawls", "list", "--api-base", "https://api.example:invalid-port",
-        *(["--json"] if json_output else []),
-    ])
+    result = CliRunner().invoke(
+        mdwb_cli.cli,
+        [
+            "crawls",
+            "list",
+            "--api-base",
+            "https://api.example:invalid-port",
+            *(["--json"] if json_output else []),
+        ],
+    )
     assert result.exit_code == 1, result.output
     assert calls == [] and opened == []
     if json_output:
@@ -567,9 +772,15 @@ def test_crawls_cli_malformed_api_base_is_a_clean_configuration_error(crawl_cli_
         assert result.stdout == "" and "API configuration" in result.stderr
 
 
-@pytest.mark.parametrize(("option", "value"), [
-    ("--limit", "0"), ("--limit", "101"), ("--offset", "-1"), ("--status", "unknown"),
-])
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("--limit", "0"),
+        ("--limit", "101"),
+        ("--offset", "-1"),
+        ("--status", "unknown"),
+    ],
+)
 def test_crawls_list_cli_rejects_invalid_filters_before_http(monkeypatch, option, value):
     def no_client(*args, **kwargs):
         raise AssertionError("Invalid catalog filters reached HTTP")
@@ -610,7 +821,9 @@ def test_semantic_post_disabled_is_noop_when_request_unset() -> None:
 
 
 def _semantic_settings(
-    *, endpoint: str = "https://semantic.example/fix", timeout_ms: int = 1000,
+    *,
+    endpoint: str = "https://semantic.example/fix",
+    timeout_ms: int = 1000,
 ) -> semantic_post.SemanticPostSettings:
     return semantic_post.SemanticPostSettings(
         enabled=True,
@@ -622,16 +835,22 @@ def _semantic_settings(
 
 
 async def _semantic_response(
-    response: Any, *, markdown: str = "# Original\n\nKeep every captured paragraph.",
+    response: Any,
+    *,
+    markdown: str = "# Original\n\nKeep every captured paragraph.",
     settings: semantic_post.SemanticPostSettings | None = None,
 ) -> semantic_post.SemanticPostResult:
     """Exercise parsing and loss guards with controlled data, not a live model."""
+
     async def answer(endpoint, payload, headers, timeout):
         return response
 
     return await semantic_post.apply_semantic_post(
-        markdown=markdown, manifest=None, job_id="semantic-fixture",
-        settings=settings or _semantic_settings(), requester=answer,
+        markdown=markdown,
+        manifest=None,
+        job_id="semantic-fixture",
+        settings=settings or _semantic_settings(),
+        requester=answer,
     )
 
 
@@ -653,10 +872,14 @@ async def test_semantic_post_accepts_complete_direct_and_chat_responses(shape):
     elif shape == "legacy-text":
         response = {"choices": [{"text": cleaned, "finish_reason": "stop"}]}
     else:
-        content = cleaned if shape == "chat" else [
-            {"type": "text", "text": "# Original"},
-            {"type": "output_text", "text": "Paragraph."},
-        ]
+        content = (
+            cleaned
+            if shape == "chat"
+            else [
+                {"type": "text", "text": "# Original"},
+                {"type": "output_text", "text": "Paragraph."},
+            ]
+        )
         response = {"choices": [{"message": {"content": content}, "finish_reason": "stop"}]}
     seen = []
 
@@ -665,11 +888,16 @@ async def test_semantic_post_accepts_complete_direct_and_chat_responses(shape):
         return response
 
     settings = _semantic_settings(
-        endpoint="https://semantic.example/fix" if shape == "direct" else "https://semantic.example/v1/",
+        endpoint="https://semantic.example/fix"
+        if shape == "direct"
+        else "https://semantic.example/v1/",
     )
     result = await semantic_post.apply_semantic_post(
-        markdown=original, manifest={"tiles_total": 2}, job_id="semantic-fixture",
-        settings=settings, requester=answer,
+        markdown=original,
+        manifest={"tiles_total": 2},
+        job_id="semantic-fixture",
+        settings=settings,
+        requester=answer,
     )
     assert result.markdown == cleaned
     assert result.summary is not None
@@ -688,41 +916,142 @@ async def test_semantic_post_accepts_complete_direct_and_chat_responses(shape):
         assert payload["model"] == "fixture-cleaner" and payload["temperature"] == 0.0
 
 
-@pytest.mark.parametrize(("response", "reason"), [
-    ({"choices": [{"finish_reason": "length", "message": {"content": "Partial text"}}]},
-     "incomplete_response"),
-    ({"choices": [{"finish_reason": "content_filter", "message": {"content": "Partial text"}}]},
-     "incomplete_response"),
-    ({"choices": [{"finish_reason": "tool_calls", "message": {"content": "Partial text"}}]},
-     "incomplete_response"),
-    ({"markdown": "Partial text", "error": {"message": "provider-private-detail"}}, "provider_error"),
-    ({"choices": [{"message": {"content": "Partial text", "refusal": "provider-private-detail"}}]},
-     "provider_refusal"),
-    ({"choices": [{"message": {"content": [
-        {"type": "text", "text": "Partial text"},
-        {"type": "refusal", "refusal": "provider-private-detail"},
-    ]}}]}, "provider_refusal"),
-    ({"choices": [{"message": {"content": "Partial text", "tool_calls": [
-        {"type": "function", "function": {"name": "fetch_secret", "arguments": "{}"}},
-    ]}}]}, "tool_calls"),
-    ({"choices": [{"message": {"content": "Partial text", "function_call": {
-        "name": "fetch_secret", "arguments": "{}",
-    }}}]}, "tool_calls"),
-    ({"choices": [{"message": {"content": [
-        {"type": "text", "text": "Partial text"},
-        {"type": "image_url", "image_url": {"url": "https://private.example/"}},
-    ]}}]}, "invalid_response"),
-    ({"choices": [{"message": {"content": [
-        {"type": "text", "text": "Partial text"}, {"type": "text", "text": 123},
-    ]}}]}, "invalid_response"),
-    ({"choices": [{"message": {"content": [
-        {"type": "text", "text": "Partial text"}, "invalid trailing block",
-    ]}}]}, "invalid_response"),
-    ({"choices": [{"message": {"content": {"text": "Partial text"}}}]}, "invalid_response"),
-    ({"markdown": 123}, "invalid_response"),
-    ({"unexpected": "provider-private-detail"}, "missing_markdown"),
-])
-async def test_semantic_post_rejects_incomplete_or_malformed_provider_output(response, reason, caplog):
+@pytest.mark.parametrize(
+    ("response", "reason"),
+    [
+        (
+            {"choices": [{"finish_reason": "length", "message": {"content": "Partial text"}}]},
+            "incomplete_response",
+        ),
+        (
+            {
+                "choices": [
+                    {"finish_reason": "content_filter", "message": {"content": "Partial text"}}
+                ]
+            },
+            "incomplete_response",
+        ),
+        (
+            {"choices": [{"finish_reason": "tool_calls", "message": {"content": "Partial text"}}]},
+            "incomplete_response",
+        ),
+        (
+            {"markdown": "Partial text", "error": {"message": "provider-private-detail"}},
+            "provider_error",
+        ),
+        (
+            {
+                "choices": [
+                    {"message": {"content": "Partial text", "refusal": "provider-private-detail"}}
+                ]
+            },
+            "provider_refusal",
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": [
+                                {"type": "text", "text": "Partial text"},
+                                {"type": "refusal", "refusal": "provider-private-detail"},
+                            ]
+                        }
+                    }
+                ]
+            },
+            "provider_refusal",
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "Partial text",
+                            "tool_calls": [
+                                {
+                                    "type": "function",
+                                    "function": {"name": "fetch_secret", "arguments": "{}"},
+                                },
+                            ],
+                        }
+                    }
+                ]
+            },
+            "tool_calls",
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "Partial text",
+                            "function_call": {
+                                "name": "fetch_secret",
+                                "arguments": "{}",
+                            },
+                        }
+                    }
+                ]
+            },
+            "tool_calls",
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": [
+                                {"type": "text", "text": "Partial text"},
+                                {
+                                    "type": "image_url",
+                                    "image_url": {"url": "https://private.example/"},
+                                },
+                            ]
+                        }
+                    }
+                ]
+            },
+            "invalid_response",
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": [
+                                {"type": "text", "text": "Partial text"},
+                                {"type": "text", "text": 123},
+                            ]
+                        }
+                    }
+                ]
+            },
+            "invalid_response",
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": [
+                                {"type": "text", "text": "Partial text"},
+                                "invalid trailing block",
+                            ]
+                        }
+                    }
+                ]
+            },
+            "invalid_response",
+        ),
+        ({"choices": [{"message": {"content": {"text": "Partial text"}}}]}, "invalid_response"),
+        ({"markdown": 123}, "invalid_response"),
+        ({"unexpected": "provider-private-detail"}, "missing_markdown"),
+    ],
+)
+async def test_semantic_post_rejects_incomplete_or_malformed_provider_output(
+    response, reason, caplog
+):
     original = "# Original\n\nFirst paragraph.\n\nLast paragraph must survive."
     result = await _semantic_response(response, markdown=original)
     _assert_semantic_preserved(result, original, reason)
@@ -730,10 +1059,15 @@ async def test_semantic_post_rejects_incomplete_or_malformed_provider_output(res
     assert result.summary is not None and "response" not in result.summary
 
 
-@pytest.mark.parametrize("replacement", [
-    "", " \n\t\r\n", "<!-- model produced metadata only -->",
-    "<!-- first -->\n\n<!-- second -->\n",
-])
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        "",
+        " \n\t\r\n",
+        "<!-- model produced metadata only -->",
+        "<!-- first -->\n\n<!-- second -->\n",
+    ],
+)
 async def test_semantic_post_rejects_blank_or_metadata_only_replacements(replacement):
     original = "A captured paragraph containing actual content."
     result = await _semantic_response({"markdown": replacement}, markdown=original)
@@ -766,7 +1100,10 @@ async def test_semantic_post_works_on_the_text_with_its_links_and_code():
     source = _SEMANTIC_MARKERS[0]
     original = f"{source}\n<!-- inline: 10+4=https://a.example/crew 20+6=code -->\nThe boat crew runs wait() todav."
     sent = write_inline(original)
-    assert sent.endswith("The boat [crew](https://a.example/crew) runs `wait()` todav.") and "inline:" not in sent
+    assert (
+        sent.endswith("The boat [crew](https://a.example/crew) runs `wait()` todav.")
+        and "inline:" not in sent
+    )
     asked = []
 
     async def answer(markdown):
@@ -775,7 +1112,11 @@ async def test_semantic_post_works_on_the_text_with_its_links_and_code():
             return {"markdown": markdown}
 
         return await semantic_post.apply_semantic_post(
-            markdown=original, manifest=None, job_id="semantic-fixture", settings=_semantic_settings(), requester=reply,
+            markdown=original,
+            manifest=None,
+            job_id="semantic-fixture",
+            settings=_semantic_settings(),
+            requester=reply,
         )
 
     corrected = sent.replace("todav", "today")
@@ -820,7 +1161,9 @@ async def test_semantic_post_protects_real_markers_inside_table_or_open_code(lay
         original = f"{source}\n\n| Key | Value |\n| --- | --- |\n| A | 1 {seam}{following} |\n"
     else:
         original = f"{source}\n\n```python\nprint('first')\n{seam}\n{following}\nprint('second')\n"
-    result = await _semantic_response({"markdown": original.replace(following, "")}, markdown=original)
+    result = await _semantic_response(
+        {"markdown": original.replace(following, "")}, markdown=original
+    )
     _assert_semantic_preserved(result, original, "provenance_changed")
 
 
@@ -839,12 +1182,15 @@ async def test_semantic_post_preserves_literal_examples_that_resemble_metadata()
     assert result.summary is not None and result.summary["status"] == "success"
 
 
-@pytest.mark.parametrize(("original", "replacement"), [
-    ("An example.\n\n```python\nx = 1\n```", "An example.\n\n```python\nx = 2\n```"),
-    ("Use `capture_id` here.", "Use `different_id` here."),
-    ("An example.\n\n    x = 1\n\nEnd.", "An example.\n\n    x = 2\n\nEnd."),
-    ("An example.\n\n```python\nx = 1\n```\n\nEnd.", "An example.\n\nEnd."),
-])
+@pytest.mark.parametrize(
+    ("original", "replacement"),
+    [
+        ("An example.\n\n```python\nx = 1\n```", "An example.\n\n```python\nx = 2\n```"),
+        ("Use `capture_id` here.", "Use `different_id` here."),
+        ("An example.\n\n    x = 1\n\nEnd.", "An example.\n\n    x = 2\n\nEnd."),
+        ("An example.\n\n```python\nx = 1\n```\n\nEnd.", "An example.\n\nEnd."),
+    ],
+)
 async def test_semantic_post_rejects_literal_code_mutation_or_loss(original, replacement):
     result = await _semantic_response({"markdown": replacement}, markdown=original)
     _assert_semantic_preserved(result, original, "literal_code_changed")
@@ -852,18 +1198,31 @@ async def test_semantic_post_rejects_literal_code_mutation_or_loss(original, rep
 
 async def test_semantic_post_uses_safe_summary_metadata_without_provider_echoes(caplog):
     private = "provider-private-secret-and-source-excerpt"
-    result = await _semantic_response({
-        "markdown": "A corrected paragraph.", "model": private, "reason": private,
-        "notes": {"private": private}, "token_usage": {
-            "prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7,
-            "input_tokens": True, "output_tokens": private, "cached_tokens": -1,
-            "private": private,
-        },
-    })
+    result = await _semantic_response(
+        {
+            "markdown": "A corrected paragraph.",
+            "model": private,
+            "reason": private,
+            "notes": {"private": private},
+            "token_usage": {
+                "prompt_tokens": 5,
+                "completion_tokens": 2,
+                "total_tokens": 7,
+                "input_tokens": True,
+                "output_tokens": private,
+                "cached_tokens": -1,
+                "private": private,
+            },
+        }
+    )
     assert result.markdown == "A corrected paragraph."
     assert result.summary is not None and result.summary["status"] == "success"
     assert result.summary["configured_model"] == "fixture-cleaner"
-    assert result.summary["token_usage"] == {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+    assert result.summary["token_usage"] == {
+        "prompt_tokens": 5,
+        "completion_tokens": 2,
+        "total_tokens": 7,
+    }
     assert private not in json.dumps(result.summary) + caplog.text
     assert not {"notes", "response", "model", "reason"}.intersection(result.summary)
 
@@ -875,8 +1234,12 @@ async def test_semantic_post_request_failure_never_logs_provider_secret_or_origi
         raise RuntimeError(f"{secret}: rejected {original}")
 
     result = await semantic_post.apply_semantic_post(
-        markdown=original, manifest=None, job_id="semantic-fixture",
-        settings=_semantic_settings(endpoint=f"https://user:{secret}@semantic.example/fix?key={secret}"),
+        markdown=original,
+        manifest=None,
+        job_id="semantic-fixture",
+        settings=_semantic_settings(
+            endpoint=f"https://user:{secret}@semantic.example/fix?key={secret}"
+        ),
         requester=fail,
     )
     _assert_semantic_preserved(result, original, "request_failed")
@@ -905,8 +1268,11 @@ async def test_semantic_post_skips_oversized_utf8_source_before_provider(monkeyp
         raise AssertionError("Oversized source reached the semantic provider")
 
     result = await semantic_post.apply_semantic_post(
-        markdown=original, manifest=None, job_id="semantic-fixture",
-        settings=_semantic_settings(), requester=never_call,
+        markdown=original,
+        manifest=None,
+        job_id="semantic-fixture",
+        settings=_semantic_settings(),
+        requester=never_call,
     )
     assert result.markdown == original
     assert result.summary is not None
@@ -947,21 +1313,31 @@ async def test_semantic_post_http_stream_accepts_complete_utf8_response(monkeypa
 
     monkeypatch.setattr(semantic_post.httpx, "AsyncClient", client_factory)
     result = await semantic_post.apply_semantic_post(
-        markdown=original, manifest=None, job_id="semantic-fixture", settings=_semantic_settings(),
+        markdown=original,
+        manifest=None,
+        job_id="semantic-fixture",
+        settings=_semantic_settings(),
     )
     assert result.markdown == replacement
     assert result.summary is not None and result.summary["status"] == "success"
     assert closed.is_set() and len(clients) == 1 and clients[0].is_closed
 
 
-@pytest.mark.parametrize(("advertised_length", "encoding", "reason", "expected_reads"), [
-    (None, None, "response_too_large", 2),
-    ("1", None, "response_too_large", 2),
-    ("257", None, "response_too_large", 0),
-    (None, "gzip", "invalid_response", 0),
-])
+@pytest.mark.parametrize(
+    ("advertised_length", "encoding", "reason", "expected_reads"),
+    [
+        (None, None, "response_too_large", 2),
+        ("1", None, "response_too_large", 2),
+        ("257", None, "response_too_large", 0),
+        (None, "gzip", "invalid_response", 0),
+    ],
+)
 async def test_semantic_post_http_boundary_stops_reading_and_closes_stream(
-    monkeypatch, advertised_length, encoding, reason, expected_reads,
+    monkeypatch,
+    advertised_length,
+    encoding,
+    reason,
+    expected_reads,
 ):
     """Use real HTTPX streaming over controlled transport; no provider is called."""
     limit = 256
@@ -999,7 +1375,10 @@ async def test_semantic_post_http_boundary_stops_reading_and_closes_stream(
 
     monkeypatch.setattr(semantic_post.httpx, "AsyncClient", client_factory)
     result = await semantic_post.apply_semantic_post(
-        markdown=original, manifest=None, job_id="semantic-fixture", settings=_semantic_settings(),
+        markdown=original,
+        manifest=None,
+        job_id="semantic-fixture",
+        settings=_semantic_settings(),
     )
     _assert_semantic_preserved(result, original, reason)
     assert state["closed"] is True
@@ -1032,10 +1411,14 @@ async def test_semantic_post_http_cancellation_closes_response_and_propagates(mo
         return client
 
     monkeypatch.setattr(semantic_post.httpx, "AsyncClient", client_factory)
-    pending = asyncio.create_task(semantic_post.apply_semantic_post(
-        markdown="Keep the original.", manifest=None, job_id="semantic-fixture",
-        settings=_semantic_settings(timeout_ms=5000),
-    ))
+    pending = asyncio.create_task(
+        semantic_post.apply_semantic_post(
+            markdown="Keep the original.",
+            manifest=None,
+            job_id="semantic-fixture",
+            settings=_semantic_settings(timeout_ms=5000),
+        )
+    )
     try:
         await asyncio.wait_for(reading.wait(), 2)
         pending.cancel()
@@ -1086,10 +1469,14 @@ async def test_semantic_post_retains_eof_close_through_repeated_cancellation(mon
         return client
 
     monkeypatch.setattr(semantic_post.httpx, "AsyncClient", client_factory)
-    pending = asyncio.create_task(semantic_post.apply_semantic_post(
-        markdown="Keep the original.", manifest=None, job_id="semantic-fixture",
-        settings=_semantic_settings(timeout_ms=10000),
-    ))
+    pending = asyncio.create_task(
+        semantic_post.apply_semantic_post(
+            markdown="Keep the original.",
+            manifest=None,
+            job_id="semantic-fixture",
+            settings=_semantic_settings(timeout_ms=10000),
+        )
+    )
     try:
         await asyncio.wait_for(closing.wait(), 2)
         assert reached_eof.is_set() and responses[0].is_closed
@@ -1122,10 +1509,16 @@ async def test_semantic_post_deadline_cancels_requester_and_preserves_original()
         finally:
             closed.set()
 
-    result = await asyncio.wait_for(semantic_post.apply_semantic_post(
-        markdown=original, manifest=None, job_id="semantic-fixture",
-        settings=_semantic_settings(timeout_ms=20), requester=never_finish,
-    ), 2)
+    result = await asyncio.wait_for(
+        semantic_post.apply_semantic_post(
+            markdown=original,
+            manifest=None,
+            job_id="semantic-fixture",
+            settings=_semantic_settings(timeout_ms=20),
+            requester=never_finish,
+        ),
+        2,
+    )
     _assert_semantic_preserved(result, original, "request_timeout")
     assert closed.is_set()
 
@@ -1245,19 +1638,27 @@ def test_agent_catalogs_name_only_what_exists(monkeypatch) -> None:
     catalog = json.loads(runner.invoke(mdwb_cli.cli, ["discover", "--no-live", "--json"]).stdout)
     routes = {
         f"{method} {shape(getattr(route, 'path', ''))}"
-        for route in main.app.routes for method in getattr(route, "methods", None) or ()
+        for route in main.app.routes
+        for method in getattr(route, "methods", None) or ()
     }
-    addresses = [*catalog["api"], *(line for group in guide["endpoints"].values() for line in group)]
+    addresses = [
+        *catalog["api"],
+        *(line for group in guide["endpoints"].values() for line in group),
+    ]
     assert [line for line in addresses if shape(line) not in routes] == []
 
     for line in guide["cli"]:
         words = shlex.split(line)[1:]
-        command = words[:next((at for at, word in enumerate(words) if word[0] in "<[(-"), len(words))]
+        command = words[
+            : next((at for at, word in enumerate(words) if word[0] in "<[(-"), len(words))
+        ]
         choices = command.pop().split("|") if "|" in command[-1] else [None]
         for choice in choices:
             shown = runner.invoke(mdwb_cli.cli, [*command, *([choice] if choice else []), "--help"])
             assert shown.exit_code == 0, line
-            assert [flag for flag in re.findall(r"--[a-z][a-z0-9-]*", line) if flag not in shown.output] == [], line
+            assert [
+                flag for flag in re.findall(r"--[a-z][a-z0-9-]*", line) if flag not in shown.output
+            ] == [], line
 
 
 def test_cli_crawl_help_works() -> None:
@@ -1302,7 +1703,9 @@ def test_cli_slo_help_works() -> None:
 
 @pytest.mark.asyncio
 async def test_crawl_orchestrator_expands_persisted_links_and_serves_status(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    client: TestClient,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """CrawlOrchestrator must read canonical list[dict] links.json and expand depth-1 pages."""
@@ -1446,8 +1849,14 @@ async def test_registered_crawl_captures_owned_child_jobs(tmp_path, monkeypatch)
 
     async def capture(*, job_id, url, store, config=None, request=None):
         captured.append((url, current_owner()))
-        result = await _fake_runner(job_id=job_id, url=url, store=store, config=config, request=request)
-        links = [{"href": "/article#notes"}, {"href": "https://other.example/skip"}] if url == seed else []
+        result = await _fake_runner(
+            job_id=job_id, url=url, store=store, config=config, request=request
+        )
+        links = (
+            [{"href": "/article#notes"}, {"href": "https://other.example/skip"}]
+            if url == seed
+            else []
+        )
         store.write_links(job_id=job_id, links=links)
         return result
 
@@ -1523,7 +1932,9 @@ async def test_cancel_crawl_drains_active_child_and_retains_its_result(tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_crawl_cancellation_during_admission_cancels_acknowledged_child(tmp_path, monkeypatch):
+async def test_crawl_cancellation_during_admission_cancels_acknowledged_child(
+    tmp_path, monkeypatch
+):
     import asyncio
 
     from app.crawler import CrawlConfig, CrawlOrchestrator, submit_and_wait_for_job
@@ -1745,9 +2156,11 @@ async def test_crawl_cancel_api_enforces_owner_and_cancels_child(tmp_path, monke
                 headers={api.settings.API_KEY_HEADER: foreign},
             )
             assert refused.status_code == 404
-            assert (await client.get(
-                f"/crawl/{crawl_id}", headers={api.settings.API_KEY_HEADER: foreign}
-            )).status_code == 404
+            assert (
+                await client.get(
+                    f"/crawl/{crawl_id}", headers={api.settings.API_KEY_HEADER: foreign}
+                )
+            ).status_code == 404
             current = await client.get(f"/crawl/{crawl_id}", headers=headers)
             assert current.status_code == 200 and current.json()["status"] == "running"
             stopped = await client.post(f"/crawl/{crawl_id}/cancel", headers=headers)
@@ -1818,7 +2231,9 @@ async def test_application_shutdown_drains_crawler_before_manager_and_store(monk
 @pytest.mark.parametrize("timed_out", [False, True])
 @pytest.mark.parametrize("interrupt_drain", [False, True])
 async def test_application_shutdown_keeps_store_open_until_interrupted_cleanup_drains(
-    monkeypatch, timed_out, interrupt_drain,
+    monkeypatch,
+    timed_out,
+    interrupt_drain,
 ):
     import asyncio
     from app import main as api

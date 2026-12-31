@@ -1,4 +1,5 @@
 """Exercise portable capture evidence through the public CLI."""
+
 import hashlib
 import io
 import json
@@ -21,25 +22,45 @@ from scripts.mdwb_cli import cli
 def retained_capture(tmp_path):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "db.sqlite"))
     job = "original"
-    paths = store.allocate_run(job_id=job, url="https://original.invalid", started_at=datetime.now(timezone.utc))
+    paths = store.allocate_run(
+        job_id=job, url="https://original.invalid", started_at=datetime.now(timezone.utc)
+    )
     tiles = []
     for i, color in enumerate(("red", "blue")):
         encoded = io.BytesIO()
         Image.new("RGB", (80, 50), color).save(encoded, format="PNG")
         data = encoded.getvalue()
-        tiles.append(TileSlice(
-            index=i, png_bytes=data, sha256=hashlib.sha256(data).hexdigest(),
-            width=80, height=50, scale=1, source_y_offset=i * 50, viewport_y_offset=i * 50,
-            overlap_px=0, top_overlap_sha256=None, bottom_overlap_sha256=None,
-            source_width=120, source_height=200, source_crop_x=10, source_crop_y=i * 50,
-            seam_top_hash=f"seam-{i}", coordinate_space="Screenshot pixels",
-        ))
+        tiles.append(
+            TileSlice(
+                index=i,
+                png_bytes=data,
+                sha256=hashlib.sha256(data).hexdigest(),
+                width=80,
+                height=50,
+                scale=1,
+                source_y_offset=i * 50,
+                viewport_y_offset=i * 50,
+                overlap_px=0,
+                top_overlap_sha256=None,
+                bottom_overlap_sha256=None,
+                source_width=120,
+                source_height=200,
+                source_crop_x=10,
+                source_crop_y=i * 50,
+                seam_top_hash=f"seam-{i}",
+                coordinate_space="Screenshot pixels",
+            )
+        )
     store.write_tiles(job_id=job, tiles=tiles)
     store.write_markdown(job_id=job, content="# Original output", index_sections=False)
     store.write_links(job_id=job, links=[])
     paths.dom_snapshot_path.write_text("<title>Original</title>")
     paths.dom_overlay_path.write_text("[]")
-    manifest = {"url": "https://original.invalid", "tiles_total": 2, "artifact_sha256": store.capture_file_hashes(job)}
+    manifest = {
+        "url": "https://original.invalid",
+        "tiles_total": 2,
+        "artifact_sha256": store.capture_file_hashes(job),
+    }
     store.write_manifest(job_id=job, manifest=manifest)
     try:
         yield store, job, paths
@@ -52,7 +73,9 @@ def test_streamed_tile_provenance_is_downloadable_and_replayable(retained_captur
 
     store, job, _ = retained_capture
     digest = store.read_manifest(job)["artifact_sha256"]["tiles.manifest.jsonl"]
-    entry = next(item for item in store.inventory_artifacts(job)["files"] if item["kind"] == "tile_manifest")
+    entry = next(
+        item for item in store.inventory_artifacts(job)["files"] if item["kind"] == "tile_manifest"
+    )
     assert entry["url"] == f"/jobs/{job}/artifact/tiles.manifest.jsonl"
     data = store.resolve_artifact(job, entry["path"]).read_bytes()
     assert hashlib.sha256(data).hexdigest() == digest == entry["sha256"]
@@ -65,7 +88,11 @@ def test_streamed_tile_provenance_is_downloadable_and_replayable(retained_captur
     assert any(row["path"] == entry["path"] and row["sha256"] == digest for row in compact["files"])
     capture = store.load_bundle(store.build_bundle(job_id=job), replay_pixels=True)
     tile = _ArchivedTile.model_validate(capture["tiles"][1]).restore(1, capture["pixels"])
-    assert (tile.source_width, tile.source_height, tile.source_crop_box) == (120, 200, (10, 50, 80, 50))
+    assert (tile.source_width, tile.source_height, tile.source_crop_box) == (
+        120,
+        200,
+        (10, 50, 80, 50),
+    )
     assert tile.seam_top_hash == "seam-1" and tile.coordinate_space == "Screenshot pixels"
 
 
@@ -90,10 +117,18 @@ def test_tile_stream_must_match_published_order_and_hashes(retained_capture, cas
         store.load_bundle(store.build_bundle(job_id=job, include_tiles=False))
 
 
-@pytest.mark.parametrize("damaged", [
-    None, "out.md", "links.json", "artifact/artifacts.json", "artifact/dom.html", "artifact/dom_overlay.json",
-    "tiles.manifest.jsonl",
-])
+@pytest.mark.parametrize(
+    "damaged",
+    [
+        None,
+        "out.md",
+        "links.json",
+        "artifact/artifacts.json",
+        "artifact/dom.html",
+        "artifact/dom_overlay.json",
+        "tiles.manifest.jsonl",
+    ],
+)
 def test_verify_downloaded_evidence(retained_capture, damaged):
     store, job, paths = retained_capture
     if damaged:
@@ -112,7 +147,9 @@ def test_verify_downloaded_evidence(retained_capture, damaged):
 
 
 @pytest.mark.parametrize("include_tiles", [False, True])
-def test_changed_capture_never_replaces_last_good_archive(retained_capture, monkeypatch, include_tiles):
+def test_changed_capture_never_replaces_last_good_archive(
+    retained_capture, monkeypatch, include_tiles
+):
     store, job, paths = retained_capture
     archive = store.build_bundle(job_id=job, include_tiles=include_tiles)
     previous = archive.read_bytes()
@@ -144,16 +181,19 @@ def test_full_and_compact_bundles_distinguish_missing_from_omitted_tiles(retaine
         store.load_bundle(archive, require_tiles=True)
 
 
-@pytest.mark.parametrize(("case", "error"), [
-    ("legacy", None),
-    ("cross-root", "multiple capture roots"),
-    ("duplicate-member", "Duplicate bundle member"),
-    ("duplicate-field", "Duplicate JSON field"),
-    ("wrong-path", "tile order or path"),
-    ("wrong-index", "tile order or path"),
-    ("extra-pixels", "undeclared screenshot tiles"),
-    ("trailing-archive", "after bundle end"),
-])
+@pytest.mark.parametrize(
+    ("case", "error"),
+    [
+        ("legacy", None),
+        ("cross-root", "multiple capture roots"),
+        ("duplicate-member", "Duplicate bundle member"),
+        ("duplicate-field", "Duplicate JSON field"),
+        ("wrong-path", "tile order or path"),
+        ("wrong-index", "tile order or path"),
+        ("extra-pixels", "undeclared screenshot tiles"),
+        ("trailing-archive", "after bundle end"),
+    ],
+)
 def test_external_bundles_bind_each_declared_tile_once(tmp_path, case, error):
     pixels = b"retained bytes"
     tile = "artifact/tiles/tile_0000.png"
@@ -162,7 +202,9 @@ def test_external_bundles_bind_each_declared_tile_once(tmp_path, case, error):
         row["path"] = "out.md"
     if case == "wrong-index":
         row["index"] = 2
-    manifest = b'{"tiles_total":1}' if case != "duplicate-field" else b'{"tiles_total":2,"tiles_total":1}'
+    manifest = (
+        b'{"tiles_total":1}' if case != "duplicate-field" else b'{"tiles_total":2,"tiles_total":1}'
+    )
     files = [
         ("run/manifest.json", manifest),
         ("other/out.md" if case == "cross-root" else "run/out.md", pixels),
@@ -191,16 +233,23 @@ def test_external_bundles_bind_each_declared_tile_once(tmp_path, case, error):
             Store.load_bundle(path, require_tiles=True)
 
 
-@pytest.mark.parametrize("case", ["ok", "corrupt-png", "not-png", "failed-inference", "input-as-output"])
-def test_replay_bundle_uses_retained_pixels_and_preserves_input(retained_capture, tmp_path, monkeypatch, case):
+@pytest.mark.parametrize(
+    "case", ["ok", "corrupt-png", "not-png", "failed-inference", "input-as-output"]
+)
+def test_replay_bundle_uses_retained_pixels_and_preserves_input(
+    retained_capture, tmp_path, monkeypatch, case
+):
     from app import bundle_replay
     from app.settings import get_settings
 
     # Run the regular focr adapter and its subprocess protocol. Return a tile's
     # encoded byte digest as text, so swapped/omitted images are observable.
     import sys
+
     binary = tmp_path / "focr"
-    binary.write_text(f"#!{sys.executable}\n" + """
+    binary.write_text(
+        f"#!{sys.executable}\n"
+        + """
 import hashlib, json, os, sys
 from pathlib import Path
 if sys.argv[1:] == ["--version"]:
@@ -213,7 +262,8 @@ if os.environ["REPLAY_CASE"] == "failed-inference":
     sys.exit(3)
 rows = [{"image": name, "ok": True, "markdown": "Pixel " + hashlib.sha256(Path(name).read_bytes()).hexdigest()} for name in reversed(names)]
 print(json.dumps({"schema_version": 1, "command": "ocr-batch", "count": len(names), "results": rows}))
-""")
+"""
+    )
     binary.chmod(0o700)
     store, job, paths = retained_capture
     hashes = [row["sha256"] for row in store.read_artifacts(job)]
@@ -238,14 +288,24 @@ print(json.dumps({"schema_version": 1, "command": "ocr-batch", "count": len(name
     monkeypatch.setenv("REPLAY_MARKER", str(marker))
     settings = get_settings()
     local = replace(
-        settings, ocr=replace(settings.ocr, focr_executable=str(binary)),
+        settings,
+        ocr=replace(settings.ocr, focr_executable=str(binary)),
         storage=replace(settings.storage, db_path=tmp_path / "capacity.db"),
     )
     monkeypatch.setattr(bundle_replay, "get_settings", lambda: local)
-    result = CliRunner().invoke(cli, [
-        "jobs", "replay", "bundle", str(archive), "--out", str(archive if case == "input-as-output" else out),
-        "--model", "installed-model",
-    ])
+    result = CliRunner().invoke(
+        cli,
+        [
+            "jobs",
+            "replay",
+            "bundle",
+            str(archive),
+            "--out",
+            str(archive if case == "input-as-output" else out),
+            "--model",
+            "installed-model",
+        ],
+    )
     assert archive.read_bytes() == original
     if case != "ok":
         assert result.exit_code == 1, (result.output, result.exception)
@@ -256,7 +316,10 @@ print(json.dumps({"schema_version": 1, "command": "ocr-batch", "count": len(name
     receipt = json.loads(result.output)
     assert receipt["backend"] == "focr" and receipt["model"] == "installed-model"
     assert receipt["tile_sha256"] == hashes
-    assert receipt["tile_manifest_sha256"] == hashlib.sha256(paths.tile_manifest_path.read_bytes()).hexdigest()
+    assert (
+        receipt["tile_manifest_sha256"]
+        == hashlib.sha256(paths.tile_manifest_path.read_bytes()).hexdigest()
+    )
     text = out.read_text()
     assert text.index("Pixel " + hashes[0]) < text.index("Pixel " + hashes[1])
     assert "tile_0000" in text and "tile_0001" in text and "Original output" not in text
@@ -273,16 +336,27 @@ def test_offline_cpu_replay_reads_verified_pixels_in_order(retained_capture, tmp
     tiles = []
     for index, label in enumerate(("Invoice number 7359", "The total is 483 dollars")):
         page = Image.new("RGB", (720, 160), "white")
-        ImageDraw.Draw(page).text((32, 36), label, font=ImageFont.load_default(size=36), fill="black")
+        ImageDraw.Draw(page).text(
+            (32, 36), label, font=ImageFont.load_default(size=36), fill="black"
+        )
         encoded = io.BytesIO()
         page.save(encoded, format="PNG")
         data = encoded.getvalue()
-        tiles.append(TileSlice(
-            index=index, png_bytes=data, sha256=hashlib.sha256(data).hexdigest(),
-            width=page.width, height=page.height, scale=1, source_y_offset=index * page.height,
-            viewport_y_offset=index * page.height, overlap_px=0,
-            top_overlap_sha256=None, bottom_overlap_sha256=None,
-        ))
+        tiles.append(
+            TileSlice(
+                index=index,
+                png_bytes=data,
+                sha256=hashlib.sha256(data).hexdigest(),
+                width=page.width,
+                height=page.height,
+                scale=1,
+                source_y_offset=index * page.height,
+                viewport_y_offset=index * page.height,
+                overlap_px=0,
+                top_overlap_sha256=None,
+                bottom_overlap_sha256=None,
+            )
+        )
     store.write_tiles(job_id=job, tiles=tiles)
     manifest = store.read_manifest(job)
     manifest.update(artifact_sha256=store.capture_file_hashes(job), ocr_policy="gpt-6-luna")
@@ -315,21 +389,31 @@ def test_offline_cpu_replay_reads_verified_pixels_in_order(retained_capture, tmp
         assert len(inference["recognizer_sha256"]) == 64
         fingerprints.add(inference["recognizer_sha256"])
         text = out.read_text()
-        assert text.index("tile_0000") < text.index("7359") < text.index("tile_0001") < text.index("483 dollars")
+        assert (
+            text.index("tile_0000")
+            < text.index("7359")
+            < text.index("tile_0001")
+            < text.index("483 dollars")
+        )
         assert "Original output" not in text
         assert receipt["markdown_sha256"] == hashlib.sha256(out.read_bytes()).hexdigest()
     assert len(fingerprints) == 1
 
 
-@pytest.mark.parametrize(("backend", "options", "message"), [
-    ("auto", ["--ocr-policy", "gpt-6-luna"], "Offline replay requires"),
-    ("auto", ["--ocr-policy", "tesseract", "--model", "got-ocr2"], "--model"),
-    ("auto", ["--ocr-policy", "tesseract"], "Tesseract executable unavailable"),
-    ("focr", ["--ocr-policy", "tesseract"], "local focr captures only"),
-    ("tesseract", ["--ocr-policy", "focr"], "local tesseract captures only"),
-    ("tesseract", ["--model", "got-ocr2"], "--model"),
-])
-def test_offline_replay_fails_closed(retained_capture, tmp_path, monkeypatch, backend, options, message):
+@pytest.mark.parametrize(
+    ("backend", "options", "message"),
+    [
+        ("auto", ["--ocr-policy", "gpt-6-luna"], "Offline replay requires"),
+        ("auto", ["--ocr-policy", "tesseract", "--model", "got-ocr2"], "--model"),
+        ("auto", ["--ocr-policy", "tesseract"], "Tesseract executable unavailable"),
+        ("focr", ["--ocr-policy", "tesseract"], "local focr captures only"),
+        ("tesseract", ["--ocr-policy", "focr"], "local tesseract captures only"),
+        ("tesseract", ["--model", "got-ocr2"], "--model"),
+    ],
+)
+def test_offline_replay_fails_closed(
+    retained_capture, tmp_path, monkeypatch, backend, options, message
+):
     from app import bundle_replay
     from app.settings import get_settings
 
@@ -344,8 +428,17 @@ def test_offline_replay_fails_closed(retained_capture, tmp_path, monkeypatch, ba
         storage=replace(settings.storage, db_path=tmp_path / "capacity.db"),
     )
     monkeypatch.setattr(bundle_replay, "get_settings", lambda: local)
-    result = CliRunner().invoke(cli, [
-        "jobs", "replay", "bundle", str(archive), "--out", str(out), *options,
-    ])
+    result = CliRunner().invoke(
+        cli,
+        [
+            "jobs",
+            "replay",
+            "bundle",
+            str(archive),
+            "--out",
+            str(out),
+            *options,
+        ],
+    )
     assert result.exit_code == 1 and message in result.output, (result.output, result.exception)
     assert out.read_text() == "prior output"

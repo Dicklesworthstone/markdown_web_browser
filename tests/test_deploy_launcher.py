@@ -14,10 +14,13 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE_MANIFESTS = (
-    "configmap.yaml", "redis.yaml", "deployment.yaml", "deployment-worker.yaml",
+    "configmap.yaml",
+    "redis.yaml",
+    "deployment.yaml",
+    "deployment-worker.yaml",
     "service.yaml",
 )
-COMMAND_STUB = r'''
+COMMAND_STUB = r"""
 import json
 import os
 import sys
@@ -41,7 +44,7 @@ if name == "kubectl":
     elif args[:3] == ["rollout", "status", "deployment/mdwb-worker"]:
         if os.environ.get("MDWB_LAUNCHER_TEST_ROLLOUT_FAIL"):
             sys.exit(1)
-'''
+"""
 
 
 @pytest.fixture
@@ -94,8 +97,13 @@ def launcher(tmp_path):
 @pytest.mark.parametrize("action", ["deploy", "update"])
 def test_launcher_uses_durable_core_and_same_selected_image_for_api_and_worker(launcher, action):
     result, calls, _ = launcher(
-        "--registry", "registry.example:5000/team", "--tag", "v1.2.3",
-        "--namespace", "capture-prod", action,
+        "--registry",
+        "registry.example:5000/team",
+        "--tag",
+        "v1.2.3",
+        "--namespace",
+        "capture-prod",
+        action,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     render_call = next(call for call in calls if call[:2] == ["kubectl", "kustomize"])
@@ -103,8 +111,10 @@ def test_launcher_uses_durable_core_and_same_selected_image_for_api_and_worker(l
     overlay = yaml.safe_load((directory / "kustomization.yaml").read_text())
     assert overlay["namespace"] == "capture-prod"
     assert set(overlay["resources"]) == set(CORE_MANIFESTS)
-    assert all((directory / name).read_bytes() == (ROOT / "k8s" / name).read_bytes()
-               for name in CORE_MANIFESTS)
+    assert all(
+        (directory / name).read_bytes() == (ROOT / "k8s" / name).read_bytes()
+        for name in CORE_MANIFESTS
+    )
     image = "registry.example:5000/team/markdown-web-browser:v1.2.3"
     selected = {}
     for entry in overlay["patches"]:
@@ -114,8 +124,14 @@ def test_launcher_uses_durable_core_and_same_selected_image_for_api_and_worker(l
     assert selected == {"mdwb-web": ("web", image), "mdwb-worker": ("worker", image)}
     assert ["docker", "build", "--platform", "linux/amd64", "-t", image, "."] in calls
     assert ["docker", "push", image] in calls
-    assert ["kubectl", "apply", "-f", str(directory / "rendered.yaml"),
-            "-n", "capture-prod"] in calls
+    assert [
+        "kubectl",
+        "apply",
+        "-f",
+        str(directory / "rendered.yaml"),
+        "-n",
+        "capture-prod",
+    ] in calls
     rollouts = [call[3] for call in calls if call[:3] == ["kubectl", "rollout", "status"]]
     assert rollouts == ["deployment/mdwb-redis", "deployment/mdwb-worker", "deployment/mdwb-web"]
     assert calls.index(render_call) < next(i for i, call in enumerate(calls) if call[0] == "docker")
@@ -123,7 +139,8 @@ def test_launcher_uses_durable_core_and_same_selected_image_for_api_and_worker(l
 
 @pytest.mark.parametrize("node_rows", ["", "a\tlinux\tamd64\nb\tlinux\tamd64", "a\tlinux\tarm64"])
 def test_launcher_rejects_missing_ambiguous_or_incompatible_storage_node_before_mutation(
-    launcher, node_rows,
+    launcher,
+    node_rows,
 ):
     result, calls, _ = launcher("deploy", overrides={"MDWB_LAUNCHER_TEST_NODES": node_rows})
     assert result.returncode != 0
@@ -131,12 +148,16 @@ def test_launcher_rejects_missing_ambiguous_or_incompatible_storage_node_before_
     assert calls and all(call[:2] == ["kubectl", "get"] for call in calls)
 
 
-@pytest.mark.parametrize("override", [
-    {"MDWB_LAUNCHER_TEST_MISSING": "WEBHOOK_SECRET "},
-    {"MDWB_LAUNCHER_TEST_PVC": "ReadWriteMany"},
-])
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"MDWB_LAUNCHER_TEST_MISSING": "WEBHOOK_SECRET "},
+        {"MDWB_LAUNCHER_TEST_PVC": "ReadWriteMany"},
+    ],
+)
 def test_launcher_rejects_missing_secret_or_incompatible_existing_claim_before_mutation(
-    launcher, override,
+    launcher,
+    override,
 ):
     result, calls, _ = launcher("deploy", overrides=override)
     assert result.returncode != 0
@@ -161,6 +182,7 @@ def test_compose_update_dry_run_does_not_build_push_or_restart(launcher):
 def test_failed_worker_rollout_does_not_report_success(launcher):
     result, calls, _ = launcher("deploy", overrides={"MDWB_LAUNCHER_TEST_ROLLOUT_FAIL": "1"})
     assert result.returncode != 0
-    assert not any(call[:4] == ["kubectl", "rollout", "status", "deployment/mdwb-web"]
-                   for call in calls)
+    assert not any(
+        call[:4] == ["kubectl", "rollout", "status", "deployment/mdwb-web"] for call in calls
+    )
     assert "Deployment Complete!" not in result.stdout

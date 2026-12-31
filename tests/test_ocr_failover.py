@@ -281,11 +281,17 @@ async def test_preview_reset_discards_failed_backend_chunks_before_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     settings = get_settings()
-    settings = replace(settings, ocr=replace(
-        settings.ocr, server_url="https://remote.example.com/api",
-        local_url="http://localhost:8001/v1", model="glm-ocr",
-        min_concurrency=1, max_concurrency=1,
-    ))
+    settings = replace(
+        settings,
+        ocr=replace(
+            settings.ocr,
+            server_url="https://remote.example.com/api",
+            local_url="http://localhost:8001/v1",
+            model="glm-ocr",
+            min_concurrency=1,
+            max_concurrency=1,
+        ),
+    )
     monkeypatch.setattr("app.ocr_client.get_host_capabilities", _cpu_snapshot)
     _mock_local_service_status(monkeypatch, healthy=True, status_code=200)
 
@@ -320,22 +326,31 @@ async def test_preview_reset_discards_failed_backend_chunks_before_fallback(
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         result = await submit_tiles(
             requests=[OCRRequest(f"source-{i}", str(i).encode()) for i in range(3)],
-            settings=settings, client=client,
+            settings=settings,
+            client=client,
             on_preview=lambda event, payload: events.append((event, payload.copy())),
         )
 
     assert [event for event, _ in events] == [
-        "markdown-reset", "markdown-chunk", "markdown-reset",
-        "markdown-chunk", "markdown-chunk", "markdown-chunk",
+        "markdown-reset",
+        "markdown-chunk",
+        "markdown-reset",
+        "markdown-chunk",
+        "markdown-chunk",
+        "markdown-chunk",
     ]
     assert events[1][1]["markdown"] == "local source 0"
     resets = [payload for event, payload in events if event == "markdown-reset"]
     assert [payload["backend_attempt"] for payload in resets] == [1, 2]
     assert [payload["backend_id"] for payload in resets] == [
-        "glm-ocr-local-openai", "glm-ocr-remote-openai",
+        "glm-ocr-local-openai",
+        "glm-ocr-remote-openai",
     ]
-    winning = [payload for event, payload in events if event == "markdown-chunk"
-               and payload["backend_attempt"] == 2]
+    winning = [
+        payload
+        for event, payload in events
+        if event == "markdown-chunk" and payload["backend_attempt"] == 2
+    ]
     assert [payload["request_index"] for payload in winning] == [0, 1, 2]
     assert [payload["tile_id"] for payload in winning] == ["source-0", "source-1", "source-2"]
     assert attempted.count(("local", 1)) == 3
@@ -345,16 +360,24 @@ async def test_preview_reset_discards_failed_backend_chunks_before_fallback(
 @pytest.mark.parametrize("failed_event", ["markdown-reset", "markdown-chunk"])
 @pytest.mark.parametrize("error_type", [RuntimeError, asyncio.CancelledError])
 async def test_preview_publication_failure_never_retries_provider_or_marks_circuit_failed(
-    monkeypatch: pytest.MonkeyPatch, failed_event: str, error_type: type[BaseException],
+    monkeypatch: pytest.MonkeyPatch,
+    failed_event: str,
+    error_type: type[BaseException],
 ) -> None:
     from app.ocr_client import OCRPreviewError
 
     settings = get_settings()
-    settings = replace(settings, ocr=replace(
-        settings.ocr, server_url="https://remote.example.com/api",
-        local_url="http://localhost:8001/v1", model="glm-ocr",
-        min_concurrency=1, max_concurrency=1,
-    ))
+    settings = replace(
+        settings,
+        ocr=replace(
+            settings.ocr,
+            server_url="https://remote.example.com/api",
+            local_url="http://localhost:8001/v1",
+            model="glm-ocr",
+            min_concurrency=1,
+            max_concurrency=1,
+        ),
+    )
     monkeypatch.setattr("app.ocr_client.get_host_capabilities", _cpu_snapshot)
     _mock_local_service_status(monkeypatch, healthy=True, status_code=200)
     attempted = []
@@ -375,7 +398,9 @@ async def test_preview_publication_failure_never_retries_provider_or_marks_circu
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         with pytest.raises(OCRPreviewError, match="publication failed") as failure:
             await submit_tiles(
-                requests=[OCRRequest("source", b"source")], settings=settings, client=client,
+                requests=[OCRRequest("source", b"source")],
+                settings=settings,
+                client=client,
                 on_preview=preview,
             )
     assert isinstance(failure.value.__cause__, error_type)
@@ -383,15 +408,21 @@ async def test_preview_publication_failure_never_retries_provider_or_marks_circu
 
 
 async def test_incomplete_local_transcription_fails_over_without_publishing_bad_tile(
-    tmp_path, monkeypatch,
+    tmp_path,
+    monkeypatch,
 ) -> None:
     settings = get_settings()
     settings = replace(
         settings,
         storage=replace(settings.storage, db_path=tmp_path / "runs.db"),
-        ocr=replace(settings.ocr, server_url="https://remote.example/api",
-                    local_url="http://localhost:8001/v1", model="glm-ocr",
-                    min_concurrency=1, max_concurrency=1),
+        ocr=replace(
+            settings.ocr,
+            server_url="https://remote.example/api",
+            local_url="http://localhost:8001/v1",
+            model="glm-ocr",
+            min_concurrency=1,
+            max_concurrency=1,
+        ),
     )
     monkeypatch.setattr("app.ocr_client.get_host_capabilities", _cpu_snapshot)
     _mock_local_service_status(monkeypatch, healthy=True, status_code=200)
@@ -411,17 +442,27 @@ async def test_incomplete_local_transcription_fails_over_without_publishing_bad_
         index = int(base64.b64decode(encoded))
         attempts.append((backend, index))
         incomplete = backend == "local" and index == 1
-        return httpx.Response(200, json={
-            "choices": [{
-                "finish_reason": "length" if incomplete else "stop",
-                "message": {"content": "discarded partial" if incomplete else f"{backend} page {index}"},
-            }],
-        })
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "length" if incomplete else "stop",
+                        "message": {
+                            "content": "discarded partial"
+                            if incomplete
+                            else f"{backend} page {index}"
+                        },
+                    }
+                ],
+            },
+        )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         result = await submit_tiles(
             requests=[OCRRequest(str(i), str(i).encode()) for i in range(3)],
-            settings=settings, client=client,
+            settings=settings,
+            client=client,
             on_preview=lambda event, data: previews.append((event, data.copy())),
             on_progress=lambda done, total: progress.append((done, total)),
         )
@@ -429,8 +470,12 @@ async def test_incomplete_local_transcription_fails_over_without_publishing_bad_
     assert result.markdown_chunks == [f"remote page {i}" for i in range(3)]
     assert all(data.get("markdown") != "discarded partial" for _, data in previews)
     assert [event for event, _ in previews] == [
-        "markdown-reset", "markdown-chunk", "markdown-reset",
-        "markdown-chunk", "markdown-chunk", "markdown-chunk",
+        "markdown-reset",
+        "markdown-chunk",
+        "markdown-reset",
+        "markdown-chunk",
+        "markdown-chunk",
+        "markdown-chunk",
     ]
     assert [done for done, _ in progress] == sorted(done for done, _ in progress)
     assert progress[-1] == (3, 3) and progress.count((3, 3)) == 1
@@ -443,7 +488,11 @@ async def test_incomplete_local_transcription_fails_over_without_publishing_bad_
     "bad_output",
     [
         {"choices": [{"finish_reason": "length", "message": {"content": "Truncated total 123"}}]},
-        {"choices": [{"finish_reason": "stop", "message": {"content": "Partial", "refusal": "No"}}]},
+        {
+            "choices": [
+                {"finish_reason": "stop", "message": {"content": "Partial", "refusal": "No"}}
+            ]
+        },
         {"markdown": None},
     ],
 )
@@ -461,9 +510,16 @@ async def test_invalid_ocr_cannot_finish_or_poison_capture_cache(bad_output, tmp
     settings = get_settings()
     settings = replace(
         settings,
-        storage=replace(settings.storage, db_path=tmp_path / "runs.db", cache_root=tmp_path / "cache"),
-        ocr=replace(settings.ocr, server_url="https://ocr.example/v1", local_url=None,
-                    min_concurrency=1, max_concurrency=1),
+        storage=replace(
+            settings.storage, db_path=tmp_path / "runs.db", cache_root=tmp_path / "cache"
+        ),
+        ocr=replace(
+            settings.ocr,
+            server_url="https://ocr.example/v1",
+            local_url=None,
+            min_concurrency=1,
+            max_concurrency=1,
+        ),
     )
     monkeypatch.setattr(jobs, "global_settings", settings)
     store = Store(StorageConfig(settings.storage.cache_root, settings.storage.db_path))
@@ -483,13 +539,21 @@ async def test_invalid_ocr_cannot_finish_or_poison_capture_cache(bad_output, tmp
     def handle(request):
         nonlocal provider_calls
         provider_calls += 1
-        return httpx.Response(200, json=bad_output if provider_calls == 1 else {
-            "choices": [{"finish_reason": "stop", "message": {"content": "# Invoice\n\nTotal 123.45"}}],
-        })
+        return httpx.Response(
+            200,
+            json=bad_output
+            if provider_calls == 1
+            else {
+                "choices": [
+                    {"finish_reason": "stop", "message": {"content": "# Invoice\n\nTotal 123.45"}}
+                ],
+            },
+        )
 
     monkeypatch.setattr(jobs, "capture_tiles", capture)
     try:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+
             async def transcribe(**kwargs):
                 return await submit_tiles(client=client, **kwargs)
 

@@ -19,9 +19,18 @@ import zstandard as zstd
 
 from app.store import (
     CAPTURE_ADMISSION_RESULT_MAX_BYTES,
-    CaptureAdmission, CaptureAdmissionConflict, CaptureAdmissionGone, CaptureAdmissionRecord,
-    CaptureDispatch, CaptureSourceCheckpoint, DispatchCapacityError, LinkRecord, OCRTileCheckpoint, RunRecord,
-    StorageConfig, Store,
+    CaptureAdmission,
+    CaptureAdmissionConflict,
+    CaptureAdmissionGone,
+    CaptureAdmissionRecord,
+    CaptureDispatch,
+    CaptureSourceCheckpoint,
+    DispatchCapacityError,
+    LinkRecord,
+    OCRTileCheckpoint,
+    RunRecord,
+    StorageConfig,
+    Store,
     _build_runtime_cache_key,
 )
 from app.tiler import TileSlice
@@ -58,7 +67,8 @@ async def test_run_pages_count_without_loading_history_and_keep_filters(tmp_path
                     RunRecord(
                         id=f"{owner}-{index:04d}",
                         url=(
-                            "https://example.com/literal%_needle" if index == 5
+                            "https://example.com/literal%_needle"
+                            if index == 5
                             else f"https://example.com/CAPTURE/{index}"
                         ),
                         owner_key=owner,
@@ -78,8 +88,14 @@ async def test_run_pages_count_without_loading_history_and_keep_filters(tmp_path
 
     event.listen(RunRecord, "load", on_load)
     options = dict(
-        owner="other-owner", enforce_owner=True, state="DONE", profile_id="main",
-        tag="quote'and%_", cache_hit=False, limit=7, offset=14,
+        owner="other-owner",
+        enforce_owner=True,
+        state="DONE",
+        profile_id="main",
+        tag="quote'and%_",
+        cache_hit=False,
+        limit=7,
+        offset=14,
     )
 
     async def listing(**filters):
@@ -132,22 +148,34 @@ async def test_async_cache_metrics_use_completion_ttl_and_real_artifacts(tmp_pat
             "failed": {"status": "FAILED"},
         }.items():
             values = dict(
-                id=name, url=f"https://example.com/{name}", started_at=now,
-                finished_at=now, status="DONE", cache_key=name,
-                manifest_path=str(manifest), cache_path=str(tmp_path),
+                id=name,
+                url=f"https://example.com/{name}",
+                started_at=now,
+                finished_at=now,
+                status="DONE",
+                cache_key=name,
+                manifest_path=str(manifest),
+                cache_path=str(tmp_path),
             )
             session.add(RunRecord.model_validate({**values, **changes}))
         session.commit()
     expected = {
-        "entries": 1, "hits": 1, "misses": 8, "invalidated": 1,
-        "ttl_seconds": 86400, "enabled": True,
+        "entries": 1,
+        "hits": 1,
+        "misses": 8,
+        "invalidated": 1,
+        "ttl_seconds": 86400,
+        "enabled": True,
     }
     try:
         assert await store.acache_stats() == expected
         assert store.cache_stats() == expected
         store.cache_ttl_hours = -1
         assert await store.acache_stats() == {
-            **expected, "entries": 0, "ttl_seconds": 0, "enabled": False,
+            **expected,
+            "entries": 0,
+            "ttl_seconds": 0,
+            "enabled": False,
         }
     finally:
         await store.aclose()
@@ -188,7 +216,9 @@ async def test_cancelled_artifact_reads_keep_io_admission_until_thread_exits(tmp
         assert calls == ["first", "second"]
     finally:
         release.set()
-        await asyncio.gather(first, *([second] if second is not None else []), return_exceptions=True)
+        await asyncio.gather(
+            first, *([second] if second is not None else []), return_exceptions=True
+        )
         await store.aclose()
 
 
@@ -202,14 +232,19 @@ def test_bundle_refresh_includes_exports_created_after_first_download(tmp_path):
     store.write_manifest(job_id="exported", manifest={"job_id": "exported", "tiles_total": 0})
     store.update_status(job_id="exported", status="DONE")
     archive = store.resolve_artifact("exported", "bundle.tar.zst")
-    assert not any(row["path"].startswith("exports/") for row in store.load_bundle(archive)["files"])
+    assert not any(
+        row["path"].startswith("exports/") for row in store.load_bundle(archive)["files"]
+    )
     exported = paths.root / "exports" / "source-hash" / "out.html"
     exported.parent.mkdir(parents=True)
     exported.write_text("<!doctype html><h1>Captured article</h1>", encoding="utf-8")
     os.utime(archive, ns=(1, 1))
     refreshed = store.resolve_artifact("exported", "bundle.tar.zst")
     assert refreshed == archive
-    assert any(row["path"] == "exports/source-hash/out.html" for row in store.load_bundle(refreshed)["files"])
+    assert any(
+        row["path"] == "exports/source-hash/out.html"
+        for row in store.load_bundle(refreshed)["files"]
+    )
 
 
 def test_bundle_refresh_detects_atomic_export_published_during_compression(tmp_path, monkeypatch):
@@ -226,7 +261,10 @@ def test_bundle_refresh_detects_atomic_export_published_during_compression(tmp_p
     destination.parent.mkdir(parents=True)
     prepared = tmp_path / "prepared-export"
     prepared.mkdir()
-    for name, content in (("out.html", "<!doctype html><h1>Late export</h1>"), ("receipt.json", "{}")):
+    for name, content in (
+        ("out.html", "<!doctype html><h1>Late export</h1>"),
+        ("receipt.json", "{}"),
+    ):
         path = prepared / name
         path.write_text(content, encoding="utf-8")
         os.utime(path, ns=(1, 1))
@@ -359,9 +397,12 @@ def test_empty_global_feed_is_read_only_and_keeps_epoch_after_first_event(tmp_pa
                 epoch, sequence, entries = first
                 assert sequence == 0 and entries == []
                 if owner is not None:
-                    assert writer.execute(
-                        "SELECT count(*) FROM event_cursors WHERE scope_key = ?", (owner,)
-                    ).fetchone()[0] == 0
+                    assert (
+                        writer.execute(
+                            "SELECT count(*) FROM event_cursors WHERE scope_key = ?", (owner,)
+                        ).fetchone()[0]
+                        == 0
+                    )
             finally:
                 writer.rollback()
 
@@ -547,26 +588,45 @@ def _capture_admission_identity(*, key: str = "one-client-request") -> CaptureAd
 
 
 def _reserve_capture_admission(
-    store: Store, *, job_id: str = "admitted", owner: str | None = "alice",
-    admission: CaptureAdmission | None = None, result: dict[str, Any] | None = None,
-    snapshot: dict[str, Any] | None = None, limit: int = 1000, backend: str = "local",
+    store: Store,
+    *,
+    job_id: str = "admitted",
+    owner: str | None = "alice",
+    admission: CaptureAdmission | None = None,
+    result: dict[str, Any] | None = None,
+    snapshot: dict[str, Any] | None = None,
+    limit: int = 1000,
+    backend: str = "local",
 ) -> bool:
     request = JobCreateRequest(
-        url="https://example.com/idempotent#route", tags=["retained"], reuse_cache=False,
+        url="https://example.com/idempotent#route",
+        tags=["retained"],
+        reuse_cache=False,
     ).model_dump(mode="json")
     return store.reserve_dispatch(
-        job_id=job_id, owner=owner, request=request, cache_key=f"admission-{job_id}",
-        snapshot=snapshot if snapshot is not None else {
-            "id": job_id, "url": request["url"], "state": "QUEUED",
+        job_id=job_id,
+        owner=owner,
+        request=request,
+        cache_key=f"admission-{job_id}",
+        snapshot=snapshot
+        if snapshot is not None
+        else {
+            "id": job_id,
+            "url": request["url"],
+            "state": "QUEUED",
         },
-        limit=limit, backend=backend, admission=admission or _capture_admission_identity(),
+        limit=limit,
+        backend=backend,
+        admission=admission or _capture_admission_identity(),
         admission_result={} if result is None else result,
     )
 
 
 @pytest.mark.parametrize("owner", ["alice", None])
 @pytest.mark.parametrize("backend", ["local", "redis"])
-def test_capture_admission_survives_restart_and_replays_one_immutable_result(tmp_path, owner, backend):
+def test_capture_admission_survives_restart_and_replays_one_immutable_result(
+    tmp_path, owner, backend
+):
     store = _storage(tmp_path)
     admission = _capture_admission_identity()
     metadata: dict[str, Any] = {"new_job_id": "admitted", "nested": {"values": ["saved"]}}
@@ -591,7 +651,12 @@ def test_capture_admission_survives_restart_and_replays_one_immutable_result(tmp
         assert restored is not None and restored.result == expected
         snapshot: dict[str, Any] = {}
         assert not _reserve_capture_admission(
-            reopened, owner=owner, backend=backend, result=expected, snapshot=snapshot, limit=0,
+            reopened,
+            owner=owner,
+            backend=backend,
+            result=expected,
+            snapshot=snapshot,
+            limit=0,
         )
         assert snapshot == {"manifest_path": manifest_path, "state": "QUEUED"}
         assert reopened.read_job_events("admitted", owner=owner) == events
@@ -619,7 +684,9 @@ def test_capture_admission_serializes_competing_store_instances(tmp_path, same_j
         ready.wait(timeout=10)
         try:
             return _reserve_capture_admission(
-                stores[index], job_id="shared" if same_job else f"candidate-{index}", admission=admission,
+                stores[index],
+                job_id="shared" if same_job else f"candidate-{index}",
+                admission=admission,
             )
         except CaptureAdmissionConflict:
             return "conflict"
@@ -675,8 +742,11 @@ def test_capture_admission_conflicts_do_not_allocate_or_overwrite(tmp_path, chan
                 store.fetch_capture_admission(owner="alice", admission=conflicting)
         with pytest.raises(CaptureAdmissionConflict):
             _reserve_capture_admission(
-                store, job_id="other" if changed == "target" else "admitted",
-                admission=conflicting, result={"changed": True} if changed == "metadata" else {}, limit=0,
+                store,
+                job_id="other" if changed == "target" else "admitted",
+                admission=conflicting,
+                result={"changed": True} if changed == "metadata" else {},
+                limit=0,
             )
         assert store.fetch_run("other") is None
         receipt = store.fetch_capture_admission(owner="alice", admission=admission)
@@ -698,7 +768,9 @@ def test_capture_admission_terminal_target_remains_consumed(tmp_path, status):
             run.finished_at = datetime.now(timezone.utc)
             session.add(run)
             session.commit()
-        receipt = store.fetch_capture_admission(owner="alice", admission=_capture_admission_identity())
+        receipt = store.fetch_capture_admission(
+            owner="alice", admission=_capture_admission_identity()
+        )
         assert receipt is not None and receipt.job_id == "admitted"
         snapshot: dict[str, Any] = {}
         assert not _reserve_capture_admission(store, snapshot=snapshot, limit=0)
@@ -728,16 +800,24 @@ def test_capture_admission_deletion_retains_a_tombstone_across_restart(tmp_path)
             _reserve_capture_admission(reopened, job_id="replacement")
         assert reopened.fetch_run("replacement") is None
         assert _reserve_capture_admission(
-            reopened, job_id="explicit-new-request", admission=_capture_admission_identity(key="another key"),
+            reopened,
+            job_id="explicit-new-request",
+            admission=_capture_admission_identity(key="another key"),
         )
     finally:
         reopened.engine.dispose()
 
 
-@pytest.mark.parametrize("owner,damage", [
-    ("alice", "missing_grant"), ("alice", "foreign_grant"), (None, "foreign_grant"),
-    ("alice", "run_owner"), (None, "run_owner"),
-])
+@pytest.mark.parametrize(
+    "owner,damage",
+    [
+        ("alice", "missing_grant"),
+        ("alice", "foreign_grant"),
+        (None, "foreign_grant"),
+        ("alice", "run_owner"),
+        (None, "run_owner"),
+    ],
+)
 def test_capture_admission_refuses_revoked_or_reassigned_target(tmp_path, owner, damage):
     from app.auth import ResourceOwner
 
@@ -792,7 +872,9 @@ def test_capture_admission_capacity_failure_does_not_consume_a_key(tmp_path):
         store.engine.dispose()
 
 
-def test_capture_admission_event_failure_rolls_back_receipt_run_dispatch_and_grant(tmp_path, monkeypatch):
+def test_capture_admission_event_failure_rolls_back_receipt_run_dispatch_and_grant(
+    tmp_path, monkeypatch
+):
     from app.auth import ResourceOwner
 
     store = _storage(tmp_path)
@@ -821,10 +903,15 @@ def test_capture_admission_event_failure_rolls_back_receipt_run_dispatch_and_gra
         store.engine.dispose()
 
 
-@pytest.mark.parametrize("field,value", [
-    ("key_sha256", "a" * 63), ("key_sha256", "A" * 64),
-    ("request_sha256", "g" * 64), ("operation", "unknown"),
-])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("key_sha256", "a" * 63),
+        ("key_sha256", "A" * 64),
+        ("request_sha256", "g" * 64),
+        ("operation", "unknown"),
+    ],
+)
 def test_capture_admission_rejects_invalid_identity_before_writing(tmp_path, field, value):
     store = _storage(tmp_path)
     admission = replace(_capture_admission_identity(), **{field: value})
@@ -840,17 +927,26 @@ def test_capture_admission_rejects_invalid_identity_before_writing(tmp_path, fie
         store.engine.dispose()
 
 
-@pytest.mark.parametrize("result", [
-    {"new_job_id": "another-target"}, {"number": float("nan")}, {"nested": {1: "not a JSON key"}},
-    {"text": "x" * CAPTURE_ADMISSION_RESULT_MAX_BYTES}, {"text": "\ud800"},
-])
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"new_job_id": "another-target"},
+        {"number": float("nan")},
+        {"nested": {1: "not a JSON key"}},
+        {"text": "x" * CAPTURE_ADMISSION_RESULT_MAX_BYTES},
+        {"text": "\ud800"},
+    ],
+)
 def test_capture_admission_rejects_invalid_or_oversized_result_before_writing(tmp_path, result):
     store = _storage(tmp_path)
     try:
         with pytest.raises(ValueError):
             _reserve_capture_admission(store, result=result)
         assert store.fetch_run("admitted") is None
-        assert store.fetch_capture_admission(owner="alice", admission=_capture_admission_identity()) is None
+        assert (
+            store.fetch_capture_admission(owner="alice", admission=_capture_admission_identity())
+            is None
+        )
     finally:
         store.engine.dispose()
 
@@ -866,7 +962,10 @@ def test_capture_admission_damaged_receipt_is_not_an_unused_key(tmp_path, damage
                 row.owner_key = "another-owner"
             else:
                 row.result_json = (
-                    b"[]" if damage == "digest" else b"xx" if damage == "invalid_json"
+                    b"[]"
+                    if damage == "digest"
+                    else b"xx"
+                    if damage == "invalid_json"
                     else b" " * (CAPTURE_ADMISSION_RESULT_MAX_BYTES + 1)
                 )
                 row.result_size = len(row.result_json)
@@ -889,13 +988,18 @@ def test_capture_admission_cannot_retroactively_claim_an_existing_target(tmp_pat
         _reserve_capture_dispatch(store, "admitted")
         with pytest.raises(CaptureAdmissionConflict):
             _reserve_capture_admission(store)
-        assert store.fetch_capture_admission(owner="alice", admission=_capture_admission_identity()) is None
+        assert (
+            store.fetch_capture_admission(owner="alice", admission=_capture_admission_identity())
+            is None
+        )
         assert len(store.read_job_events("admitted", owner="alice")) == 1
     finally:
         store.engine.dispose()
 
 
-def _capture_checkpoint_fixture(store: Store, *, backend: str = "local", profile_id=None, owner="alice"):
+def _capture_checkpoint_fixture(
+    store: Store, *, backend: str = "local", profile_id=None, owner="alice"
+):
     import pyvips
 
     from app.capture import CaptureManifest, CaptureResult, ScrollPolicy, SweepStats
@@ -903,39 +1007,67 @@ def _capture_checkpoint_fixture(store: Store, *, backend: str = "local", profile
     from app.tiler import _slice_sync
 
     request = JobCreateRequest(
-        url="https://example.com/article#original", profile_id=profile_id, reuse_cache=False,
+        url="https://example.com/article#original",
+        profile_id=profile_id,
+        reuse_cache=False,
     ).model_dump(mode="json")
     identity = {
-        "schema_version": 1, "request": request,
-        "capture_cache_seed": "b" * 64, "capture_cache_key": "c" * 64,
+        "schema_version": 1,
+        "request": request,
+        "capture_cache_seed": "b" * 64,
+        "capture_cache_key": "c" * 64,
         "profile_state_sha256": "a" * 64 if profile_id else None,
     }
     store.reserve_dispatch(
-        job_id="checkpoint", owner=owner, request=request, cache_key="c" * 64,
+        job_id="checkpoint",
+        owner=owner,
+        request=request,
+        cache_key="c" * 64,
         snapshot={"id": "checkpoint", "url": request["url"], "state": "QUEUED"},
-        limit=10, backend=backend,
+        limit=10,
+        backend=backend,
     )
     assert store.claim_dispatch(
-        job_id="checkpoint", owner=owner, request=request,
-        recover_interrupted=False, expected_backend=backend,
+        job_id="checkpoint",
+        owner=owner,
+        request=request,
+        recover_interrupted=False,
+        expected_backend=backend,
     )
     image = (pyvips.Image.black(160, 250, bands=3) + [17, 34, 51]).cast("uchar")
     tiles = _slice_sync(image.pngsave_buffer(), 32, 0, 0, 160, 1)
     manifest = CaptureManifest(
-        url=request["url"], cft_label="controlled-fixture", cft_version="chrome-130.0.6723.69",
-        playwright_channel="chromium", playwright_version="1.51.0", browser_transport="cdp",
-        screenshot_style_hash="d" * 64, viewport_width=160, viewport_height=250,
-        device_scale_factor=1, long_side_px=160, capture_ms=12, tiles_total=len(tiles),
+        url=request["url"],
+        cft_label="controlled-fixture",
+        cft_version="chrome-130.0.6723.69",
+        playwright_channel="chromium",
+        playwright_version="1.51.0",
+        browser_transport="cdp",
+        screenshot_style_hash="d" * 64,
+        viewport_width=160,
+        viewport_height=250,
+        device_scale_factor=1,
+        long_side_px=160,
+        capture_ms=12,
+        tiles_total=len(tiles),
         scroll_policy=ScrollPolicy(0, 10, 32, 218),
-        sweep_stats=SweepStats(1, 250, 0, 0, 1, 1.0), user_agent="controlled-fixture",
-        shrink_retry_limit=2, blocklist_version="test", blocklist_hits={},
+        sweep_stats=SweepStats(1, 250, 0, 0, 1, 1.0),
+        user_agent="controlled-fixture",
+        shrink_retry_limit=2,
+        blocklist_version="test",
+        blocklist_hits={},
         warnings=[CaptureWarningEntry("retained", "Source warning", 1, 1)],
-        overlap_match_ratio=1.0, validation_failures=[], profile_id=profile_id,
-        profile_state_sha256=identity["profile_state_sha256"], request_options=request,
+        overlap_match_ratio=1.0,
+        validation_failures=[],
+        profile_id=profile_id,
+        profile_state_sha256=identity["profile_state_sha256"],
+        request_options=request,
         source_metadata={"title": "Original article"},
     )
     capture = CaptureResult(
-        tiles=tiles, manifest=manifest, abandoned_tiles=[replace(tiles[0], index=5)],
+        tiles=tiles,
+        manifest=manifest,
+        abandoned_tiles=[replace(tiles[0], index=5)],
         dom_snapshot=b"<html><a href='/source'>Original article</a></html>",
         dom_overlay=[{"href": "/source", "text": "Original article", "y": 21.5}],
         document_url="https://example.com/final/article#original",
@@ -945,31 +1077,49 @@ def _capture_checkpoint_fixture(store: Store, *, backend: str = "local", profile
 
 def _ocr_checkpoint_fixture(store, *, owner="alice", backend="local", markdown="Captured text"):
     request, identity, capture = _capture_checkpoint_fixture(store, owner=owner, backend=backend)
-    digest = store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
+    digest = store.write_capture_source(
+        job_id="checkpoint", capture=capture, request_identity=identity
+    )
     key = {
-        "job_id": "checkpoint", "owner": owner, "source_sha256": digest,
-        "tile_index": 0, "tile_sha256": capture.tiles[0].sha256, "request_sha256": "e" * 64,
+        "job_id": "checkpoint",
+        "owner": owner,
+        "source_sha256": digest,
+        "tile_index": 0,
+        "tile_sha256": capture.tiles[0].sha256,
+        "request_sha256": "e" * 64,
     }
     result = {
         "markdown": markdown,
         "telemetry": {
-            "tile_ids": ("checkpoint-tile-0000",), "latency_ms": 12,
-            "status_code": 200, "request_id": "original-request", "payload_bytes": 321,
-            "attempts": 2, "requested_model": "requested-model", "served_model": None,
-            "usage": {"input_tokens": 7, "output_tokens": 5}, "reused": False,
+            "tile_ids": ("checkpoint-tile-0000",),
+            "latency_ms": 12,
+            "status_code": 200,
+            "request_id": "original-request",
+            "payload_bytes": 321,
+            "attempts": 2,
+            "requested_model": "requested-model",
+            "served_model": None,
+            "usage": {"input_tokens": 7, "output_tokens": 5},
+            "reused": False,
         },
-        "served_model": "requested-model", "prompt_template": "generic-ocr",
+        "served_model": "requested-model",
+        "prompt_template": "generic-ocr",
     }
     return request, capture, key, result
 
 
 @pytest.mark.parametrize("backend", ["local", "redis"])
 @pytest.mark.parametrize("owner", ["alice", None])
-async def test_ocr_tile_checkpoint_survives_restart_without_preview_truncation(tmp_path, backend, owner):
+async def test_ocr_tile_checkpoint_survives_restart_without_preview_truncation(
+    tmp_path, backend, owner
+):
     store = _storage(tmp_path)
     markdown = "# Complete OCR\n" + "Long retained text: λ文字.\n" * 1000
     request, capture, key, result = _ocr_checkpoint_fixture(
-        store, owner=owner, backend=backend, markdown=markdown,
+        store,
+        owner=owner,
+        backend=backend,
+        markdown=markdown,
     )
     assert store.read_ocr_tile_checkpoint(**key) is None
     store.write_ocr_tile_checkpoint(**key, result=result)
@@ -980,8 +1130,11 @@ async def test_ocr_tile_checkpoint_survives_restart_without_preview_truncation(t
     reopened = Store(store.config)
     try:
         assert reopened.claim_dispatch(
-            job_id="checkpoint", owner=owner, request=request,
-            recover_interrupted=True, expected_backend=backend,
+            job_id="checkpoint",
+            owner=owner,
+            request=request,
+            recover_interrupted=True,
+            expected_backend=backend,
         )
         current = reopened.fetch_run("checkpoint")
         assert current is not None and current.cache_path != original_root
@@ -994,16 +1147,29 @@ async def test_ocr_tile_checkpoint_survives_restart_without_preview_truncation(t
         restored["telemetry"]["usage"]["input_tokens"] = 999
         assert reopened.read_ocr_tile_checkpoint(**key) == expected
         # A different request fingerprint or tile is a miss, never borrowed output.
-        assert reopened.read_ocr_tile_checkpoint(
-            job_id=key["job_id"], owner=owner, source_sha256=key["source_sha256"],
-            tile_index=0, tile_sha256=capture.tiles[0].sha256, request_sha256="f" * 64,
-        ) is None
+        assert (
+            reopened.read_ocr_tile_checkpoint(
+                job_id=key["job_id"],
+                owner=owner,
+                source_sha256=key["source_sha256"],
+                tile_index=0,
+                tile_sha256=capture.tiles[0].sha256,
+                request_sha256="f" * 64,
+            )
+            is None
+        )
         assert len(capture.tiles) > 1
-        assert reopened.read_ocr_tile_checkpoint(
-            job_id=key["job_id"], owner=owner, source_sha256=key["source_sha256"],
-            tile_index=1, tile_sha256=capture.tiles[1].sha256,
-            request_sha256=key["request_sha256"],
-        ) is None
+        assert (
+            reopened.read_ocr_tile_checkpoint(
+                job_id=key["job_id"],
+                owner=owner,
+                source_sha256=key["source_sha256"],
+                tile_index=1,
+                tile_sha256=capture.tiles[1].sha256,
+                request_sha256=key["request_sha256"],
+            )
+            is None
+        )
         with reopened.session() as session:
             rows = session.exec(select(OCRTileCheckpoint)).all()
             assert len(rows) == 1
@@ -1021,7 +1187,10 @@ async def test_ocr_tile_checkpoint_publication_is_idempotent_and_immutable(tmp_p
     try:
         # Concurrent identical successful receipts must converge on one row.
         with ThreadPoolExecutor(max_workers=2) as workers:
-            futures = [workers.submit(store.write_ocr_tile_checkpoint, **key, result=result) for _ in range(2)]
+            futures = [
+                workers.submit(store.write_ocr_tile_checkpoint, **key, result=result)
+                for _ in range(2)
+            ]
             for future in futures:
                 future.result(timeout=10)
         store.write_ocr_tile_checkpoint(**key, result=dict(reversed(list(result.items()))))
@@ -1035,7 +1204,9 @@ async def test_ocr_tile_checkpoint_publication_is_idempotent_and_immutable(tmp_p
         await store.aclose()
 
 
-@pytest.mark.parametrize("mismatch", ["foreign_owner", "anonymous_owner", "missing_grant", "changed_grant"])
+@pytest.mark.parametrize(
+    "mismatch", ["foreign_owner", "anonymous_owner", "missing_grant", "changed_grant"]
+)
 async def test_ocr_tile_checkpoint_rechecks_ownership_on_every_operation(tmp_path, mismatch):
     from app.auth import ResourceOwner
 
@@ -1063,14 +1234,18 @@ async def test_ocr_tile_checkpoint_rechecks_ownership_on_every_operation(tmp_pat
         await store.aclose()
 
 
-@pytest.mark.parametrize("mismatch", ["source", "tile", "tile_index", "descriptor", "cancelled", "terminal"])
+@pytest.mark.parametrize(
+    "mismatch", ["source", "tile", "tile_index", "descriptor", "cancelled", "terminal"]
+)
 async def test_ocr_tile_checkpoint_rechecks_source_and_publication_intent(tmp_path, mismatch):
     store = _storage(tmp_path)
     _, _, key, result = _ocr_checkpoint_fixture(store)
     try:
         store.write_ocr_tile_checkpoint(**key, result=result)
         if mismatch in {"source", "tile", "tile_index"}:
-            field = {"source": "source_sha256", "tile": "tile_sha256", "tile_index": "tile_index"}[mismatch]
+            field = {"source": "source_sha256", "tile": "tile_sha256", "tile_index": "tile_index"}[
+                mismatch
+            ]
             key[field] = 999 if mismatch == "tile_index" else "f" * 64
         elif mismatch == "descriptor":
             with store.session() as session:
@@ -1079,7 +1254,9 @@ async def test_ocr_tile_checkpoint_rechecks_source_and_publication_intent(tmp_pa
                 path = store.config.cache_root / checkpoint.artifact_root / "capture.json"
             path.write_bytes(path.read_bytes() + b" ")
         elif mismatch == "cancelled":
-            assert store.request_dispatch_cancel(job_id="checkpoint", owner="alice", reason="User cancelled")
+            assert store.request_dispatch_cancel(
+                job_id="checkpoint", owner="alice", reason="User cancelled"
+            )
         else:
             with store.session() as session:
                 run = session.get(RunRecord, "checkpoint")
@@ -1102,7 +1279,9 @@ async def test_ocr_tile_checkpoint_rechecks_source_and_publication_intent(tmp_pa
         await store.aclose()
 
 
-@pytest.mark.parametrize("corruption", ["digest", "invalid_json", "size", "text_blob", "owner", "tile"])
+@pytest.mark.parametrize(
+    "corruption", ["digest", "invalid_json", "size", "text_blob", "owner", "tile"]
+)
 async def test_ocr_tile_checkpoint_corruption_is_not_a_cache_miss(tmp_path, corruption):
     from sqlalchemy import event
 
@@ -1142,13 +1321,18 @@ async def test_ocr_tile_checkpoint_corruption_is_not_a_cache_miss(tmp_path, corr
         with pytest.raises(ValueError):
             store.write_ocr_tile_checkpoint(**key, result=result)
         if corruption in {"size", "text_blob", "owner", "tile"}:
-            assert not any(query.startswith("SELECT result_json FROM ocr_tile_checkpoints") for query in queries)
+            assert not any(
+                query.startswith("SELECT result_json FROM ocr_tile_checkpoints")
+                for query in queries
+            )
     finally:
         event.remove(store.engine, "before_cursor_execute", observe)
         await store.aclose()
 
 
-async def test_ocr_tile_checkpoint_failed_commit_rolls_back_the_entire_receipt(tmp_path, monkeypatch):
+async def test_ocr_tile_checkpoint_failed_commit_rolls_back_the_entire_receipt(
+    tmp_path, monkeypatch
+):
     store = _storage(tmp_path)
     _, _, key, result = _ocr_checkpoint_fixture(store)
     original_commit = Session.commit
@@ -1165,15 +1349,21 @@ async def test_ocr_tile_checkpoint_failed_commit_rolls_back_the_entire_receipt(t
             with pytest.raises(OSError, match="before OCR commit"):
                 store.write_ocr_tile_checkpoint(**key, result=result)
         assert store.read_ocr_tile_checkpoint(**key) is None
-        assert store.capture_source_digest(job_id="checkpoint", owner="alice") == key["source_sha256"]
+        assert (
+            store.capture_source_digest(job_id="checkpoint", owner="alice") == key["source_sha256"]
+        )
         store.write_ocr_tile_checkpoint(**key, result=result)
         assert store.read_ocr_tile_checkpoint(**key) == json.loads(json.dumps(result))
     finally:
         await store.aclose()
 
 
-@pytest.mark.parametrize("malformation", ["utf8_size", "reused", "bool_attempts", "failed_response", "foreign_tile"])
-async def test_ocr_tile_checkpoint_rejects_incomplete_or_oversize_results(tmp_path, monkeypatch, malformation):
+@pytest.mark.parametrize(
+    "malformation", ["utf8_size", "reused", "bool_attempts", "failed_response", "foreign_tile"]
+)
+async def test_ocr_tile_checkpoint_rejects_incomplete_or_oversize_results(
+    tmp_path, monkeypatch, malformation
+):
     store = _storage(tmp_path)
     _, _, key, result = _ocr_checkpoint_fixture(store)
     try:
@@ -1197,7 +1387,9 @@ async def test_ocr_tile_checkpoint_rejects_incomplete_or_oversize_results(tmp_pa
         await store.aclose()
 
 
-async def test_ocr_tile_checkpoint_deletion_removes_receipts_without_removing_source_files(tmp_path):
+async def test_ocr_tile_checkpoint_deletion_removes_receipts_without_removing_source_files(
+    tmp_path,
+):
     store = _storage(tmp_path)
     _, _, key, result = _ocr_checkpoint_fixture(store)
     try:
@@ -1224,22 +1416,29 @@ async def test_capture_source_survives_reopen_and_fresh_attempt_paths(tmp_path, 
     assert original is not None
     original_root = Path(original.cache_path)
     digest = store.write_capture_source(
-        job_id="checkpoint", capture=capture, request_identity=identity,
+        job_id="checkpoint",
+        capture=capture,
+        request_identity=identity,
     )
     assert len(digest) == 64
     await store.aclose()
     reopened = Store(store.config)
     try:
         assert reopened.claim_dispatch(
-            job_id="checkpoint", owner="alice", request=request,
-            recover_interrupted=True, expected_backend=backend,
+            job_id="checkpoint",
+            owner="alice",
+            request=request,
+            recover_interrupted=True,
+            expected_backend=backend,
         )
         current = reopened.fetch_run("checkpoint")
         assert current is not None and Path(current.cache_path) != original_root
         assert reopened.has_capture_source(job_id="checkpoint", owner="alice")
         assert reopened.capture_source_digest(job_id="checkpoint", owner="alice") == digest
         restored = reopened.read_capture_source(
-            job_id="checkpoint", request_identity=identity, owner="alice",
+            job_id="checkpoint",
+            request_identity=identity,
+            owner="alice",
         )
         assert restored is not None and asdict(restored) == asdict(capture)
         assert list(original_root.glob("capture-source/*/capture.json"))
@@ -1248,7 +1447,9 @@ async def test_capture_source_survives_reopen_and_fresh_attempt_paths(tmp_path, 
         restored.manifest.warnings[0].message = "changed by OCR"
         restored.dom_overlay[0]["text"] = "changed by DOM assist"
         again = reopened.read_capture_source(
-            job_id="checkpoint", request_identity=identity, owner="alice",
+            job_id="checkpoint",
+            request_identity=identity,
+            owner="alice",
         )
         assert again is not None and asdict(again) == asdict(capture)
     finally:
@@ -1259,19 +1460,28 @@ async def test_capture_source_rejects_changed_request_owner_url_and_profile(tmp_
     store = _storage(tmp_path)
     request, identity, capture = _capture_checkpoint_fixture(store, profile_id="browser-login")
     try:
-        assert store.read_capture_source(
-            job_id="checkpoint", request_identity=identity, owner="alice",
-        ) is None
+        assert (
+            store.read_capture_source(
+                job_id="checkpoint",
+                request_identity=identity,
+                owner="alice",
+            )
+            is None
+        )
         mismatched_revision = deepcopy(identity)
         mismatched_revision["profile_state_sha256"] = "e" * 64
         with pytest.raises(ValueError, match="profile revision"):
             store.write_capture_source(
-                job_id="checkpoint", capture=capture, request_identity=mismatched_revision,
+                job_id="checkpoint",
+                capture=capture,
+                request_identity=mismatched_revision,
             )
         store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
         for owner in ("other-owner", None):
             with pytest.raises(KeyError):
-                store.read_capture_source(job_id="checkpoint", request_identity=identity, owner=owner)
+                store.read_capture_source(
+                    job_id="checkpoint", request_identity=identity, owner=owner
+                )
             with pytest.raises(KeyError):
                 store.capture_source_identity(job_id="checkpoint", owner=owner)
         changed = deepcopy(identity)
@@ -1286,7 +1496,9 @@ async def test_capture_source_rejects_changed_request_owner_url_and_profile(tmp_
                 session.add(run)
                 session.commit()
             with pytest.raises(ValueError, match="admitted run"):
-                store.read_capture_source(job_id="checkpoint", request_identity=identity, owner="alice")
+                store.read_capture_source(
+                    job_id="checkpoint", request_identity=identity, owner="alice"
+                )
             with store.session() as session:
                 run = session.get(RunRecord, "checkpoint")
                 assert run is not None
@@ -1343,26 +1555,44 @@ async def test_capture_source_publication_is_atomic_and_immutable(tmp_path, monk
     try:
         monkeypatch.setattr(store, "_sync_capture_source_directory", interrupted_sync)
         with pytest.raises(OSError, match="interrupted"):
-            store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
+            store.write_capture_source(
+                job_id="checkpoint", capture=capture, request_identity=identity
+            )
         unpublished = list(source_parent.glob("*/capture.json"))
         assert len(unpublished) == 1
         assert not store.has_capture_source(job_id="checkpoint", owner="alice")
-        assert store.read_capture_source(
-            job_id="checkpoint", request_identity=identity, owner="alice",
-        ) is None
+        assert (
+            store.read_capture_source(
+                job_id="checkpoint",
+                request_identity=identity,
+                owner="alice",
+            )
+            is None
+        )
         monkeypatch.setattr(store, "_sync_capture_source_directory", original_sync)
-        digest = store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
-        assert store.write_capture_source(
-            job_id="checkpoint", capture=capture, request_identity=identity,
-        ) == digest
+        digest = store.write_capture_source(
+            job_id="checkpoint", capture=capture, request_identity=identity
+        )
+        assert (
+            store.write_capture_source(
+                job_id="checkpoint",
+                capture=capture,
+                request_identity=identity,
+            )
+            == digest
+        )
         assert len(list(source_parent.glob("*/capture.json"))) == 2
         changed = deepcopy(capture)
         changed.dom_snapshot = b"Changed live page must not replace captured evidence"
         with pytest.raises(ValueError, match="cannot be replaced"):
-            store.write_capture_source(job_id="checkpoint", capture=changed, request_identity=identity)
+            store.write_capture_source(
+                job_id="checkpoint", capture=changed, request_identity=identity
+            )
         assert unpublished[0].exists()
         restored = store.read_capture_source(
-            job_id="checkpoint", request_identity=identity, owner="alice",
+            job_id="checkpoint",
+            request_identity=identity,
+            owner="alice",
         )
         assert restored is not None and asdict(restored) == asdict(capture)
     finally:
@@ -1377,7 +1607,9 @@ async def test_capture_source_identity_excludes_credentials_and_verifies_origina
             bad = deepcopy(identity)
             bad["request"][private] = {"cookies": [{"value": "secret-not-to-echo"}]}
             with pytest.raises(ValueError) as failure:
-                store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=bad)
+                store.write_capture_source(
+                    job_id="checkpoint", capture=capture, request_identity=bad
+                )
             assert "secret-not-to-echo" not in str(failure.value)
             assert not store.has_capture_source(job_id="checkpoint", owner="alice")
         store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
@@ -1412,11 +1644,18 @@ async def test_capture_source_publication_requires_the_durable_admission(tmp_pat
         identity["capture_cache_key"] = "f" * 64
     try:
         with pytest.raises(ValueError, match="conflicts with its admission"):
-            store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
+            store.write_capture_source(
+                job_id="checkpoint", capture=capture, request_identity=identity
+            )
         assert not store.has_capture_source(job_id="checkpoint", owner="alice")
-        assert store.read_capture_source(
-            job_id="checkpoint", request_identity=identity, owner="alice",
-        ) is None
+        assert (
+            store.read_capture_source(
+                job_id="checkpoint",
+                request_identity=identity,
+                owner="alice",
+            )
+            is None
+        )
     finally:
         await store.aclose()
 
@@ -1440,7 +1679,9 @@ async def test_capture_source_internal_files_do_not_enter_public_bundles(tmp_pat
             members = _tar_members(archive)
             assert not any("/capture-source" in member for member in members)
             assert any(member.endswith("/dom.html") for member in members)
-            assert any(member.endswith("/tiles/tile_0000.png") for member in members) == include_tiles
+            assert (
+                any(member.endswith("/tiles/tile_0000.png") for member in members) == include_tiles
+            )
         assert store.delete_run("checkpoint")
         with store.session() as session:
             assert session.get(CaptureSourceCheckpoint, "checkpoint") is None
@@ -1462,24 +1703,33 @@ def _reprocess_checkpoint_identity(identity, digest):
 def _reserve_prepared_source(store, prepared, *, backend="local", limit=10):
     identity = prepared.checkpoint.request_identity
     return store.reserve_dispatch(
-        job_id=prepared.run.id, owner=prepared.run.owner_key,
-        request=identity["request"], cache_key=identity["capture_cache_key"],
+        job_id=prepared.run.id,
+        owner=prepared.run.owner_key,
+        request=identity["request"],
+        cache_key=identity["capture_cache_key"],
         snapshot={"id": prepared.run.id, "url": prepared.run.url, "state": "QUEUED"},
-        limit=limit, backend=backend, prepared_source=prepared,
+        limit=limit,
+        backend=backend,
+        prepared_source=prepared,
     )
 
 
 @pytest.mark.parametrize(
-    ("source_status", "backend"), [("DONE", "local"), ("FAILED", "redis"), ("CANCELLED", "local")],
+    ("source_status", "backend"),
+    [("DONE", "local"), ("FAILED", "redis"), ("CANCELLED", "local")],
 )
 async def test_reprocess_source_copy_is_independent_and_survives_recovery_and_purge(
-    tmp_path, source_status, backend,
+    tmp_path,
+    source_status,
+    backend,
 ):
     store = _storage(tmp_path)
     _, identity, capture = _capture_checkpoint_fixture(store, profile_id="expired-login")
     capture.manifest.source_capture_job_id = "checkpoint"
     digest = store.write_capture_source(
-        job_id="checkpoint", capture=capture, request_identity=identity,
+        job_id="checkpoint",
+        capture=capture,
+        request_identity=identity,
     )
     store.update_status(job_id="checkpoint", status=source_status)
     source = store.fetch_run("checkpoint")
@@ -1489,7 +1739,9 @@ async def test_reprocess_source_copy_is_independent_and_survives_recovery_and_pu
     original_output.write_text("Original OCR stays unchanged", encoding="utf-8")
     target_identity = _reprocess_checkpoint_identity(identity, digest)
     prepared = store.prepare_capture_source_admission(
-        job_id="reprocessed", source_job_id="checkpoint", owner="alice",
+        job_id="reprocessed",
+        source_job_id="checkpoint",
+        owner="alice",
         request_identity=target_identity,
     )
     target_root = Path(prepared.run.cache_path)
@@ -1508,7 +1760,10 @@ async def test_reprocess_source_copy_is_independent_and_survives_recovery_and_pu
         if path.is_file():
             copied = target_files / path.relative_to(source_files)
             assert copied.read_bytes() == path.read_bytes()
-            assert (copied.stat().st_dev, copied.stat().st_ino) != (path.stat().st_dev, path.stat().st_ino)
+            assert (copied.stat().st_dev, copied.stat().st_ino) != (
+                path.stat().st_dev,
+                path.stat().st_ino,
+            )
     assert _reserve_prepared_source(store, prepared, backend=backend)
     assert not _reserve_prepared_source(store, prepared, backend=backend)
     # The prepared object remains usable after its SQL counterparts commit.
@@ -1526,19 +1781,29 @@ async def test_reprocess_source_copy_is_independent_and_survives_recovery_and_pu
     await store.aclose()
     reopened = Store(store.config)
     try:
-        assert reopened.capture_source_identity(job_id="reprocessed", owner="alice") == target_identity
-        assert reopened.claim_dispatch(
-            job_id="reprocessed", owner="alice", request=target_identity["request"],
-            recover_interrupted=False, expected_backend=backend,
+        assert (
+            reopened.capture_source_identity(job_id="reprocessed", owner="alice") == target_identity
         )
         assert reopened.claim_dispatch(
-            job_id="reprocessed", owner="alice", request=target_identity["request"],
-            recover_interrupted=True, expected_backend=backend,
+            job_id="reprocessed",
+            owner="alice",
+            request=target_identity["request"],
+            recover_interrupted=False,
+            expected_backend=backend,
+        )
+        assert reopened.claim_dispatch(
+            job_id="reprocessed",
+            owner="alice",
+            request=target_identity["request"],
+            recover_interrupted=True,
+            expected_backend=backend,
         )
         current = reopened.fetch_run("reprocessed")
         assert current is not None and Path(current.cache_path) != target_root
         restored = reopened.read_capture_source(
-            job_id="reprocessed", owner="alice", request_identity=target_identity,
+            job_id="reprocessed",
+            owner="alice",
+            request_identity=target_identity,
         )
         assert restored is not None and asdict(restored) == asdict(capture)
         assert restored.manifest.source_capture_job_id == "checkpoint"
@@ -1553,18 +1818,26 @@ async def test_reprocess_requires_owned_terminal_source_and_valid_public_identit
     _, identity, capture = _capture_checkpoint_fixture(store, profile_id="browser-login")
     try:
         digest = store.write_capture_source(
-            job_id="checkpoint", capture=capture, request_identity=identity,
+            job_id="checkpoint",
+            capture=capture,
+            request_identity=identity,
         )
         target = _reprocess_checkpoint_identity(identity, digest)
         with pytest.raises(ValueError, match="terminal"):
             store.prepare_capture_source_admission(
-                job_id="new", source_job_id="checkpoint", owner="alice", request_identity=target,
+                job_id="new",
+                source_job_id="checkpoint",
+                owner="alice",
+                request_identity=target,
             )
         store.update_status(job_id="checkpoint", status="DONE")
         for owner in (None, "bob"):
             with pytest.raises(KeyError):
                 store.prepare_capture_source_admission(
-                    job_id="new", source_job_id="checkpoint", owner=owner, request_identity=target,
+                    job_id="new",
+                    source_job_id="checkpoint",
+                    owner=owner,
+                    request_identity=target,
                 )
         invalid = [
             {key: value for key, value in target.items() if key != "reprocess_source_sha256"},
@@ -1579,19 +1852,28 @@ async def test_reprocess_requires_owned_terminal_source_and_valid_public_identit
         for options in invalid:
             with pytest.raises(ValueError) as failure:
                 store.prepare_capture_source_admission(
-                    job_id="new", source_job_id="checkpoint", owner="alice", request_identity=options,
+                    job_id="new",
+                    source_job_id="checkpoint",
+                    owner="alice",
+                    request_identity=options,
                 )
             assert "secret-not-to-echo" not in str(failure.value)
         with pytest.raises(ValueError, match="new job ID"):
             store.prepare_capture_source_admission(
-                job_id="checkpoint", source_job_id="checkpoint", owner="alice", request_identity=target,
+                job_id="checkpoint",
+                source_job_id="checkpoint",
+                owner="alice",
+                request_identity=target,
             )
         assert store.fetch_run("new") is None and not store.has_dispatch("new")
         _reserve_capture_dispatch(store, "no-source", backend="local")
         store.update_status(job_id="no-source", status="FAILED")
         with pytest.raises(ValueError, match="published capture source"):
             store.prepare_capture_source_admission(
-                job_id="new", source_job_id="no-source", owner="alice", request_identity=target,
+                job_id="new",
+                source_job_id="no-source",
+                owner="alice",
+                request_identity=target,
             )
     finally:
         await store.aclose()
@@ -1599,14 +1881,20 @@ async def test_reprocess_requires_owned_terminal_source_and_valid_public_identit
 
 @pytest.mark.parametrize("race", ["purge", "owner", "receipt", "capacity", "event_failure"])
 async def test_reprocess_admission_revalidates_source_and_rolls_back_all_metadata(
-    tmp_path, monkeypatch, race,
+    tmp_path,
+    monkeypatch,
+    race,
 ):
     store = _storage(tmp_path)
     _, identity, capture = _capture_checkpoint_fixture(store)
-    digest = store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
+    digest = store.write_capture_source(
+        job_id="checkpoint", capture=capture, request_identity=identity
+    )
     store.update_status(job_id="checkpoint", status="DONE")
     prepared = store.prepare_capture_source_admission(
-        job_id="new", source_job_id="checkpoint", owner="alice",
+        job_id="new",
+        source_job_id="checkpoint",
+        owner="alice",
         request_identity=_reprocess_checkpoint_identity(identity, digest),
     )
     try:
@@ -1626,12 +1914,16 @@ async def test_reprocess_admission_revalidates_source_and_rolls_back_all_metadat
                     session.add(checkpoint)
                 session.commit()
         elif race == "event_failure":
+
             def interrupted_event(*args, **kwargs):
                 raise OSError("interrupted atomic admission")
 
             monkeypatch.setattr(store, "_append_event_in_session", interrupted_event)
         expected = (
-            DispatchCapacityError if race == "capacity" else OSError if race == "event_failure"
+            DispatchCapacityError
+            if race == "capacity"
+            else OSError
+            if race == "event_failure"
             else ValueError
         )
         with pytest.raises(expected):
@@ -1640,7 +1932,9 @@ async def test_reprocess_admission_revalidates_source_and_rolls_back_all_metadat
         assert store.read_job_events("new", owner="alice") == []
         with store.session() as session:
             assert session.get(CaptureSourceCheckpoint, "new") is None
-        assert (store.config.cache_root / prepared.checkpoint.artifact_root / "capture.json").exists()
+        assert (
+            store.config.cache_root / prepared.checkpoint.artifact_root / "capture.json"
+        ).exists()
     finally:
         await store.aclose()
 
@@ -1653,23 +1947,35 @@ async def test_capture_admission_reprocess_rechecks_source_grant_after_copy(tmp_
     try:
         _, identity, capture = _capture_checkpoint_fixture(store)
         digest = store.write_capture_source(
-            job_id="checkpoint", capture=capture, request_identity=identity,
+            job_id="checkpoint",
+            capture=capture,
+            request_identity=identity,
         )
         store.update_status(job_id="checkpoint", status="DONE")
         target_identity = _reprocess_checkpoint_identity(identity, digest)
         prepared = store.prepare_capture_source_admission(
-            job_id="new", source_job_id="checkpoint", owner="alice", request_identity=target_identity,
+            job_id="new",
+            source_job_id="checkpoint",
+            owner="alice",
+            request_identity=target_identity,
         )
         admission = replace(_capture_admission_identity(), operation="reprocess")
 
         def reserve() -> bool:
             return store.reserve_dispatch(
-                job_id="new", owner="alice", request=target_identity["request"],
-                cache_key=target_identity["capture_cache_key"], limit=10, backend="local",
+                job_id="new",
+                owner="alice",
+                request=target_identity["request"],
+                cache_key=target_identity["capture_cache_key"],
+                limit=10,
+                backend="local",
                 snapshot={"id": "new", "url": prepared.run.url, "state": "QUEUED"},
-                prepared_source=prepared, admission=admission,
+                prepared_source=prepared,
+                admission=admission,
                 admission_result={
-                    "original_job_id": "checkpoint", "new_job_id": "new", "url": prepared.run.url,
+                    "original_job_id": "checkpoint",
+                    "new_job_id": "new",
+                    "url": prepared.run.url,
                     "source_checkpoint_sha256": digest,
                 },
             )
@@ -1709,7 +2015,9 @@ async def test_capture_admission_reprocess_rechecks_source_grant_after_copy(tmp_
 async def test_reprocess_copy_must_be_durable_before_any_job_is_admitted(tmp_path, monkeypatch):
     store = _storage(tmp_path)
     _, identity, capture = _capture_checkpoint_fixture(store)
-    digest = store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
+    digest = store.write_capture_source(
+        job_id="checkpoint", capture=capture, request_identity=identity
+    )
     store.update_status(job_id="checkpoint", status="DONE")
 
     def interrupted_sync(path):
@@ -1719,12 +2027,16 @@ async def test_reprocess_copy_must_be_durable_before_any_job_is_admitted(tmp_pat
     try:
         with pytest.raises(OSError, match="durable copy"):
             store.prepare_capture_source_admission(
-                job_id="new", source_job_id="checkpoint", owner="alice",
+                job_id="new",
+                source_job_id="checkpoint",
+                owner="alice",
                 request_identity=_reprocess_checkpoint_identity(identity, digest),
             )
         assert store.fetch_run("new") is None and not store.has_dispatch("new")
         assert store.read_job_events("new", owner="alice") == []
-        restored = store.read_capture_source(job_id="checkpoint", owner="alice", request_identity=identity)
+        restored = store.read_capture_source(
+            job_id="checkpoint", owner="alice", request_identity=identity
+        )
         assert restored is not None and asdict(restored) == asdict(capture)
     finally:
         await store.aclose()
@@ -1733,7 +2045,9 @@ async def test_reprocess_copy_must_be_durable_before_any_job_is_admitted(tmp_pat
 async def test_reprocess_full_durable_queue_rejects_before_copying_source(tmp_path, monkeypatch):
     store = _storage(tmp_path)
     _, identity, capture = _capture_checkpoint_fixture(store)
-    digest = store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
+    digest = store.write_capture_source(
+        job_id="checkpoint", capture=capture, request_identity=identity
+    )
     store.update_status(job_id="checkpoint", status="DONE")
     _reserve_capture_dispatch(store, "queued-elsewhere", backend="redis")
 
@@ -1744,8 +2058,11 @@ async def test_reprocess_full_durable_queue_rejects_before_copying_source(tmp_pa
     try:
         with pytest.raises(DispatchCapacityError):
             store.prepare_capture_source_admission(
-                job_id="new", source_job_id="checkpoint", owner="alice",
-                request_identity=_reprocess_checkpoint_identity(identity, digest), limit=1,
+                job_id="new",
+                source_job_id="checkpoint",
+                owner="alice",
+                request_identity=_reprocess_checkpoint_identity(identity, digest),
+                limit=1,
             )
         assert store.fetch_run("new") is None and not store.has_dispatch("new")
         assert store.read_job_events("new", owner="alice") == []
@@ -1757,17 +2074,24 @@ async def test_reprocess_chain_preserves_the_original_frozen_evidence_digest(tmp
     store = _storage(tmp_path)
     _, identity, capture = _capture_checkpoint_fixture(store)
     capture.manifest.source_capture_job_id = "checkpoint"
-    digest = store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
+    digest = store.write_capture_source(
+        job_id="checkpoint", capture=capture, request_identity=identity
+    )
     store.update_status(job_id="checkpoint", status="DONE")
     previous_job_id = "checkpoint"
     try:
         for job_id in ("first-reprocess", "second-reprocess"):
             identity = _reprocess_checkpoint_identity(identity, digest)
             prepared = store.prepare_capture_source_admission(
-                job_id=job_id, source_job_id=previous_job_id, owner="alice", request_identity=identity,
+                job_id=job_id,
+                source_job_id=previous_job_id,
+                owner="alice",
+                request_identity=identity,
             )
             assert _reserve_prepared_source(store, prepared)
-            restored = store.read_capture_source(job_id=job_id, owner="alice", request_identity=identity)
+            restored = store.read_capture_source(
+                job_id=job_id, owner="alice", request_identity=identity
+            )
             assert restored is not None and asdict(restored) == asdict(capture)
             assert store.capture_source_digest(job_id=job_id, owner="alice") == digest
             store.update_status(job_id=job_id, status="DONE")
@@ -1780,15 +2104,21 @@ async def test_reprocess_chain_preserves_the_original_frozen_evidence_digest(tmp
 
 @pytest.mark.parametrize("corruption", ["missing", "digest", "identity", "marker"])
 async def test_reprocess_dispatch_never_falls_back_when_checkpoint_evidence_is_lost(
-    tmp_path, corruption,
+    tmp_path,
+    corruption,
 ):
     store = _storage(tmp_path)
     _, identity, capture = _capture_checkpoint_fixture(store)
-    digest = store.write_capture_source(job_id="checkpoint", capture=capture, request_identity=identity)
+    digest = store.write_capture_source(
+        job_id="checkpoint", capture=capture, request_identity=identity
+    )
     store.update_status(job_id="checkpoint", status="DONE")
     target_identity = _reprocess_checkpoint_identity(identity, digest)
     prepared = store.prepare_capture_source_admission(
-        job_id="new", source_job_id="checkpoint", owner="alice", request_identity=target_identity,
+        job_id="new",
+        source_job_id="checkpoint",
+        owner="alice",
+        request_identity=target_identity,
     )
     assert _reserve_prepared_source(store, prepared)
     with store.session() as session:
@@ -1817,7 +2147,9 @@ async def test_reprocess_dispatch_never_falls_back_when_checkpoint_evidence_is_l
         with pytest.raises(ValueError):
             reopened.capture_source_identity(job_id="new", owner="alice")
         with pytest.raises(ValueError):
-            reopened.read_capture_source(job_id="new", owner="alice", request_identity=target_identity)
+            reopened.read_capture_source(
+                job_id="new", owner="alice", request_identity=target_identity
+            )
     finally:
         await reopened.aclose()
 
@@ -1827,8 +2159,15 @@ def _save_legacy_vectors(db_path: Path) -> list[tuple]:
     import sqlite_vec
 
     rows = [
-        (f"run-{page}", f"s{part}", part, part + 1, sqlite_vec.serialize_float32([page + 1.0, part] * 768))
-        for page in range(3) for part in range(2)
+        (
+            f"run-{page}",
+            f"s{part}",
+            part,
+            part + 1,
+            sqlite_vec.serialize_float32([page + 1.0, part] * 768),
+        )
+        for page in range(3)
+        for part in range(2)
     ]
     with sqlite3.connect(db_path) as conn:
         conn.enable_load_extension(True)
@@ -1839,7 +2178,8 @@ def _save_legacy_vectors(db_path: Path) -> list[tuple]:
         )
         conn.executemany(
             "INSERT INTO section_embeddings(run_id, section_id, tile_start, tile_end, embedding) "
-            "VALUES (?, ?, ?, ?, ?)", rows,
+            "VALUES (?, ?, ?, ?, ?)",
+            rows,
         )
     return rows
 
@@ -1861,20 +2201,31 @@ def test_parallel_store_startup_shares_one_complete_schema(tmp_path, legacy):
         replica = Store(config)
         try:
             with replica.engine.connect() as conn:
-                assert [tuple(row) for row in conn.exec_driver_sql(
-                    "SELECT * FROM section_embeddings ORDER BY run_id, section_id"
-                )] == vectors
+                assert [
+                    tuple(row)
+                    for row in conn.exec_driver_sql(
+                        "SELECT * FROM section_embeddings ORDER BY run_id, section_id"
+                    )
+                ] == vectors
                 # Finding one page must not read the vectors of all others.
-                assert "idx_section_embeddings_run" in str(conn.exec_driver_sql(
-                    "EXPLAIN QUERY PLAN SELECT embedding FROM section_embeddings WHERE run_id = 'run-1'"
-                ).all())
-                assert conn.exec_driver_sql(
-                    "SELECT name FROM sqlite_master WHERE name LIKE 'section_embeddings_%'"
-                ).all() == []
+                assert "idx_section_embeddings_run" in str(
+                    conn.exec_driver_sql(
+                        "EXPLAIN QUERY PLAN SELECT embedding FROM section_embeddings WHERE run_id = 'run-1'"
+                    ).all()
+                )
+                assert (
+                    conn.exec_driver_sql(
+                        "SELECT name FROM sqlite_master WHERE name LIKE 'section_embeddings_%'"
+                    ).all()
+                    == []
+                )
                 if legacy:
-                    assert conn.exec_driver_sql(
-                        "SELECT is_admin FROM api_keys WHERE id=7"
-                    ).scalar_one() == 0
+                    assert (
+                        conn.exec_driver_sql(
+                            "SELECT is_admin FROM api_keys WHERE id=7"
+                        ).scalar_one()
+                        == 0
+                    )
                 return conn.exec_driver_sql(
                     "SELECT epoch FROM event_cursors WHERE scope_key=''"
                 ).scalar_one()
@@ -1913,9 +2264,12 @@ def test_interrupted_store_bootstrap_rolls_back_and_can_retry(tmp_path, monkeypa
     try:
         assert reopened.pending_dispatches() == []
         with reopened.engine.connect() as conn:
-            assert [tuple(row) for row in conn.exec_driver_sql(
-                "SELECT * FROM section_embeddings ORDER BY run_id, section_id"
-            )] == vectors
+            assert [
+                tuple(row)
+                for row in conn.exec_driver_sql(
+                    "SELECT * FROM section_embeddings ORDER BY run_id, section_id"
+                )
+            ] == vectors
     finally:
         reopened.engine.dispose()
 
@@ -1927,11 +2281,17 @@ def test_dispatch_backend_migrates_existing_table_and_preserves_legacy_rows(tmp_
     # Build the previous schema directly: create_all does not add columns to it.
     SQLModel.metadata.tables["runs"].create(legacy_engine)
     with Session(legacy_engine) as session:
-        session.add(RunRecord(
-            id="legacy", url=options["url"], started_at=datetime.now(timezone.utc),
-            status="CAPTURING", cache_path=str(tmp_path / "legacy"),
-            manifest_path=str(tmp_path / "legacy" / "manifest.json"), owner_key="alice",
-        ))
+        session.add(
+            RunRecord(
+                id="legacy",
+                url=options["url"],
+                started_at=datetime.now(timezone.utc),
+                status="CAPTURING",
+                cache_path=str(tmp_path / "legacy"),
+                manifest_path=str(tmp_path / "legacy" / "manifest.json"),
+                owner_key="alice",
+            )
+        )
         session.commit()
     legacy_engine.dispose()
     with sqlite3.connect(config.db_path) as connection:
@@ -1957,9 +2317,11 @@ def test_dispatch_backend_migrates_existing_table_and_preserves_legacy_rows(tmp_
                 assert dispatch.cache_key == "original-key"
                 assert dispatch.cancel_reason == "operator requested stop"
                 assert dispatch.reprocess_source_sha256 is None
-                columns = session.connection().exec_driver_sql(
-                    "PRAGMA table_info(capture_dispatch)"
-                ).fetchall()
+                columns = (
+                    session.connection()
+                    .exec_driver_sql("PRAGMA table_info(capture_dispatch)")
+                    .fetchall()
+                )
                 backend_columns = [column for column in columns if column[1] == "backend"]
                 assert len(backend_columns) == 1
                 assert backend_columns[0][3:5] == (1, "'redis'")
@@ -1982,18 +2344,28 @@ def test_dispatch_backend_persists_and_stable_id_cannot_switch_executor(tmp_path
         assert reopened.dispatch_backend("missing") is None
         snapshot = {}
         assert not reopened.reserve_dispatch(
-            job_id="stable-child", owner="alice", request=request,
-            cache_key="must-not-replace-original", snapshot=snapshot, limit=0, backend=backend,
+            job_id="stable-child",
+            owner="alice",
+            request=request,
+            cache_key="must-not-replace-original",
+            snapshot=snapshot,
+            limit=0,
+            backend=backend,
         )
         assert snapshot == {"manifest_path": before["manifest_path"], "state": "QUEUED"}
         with pytest.raises(ValueError, match="conflicts"):
             reopened.reserve_dispatch(
-                job_id="stable-child", owner="alice", request=request,
-                cache_key="must-not-replace-original", snapshot={}, limit=1000,
+                job_id="stable-child",
+                owner="alice",
+                request=request,
+                cache_key="must-not-replace-original",
+                snapshot={},
+                limit=1000,
                 backend="redis" if backend == "local" else "local",
             )
         assert reopened.fetch_dispatch("stable-child", owner="alice") == (
-            request, "key-stable-child"
+            request,
+            "key-stable-child",
         )
         retained = reopened.fetch_run("stable-child")
         assert retained is not None
@@ -2033,7 +2405,9 @@ def test_pending_dispatches_isolates_backends_and_bounds_oldest_first_scan(tmp_p
             return [(job_id, "alice", requests[job_id], f"key-{job_id}") for job_id in job_ids]
 
         assert store.pending_dispatches() == expected("redis-old", "redis-active")
-        assert store.pending_dispatches(backend="local") == expected("local-a", "local-b", "local-new")
+        assert store.pending_dispatches(backend="local") == expected(
+            "local-a", "local-b", "local-new"
+        )
         assert store.pending_dispatches(backend="local", limit=1) == expected("local-a")
         assert store.pending_dispatches(backend="local", limit=2) == expected("local-a", "local-b")
         assert store.pending_dispatches(backend="redis", limit=1) == expected("redis-old")
@@ -2048,22 +2422,31 @@ def test_pending_dispatches_isolates_backends_and_bounds_oldest_first_scan(tmp_p
 
 @pytest.mark.parametrize("backend", ["local", "redis"])
 @pytest.mark.parametrize("cancel_requested", [False, True])
-def test_wrong_backend_claim_preserves_active_attempt_and_cancellation(tmp_path, backend, cancel_requested):
+def test_wrong_backend_claim_preserves_active_attempt_and_cancellation(
+    tmp_path, backend, cancel_requested
+):
     store = _storage(tmp_path)
     request = _reserve_capture_dispatch(store, "active", backend=backend)
     try:
         assert store.claim_dispatch(
-            job_id="active", owner="alice", request=request,
-            recover_interrupted=True, expected_backend=backend,
+            job_id="active",
+            owner="alice",
+            request=request,
+            recover_interrupted=True,
+            expected_backend=backend,
         )
         links_path = store.write_links(
             job_id="active", links=[{"href": "https://example.com/source", "text": "Retain me"}]
         )
         markdown_path = store.write_markdown(
-            job_id="active", content="# Partial capture\nRetain this attempt.\n", index_sections=False
+            job_id="active",
+            content="# Partial capture\nRetain this attempt.\n",
+            index_sections=False,
         )
         if cancel_requested:
-            assert store.request_dispatch_cancel(job_id="active", owner="alice", reason="user stopped")
+            assert store.request_dispatch_cancel(
+                job_id="active", owner="alice", reason="user stopped"
+            )
         active = store.fetch_run("active")
         assert active is not None
         before = active.model_dump()
@@ -2078,8 +2461,11 @@ def test_wrong_backend_claim_preserves_active_attempt_and_cancellation(tmp_path,
         wrong_backend = "redis" if backend == "local" else "local"
         with pytest.raises(ValueError, match="conflicts"):
             store.claim_dispatch(
-                job_id="active", owner="alice", request=request,
-                recover_interrupted=True, expected_backend=wrong_backend,
+                job_id="active",
+                owner="alice",
+                request=request,
+                recover_interrupted=True,
+                expected_backend=wrong_backend,
             )
         retained = store.fetch_run("active")
         assert retained is not None
@@ -2094,8 +2480,11 @@ def test_wrong_backend_claim_preserves_active_attempt_and_cancellation(tmp_path,
             assert dispatch.model_dump() == dispatch_before
             assert [row.model_dump() for row in session.exec(select(LinkRecord))] == links_before
         claimed = store.claim_dispatch(
-            job_id="active", owner="alice", request=request,
-            recover_interrupted=True, expected_backend=backend,
+            job_id="active",
+            owner="alice",
+            request=request,
+            recover_interrupted=True,
+            expected_backend=backend,
         )
         after = store.fetch_run("active")
         assert after is not None
@@ -2155,8 +2544,11 @@ def test_same_second_captures_keep_independent_artifacts(tmp_path: Path, cache_k
 
     def allocate(owner: str) -> Path:
         paths = store.allocate_run(
-            job_id=owner, owner=owner, url="https://example.com/report",
-            started_at=started, cache_key=cache_key,
+            job_id=owner,
+            owner=owner,
+            url="https://example.com/report",
+            started_at=started,
+            cache_key=cache_key,
         )
         store.write_markdown(job_id=owner, content=f"Report for {owner}")
         return paths.root
@@ -2344,8 +2736,12 @@ def _sample_manifest_metadata() -> ManifestMetadata:
             overlap_match_ratio=0.91,
         ),
         scroll_policy=ManifestScrollPolicy(
-            settle_ms=350, max_steps=200, viewport_overlap_px=40, viewport_step_px=144,
-            inner_scrollport=(32, 216), inner_scrollport_rect=(100, 32, 400, 216),
+            settle_ms=350,
+            max_steps=200,
+            viewport_overlap_px=40,
+            viewport_step_px=144,
+            inner_scrollport=(32, 216),
+            inner_scrollport_rect=(100, 32, 400, 216),
             capture_scope="reading_pane",
         ),
         tiles_total=10,
@@ -2444,13 +2840,19 @@ def test_store_read_manifest_roundtrip(tmp_path: Path) -> None:
 def test_manifest_publication_receipt_survives_reopen_and_cache_aliases(tmp_path: Path) -> None:
     store = _storage(tmp_path)
     paths = store.allocate_run(
-        job_id="published", url="https://example.org", started_at=datetime.now(timezone.utc),
+        job_id="published",
+        url="https://example.org",
+        started_at=datetime.now(timezone.utc),
     )
     paths.markdown_path.write_bytes("# Résumé\r\nOriginal capture\r\n".encode("utf-8"))
     paths.artifacts_manifest_path.write_text("[]", encoding="utf-8")
-    store.write_manifest(job_id="published", manifest={
-        "tiles_total": 0, "artifact_sha256": store.capture_file_hashes("published"),
-    })
+    store.write_manifest(
+        job_id="published",
+        manifest={
+            "tiles_total": 0,
+            "artifact_sha256": store.capture_file_hashes("published"),
+        },
+    )
     store.update_status(job_id="published", status="DONE", finished_at=datetime.now(timezone.utc))
     source = store.fetch_run("published")
     assert source is not None
@@ -2478,7 +2880,9 @@ def test_manifest_publication_receipt_survives_reopen_and_cache_aliases(tmp_path
 def test_legacy_manifest_receipt_migration_preserves_unverified_files(tmp_path: Path) -> None:
     store = _storage(tmp_path)
     paths = store.allocate_run(
-        job_id="legacy", url="https://example.org", started_at=datetime.now(timezone.utc),
+        job_id="legacy",
+        url="https://example.org",
+        started_at=datetime.now(timezone.utc),
     )
     paths.markdown_path.write_bytes(b"Old capture remains available")
     store.write_manifest(job_id="legacy", manifest={"tiles_total": 0})
@@ -2499,10 +2903,14 @@ def test_legacy_manifest_receipt_migration_preserves_unverified_files(tmp_path: 
             reopened.engine.dispose()
 
 
-def test_failed_manifest_commit_keeps_the_previous_publication_receipt(tmp_path: Path, monkeypatch) -> None:
+def test_failed_manifest_commit_keeps_the_previous_publication_receipt(
+    tmp_path: Path, monkeypatch
+) -> None:
     store = _storage(tmp_path)
     paths = store.allocate_run(
-        job_id="interrupted", url="https://example.org", started_at=datetime.now(timezone.utc),
+        job_id="interrupted",
+        url="https://example.org",
+        started_at=datetime.now(timezone.utc),
     )
     paths.markdown_path.write_bytes(b"Original source")
     paths.artifacts_manifest_path.write_text("[]", encoding="utf-8")
@@ -2515,7 +2923,9 @@ def test_failed_manifest_commit_keeps_the_previous_publication_receipt(tmp_path:
 
     monkeypatch.setattr(Session, "commit", fail_commit)
     with pytest.raises(RuntimeError, match="Injected interrupted"):
-        store.write_manifest(job_id="interrupted", manifest={**manifest, "url": "https://example.org/new"})
+        store.write_manifest(
+            job_id="interrupted", manifest={**manifest, "url": "https://example.org/new"}
+        )
     retained = store.fetch_run("interrupted")
     assert retained is not None and retained.manifest_sha256 == before
     assert hashlib.sha256(paths.manifest_path.read_bytes()).hexdigest() != before
@@ -2786,7 +3196,10 @@ def test_bundle_refresh_tracks_source_identity_with_preserved_mtimes(tmp_path, v
         if change == "remove":
             assert "exports/out.html" not in files
         else:
-            assert files["exports/out.html"]["sha256"] == hashlib.sha256(replacement.encode()).hexdigest()
+            assert (
+                files["exports/out.html"]["sha256"]
+                == hashlib.sha256(replacement.encode()).hexdigest()
+            )
         stable_inode = refreshed.stat().st_ino
         assert store.resolve_artifact(job_id, variant).stat().st_ino == stable_inode
     finally:
@@ -2805,7 +3218,9 @@ def test_bundle_refresh_replaces_unverifiable_archives(tmp_path, receipt):
     else:
         payload = io.BytesIO()
         headers = {"mdwb.source-fingerprint.v1": "invalid"} if receipt == "invalid" else {}
-        with tarfile.open(mode="w", fileobj=payload, format=tarfile.PAX_FORMAT, pax_headers=headers) as tar:
+        with tarfile.open(
+            mode="w", fileobj=payload, format=tarfile.PAX_FORMAT, pax_headers=headers
+        ) as tar:
             tar.add(root, arcname=root.name)
         archive.write_bytes(zstd.ZstdCompressor().compress(payload.getvalue()))
     old_inode = archive.stat().st_ino
@@ -2839,11 +3254,18 @@ def test_bundle_variants_ignore_each_other_and_no_tiles_ignores_only_tile_subtre
 
         tile = root / "artifact" / "tiles" / "tile_0000.png"
         tile.write_bytes(b"changed screenshot bytes")
-        assert store.resolve_artifact(job_id, "bundle-no-tiles.tar.zst").stat().st_ino == compact_inode
+        assert (
+            store.resolve_artifact(job_id, "bundle-no-tiles.tar.zst").stat().st_ino == compact_inode
+        )
         assert store.resolve_artifact(job_id, "bundle.tar.zst").stat().st_ino != full_inode
         files = {row["path"]: row for row in store.load_bundle(full)["files"]}
-        assert files["artifact/tiles/tile_0000.png"]["sha256"] == hashlib.sha256(tile.read_bytes()).hexdigest()
-        assert store.resolve_artifact(job_id, "bundle-no-tiles.tar.zst").stat().st_ino == compact_inode
+        assert (
+            files["artifact/tiles/tile_0000.png"]["sha256"]
+            == hashlib.sha256(tile.read_bytes()).hexdigest()
+        )
+        assert (
+            store.resolve_artifact(job_id, "bundle-no-tiles.tar.zst").stat().st_ino == compact_inode
+        )
     finally:
         store.engine.dispose()
 
@@ -3409,7 +3831,9 @@ def test_retention_delete_and_admin_prune_preserve_shared_cache_and_cleanup_db_r
 
 
 @pytest.mark.asyncio
-async def test_async_connections_preserve_sqlite_settings_and_vector_queries(tmp_path: Path) -> None:
+async def test_async_connections_preserve_sqlite_settings_and_vector_queries(
+    tmp_path: Path,
+) -> None:
     from sqlalchemy import text
 
     store = _storage(tmp_path)
@@ -3428,7 +3852,9 @@ async def test_async_connections_preserve_sqlite_settings_and_vector_queries(tmp
 @pytest.mark.asyncio
 @pytest.mark.parametrize("blocked_step", ["connect", "configure"])
 async def test_async_connection_cancellation_drains_initialization(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocked_step: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    blocked_step: str,
 ) -> None:
     """A cancelled pool checkout must not abandon a native connection or worker."""
     import asyncio
@@ -3491,7 +3917,8 @@ async def test_async_connection_cancellation_drains_initialization(
 
 @pytest.mark.asyncio
 async def test_async_connection_initialization_failure_closes_native_connection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import asyncio
     import sqlite3
@@ -3516,7 +3943,9 @@ async def test_async_connection_initialization_failure_closes_native_connection(
         return native_connect(*args, **kwargs, factory=ObservedConnection)
 
     monkeypatch.setattr(sqlite3, "connect", connect)
-    monkeypatch.setattr(sqlite_vec, "loadable_path", lambda: str(tmp_path / "missing-vector-extension"))
+    monkeypatch.setattr(
+        sqlite_vec, "loadable_path", lambda: str(tmp_path / "missing-vector-extension")
+    )
     try:
         with pytest.raises(OperationalError):
             await store.afetch_run("missing")
@@ -3812,10 +4241,16 @@ def test_crawl_parallel_upgrade_preserves_children_and_cancels_all_active_pages(
     journal = CrawlStore(store)
     seed_url = "https://example.com/"
     journal.create(
-        crawl_id="upgrade", owner="alice", options={}, limit=32,
+        crawl_id="upgrade",
+        owner="alice",
+        options={},
+        limit=32,
         config={
-            "seed_url": seed_url, "max_pages": 8, "max_depth": 2,
-            "max_concurrency": 2, "crawl_delay_ms": 0,
+            "seed_url": seed_url,
+            "max_pages": 8,
+            "max_depth": 2,
+            "max_concurrency": 2,
+            "crawl_delay_ms": 0,
         },
     )
     seed = journal.activate_page("upgrade", seed_url, owner="alice")
@@ -3832,13 +4267,20 @@ def test_crawl_parallel_upgrade_preserves_children_and_cancels_all_active_pages(
         assert reopened.active_pages("upgrade", owner="alice") == [seed]
         assert reopened.next_page("upgrade", owner="alice") == seed
         with reopened_store.engine.connect() as connection:
-            assert connection.exec_driver_sql(
-                "SELECT count(*) FROM sqlite_master WHERE name='crawl_one_active_page'"
-            ).scalar_one() == 0
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM sqlite_master WHERE name='crawl_one_active_page'"
+                ).scalar_one()
+                == 0
+            )
             assert connection.exec_driver_sql("SELECT count(*) FROM crawl_pages").scalar_one() == 1
         siblings = [f"https://example.com/{letter}" for letter in "abc"]
         reopened.complete_page(
-            "upgrade", seed, owner="alice", status="success", frontier=siblings,
+            "upgrade",
+            seed,
+            owner="alice",
+            status="success",
+            frontier=siblings,
         )
         first, second = [
             reopened.activate_page("upgrade", url, owner="alice") for url in siblings[:2]
@@ -3856,7 +4298,10 @@ def test_crawl_parallel_upgrade_preserves_children_and_cancels_all_active_pages(
         assert reopened.activate_page("upgrade", siblings[2], owner="alice") is None
         assert not reopened.finish_if_idle("upgrade", owner="alice")
         reopened.complete_page(
-            "upgrade", first, owner="alice", status="success",
+            "upgrade",
+            first,
+            owner="alice",
+            status="success",
             frontier=["https://example.com/after-cancellation"],
         )
         assert not reopened.finish_if_idle("upgrade", owner="alice")
@@ -3870,7 +4315,9 @@ def test_crawl_parallel_upgrade_preserves_children_and_cancels_all_active_pages(
         assert snapshot["visited"] == 3
         assert snapshot["queued_urls"] == [siblings[2]]
         assert [row["job_id"] for row in snapshot["results"]] == [
-            seed.job_id, first.job_id, second.job_id,
+            seed.job_id,
+            first.job_id,
+            second.job_id,
         ]
     finally:
         reopened_store.engine.dispose()
@@ -3882,7 +4329,10 @@ def test_crawl_parallel_upgrade_preserves_children_and_cancels_all_active_pages(
     [(2, 20, 2), (16, 4, 3), (None, 20, 1)],
 )
 def test_crawl_concurrent_admission_obeys_shared_limits(
-    tmp_path, max_concurrency, max_pages, expected_active,
+    tmp_path,
+    max_concurrency,
+    max_pages,
+    expected_active,
 ):
     from threading import Barrier
     from app.crawl_store import CrawlStore
@@ -3931,17 +4381,25 @@ def test_crawl_parallel_frontier_waits_for_shallower_active_pages(tmp_path):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     journal = CrawlStore(store)
     journal.create(
-        crawl_id="breadth", owner=None, options={}, limit=32,
+        crawl_id="breadth",
+        owner=None,
+        options={},
+        limit=32,
         config={
-            "seed_url": "https://example.com/", "max_pages": 10,
-            "max_depth": 2, "max_concurrency": 2,
+            "seed_url": "https://example.com/",
+            "max_pages": 10,
+            "max_depth": 2,
+            "max_concurrency": 2,
         },
     )
     try:
         seed = journal.activate_page("breadth", "https://example.com/", owner=None)
         assert seed is not None
         journal.complete_page(
-            "breadth", seed, owner=None, status="success",
+            "breadth",
+            seed,
+            owner=None,
+            status="success",
             frontier=["https://example.com/a", "https://example.com/b"],
         )
         pending = journal.pending_pages("breadth", owner=None, limit=2)
@@ -3955,7 +4413,9 @@ def test_crawl_parallel_frontier_waits_for_shallower_active_pages(tmp_path):
         assert journal.activate_page("breadth", leaf_url, owner=None) is None
         assert not journal.finish_if_idle("breadth", owner=None)
         journal.complete_page("breadth", second, owner=None, status="success", frontier=[leaf_url])
-        assert [page.url for page in journal.pending_pages("breadth", owner=None, limit=2)] == [leaf_url]
+        assert [page.url for page in journal.pending_pages("breadth", owner=None, limit=2)] == [
+            leaf_url
+        ]
         leaf = journal.activate_page("breadth", leaf_url, owner=None)
         assert leaf is not None and leaf.depth == 2
         assert journal.activate_page("breadth", leaf_url, owner=None) == leaf
@@ -3975,17 +4435,26 @@ def test_crawl_parallel_admission_pacing_survives_reopen(tmp_path, monkeypatch):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     journal = crawl_store.CrawlStore(store)
     journal.create(
-        crawl_id="paced", owner=None, options={}, limit=32,
+        crawl_id="paced",
+        owner=None,
+        options={},
+        limit=32,
         config={
-            "seed_url": "https://example.com/", "max_pages": 5,
-            "max_depth": 1, "max_concurrency": 3, "crawl_delay_ms": 500,
+            "seed_url": "https://example.com/",
+            "max_pages": 5,
+            "max_depth": 1,
+            "max_concurrency": 3,
+            "crawl_delay_ms": 500,
         },
     )
     try:
         seed = journal.activate_page("paced", "https://example.com/", owner=None)
         assert seed is not None
         journal.complete_page(
-            "paced", seed, owner=None, status="success",
+            "paced",
+            seed,
+            owner=None,
+            status="success",
             frontier=["https://example.com/a", "https://example.com/b"],
         )
         now += timedelta(milliseconds=499)
@@ -4001,7 +4470,9 @@ def test_crawl_parallel_admission_pacing_survives_reopen(tmp_path, monkeypatch):
         second = journal.activate_page("paced", "https://example.com/b", owner=None)
         assert second is not None and first.job_id != second.job_id
         assert first.started_at is not None and second.started_at is not None
-        elapsed = datetime.fromisoformat(second.started_at) - datetime.fromisoformat(first.started_at)
+        elapsed = datetime.fromisoformat(second.started_at) - datetime.fromisoformat(
+            first.started_at
+        )
         assert elapsed == timedelta(milliseconds=500)
     finally:
         store.engine.dispose()
@@ -4009,10 +4480,16 @@ def test_crawl_parallel_admission_pacing_survives_reopen(tmp_path, monkeypatch):
 
 def _create_catalog_parent(journal, crawl_id, *, owner=None):
     return journal.create(
-        crawl_id=crawl_id, owner=owner, options={}, limit=32,
+        crawl_id=crawl_id,
+        owner=owner,
+        options={},
+        limit=32,
         config={
-            "seed_url": f"https://example.com/{crawl_id}/", "max_pages": 10_000,
-            "max_depth": 2, "max_concurrency": 2, "crawl_delay_ms": 0,
+            "seed_url": f"https://example.com/{crawl_id}/",
+            "max_pages": 10_000,
+            "max_depth": 2,
+            "max_concurrency": 2,
+            "crawl_delay_ms": 0,
         },
     )
 
@@ -4059,7 +4536,9 @@ async def test_crawl_catalog_keeps_owner_status_and_stable_pagination(tmp_path, 
         for offset in (3, 2**80):
             empty = journal.list_summaries(owner="alice", offset=offset)
             assert empty == {
-                "items": [], "total": 3, "filtered": 0,
+                "items": [],
+                "total": 3,
+                "filtered": 0,
                 "filters": {"limit": "50", "offset": str(offset)},
             }
     finally:
@@ -4067,7 +4546,8 @@ async def test_crawl_catalog_keeps_owner_status_and_stable_pagination(tmp_path, 
 
 
 async def test_crawl_catalog_aggregates_only_selected_frontiers_and_preserves_cancel_counts(
-    tmp_path, monkeypatch,
+    tmp_path,
+    monkeypatch,
 ):
     from sqlalchemy import event
     from app import crawl_store
@@ -4088,8 +4568,11 @@ async def test_crawl_catalog_aggregates_only_selected_frontiers_and_preserves_ca
     with store.engine.begin() as connection:
         connection.exec_driver_sql(
             "INSERT INTO crawl_pages(crawl_id,url,depth,status) VALUES (?,?,1,'pending')",
-            [(crawl_id, f"https://example.com/{crawl_id}/queued/{index}")
-             for crawl_id in ("selected", "older") for index in range(5_000)],
+            [
+                (crawl_id, f"https://example.com/{crawl_id}/queued/{index}")
+                for crawl_id in ("selected", "older")
+                for index in range(5_000)
+            ],
         )
     statements = []
 
@@ -4107,12 +4590,23 @@ async def test_crawl_catalog_aggregates_only_selected_frontiers_and_preserves_ca
         assert listing["total"] == 2 and listing["filtered"] == 1
         summary = listing["items"][0]
         assert summary == {
-            "crawl_id": "selected", "seed_url": parent.config["seed_url"],
-            "status": "running", "started_at": parent.started_at, "finished_at": None,
-            "error": None, "cancel_requested": False, "max_pages": 10_000,
-            "source_crawl_id": None, "reused_pages": 0,
-            "max_depth": 2, "max_concurrency": 2,
-            "visited": 3, "completed": 1, "failed": 1, "active": 1, "pending": 5_000,
+            "crawl_id": "selected",
+            "seed_url": parent.config["seed_url"],
+            "status": "running",
+            "started_at": parent.started_at,
+            "finished_at": None,
+            "error": None,
+            "cancel_requested": False,
+            "max_pages": 10_000,
+            "source_crawl_id": None,
+            "reused_pages": 0,
+            "max_depth": 2,
+            "max_concurrency": 2,
+            "visited": 3,
+            "completed": 1,
+            "failed": 1,
+            "active": 1,
+            "pending": 5_000,
         }
         assert len(json.dumps(listing)) < 800
         page_reads = [(sql, params) for sql, params in statements if "FROM crawl_pages" in sql]
@@ -4133,7 +4627,9 @@ async def test_crawl_catalog_aggregates_only_selected_frontiers_and_preserves_ca
         await store.aclose()
 
 
-async def test_crawl_catalog_reads_cold_and_empty_databases_without_schema_writes(tmp_path, monkeypatch):
+async def test_crawl_catalog_reads_cold_and_empty_databases_without_schema_writes(
+    tmp_path, monkeypatch
+):
     from sqlalchemy import event
     from app.crawl_store import CrawlStore
 
@@ -4147,15 +4643,22 @@ async def test_crawl_catalog_reads_cold_and_empty_databases_without_schema_write
     event.listen(store.engine, "before_cursor_execute", record_statement)
     try:
         assert journal.list_summaries(owner=None) == {
-            "items": [], "total": 0, "filtered": 0,
+            "items": [],
+            "total": 0,
+            "filtered": 0,
             "filters": {"limit": "50", "offset": "0"},
         }
         with store.engine.connect() as connection:
-            assert connection.exec_driver_sql(
-                "SELECT count(*) FROM sqlite_master WHERE name IN ('crawl_runs','crawl_pages')"
-            ).scalar_one() == 0
-        assert not any(sql.startswith(("CREATE", "ALTER", "DROP", "INSERT", "UPDATE", "DELETE"))
-                       for sql in statements)
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM sqlite_master WHERE name IN ('crawl_runs','crawl_pages')"
+                ).scalar_one()
+                == 0
+            )
+        assert not any(
+            sql.startswith(("CREATE", "ALTER", "DROP", "INSERT", "UPDATE", "DELETE"))
+            for sql in statements
+        )
     finally:
         event.remove(store.engine, "before_cursor_execute", record_statement)
     _create_catalog_parent(journal, "persisted", owner="alice")
@@ -4173,8 +4676,10 @@ async def test_crawl_catalog_reads_cold_and_empty_databases_without_schema_write
         assert listing["total"] == 1 and listing["items"][0]["crawl_id"] == "persisted"
         assert cold._schema_ready is False
         assert cold.list_summaries(owner=None)["total"] == 0
-        assert not any(sql.startswith(("CREATE", "ALTER", "DROP", "INSERT", "UPDATE", "DELETE"))
-                       for sql in statements)
+        assert not any(
+            sql.startswith(("CREATE", "ALTER", "DROP", "INSERT", "UPDATE", "DELETE"))
+            for sql in statements
+        )
     finally:
         event.remove(reopened.engine, "before_cursor_execute", record_statement)
         await reopened.aclose()
@@ -4229,9 +4734,17 @@ async def test_crawl_catalog_rejects_invalid_filters_at_storage_and_public_wrapp
     journal = CrawlStore(store)
     crawler = CrawlOrchestrator()
     invalid_options: tuple[dict[str, Any], ...] = (
-        {"limit": 0}, {"limit": 101}, {"limit": True}, {"limit": 1.5}, {"limit": "5"},
-        {"offset": -1}, {"offset": True}, {"offset": 1.5}, {"offset": "1"},
-        {"status": "RUNNING"}, {"status": "unknown"},
+        {"limit": 0},
+        {"limit": 101},
+        {"limit": True},
+        {"limit": 1.5},
+        {"limit": "5"},
+        {"offset": -1},
+        {"offset": True},
+        {"offset": 1.5},
+        {"offset": "1"},
+        {"status": "RUNNING"},
+        {"status": "unknown"},
     )
     try:
         for options in invalid_options:
@@ -4240,7 +4753,9 @@ async def test_crawl_catalog_rejects_invalid_filters_at_storage_and_public_wrapp
             with pytest.raises(ValueError):
                 await crawler.alist_crawls(**options)
         assert await crawler.alist_crawls(status=CrawlStatus.COMPLETED) == {
-            "items": [], "total": 0, "filtered": 0,
+            "items": [],
+            "total": 0,
+            "filtered": 0,
             "filters": {"status": "completed", "limit": "50", "offset": "0"},
         }
     finally:
@@ -4250,17 +4765,26 @@ async def test_crawl_catalog_rejects_invalid_filters_at_storage_and_public_wrapp
 def _batch_submission_fixture(urls=None):
     targets = urls if urls is not None else ["https://example.com/one", "https://example.com/two"]
     request = {
-        "urls": list(targets), "profile_id": None, "ocr_policy": None,
-        "reuse_cache": False, "tags": ["batch"],
+        "urls": list(targets),
+        "profile_id": None,
+        "ocr_policy": None,
+        "reuse_cache": False,
+        "tags": ["batch"],
     }
     items = []
     for url in targets:
         try:
             child = JobCreateRequest(
-                url=url, profile_id=None, ocr_policy=None, reuse_cache=False, tags=["batch"],
+                url=url,
+                profile_id=None,
+                ocr_policy=None,
+                reuse_cache=False,
+                tags=["batch"],
             ).model_dump(mode="json")
         except ValueError:
-            items.append({"url": url, "request": None, "error": "Do not retain unsafe validation input"})
+            items.append(
+                {"url": url, "request": None, "error": "Do not retain unsafe validation input"}
+            )
         else:
             items.append({"url": url, "request": child, "error": None})
     return request, items
@@ -4268,11 +4792,16 @@ def _batch_submission_fixture(urls=None):
 
 def _batch_admission_identity(request, *, key="bulk-request"):
     return replace(
-        _capture_admission_identity(key=key), operation="batch",
-        request_sha256=hashlib.sha256(json.dumps(
-            {"operation": "batch", "source_job_id": None, "request": request},
-            sort_keys=True, separators=(",", ":"), ensure_ascii=False,
-        ).encode()).hexdigest(),
+        _capture_admission_identity(key=key),
+        operation="batch",
+        request_sha256=hashlib.sha256(
+            json.dumps(
+                {"operation": "batch", "source_job_id": None, "request": request},
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode()
+        ).hexdigest(),
     )
 
 
@@ -4280,12 +4809,18 @@ def _reserve_test_batch(store, *, owner="alice", urls=None, key="bulk-request", 
     request, items = _batch_submission_fixture(urls)
     admission = _batch_admission_identity(request, key=key)
     batch_id = store.reserve_batch(
-        owner=owner, admission=admission, request=request, items=items, limit=limit,
+        owner=owner,
+        admission=admission,
+        request=request,
+        items=items,
+        limit=limit,
     )
     return batch_id, admission, request, items
 
 
-def _admit_test_batch_member(store, batch_id, index=0, *, owner="alice", backend="local", request_override=None):
+def _admit_test_batch_member(
+    store, batch_id, index=0, *, owner="alice", backend="local", request_override=None
+):
     from app.store import BatchMemberRecord
 
     with store.session() as session:
@@ -4294,9 +4829,15 @@ def _admit_test_batch_member(store, batch_id, index=0, *, owner="alice", backend
         job_id, original = member.job_id, deepcopy(member.request)
     effective = original if request_override is None else request_override
     admitted = store.reserve_dispatch(
-        job_id=job_id, owner=owner, request=effective, cache_key=f"batch-key-{job_id}",
+        job_id=job_id,
+        owner=owner,
+        request=effective,
+        cache_key=f"batch-key-{job_id}",
         snapshot={"id": job_id, "url": effective["url"], "state": "QUEUED"},
-        limit=1000, backend=backend, batch_member=(batch_id, index), batch_request=original,
+        limit=1000,
+        backend=backend,
+        batch_member=(batch_id, index),
+        batch_request=original,
     )
     return job_id, admitted
 
@@ -4307,7 +4848,9 @@ def test_batch_frontier_and_duplicate_occurrences_survive_restart(tmp_path, owne
 
     store = _storage(tmp_path)
     batch_id, admission, request, _ = _reserve_test_batch(
-        store, owner=owner, urls=["https://example.com/same", "bad", "https://example.com/same"],
+        store,
+        owner=owner,
+        urls=["https://example.com/same", "bad", "https://example.com/same"],
     )
     before = store.fetch_batch(batch_id=batch_id, owner=owner)
     assert before is not None
@@ -4327,13 +4870,26 @@ def test_batch_frontier_and_duplicate_occurrences_survive_restart(tmp_path, owne
     try:
         assert reopened.fetch_batch(batch_id=batch_id, owner=owner) == before
         receipt = reopened.fetch_capture_admission(owner=owner, admission=admission)
-        assert receipt is not None and receipt.job_id == batch_id and receipt.result == {"batch_id": batch_id}
-        assert reopened.reserve_batch(
-            owner=owner, admission=admission, request=request, items=[], limit=0,
-        ) == batch_id
+        assert (
+            receipt is not None
+            and receipt.job_id == batch_id
+            and receipt.result == {"batch_id": batch_id}
+        )
+        assert (
+            reopened.reserve_batch(
+                owner=owner,
+                admission=admission,
+                request=request,
+                items=[],
+                limit=0,
+            )
+            == batch_id
+        )
         pending = reopened.pending_batch_members(limit=10)
         assert [item["ordinal"] for item in pending] == [0, 2]
-        assert [item["job_id"] for item in pending] == [before["items"][i]["job_id"] for i in (0, 2)]
+        assert [item["job_id"] for item in pending] == [
+            before["items"][i]["job_id"] for i in (0, 2)
+        ]
         assert reopened.pending_batch_members(limit=1, offset=1) == pending[1:]
         invalid_offsets: tuple[Any, ...] = (-1, True, 0.5, "1")
         for invalid_offset in invalid_offsets:
@@ -4352,7 +4908,11 @@ def test_batch_and_capture_share_the_consumed_key_namespace(tmp_path, first_oper
 
     def batch():
         return store.reserve_batch(
-            owner="alice", admission=batch_identity, request=request, items=items, limit=10,
+            owner="alice",
+            admission=batch_identity,
+            request=request,
+            items=items,
+            limit=10,
         )
 
     def capture():
@@ -4369,8 +4929,11 @@ def test_batch_and_capture_share_the_consumed_key_namespace(tmp_path, first_oper
             changed = {**request, "urls": list(reversed(request["urls"]))}
             with pytest.raises(CaptureAdmissionConflict):
                 store.reserve_batch(
-                    owner="alice", admission=_batch_admission_identity(changed, key="same-operation-key"),
-                    request=changed, items=list(reversed(items)), limit=10,
+                    owner="alice",
+                    admission=_batch_admission_identity(changed, key="same-operation-key"),
+                    request=changed,
+                    items=list(reversed(items)),
+                    limit=10,
                 )
     finally:
         store.engine.dispose()
@@ -4476,11 +5039,19 @@ def test_batch_parent_capacity_releases_after_admission_and_ignores_revoked_pare
     blocked = _batch_admission_identity(blocked_request, key="second")
     try:
         with pytest.raises(DispatchCapacityError):
-            store.reserve_batch(owner="alice", admission=blocked, request=blocked_request, items=blocked_items, limit=1)
+            store.reserve_batch(
+                owner="alice",
+                admission=blocked,
+                request=blocked_request,
+                items=blocked_items,
+                limit=1,
+            )
         assert store.fetch_capture_admission(owner="alice", admission=blocked) is None
         _admit_test_batch_member(store, first, 0)
         _admit_test_batch_member(store, first, 1)
-        second = store.reserve_batch(owner="alice", admission=blocked, request=blocked_request, items=blocked_items, limit=1)
+        second = store.reserve_batch(
+            owner="alice", admission=blocked, request=blocked_request, items=blocked_items, limit=1
+        )
         with store.session() as session:
             grant = session.get(ResourceOwner, f"batch:{second}")
             assert grant is not None
@@ -4555,7 +5126,9 @@ def test_batch_cancellation_is_durable_and_fences_late_member_admission(tmp_path
         store.engine.dispose()
 
 
-def test_batch_cancel_event_failure_rolls_back_parent_members_and_child_intent(tmp_path, monkeypatch):
+def test_batch_cancel_event_failure_rolls_back_parent_members_and_child_intent(
+    tmp_path, monkeypatch
+):
     store = _storage(tmp_path)
     batch_id, _, _, _ = _reserve_test_batch(store)
     job_id, _ = _admit_test_batch_member(store, batch_id)
@@ -4605,7 +5178,12 @@ def test_batch_missing_child_is_consumed_and_never_readmitted(tmp_path, damage):
         assert snapshot["items"][0]["admission_status"] == "unavailable"
         assert snapshot["items"][0]["job_id"] == job_id
         assert store.pending_batch_members(limit=10) == []
-        assert store.reserve_batch(owner="alice", admission=admission, request=request, items=[], limit=0) == batch_id
+        assert (
+            store.reserve_batch(
+                owner="alice", admission=admission, request=request, items=[], limit=0
+            )
+            == batch_id
+        )
         with pytest.raises(CaptureAdmissionGone):
             _admit_test_batch_member(store, batch_id)
     finally:
@@ -4627,7 +5205,9 @@ def test_batch_revoked_parent_receipt_is_gone_and_cannot_admit_children(tmp_path
         assert store.list_batches(owner="alice") == ([], 0)
         assert store.pending_batch_members(limit=10) == []
         with pytest.raises(CaptureAdmissionGone):
-            store.reserve_batch(owner="alice", admission=admission, request=request, items=items, limit=1000)
+            store.reserve_batch(
+                owner="alice", admission=admission, request=request, items=items, limit=1000
+            )
         with pytest.raises(CaptureAdmissionGone):
             _admit_test_batch_member(store, batch_id)
         with pytest.raises(KeyError):
@@ -4655,9 +5235,14 @@ def test_batch_member_request_and_ordinal_are_bound_to_its_reserved_identity(tmp
     try:
         with pytest.raises(ValueError, match="conflicts"):
             store.reserve_dispatch(
-                job_id=job_id, owner="alice", request=request, cache_key="test-key",
-                snapshot={"id": job_id, "url": request["url"], "state": "QUEUED"}, limit=1000,
-                batch_member=(batch_id, ordinal), batch_request=original,
+                job_id=job_id,
+                owner="alice",
+                request=request,
+                cache_key="test-key",
+                snapshot={"id": job_id, "url": request["url"], "state": "QUEUED"},
+                limit=1000,
+                batch_member=(batch_id, ordinal),
+                batch_request=original,
             )
         with store.session() as session:
             assert session.exec(select(RunRecord)).all() == []
@@ -4674,8 +5259,12 @@ def test_batch_failure_progress_and_terminal_totals_follow_owned_children(tmp_pa
     batch_id, _, _, _ = _reserve_test_batch(store)
     job_id, _ = _admit_test_batch_member(store, batch_id)
     try:
-        store.fail_batch_member(batch_id=batch_id, ordinal=1, owner="alice", error="Invalid saved capture options")
-        store.fail_batch_member(batch_id=batch_id, ordinal=0, owner="alice", error="Must not replace admitted work")
+        store.fail_batch_member(
+            batch_id=batch_id, ordinal=1, owner="alice", error="Invalid saved capture options"
+        )
+        store.fail_batch_member(
+            batch_id=batch_id, ordinal=0, owner="alice", error="Must not replace admitted work"
+        )
         running = store.fetch_batch(batch_id=batch_id, owner="alice")
         assert running is not None and running["state"] == "running" and running["failed"] == 1
         with store.session() as session:
@@ -4694,8 +5283,12 @@ def test_batch_failure_progress_and_terminal_totals_follow_owned_children(tmp_pa
         store.engine.dispose()
 
 
-@pytest.mark.parametrize("invalid", ["empty", "too_many", "oversized", "reordered", "incomplete_child"])
-def test_batch_ledger_rejects_invalid_or_unbounded_requests_without_consuming_key(tmp_path, invalid):
+@pytest.mark.parametrize(
+    "invalid", ["empty", "too_many", "oversized", "reordered", "incomplete_child"]
+)
+def test_batch_ledger_rejects_invalid_or_unbounded_requests_without_consuming_key(
+    tmp_path, invalid
+):
     from app.store import BATCH_REQUEST_MAX_BYTES, BatchRunRecord
 
     store = _storage(tmp_path)
@@ -4713,7 +5306,9 @@ def test_batch_ledger_rejects_invalid_or_unbounded_requests_without_consuming_ke
         items[0]["request"].pop("reuse_cache")
     try:
         with pytest.raises(ValueError):
-            store.reserve_batch(owner="alice", admission=admission, request=request, items=items, limit=1000)
+            store.reserve_batch(
+                owner="alice", admission=admission, request=request, items=items, limit=1000
+            )
         assert store.fetch_capture_admission(owner="alice", admission=admission) is None
         with store.session() as session:
             assert session.exec(select(BatchRunRecord)).all() == []
@@ -4736,12 +5331,16 @@ def test_batch_receipt_refuses_a_changed_parent_request(tmp_path):
         with pytest.raises(CaptureAdmissionGone):
             store.fetch_capture_admission(owner="alice", admission=admission)
         with pytest.raises(CaptureAdmissionGone):
-            store.reserve_batch(owner="alice", admission=admission, request=request, items=items, limit=1000)
+            store.reserve_batch(
+                owner="alice", admission=admission, request=request, items=items, limit=1000
+            )
     finally:
         store.engine.dispose()
 
 
-@pytest.mark.parametrize("field,value", [("tags", ["changed"]), ("reuse_cache", True), ("viewport_width", 42)])
+@pytest.mark.parametrize(
+    "field,value", [("tags", ["changed"]), ("reuse_cache", True), ("viewport_width", 42)]
+)
 def test_batch_dispatch_rejects_effective_options_drift(tmp_path, field, value):
     store = _storage(tmp_path)
     batch_id, _, _, _ = _reserve_test_batch(store)
@@ -4760,8 +5359,12 @@ def test_batch_cancellation_scan_survives_restart_and_rechecks_live_ownership(tm
 
     store = _storage(tmp_path)
     batch_id, _, _, _ = _reserve_test_batch(store)
-    children = [_admit_test_batch_member(store, batch_id, index, backend="redis")[0] for index in range(2)]
-    anonymous, _, _, _ = _reserve_test_batch(store, owner=None, urls=["https://example.com/anonymous"])
+    children = [
+        _admit_test_batch_member(store, batch_id, index, backend="redis")[0] for index in range(2)
+    ]
+    anonymous, _, _, _ = _reserve_test_batch(
+        store, owner=None, urls=["https://example.com/anonymous"]
+    )
     anonymous_job, _ = _admit_test_batch_member(store, anonymous, owner=None, backend="local")
     with store.session() as session:
         for job_id in [*children, anonymous_job]:

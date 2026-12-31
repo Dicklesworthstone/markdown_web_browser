@@ -18,7 +18,11 @@ import httpcore
 import httpx
 
 from app.egress import (
-    PAGE_UNREACHABLE, EgressDenied, NetworkPolicy, PinnedNetworkBackend, network_policy,
+    PAGE_UNREACHABLE,
+    EgressDenied,
+    NetworkPolicy,
+    PinnedNetworkBackend,
+    network_policy,
     validate_network_url,
 )
 from app.profiles import ProfileError
@@ -119,7 +123,10 @@ class _PDFCookiePolicy(DefaultCookiePolicy):
             # CookieJar invents .local suffixes for single-label hosts and IPv6.
             # Retain the actual response host, never a synthetic alias.
             cookie.domain = host
-        elif cookie.domain.removeprefix(".") != host and cookie.domain.removeprefix(".") not in self.domain_scopes:
+        elif (
+            cookie.domain.removeprefix(".") != host
+            and cookie.domain.removeprefix(".") not in self.domain_scopes
+        ):
             # CookieJar has no public-suffix list. A response may retain an
             # imported domain-cookie scope, but cannot create a wider parent
             # scope such as github.io from a tenant.github.io response.
@@ -133,8 +140,10 @@ class _PDFCookiePolicy(DefaultCookiePolicy):
             # credential, including one scoped to a parent domain.
             for saved in self.jar or ():
                 old, new = saved.domain.lstrip("."), cookie.domain.lstrip(".")
-                if saved.secure and saved.name == cookie.name and (
-                    old == new or old.endswith("." + new) or new.endswith("." + old)
+                if (
+                    saved.secure
+                    and saved.name == cookie.name
+                    and (old == new or old.endswith("." + new) or new.endswith("." + old))
                 ):
                     return False
         return super().set_ok(cookie, request)
@@ -198,7 +207,9 @@ class _PDFCookies:
                 continue
             domain = item["domain"]
             try:
-                raw_host = httpx.URL(scheme="https", host=domain.removeprefix(".")).raw_host.decode("ascii")
+                raw_host = httpx.URL(scheme="https", host=domain.removeprefix(".")).raw_host.decode(
+                    "ascii"
+                )
                 if not raw_host or raw_host.endswith("."):
                     raise ValueError("Invalid cookie host")
                 domain = ("." if domain.startswith(".") else "") + raw_host
@@ -206,18 +217,31 @@ class _PDFCookies:
                 if item["httpOnly"]:
                     rest["HttpOnly"] = ""
                 cookie = Cookie(
-                    version=0, name=item["name"], value=item["value"],
-                    port=None, port_specified=False, domain=domain,
-                    domain_specified=domain.startswith("."), domain_initial_dot=domain.startswith("."),
+                    version=0,
+                    name=item["name"],
+                    value=item["value"],
+                    port=None,
+                    port_specified=False,
+                    domain=domain,
+                    domain_specified=domain.startswith("."),
+                    domain_initial_dot=domain.startswith("."),
                     path=cast(_CookiePathCodec, cookiejar).escape_path(item["path"]),
-                    path_specified=True, secure=item["secure"],
+                    path_specified=True,
+                    secure=item["secure"],
                     expires=None if item["expires"] == -1 else int(item["expires"]),
-                    discard=item["expires"] == -1, comment=None, comment_url=None, rest=rest,
+                    discard=item["expires"] == -1,
+                    comment=None,
+                    comment_url=None,
+                    rest=rest,
                 )
             except (ValueError, TypeError, UnicodeError, httpx.InvalidURL):
-                raise ProfileError("invalid_state", "Profile cookies cannot be used for direct PDF capture") from None
+                raise ProfileError(
+                    "invalid_state", "Profile cookies cannot be used for direct PDF capture"
+                ) from None
             if not _safe_cookie(cookie):
-                raise ProfileError("invalid_state", "Profile cookies cannot be used for direct PDF capture")
+                raise ProfileError(
+                    "invalid_state", "Profile cookies cannot be used for direct PDF capture"
+                )
             if not cookie.is_expired():
                 self.jar.set_cookie(cookie)
                 if cookie.domain_specified:
@@ -291,7 +315,10 @@ def _target(url: str, base: httpx.URL | None = None) -> httpx.URL:
 
 
 async def fetch_pdf(
-    url: str, policy: NetworkPolicy, *, auto_detect: bool = False,
+    url: str,
+    policy: NetworkPolicy,
+    *,
+    auto_detect: bool = False,
     profile: ProfileSnapshot | None = None,
 ) -> tuple[bytes, str, dict[str, object], int] | None:
     """Stream one bounded PDF. Resolve and pin connections even after redirects.
@@ -323,14 +350,17 @@ async def fetch_pdf(
                     "User-Agent": USER_AGENT,
                     "Accept": (
                         "application/pdf, text/html;q=0.9, */*;q=0.8"
-                        if auto_detect else "application/pdf"
+                        if auto_detect
+                        else "application/pdf"
                     ),
                     "Accept-Encoding": "identity",
                 }
                 request = httpx.Request("GET", target, headers=headers)
                 if cookies is not None:
                     cookies.prepare(request)
-                async with client.stream("GET", str(target), headers=request.headers.raw) as response:
+                async with client.stream(
+                    "GET", str(target), headers=request.headers.raw
+                ) as response:
                     fields = httpx.Headers(response.headers)
                     if cookies is not None:
                         cookies.receive(request, response.status, fields)
@@ -361,7 +391,7 @@ async def fetch_pdf(
                     data = bytearray()
                     async for chunk in response.aiter_stream():
                         if len(data) < 5:
-                            signature = data + chunk[:5 - len(data)]
+                            signature = data + chunk[: 5 - len(data)]
                             if not b"%PDF-".startswith(signature):
                                 if auto_detect and not pdf_response:
                                     return None
@@ -380,7 +410,11 @@ async def fetch_pdf(
                         raise ValueError("Response is not a PDF document")
                     return bytes(data), str(target), pinned.summary(), redirects
     except (
-        EgressDenied, httpcore.NetworkError, httpcore.ProtocolError, httpcore.TimeoutException, OSError,
+        EgressDenied,
+        httpcore.NetworkError,
+        httpcore.ProtocolError,
+        httpcore.TimeoutException,
+        OSError,
     ) as exc:
         refused = isinstance(exc, EgressDenied)
         if refused and not pinned.denials:
@@ -396,19 +430,32 @@ async def fetch_pdf(
 
 
 async def capture_pdf(
-    config: CaptureConfig, settings: Settings, *, auto_detect: bool = False,
+    config: CaptureConfig,
+    settings: Settings,
+    *,
+    auto_detect: bool = False,
 ) -> CaptureResult | None:
     """Render PDF pages without Chromium, or return None for auto-detected HTML."""
     from app.auth import current_owner
-    from app.capture import CaptureManifest, CaptureResult, ScrollPolicy, SweepStats, bind_profile_snapshot
+    from app.capture import (
+        CaptureManifest,
+        CaptureResult,
+        ScrollPolicy,
+        SweepStats,
+        bind_profile_snapshot,
+    )
     from app.pdf_raster import render_pdf
 
     start = time.perf_counter()
-    snapshot = await asyncio.to_thread(bind_profile_snapshot, config, settings.storage.profiles_root)
+    snapshot = await asyncio.to_thread(
+        bind_profile_snapshot, config, settings.storage.profiles_root
+    )
     config.report_stage("NAVIGATING")
     owner = config.owner if config.owner is not None else current_owner()
     downloaded = await fetch_pdf(
-        config.url, network_policy(settings, owner=owner), auto_detect=auto_detect,
+        config.url,
+        network_policy(settings, owner=owner),
+        auto_detect=auto_detect,
         profile=snapshot,
     )
     if downloaded is None:
@@ -418,45 +465,71 @@ async def capture_pdf(
     long_side_px = config.long_side_px or settings.browser.long_side_px
     links: list[tuple[int, str]] = []
     tiles = await render_pdf(
-        data, long_side_px=long_side_px, links=links,
+        data,
+        long_side_px=long_side_px,
+        links=links,
         progress=lambda done, total: config.report_stage("TILING", done, total),
     )
     model = config.ocr_model or settings.ocr.model
     manifest = CaptureManifest(
         url=config.url,
-        cft_label="not-applicable", cft_version="not-applicable",
-        playwright_channel="none", playwright_version="not-applicable",
-        browser_transport="pdfium", screenshot_style_hash="not-applicable",
+        cft_label="not-applicable",
+        cft_version="not-applicable",
+        playwright_channel="none",
+        playwright_version="not-applicable",
+        browser_transport="pdfium",
+        screenshot_style_hash="not-applicable",
         viewport_width=max(tile.width for tile in tiles),
         viewport_height=max(tile.height for tile in tiles),
-        device_scale_factor=1, long_side_px=long_side_px,
-        capture_ms=int((time.perf_counter() - start) * 1000), tiles_total=len(tiles),
+        device_scale_factor=1,
+        long_side_px=long_side_px,
+        capture_ms=int((time.perf_counter() - start) * 1000),
+        tiles_total=len(tiles),
         scroll_policy=ScrollPolicy(
-            settle_ms=0, max_steps=len(tiles), viewport_overlap_px=0, viewport_step_px=0,
+            settle_ms=0,
+            max_steps=len(tiles),
+            viewport_overlap_px=0,
+            viewport_step_px=0,
         ),
         sweep_stats=SweepStats(
-            sweep_count=0, total_scroll_height=sum(tile.height for tile in tiles),
-            shrink_events=0, retry_attempts=0, overlap_pairs=0, overlap_match_ratio=0.0,
+            sweep_count=0,
+            total_scroll_height=sum(tile.height for tile in tiles),
+            shrink_events=0,
+            retry_attempts=0,
+            overlap_pairs=0,
+            overlap_match_ratio=0.0,
         ),
-        user_agent=USER_AGENT, shrink_retry_limit=0, blocklist_version="not-applicable",
-        blocklist_hits={}, warnings=[], overlap_match_ratio=None, validation_failures=[],
+        user_agent=USER_AGENT,
+        shrink_retry_limit=0,
+        blocklist_version="not-applicable",
+        blocklist_hits={},
+        warnings=[],
+        overlap_match_ratio=None,
+        validation_failures=[],
         profile_id=config.profile_id,
         profile_state_sha256=snapshot.revision if snapshot is not None else None,
         profile_state_status="read_only" if snapshot is not None else None,
-        cache_seed=config.cache_seed, cache_key=config.cache_key,
-        requested_ocr_policy=config.ocr_policy, selected_ocr_policy=config.ocr_policy or model,
+        cache_seed=config.cache_seed,
+        cache_key=config.cache_key,
+        requested_ocr_policy=config.ocr_policy,
+        selected_ocr_policy=config.ocr_policy or model,
         ocr_model=model,
         ocr_use_fp8=config.ocr_use_fp8 if config.ocr_use_fp8 is not None else settings.ocr.use_fp8,
         ocr_max_tiles_in_flight=config.ocr_max_tiles_in_flight,
         network_policy=policy,
         navigation={
-            "document_url": document_url, "status": 200, "content_type": "application/pdf",
-            "redirect_count": redirects, "pdf_sha256": hashlib.sha256(data).hexdigest(),
-            "pdf_bytes": len(data), "pdf_pages": len(tiles),
+            "document_url": document_url,
+            "status": 200,
+            "content_type": "application/pdf",
+            "redirect_count": redirects,
+            "pdf_sha256": hashlib.sha256(data).hexdigest(),
+            "pdf_bytes": len(data),
+            "pdf_pages": len(tiles),
             # Checkpoint serialization sorts object keys. Preserve link ordinals
             # in a sequence so frozen replay keeps the same page and target order.
             "pdf_links": list(_pdf_targets(links, document_url).items()),
-            "renderer": "pdfium", "pypdfium2_version": renderer_version(),
+            "renderer": "pdfium",
+            "pypdfium2_version": renderer_version(),
         },
     )
     if auto_detect:

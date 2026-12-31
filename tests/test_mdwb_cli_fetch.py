@@ -42,11 +42,14 @@ def _fake_settings():
     )
 
 
-@pytest.mark.parametrize("refusals,delay,statuses,waits", [
-    (2, "3", [429, 429, 200], [3, 3]),
-    (9, "20", [429] * 4, [20] * 3),
-    (1, "61", [429], []),
-])
+@pytest.mark.parametrize(
+    "refusals,delay,statuses,waits",
+    [
+        (2, "3", [429, 429, 200], [3, 3]),
+        (9, "20", [429] * 4, [20] * 3),
+        (1, "61", [429], []),
+    ],
+)
 def test_client_waits_as_long_as_the_server_asks(monkeypatch, refusals, delay, statuses, waits):
     slept, answered = [], []
 
@@ -55,7 +58,10 @@ def test_client_waits_as_long_as_the_server_asks(monkeypatch, refusals, delay, s
             pass
 
         def do_POST(self):
-            assert self.rfile.read(int(self.headers["Content-Length"])) == b'{"url":"https://example.com"}'
+            assert (
+                self.rfile.read(int(self.headers["Content-Length"]))
+                == b'{"url":"https://example.com"}'
+            )
             answered.append(429 if len(answered) < refusals else 200)
             self.send_response(answered[-1])
             self.send_header("Retry-After", delay)
@@ -101,7 +107,9 @@ def test_client_scopes_both_api_key_headers_on_redirect(monkeypatch, destination
 
     client_type = mdwb_cli._PatientClient
     monkeypatch.setattr(
-        mdwb_cli, "_PatientClient", lambda **kwargs: client_type(transport=httpx.MockTransport(serve), **kwargs)
+        mdwb_cli,
+        "_PatientClient",
+        lambda **kwargs: client_type(transport=httpx.MockTransport(serve), **kwargs),
     )
     with mdwb_cli._client(settings) as client:
         assert client.get("jobs/start", follow_redirects=True).status_code == 200
@@ -171,7 +179,8 @@ def test_fetch_handles_webhook_failure(monkeypatch):
             payload = json or {}
             calls.append((url, payload))
             return httpx.Response(
-                400, json={"detail": "Rejected callback https://foo/hook?token=secret"},
+                400,
+                json={"detail": "Rejected callback https://foo/hook?token=secret"},
                 request=httpx.Request("POST", "https://api.example/jobs"),
             )
 
@@ -225,7 +234,8 @@ def test_fetch_cache_flag(monkeypatch):
             "fetch",
             "https://cache.example",
             "--no-cache",
-            "--priority", "high",
+            "--priority",
+            "high",
         ],
     )
 
@@ -234,17 +244,22 @@ def test_fetch_cache_flag(monkeypatch):
     assert calls[0]["priority"] == "high"
 
 
-@pytest.mark.parametrize("command", [
-    ["fetch", "https://example.com/"],
-    ["crawl", "https://example.com/"],
-    ["batch", "--url", "https://example.com/"],
-    ["agent", "capture", "https://example.com/"],
-    ["rerun", "source"],
-    ["jobs", "retry", "source"],
-    ["jobs", "reprocess", "source"],
-])
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["fetch", "https://example.com/"],
+        ["crawl", "https://example.com/"],
+        ["batch", "--url", "https://example.com/"],
+        ["agent", "capture", "https://example.com/"],
+        ["rerun", "source"],
+        ["jobs", "retry", "source"],
+        ["jobs", "reprocess", "source"],
+    ],
+)
 def test_priority_rejects_unknown_values_before_http(monkeypatch, command):
-    monkeypatch.setattr(mdwb_cli, "_client", lambda *args, **kwargs: pytest.fail("Invalid priority reached HTTP"))
+    monkeypatch.setattr(
+        mdwb_cli, "_client", lambda *args, **kwargs: pytest.fail("Invalid priority reached HTTP")
+    )
     result = runner.invoke(mdwb_cli.cli, [*command, "--priority", "urgent"])
     assert result.exit_code == 2
     assert "urgent" in result.output
@@ -265,8 +280,18 @@ def test_fetch_native_policy_payload_matches_public_job_schema(monkeypatch, poli
     monkeypatch.setattr(mdwb_cli, "_client", lambda *_, **__: client)
     monkeypatch.setattr(mdwb_cli, "_resolve_settings", lambda _: _fake_settings())
     args = [
-        "fetch", "https://example.com/article", "--profile", "research", "--no-cache",
-        "--semantic-post", "--semantic-post-max-chars", "12345", "--tag", "q:pricing", "--tag", "research",
+        "fetch",
+        "https://example.com/article",
+        "--profile",
+        "research",
+        "--no-cache",
+        "--semantic-post",
+        "--semantic-post-max-chars",
+        "12345",
+        "--tag",
+        "q:pricing",
+        "--tag",
+        "research",
     ]
     if policy is not None:
         args.extend(["--ocr-policy", policy])
@@ -279,7 +304,10 @@ def test_fetch_native_policy_payload_matches_public_job_schema(monkeypatch, poli
     assert validated.ocr_policy == policy
     assert validated.url == "https://example.com/article" and validated.profile_id == "research"
     assert validated.reuse_cache is False and validated.semantic_post_enabled is True
-    assert validated.semantic_post_max_chars == 12345 and validated.tags == ["q:pricing", "research"]
+    assert validated.semantic_post_max_chars == 12345 and validated.tags == [
+        "q:pricing",
+        "research",
+    ]
     assert client.is_closed
 
 
@@ -546,17 +574,30 @@ def admission_http(monkeypatch):
 
     def install(handler):
         def client_factory(settings, **kwargs):
-            client = httpx.Client(base_url=settings.base_url, transport=httpx.MockTransport(handler))
+            client = httpx.Client(
+                base_url=settings.base_url, transport=httpx.MockTransport(handler)
+            )
             clients.append(client)
             return client
 
         monkeypatch.setattr(mdwb_cli, "_client", client_factory)
-        monkeypatch.setattr(mdwb_cli, "_resolve_settings", lambda base: mdwb_cli.APISettings(
-            base or "https://api.example", "configured-api-secret", Path("warnings"),
-        ))
-        monkeypatch.setattr(mdwb_cli, "time", SimpleNamespace(
-            monotonic=lambda: sum(sleeps), sleep=sleeps.append,
-        ))
+        monkeypatch.setattr(
+            mdwb_cli,
+            "_resolve_settings",
+            lambda base: mdwb_cli.APISettings(
+                base or "https://api.example",
+                "configured-api-secret",
+                Path("warnings"),
+            ),
+        )
+        monkeypatch.setattr(
+            mdwb_cli,
+            "time",
+            SimpleNamespace(
+                monotonic=lambda: sum(sleeps),
+                sleep=sleeps.append,
+            ),
+        )
         return clients, sleeps
 
     return install
@@ -586,7 +627,9 @@ def test_fetch_recovers_lost_acknowledgement_with_same_key_and_body(admission_ht
     assert key == explicit_key if explicit_key is not None else key.startswith("mdwb-")
     assert calls[0].content == calls[1].content
     assert json.loads(calls[0].content) == {
-        "url": "https://example.org/article", "reuse_cache": False, "ocr_policy": "luna",
+        "url": "https://example.org/article",
+        "reuse_cache": False,
+        "ocr_policy": "luna",
     }
     assert f"Idempotency key: {key}" in result.output and "already-admitted" in result.output
     assert all(client.is_closed for client in clients)
@@ -619,19 +662,28 @@ def test_fetch_never_automatically_retries_http_admission_refusals(admission_htt
         return httpx.Response(status, json={"detail": "Admission refused"})
 
     clients, sleeps = admission_http(serve)
-    result = runner.invoke(mdwb_cli.cli, [
-        "fetch", "https://example.org", "--idempotency-key", "existing-admission",
-    ])
+    result = runner.invoke(
+        mdwb_cli.cli,
+        [
+            "fetch",
+            "https://example.org",
+            "--idempotency-key",
+            "existing-admission",
+        ],
+    )
     assert result.exit_code == 1 and len(calls) == 1 and not sleeps
     assert str(status) in result.stderr and "existing-admission" in result.stderr
     assert all(client.is_closed for client in clients)
 
 
-@pytest.mark.parametrize("command", [
-    ["fetch", "https://example.org"],
-    ["agent", "capture", "https://example.org"],
-    ["jobs", "reprocess", "source-job"],
-])
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["fetch", "https://example.org"],
+        ["agent", "capture", "https://example.org"],
+        ["jobs", "reprocess", "source-job"],
+    ],
+)
 @pytest.mark.parametrize("invalid_key", ["", "contains space", "line\nbreak", "clé", "x" * 201])
 def test_idempotency_key_is_rejected_before_client_creation(admission_http, command, invalid_key):
     def serve(request):
@@ -655,22 +707,34 @@ def test_fetch_retries_lost_combined_admission_with_one_key(admission_http):
         return httpx.Response(202, json={"id": "job", "state": "QUEUED"})
 
     clients, sleeps = admission_http(serve)
-    result = runner.invoke(mdwb_cli.cli, [
-        "fetch", "https://example.org", "--webhook-url", "https://hooks.example/notify?token=secret",
-    ])
+    result = runner.invoke(
+        mdwb_cli.cli,
+        [
+            "fetch",
+            "https://example.org",
+            "--webhook-url",
+            "https://hooks.example/notify?token=secret",
+        ],
+    )
     assert result.exit_code == 0 and "secret" not in result.output
     assert len(calls) == 2 and sleeps == [0.25]
     assert calls[0].headers["Idempotency-Key"] == calls[1].headers["Idempotency-Key"]
     assert calls[0].content == calls[1].content
-    assert json.loads(calls[0].content)["webhooks"] == [{"url": "https://hooks.example/notify?token=secret"}]
+    assert json.loads(calls[0].content)["webhooks"] == [
+        {"url": "https://hooks.example/notify?token=secret"}
+    ]
     assert calls[0].headers["Idempotency-Key"] in result.stdout
     assert all(client.is_closed for client in clients)
 
 
 @pytest.mark.parametrize("raw", [False, True])
-@pytest.mark.parametrize("command", [["fetch", "https://example.org", "--watch"], ["watch", "job-7"]])
+@pytest.mark.parametrize(
+    "command", [["fetch", "https://example.org", "--watch"], ["watch", "job-7"]]
+)
 @pytest.mark.parametrize(("state", "exit_code"), [("DONE", 0), ("FAILED", 1), ("CANCELLED", 1)])
-def test_waiting_for_a_capture_ends_like_the_capture(admission_http, state, exit_code, command, raw):
+def test_waiting_for_a_capture_ends_like_the_capture(
+    admission_http, state, exit_code, command, raw
+):
     error = "OCR could not read the page" if state == "FAILED" else None
     events = [
         {"event": "snapshot", "sequence": 0, "snapshot": {"state": "OCR_WAITING"}},
@@ -707,7 +771,11 @@ def test_watching_a_failed_capture_later(admission_http, extra, exit_code):
         if request.url.path == "/jobs/job-7":
             return httpx.Response(200, json=failed)
         assert request.url.path == "/jobs/job-7/events.json"
-        events = [] if "after" in request.url.params else [{"event": "snapshot", "sequence": 2, "snapshot": failed}]
+        events = (
+            []
+            if "after" in request.url.params
+            else [{"event": "snapshot", "sequence": 2, "snapshot": failed}]
+        )
         return httpx.Response(200, json={"events": events})
 
     admission_http(serve)
@@ -722,9 +790,15 @@ def test_fetch_without_a_server_says_how_to_start_one(admission_http):
         raise httpx.ConnectError("Connection refused", request=request)
 
     admission_http(serve)
-    result = runner.invoke(mdwb_cli.cli, [
-        "fetch", "https://example.org", "--api-base", "http://alice:secret@localhost:8000/?token=secret",
-    ])
+    result = runner.invoke(
+        mdwb_cli.cli,
+        [
+            "fetch",
+            "https://example.org",
+            "--api-base",
+            "http://alice:secret@localhost:8000/?token=secret",
+        ],
+    )
     assert result.exit_code == 1
     assert "No server answers at http://localhost:8000/. " in result.stderr
     assert "mdwb serve" in result.stderr and "--idempotency-key" in result.stderr
@@ -732,7 +806,9 @@ def test_fetch_without_a_server_says_how_to_start_one(admission_http):
 
 
 def test_fetch_resume_recovers_lost_receipt_across_invocations_and_preserves_done_skip(
-    admission_http, monkeypatch, tmp_path,
+    admission_http,
+    monkeypatch,
+    tmp_path,
 ):
     calls = []
 
@@ -752,8 +828,16 @@ def test_fetch_resume_recovers_lost_receipt_across_invocations_and_preserves_don
 
     monkeypatch.setattr(mdwb_cli, "_watch_events_with_fallback", watch)
     arguments = [
-        "fetch", "https://example.org/article", "--resume", "--resume-root", str(tmp_path),
-        "--profile", "research", "--ocr-policy", "luna", "--no-cache",
+        "fetch",
+        "https://example.org/article",
+        "--resume",
+        "--resume-root",
+        str(tmp_path),
+        "--profile",
+        "research",
+        "--ocr-policy",
+        "luna",
+        "--no-cache",
     ]
     first = runner.invoke(mdwb_cli.cli, arguments)
     assert first.exit_code == 1 and len(calls) == 3 and not watched
@@ -773,7 +857,10 @@ def test_fetch_resume_recovers_lost_receipt_across_invocations_and_preserves_don
 
 @pytest.mark.parametrize("terminal", ["FAILED", "CANCELLED"])
 def test_fetch_resume_recovers_terminal_failure_until_explicit_new_key(
-    admission_http, monkeypatch, tmp_path, terminal,
+    admission_http,
+    monkeypatch,
+    tmp_path,
+    terminal,
 ):
     calls = []
     admissions = {}
@@ -800,12 +887,19 @@ def test_fetch_resume_recovers_terminal_failure_until_explicit_new_key(
         assert f"Capture {terminal.lower()}" in result.stderr
     assert len(calls) == 3 and len(admissions) == 2
     assert watched == ["job-1", "job-1", "job-2"]
-    assert not (tmp_path / "done_flags" / f"done_{mdwb_cli._resume_hash('https://example.org')}.flag").exists()
+    assert not (
+        tmp_path / "done_flags" / f"done_{mdwb_cli._resume_hash('https://example.org')}.flag"
+    ).exists()
 
 
-@pytest.mark.parametrize("change", ["url", "profile", "ocr", "cache", "semantic", "limit", "root", "api"])
+@pytest.mark.parametrize(
+    "change", ["url", "profile", "ocr", "cache", "semantic", "limit", "root", "api"]
+)
 def test_fetch_resume_partitions_changed_effective_request_or_workspace(
-    admission_http, monkeypatch, tmp_path, change,
+    admission_http,
+    monkeypatch,
+    tmp_path,
+    change,
 ):
     keys = []
 
@@ -822,12 +916,16 @@ def test_fetch_resume_partitions_changed_effective_request_or_workspace(
     elif change == "root":
         second[-1] = str(tmp_path / "two")
     else:
-        second.extend({
-            "profile": ["--profile", "research"], "ocr": ["--ocr-policy", "luna"],
-            "cache": ["--no-cache"], "semantic": ["--semantic-post"],
-            "limit": ["--semantic-post-max-chars", "12345"],
-            "api": ["--api-base", "https://api.example/another-service"],
-        }[change])
+        second.extend(
+            {
+                "profile": ["--profile", "research"],
+                "ocr": ["--ocr-policy", "luna"],
+                "cache": ["--no-cache"],
+                "semantic": ["--semantic-post"],
+                "limit": ["--semantic-post-max-chars", "12345"],
+                "api": ["--api-base", "https://api.example/another-service"],
+            }[change]
+        )
     for arguments in (first, second):
         result = runner.invoke(mdwb_cli.cli, arguments)
         assert result.exit_code == 0, (result.output, result.exception)
@@ -858,7 +956,9 @@ def test_resume_binds_the_effective_subscription_set(admission_http, monkeypatch
     assert keys[0] == keys[1] and len(set(keys)) == 4
 
 
-def test_fetch_resume_normalizes_api_identity_without_credentials(admission_http, monkeypatch, tmp_path):
+def test_fetch_resume_normalizes_api_identity_without_credentials(
+    admission_http, monkeypatch, tmp_path
+):
     keys = []
 
     def serve(request):
@@ -871,10 +971,18 @@ def test_fetch_resume_normalizes_api_identity_without_credentials(admission_http
         "https://alice:old-secret@API.example:443/v1/?token=old-secret#first",
         "https://bob:new-secret@api.example/v1?token=new-secret#second",
     ):
-        result = runner.invoke(mdwb_cli.cli, [
-            "fetch", "https://example.org", "--resume", "--resume-root", str(tmp_path),
-            "--api-base", endpoint,
-        ])
+        result = runner.invoke(
+            mdwb_cli.cli,
+            [
+                "fetch",
+                "https://example.org",
+                "--resume",
+                "--resume-root",
+                str(tmp_path),
+                "--api-base",
+                endpoint,
+            ],
+        )
         assert result.exit_code == 0, (result.output, result.exception)
         assert "old-secret" not in result.output and "new-secret" not in result.output
     assert len(keys) == 2 and keys[0] == keys[1]

@@ -90,7 +90,9 @@ def test_extract_glm_helpers_raise_for_missing_content() -> None:
         extract_glm_openai_markdown({"choices": [{"message": {"content": []}}]})
 
 
-@pytest.mark.parametrize("reason", ["length", "content_filter", "tool_calls", "function_call", None])
+@pytest.mark.parametrize(
+    "reason", ["length", "content_filter", "tool_calls", "function_call", None]
+)
 def test_openai_incomplete_choices_cannot_fall_back_to_other_text(reason) -> None:
     response = {
         "choices": [{"finish_reason": reason, "message": {"content": "Truncated invoice 123"}}],
@@ -144,22 +146,28 @@ def test_invalid_direct_and_batch_results_are_not_coerced_or_silently_shortened(
 
 def test_complete_blank_transcriptions_and_ordered_direct_batches_remain_valid() -> None:
     response = {
-        "choices": [{
-            "finish_reason": "stop",
-            "message": {"role": "assistant", "content": "", "refusal": None},
-        }],
+        "choices": [
+            {
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "", "refusal": None},
+            }
+        ],
     }
     assert extract_glm_openai_markdown(response) == ""
     assert _extract_markdown_batch(
         {"results": [{"text": "First page"}, {"markdown": ""}, {"content": "Last page"}]},
-        ["first", "blank", "last"], backend_mode="openai-compatible",
+        ["first", "blank", "last"],
+        backend_mode="openai-compatible",
     ) == ["First page", "", "Last page"]
     assert _extract_markdown_batch(
-        {"data": [{"markdown": ""}]}, ["blank"], backend_mode="openai-compatible",
+        {"data": [{"markdown": ""}]},
+        ["blank"],
+        backend_mode="openai-compatible",
     ) == [""]
     with pytest.raises(ValueError):
         _extract_markdown_batch(
-            {"results": [{"text": "First page"}]}, ["first", "missing"],
+            {"results": [{"text": "First page"}]},
+            ["first", "missing"],
             backend_mode="openai-compatible",
         )
 
@@ -168,15 +176,19 @@ def test_glm_maas_documented_result_and_all_nested_parts_are_preserved() -> None
     # The provider's layout_parsing contract names the complete transcription md_results:
     # https://docs.z.ai/api-reference/tools/layout-parsing
     response = {
-        "id": "task-fixture", "model": "GLM-OCR",
+        "id": "task-fixture",
+        "model": "GLM-OCR",
         "md_results": "# Invoice\n\nTotal: 123.45",
         "layout_details": [[{"label": "text", "content": "Do not substitute layout text"}]],
     }
     assert extract_glm_maas_markdown(response) == "# Invoice\n\nTotal: 123.45"
     assert extract_glm_maas_markdown({"md_results": ""}) == ""
-    assert extract_glm_maas_markdown(
-        {"result": [{"text": "First section"}, {"text": "Second section"}]}
-    ) == "First section\n\nSecond section"
+    assert (
+        extract_glm_maas_markdown(
+            {"result": [{"text": "First section"}, {"text": "Second section"}]}
+        )
+        == "First section\n\nSecond section"
+    )
 
 
 @pytest.mark.parametrize(

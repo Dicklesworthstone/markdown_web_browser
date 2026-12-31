@@ -88,8 +88,11 @@ class _FakePage:
         from unittest.mock import AsyncMock, Mock
 
         selected = Mock(as_element=Mock(return_value=None), dispose=AsyncMock())
-        return Mock(evaluate=AsyncMock(return_value=0),
-                    get_property=AsyncMock(return_value=selected), dispose=AsyncMock())
+        return Mock(
+            evaluate=AsyncMock(return_value=0),
+            get_property=AsyncMock(return_value=selected),
+            dispose=AsyncMock(),
+        )
 
     def apply_scroll(self, offset: float) -> None:
         self.scroll_calls.append(offset)
@@ -115,9 +118,16 @@ class _FakeContext:
                 pass
 
             async def send(self, method):
-                return {"frameTree": {"frame": {
-                    "id": "root", "loaderId": "fixture-document", "url": "about:blank",
-                }}}
+                return {
+                    "frameTree": {
+                        "frame": {
+                            "id": "root",
+                            "loaderId": "fixture-document",
+                            "url": "about:blank",
+                        }
+                    }
+                }
+
         return Session()
 
     async def new_page(self) -> _FakePage:
@@ -130,7 +140,9 @@ async def _sweep_geometry_fixture(page: _FakePage, monkeypatch, *, retries: int 
     return await _perform_viewport_sweeps(
         context=cast(Any, _FakeContext(page)),
         config=CaptureConfig(
-            url="https://example.com", viewport_width=100, viewport_height=240,
+            url="https://example.com",
+            viewport_width=100,
+            viewport_height=240,
             device_scale_factor=1,
         ),
         viewport_overlap_px=60,
@@ -182,7 +194,10 @@ async def test_observed_scroll_offsets_control_pixels_and_seams(monkeypatch) -> 
     [(0, 0, "stalled"), (0, 300, "skipped document rows"), (20, 180, "horizontally")],
 )
 async def test_incomplete_scroll_cannot_publish_mislabeled_tiles(
-    monkeypatch, landed_x: float, landed_y: float, error: str,
+    monkeypatch,
+    landed_x: float,
+    landed_y: float,
+    error: str,
 ) -> None:
     class RefusedScrollPage(_FakePage):
         def apply_scroll(self, offset: float) -> None:
@@ -304,10 +319,16 @@ async def test_data_request_during_pixels_qualifies_capture(monkeypatch, resourc
     assert ("viewport-data-pending" in {entry.code for entry in warnings}) == bool(failures)
 
 
-@pytest.mark.parametrize(("status", "headers", "ended"), [
-    (403, {}, True), (204, {}, True), (200, {"content-length": "2"}, True),
-    (200, {}, False), (200, {"content-length": "90000"}, False),
-])
+@pytest.mark.parametrize(
+    ("status", "headers", "ended"),
+    [
+        (403, {}, True),
+        (204, {}, True),
+        (200, {"content-length": "2"}, True),
+        (200, {}, False),
+        (200, {"content-length": "90000"}, False),
+    ],
+)
 async def test_an_answer_that_nobody_reads_ends_a_request_only_if_it_brings_nothing(
     monkeypatch, status, headers, ended
 ) -> None:
@@ -363,8 +384,12 @@ async def test_multitile_sweeps_only_emit_new_rows_and_the_seam(monkeypatch, max
     monkeypatch.setattr(capture_module, "collect_capture_warnings", _stub_collect_warnings)
     tiles, stats, _, _, warnings, *_ = await _perform_viewport_sweeps(
         context=cast(Any, _FakeContext(page)),
-        config=CaptureConfig(url="https://example.com", viewport_width=160, viewport_height=240,
-                             device_scale_factor=2),
+        config=CaptureConfig(
+            url="https://example.com",
+            viewport_width=160,
+            viewport_height=240,
+            device_scale_factor=2,
+        ),
         viewport_overlap_px=32,
         tile_overlap_px=16,
         target_long_side_px=160,
@@ -377,8 +402,8 @@ async def test_multitile_sweeps_only_emit_new_rows_and_the_seam(monkeypatch, max
     )
     assert stats.truncated_by_max_steps == (max_steps == 1)
     assert ("max-sweeps-truncated" in {w.code for w in warnings}) == (max_steps == 1)
-    assert [tile.source_y_offset for tile in tiles] == [0, 144, 208][:max_steps + 1]
-    assert [tile.height for tile in tiles] == [160, 96, 40][:max_steps + 1]
+    assert [tile.source_y_offset for tile in tiles] == [0, 144, 208][: max_steps + 1]
+    assert [tile.height for tile in tiles] == [160, 96, 40][: max_steps + 1]
     if max_steps == 2:
         final = tiles[-1]
         assert final.source_crop_box == (0, 400, 320, 80)
@@ -389,7 +414,9 @@ async def test_multitile_sweeps_only_emit_new_rows_and_the_seam(monkeypatch, max
 
 
 @pytest.mark.parametrize("dpr,max_steps", [(1, 8), (2, 8), (2, 2)])
-async def test_selected_reading_pane_pixels_reach_bottom_without_sidebar_repetition(monkeypatch, dpr, max_steps):
+async def test_selected_reading_pane_pixels_reach_bottom_without_sidebar_repetition(
+    monkeypatch, dpr, max_steps
+):
     """Synthetic browser pixels exercise the sweep/tiler contract; real DOM selection is tested below."""
     import pyvips
 
@@ -427,12 +454,22 @@ async def test_selected_reading_pane_pixels_reach_bottom_without_sidebar_repetit
     artifacts: dict[str, Any] = {}
     tiles, stats, _, _, warnings, _, failures, _ = await _perform_viewport_sweeps(
         context=cast(Any, _FakeContext(page)),
-        config=CaptureConfig(url="https://example.com", viewport_width=100, viewport_height=240,
-                             device_scale_factor=dpr),
-        viewport_overlap_px=60, tile_overlap_px=20 * dpr, target_long_side_px=160 * dpr,
-        settle_ms=1, max_steps=max_steps, mask_selectors=(), shrink_retry_limit=1,
+        config=CaptureConfig(
+            url="https://example.com",
+            viewport_width=100,
+            viewport_height=240,
+            device_scale_factor=dpr,
+        ),
+        viewport_overlap_px=60,
+        tile_overlap_px=20 * dpr,
+        target_long_side_px=160 * dpr,
+        settle_ms=1,
+        max_steps=max_steps,
+        mask_selectors=(),
+        shrink_retry_limit=1,
         blocklist_config=BlocklistConfig("test", (), {}),
-        warning_settings=WarningSettings(3, 2, 1, 0.6), _artifacts_out=artifacts,
+        warning_settings=WarningSettings(3, 2, 1, 0.6),
+        _artifacts_out=artifacts,
     )
     truncated = max_steps == 2
     assert stats.total_scroll_height == 760
@@ -563,7 +600,9 @@ async def test_perform_viewport_sweeps_handles_shrink_retry(
 
 @pytest.mark.parametrize("status", [200, 404, 503])
 async def test_redirected_main_document_status_qualifies_capture(
-    status, monkeypatch, operator_network_settings,
+    status,
+    monkeypatch,
+    operator_network_settings,
 ):
     from dataclasses import asdict, replace
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -584,26 +623,38 @@ async def test_redirected_main_document_status_qualifies_capture(
         def log_message(self, *args):
             pass
 
-    settings = replace(operator_network_settings, browser=replace(
-        operator_network_settings.browser, playwright_channel="cft", scroll_settle_ms=0,
-    ))
+    settings = replace(
+        operator_network_settings,
+        browser=replace(
+            operator_network_settings.browser,
+            playwright_channel="cft",
+            scroll_settle_ms=0,
+        ),
+    )
     monkeypatch.setattr(capture_module, "get_settings", lambda: settings)
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         origin = f"http://127.0.0.1:{server.server_port}"
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            result = await capture_module.capture_tiles(CaptureConfig(
-                url=origin + "/start", viewport_width=200, viewport_height=160,
-                device_scale_factor=1, long_side_px=200,
-            ))
+            result = await capture_module.capture_tiles(
+                CaptureConfig(
+                    url=origin + "/start",
+                    viewport_width=200,
+                    viewport_height=160,
+                    device_scale_factor=1,
+                    long_side_px=200,
+                )
+            )
         finally:
             server.shutdown()
             thread.join()
     manifest = asdict(result.manifest)
     assert result.tiles and manifest["url"] == origin + "/start"
     assert manifest["navigation"] == {
-        "status": status, "redirect_count": 1, "response_url": origin + "/article",
+        "status": status,
+        "redirect_count": 1,
+        "response_url": origin + "/article",
         "document_url": origin + "/article",
     }
     assert bool(manifest["validation_failures"]) == (status >= 400)
@@ -612,7 +663,9 @@ async def test_redirected_main_document_status_qualifies_capture(
 
 @pytest.mark.parametrize("stalled", [False, True])
 async def test_capture_waits_for_hydration_and_scroll_fetches(
-    stalled, monkeypatch, operator_network_settings,
+    stalled,
+    monkeypatch,
+    operator_network_settings,
 ):
     from dataclasses import replace
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -656,19 +709,30 @@ async def test_capture_waits_for_hydration_and_scroll_fetches(
         def log_message(self, *args):
             pass
 
-    settings = replace(operator_network_settings, browser=replace(
-        operator_network_settings.browser, playwright_channel="cft", scroll_settle_ms=0,
-        viewport_overlap_px=0, tile_overlap_px=0,
-    ))
+    settings = replace(
+        operator_network_settings,
+        browser=replace(
+            operator_network_settings.browser,
+            playwright_channel="cft",
+            scroll_settle_ms=0,
+            viewport_overlap_px=0,
+            tile_overlap_px=0,
+        ),
+    )
     monkeypatch.setattr(capture_module, "get_settings", lambda: settings)
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server_thread = threading.Thread(target=server.serve_forever, daemon=True)
         server_thread.start()
         try:
-            result = await capture_module.capture_tiles(CaptureConfig(
-                url=f"http://127.0.0.1:{server.server_port}/", viewport_width=160,
-                viewport_height=160, device_scale_factor=1, long_side_px=160,
-            ))
+            result = await capture_module.capture_tiles(
+                CaptureConfig(
+                    url=f"http://127.0.0.1:{server.server_port}/",
+                    viewport_width=160,
+                    viewport_height=160,
+                    device_scale_factor=1,
+                    long_side_px=160,
+                )
+            )
         finally:
             release.set()
             server.shutdown()
@@ -681,27 +745,78 @@ async def test_capture_waits_for_hydration_and_scroll_fetches(
     assert bool(result.manifest.validation_failures) == stalled
 
 
-@pytest.mark.parametrize(("first_screen", "script", "lacking"), [
-    pytest.param("", "setInterval(() => fetch('/count', {method: 'POST'}), 40)", False, id="visitor counter"),
-    pytest.param("", "fetch('/two'); fetch('/denied', {method: 'POST'})", False, id="answers nobody reads"),
-    pytest.param("<iframe src='/inner' width=100 height=60></iframe>", "", False, id="ad in a small frame"),
-    pytest.param("<p id=late style='position:absolute;width:1px;height:1px;overflow:hidden'></p>",
-                 "slow(() => late.textContent = 'New page')", False, id="text for screen readers"),
-    pytest.param("<iframe src='/inner' width=300 height=300></iframe>", "", True, id="embedded page"),
-    pytest.param("<p id=late></p>", "slow(() => late.textContent = 'New words')", True, id="text"),
-    pytest.param("<p id=late style='opacity:0'>Words</p>", "slow(() => late.style.opacity = 1)", True,
-                 id="text that was invisible"),
-    pytest.param("", """addEventListener('scroll', () => slow(
-        () => document.querySelector('section').textContent = 'New words'), {once: true})""", True,
-                 id="text on a screen before the request"),
-    pytest.param("<img id=late width=64 height=64 src='/first.svg'>", "slow(() => late.src = '/second.svg')", True,
-                 id="picture"),
-    pytest.param("<canvas id=late width=200 height=150></canvas>",
-                 "slow(() => late.getContext('2d').fillRect(0, 0, 99, 99))", True, id="chart"),
-    pytest.param("", "fetch('/part').then(answer => answer.text())", True, id="answer that is still coming"),
-])
+@pytest.mark.parametrize(
+    ("first_screen", "script", "lacking"),
+    [
+        pytest.param(
+            "",
+            "setInterval(() => fetch('/count', {method: 'POST'}), 40)",
+            False,
+            id="visitor counter",
+        ),
+        pytest.param(
+            "",
+            "fetch('/two'); fetch('/denied', {method: 'POST'})",
+            False,
+            id="answers nobody reads",
+        ),
+        pytest.param(
+            "<iframe src='/inner' width=100 height=60></iframe>",
+            "",
+            False,
+            id="ad in a small frame",
+        ),
+        pytest.param(
+            "<p id=late style='position:absolute;width:1px;height:1px;overflow:hidden'></p>",
+            "slow(() => late.textContent = 'New page')",
+            False,
+            id="text for screen readers",
+        ),
+        pytest.param(
+            "<iframe src='/inner' width=300 height=300></iframe>", "", True, id="embedded page"
+        ),
+        pytest.param(
+            "<p id=late></p>", "slow(() => late.textContent = 'New words')", True, id="text"
+        ),
+        pytest.param(
+            "<p id=late style='opacity:0'>Words</p>",
+            "slow(() => late.style.opacity = 1)",
+            True,
+            id="text that was invisible",
+        ),
+        pytest.param(
+            "",
+            """addEventListener('scroll', () => slow(
+        () => document.querySelector('section').textContent = 'New words'), {once: true})""",
+            True,
+            id="text on a screen before the request",
+        ),
+        pytest.param(
+            "<img id=late width=64 height=64 src='/first.svg'>",
+            "slow(() => late.src = '/second.svg')",
+            True,
+            id="picture",
+        ),
+        pytest.param(
+            "<canvas id=late width=200 height=150></canvas>",
+            "slow(() => late.getContext('2d').fillRect(0, 0, 99, 99))",
+            True,
+            id="chart",
+        ),
+        pytest.param(
+            "",
+            "fetch('/part').then(answer => answer.text())",
+            True,
+            id="answer that is still coming",
+        ),
+    ],
+)
 async def test_only_requests_that_can_bring_something_count_against_a_capture(
-    first_screen, script, lacking, monkeypatch, operator_network_settings,
+    first_screen,
+    script,
+    lacking,
+    monkeypatch,
+    operator_network_settings,
 ):
     """Three of four ordinary pages counted as incomplete because of their ads and visitor counters."""
     from dataclasses import replace
@@ -717,9 +832,13 @@ async def test_only_requests_that_can_bring_something_count_against_a_capture(
     inner = f"<!doctype html><p id=late></p><script>{slow} slow(() => late.textContent = 'New words')</script>"
     picture = "<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'><rect width='64' height='64'/></svg>"
     answers = {
-        "/": (200, "text/html", page), "/inner": (200, "text/html", inner), "/slow": (200, "text/plain", "done"),
-        "/two": (200, "application/json", "{}"), "/denied": (403, "text/html", "No"),
-        "/first.svg": (200, "image/svg+xml", picture), "/second.svg": (200, "image/svg+xml", picture),
+        "/": (200, "text/html", page),
+        "/inner": (200, "text/html", inner),
+        "/slow": (200, "text/plain", "done"),
+        "/two": (200, "application/json", "{}"),
+        "/denied": (403, "text/html", "No"),
+        "/first.svg": (200, "image/svg+xml", picture),
+        "/second.svg": (200, "image/svg+xml", picture),
         "/part": (200, "text/plain", "The first half"),
     }
 
@@ -745,10 +864,16 @@ async def test_only_requests_that_can_bring_something_count_against_a_capture(
         def log_message(self, *args):
             pass
 
-    settings = replace(operator_network_settings, browser=replace(
-        operator_network_settings.browser, playwright_channel="cft", scroll_settle_ms=0,
-        viewport_overlap_px=0, tile_overlap_px=0,
-    ))
+    settings = replace(
+        operator_network_settings,
+        browser=replace(
+            operator_network_settings.browser,
+            playwright_channel="cft",
+            scroll_settle_ms=0,
+            viewport_overlap_px=0,
+            tile_overlap_px=0,
+        ),
+    )
     monkeypatch.setattr(capture_module, "get_settings", lambda: settings)
     monkeypatch.setattr(capture_module, "_DATA_WAIT_PER_VIEWPORT_S", 0.5)
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
@@ -756,10 +881,15 @@ async def test_only_requests_that_can_bring_something_count_against_a_capture(
         server_thread = threading.Thread(target=server.serve_forever, daemon=True)
         server_thread.start()
         try:
-            result = await capture_module.capture_tiles(CaptureConfig(
-                url=f"http://127.0.0.1:{server.server_port}/", viewport_width=320,
-                viewport_height=320, device_scale_factor=1, long_side_px=320,
-            ))
+            result = await capture_module.capture_tiles(
+                CaptureConfig(
+                    url=f"http://127.0.0.1:{server.server_port}/",
+                    viewport_width=320,
+                    viewport_height=320,
+                    device_scale_factor=1,
+                    long_side_px=320,
+                )
+            )
         finally:
             at_the_end.set()
             over.set()
@@ -773,7 +903,9 @@ async def test_only_requests_that_can_bring_something_count_against_a_capture(
 @pytest.mark.asyncio()
 @pytest.mark.parametrize("incomplete", [False, True])
 async def test_visible_images_settle_before_their_viewport_is_captured(
-    incomplete: bool, monkeypatch: pytest.MonkeyPatch, operator_network_settings,
+    incomplete: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    operator_network_settings,
 ) -> None:
     """Exercise actual network, scrolling, PNG decoding and manifest completeness on CfT."""
     from dataclasses import replace
@@ -821,27 +953,40 @@ async def test_visible_images_settle_before_their_viewport_is_captured(
         def log_message(self, format: str, *args: object) -> None:
             pass
 
-    settings = replace(operator_network_settings, browser=replace(
-        operator_network_settings.browser, playwright_channel="cft", scroll_settle_ms=0,
-        viewport_overlap_px=0, tile_overlap_px=0,
-    ))
+    settings = replace(
+        operator_network_settings,
+        browser=replace(
+            operator_network_settings.browser,
+            playwright_channel="cft",
+            scroll_settle_ms=0,
+            viewport_overlap_px=0,
+            tile_overlap_px=0,
+        ),
+    )
     monkeypatch.setattr(capture_module, "get_settings", lambda: settings)
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            result = await capture_module.capture_tiles(CaptureConfig(
-                url=f"http://127.0.0.1:{server.server_port}/", viewport_width=160,
-                viewport_height=160, device_scale_factor=1, long_side_px=160,
-            ))
+            result = await capture_module.capture_tiles(
+                CaptureConfig(
+                    url=f"http://127.0.0.1:{server.server_port}/",
+                    viewport_width=160,
+                    viewport_height=160,
+                    device_scale_factor=1,
+                    long_side_px=160,
+                )
+            )
         finally:
             finish.set()
             server.shutdown()
             thread.join()
 
     assert [tile.source_y_offset for tile in result.tiles] == [0, 160]
-    pixels = [pyvips.Image.new_from_buffer(tile.png_bytes, "").getpoint(20, 20)[:3]
-              for tile in result.tiles]
+    pixels = [
+        pyvips.Image.new_from_buffer(tile.png_bytes, "").getpoint(20, 20)[:3]
+        for tile in result.tiles
+    ]
     assert pixels[0] == colors["/first.png"]
     warning_codes = [entry.code for entry in result.manifest.warnings]
     if incomplete:
@@ -1039,9 +1184,12 @@ async def test_adversarial_busy_timeout_and_max_steps_truncation(
         server.server_close()
 
 
-
-@pytest.mark.parametrize("scenario", ["redirect", "pane-redirect", "reload", "snapshot", "history", "loop", "denied"])
-async def test_capture_follows_only_committed_main_documents(scenario, monkeypatch, operator_network_settings):
+@pytest.mark.parametrize(
+    "scenario", ["redirect", "pane-redirect", "reload", "snapshot", "history", "loop", "denied"]
+)
+async def test_capture_follows_only_committed_main_documents(
+    scenario, monkeypatch, operator_network_settings
+):
     from dataclasses import replace
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import threading
@@ -1065,21 +1213,29 @@ async def test_capture_follows_only_committed_main_documents(scenario, monkeypat
                     source_requests += 1
                 final = self.path == "/destination" or scenario == "reload" and source_requests > 1
                 color, name = ("#ff0000", "Final article") if final else ("#0000ff", "First page")
-                status = 503 if final and scenario in {"redirect", "pane-redirect", "snapshot"} else 200
-                html = (f'<style>body{{margin:0;height:600px;background:{color}}}</style>'
-                        f'<a href="./article">{name}</a>')
+                status = (
+                    503 if final and scenario in {"redirect", "pane-redirect", "snapshot"} else 200
+                )
+                html = (
+                    f"<style>body{{margin:0;height:600px;background:{color}}}</style>"
+                    f'<a href="./article">{name}</a>'
+                )
                 if not final:
                     action = {
-                        "redirect": "location.replace('/hop')", "pane-redirect": "location.replace('/hop')",
+                        "redirect": "location.replace('/hop')",
+                        "pane-redirect": "location.replace('/hop')",
                         "reload": "location.reload()",
-                        "loop": "location.reload()", "snapshot": "",
+                        "loop": "location.reload()",
+                        "snapshot": "",
                         "denied": f"location.replace('http://127.0.0.2:{self.server.server_port}/blocked')",
                         "history": "history.replaceState(null, '', '/virtual#section')",
                     }[scenario]
                     if scenario == "pane-redirect":
-                        html = ('<!doctype html><style>body{margin:0;background:blue}'
-                                'main{height:100vh;overflow:auto}article{height:600px}</style>'
-                                '<main id="reader"><article><a href="./old">First page</a></article></main>')
+                        html = (
+                            "<!doctype html><style>body{margin:0;background:blue}"
+                            "main{height:100vh;overflow:auto}article{height:600px}</style>"
+                            '<main id="reader"><article><a href="./old">First page</a></article></main>'
+                        )
                     listener = "reader" if scenario == "pane-redirect" else "window"
                     html += f'<script>{listener}.addEventListener("scroll", () => {{{action}}}, {{once:true}})</script>'
                     if scenario == "history":
@@ -1093,10 +1249,16 @@ async def test_capture_follows_only_committed_main_documents(scenario, monkeypat
         def log_message(self, *args):
             pass
 
-    settings = replace(operator_network_settings, browser=replace(
-        operator_network_settings.browser, playwright_channel="cft", scroll_settle_ms=25,
-        viewport_overlap_px=30, tile_overlap_px=30,
-    ))
+    settings = replace(
+        operator_network_settings,
+        browser=replace(
+            operator_network_settings.browser,
+            playwright_channel="cft",
+            scroll_settle_ms=25,
+            viewport_overlap_px=30,
+            tile_overlap_px=30,
+        ),
+    )
     monkeypatch.setattr(capture_module, "get_settings", lambda: settings)
     if scenario == "snapshot":
         # Commit a real navigation exactly between the last PNG and final DOM
@@ -1117,10 +1279,15 @@ async def test_capture_follows_only_committed_main_documents(scenario, monkeypat
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            capture = capture_module.capture_tiles(CaptureConfig(
-                url=origin + "/start", viewport_width=200, viewport_height=160,
-                device_scale_factor=1, long_side_px=200,
-            ))
+            capture = capture_module.capture_tiles(
+                CaptureConfig(
+                    url=origin + "/start",
+                    viewport_width=200,
+                    viewport_height=160,
+                    device_scale_factor=1,
+                    long_side_px=200,
+                )
+            )
             if scenario == "denied":
                 with pytest.raises(capture_module.EgressDenied, match="network policy"):
                     await capture
@@ -1138,7 +1305,9 @@ async def test_capture_follows_only_committed_main_documents(scenario, monkeypat
     navigation = result.manifest.navigation
     if scenario == "pane-redirect":
         assert result.manifest.scroll_policy.inner_scrollport is None
-        assert {box["resolved_href"] for box in result.dom_overlay if box["tag"] == "a"} == {origin + "/article"}
+        assert {box["resolved_href"] for box in result.dom_overlay if box["tag"] == "a"} == {
+            origin + "/article"
+        }
     redirected = scenario in {"redirect", "pane-redirect", "snapshot"}
     changed = redirected or scenario == "reload"
     assert len(result.tiles) >= 3 and result.tiles[0].source_y_offset == 0
@@ -1152,60 +1321,98 @@ async def test_capture_follows_only_committed_main_documents(scenario, monkeypat
     assert navigation["status"] == (503 if redirected else 200)
     assert navigation["redirect_count"] == int(redirected)
     assert navigation["response_url"] == origin + ("/destination" if redirected else "/start")
-    assert result.document_url == navigation["document_url"] == (
-        origin + "/virtual#section" if scenario == "history" else navigation["response_url"]
+    assert (
+        result.document_url
+        == navigation["document_url"]
+        == (origin + "/virtual#section" if scenario == "history" else navigation["response_url"])
     )
     assert bool(result.manifest.validation_failures) == (redirected)
 
 
-@pytest.mark.parametrize("sidebar,dpr,max_steps", [
-    (None, 2, 12), (None, 1, 2), ("left", 1, 12), ("left", 2, 12),
-    ("left", 2, 2), ("right", 1, 12),
-])
+@pytest.mark.parametrize(
+    "sidebar,dpr,max_steps",
+    [
+        (None, 2, 12),
+        (None, 1, 2),
+        ("left", 1, 12),
+        ("left", 2, 12),
+        ("left", 2, 2),
+        ("right", 1, 12),
+    ],
+)
 async def test_reading_pane_scrolls_and_preserves_source_rows(
-    sidebar, dpr, max_steps, capture_fixture_url, operator_network_settings, monkeypatch,
+    sidebar,
+    dpr,
+    max_steps,
+    capture_fixture_url,
+    operator_network_settings,
+    monkeypatch,
 ):
     """A fixed-height reading app must expose the same pixels and anchors as scrolling it."""
     from dataclasses import replace
     import pyvips
 
-    colors = [(37, 67, 97), (141, 85, 51), (73, 119, 54), (28, 154, 160),
-              (176, 65, 155), (234, 177, 62)]
+    colors = [
+        (37, 67, 97),
+        (141, 85, 51),
+        (73, 119, 54),
+        (28, 154, 160),
+        (176, 65, 155),
+        (234, 177, 62),
+    ]
     sections = [
         f'<section style="background:rgb{color}"><a href="/row/{i}">Row {i}</a></section>'
         for i, color in enumerate(colors)
     ]
     left, right = (80, 320) if sidebar == "left" else (0, 240) if sidebar == "right" else (0, 320)
     html = (
-        '<!doctype html><style>*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden}'
-        'header{height:32px;background:#842830}footer{height:24px;background:#254c8a}'
-        'main{height:calc(100% - 56px);overflow-y:auto}section{height:120px}a{display:block}'
-        f'#shell{{height:100%;margin-left:{left}px;width:{right-left}px}}'
-        'nav{position:absolute;top:0;width:80px;height:100%;background:#e53173}</style>'
-        + (f'<nav style="left:{0 if sidebar == "left" else 240}px"><a href="/outside">Outside navigation</a></nav>'
-           if sidebar else '')
+        "<!doctype html><style>*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden}"
+        "header{height:32px;background:#842830}footer{height:24px;background:#254c8a}"
+        "main{height:calc(100% - 56px);overflow-y:auto}section{height:120px}a{display:block}"
+        f"#shell{{height:100%;margin-left:{left}px;width:{right - left}px}}"
+        "nav{position:absolute;top:0;width:80px;height:100%;background:#e53173}</style>"
+        + (
+            f'<nav style="left:{0 if sidebar == "left" else 240}px"><a href="/outside">Outside navigation</a></nav>'
+            if sidebar
+            else ""
+        )
         + '<div id="shell">'
         '<header><a href="/index">Index</a></header><main id="reader">'
-        + ''.join(sections[:4]) + '</main><footer><a href="/help">Help</a></footer></div>'
-        + '<template id="nextPage">' + ''.join(sections[4:]) + '</template>'
+        + "".join(sections[:4])
+        + '</main><footer><a href="/help">Help</a></footer></div>'
+        + '<template id="nextPage">'
+        + "".join(sections[4:])
+        + "</template>"
         + '<script>reader.addEventListener("scroll", () => {'
-          'reader.append(nextPage.content);}, {once:true})</script>'
+        "reader.append(nextPage.content);}, {once:true})</script>"
     )
     settings = operator_network_settings
-    browser = replace(settings.browser, viewport_overlap_px=40, tile_overlap_px=20,
-                      scroll_settle_ms=5, max_viewport_sweeps=max_steps)
+    browser = replace(
+        settings.browser,
+        viewport_overlap_px=40,
+        tile_overlap_px=20,
+        scroll_settle_ms=5,
+        max_viewport_sweeps=max_steps,
+    )
     monkeypatch.setattr(capture_module, "get_settings", lambda: replace(settings, browser=browser))
-    result = await capture_module.capture_tiles(CaptureConfig(
-        url=capture_fixture_url(html.encode()), viewport_width=320, viewport_height=240,
-        device_scale_factor=dpr, long_side_px=320 * dpr,
-    ))
+    result = await capture_module.capture_tiles(
+        CaptureConfig(
+            url=capture_fixture_url(html.encode()),
+            viewport_width=320,
+            viewport_height=240,
+            device_scale_factor=dpr,
+            long_side_px=320 * dpr,
+        )
+    )
     assert result.manifest.sweep_stats.total_scroll_height == 776
     truncated = max_steps == 2
     assert result.manifest.sweep_stats.truncated_by_max_steps is truncated
     assert result.manifest.scroll_policy.viewport_step_px == 144
     assert result.manifest.scroll_policy.inner_scrollport == (32, 216)
     assert result.manifest.scroll_policy.inner_scrollport_rect == (left, 32, right, 216)
-    assert result.manifest.scroll_policy.capture_scope == ("reading_pane" if sidebar else "document")
+    assert result.manifest.scroll_policy.capture_scope == (
+        "reading_pane" if sidebar else "document"
+    )
     assert result.manifest.sweep_stats.overlap_match_ratio == 1.0
     assert result.manifest.validation_failures == []
     # Reconstruct every source scanline independently, including each overlap.
@@ -1247,18 +1454,23 @@ async def test_reading_pane_scrolls_and_preserves_source_rows(
 
 @pytest.mark.parametrize("layout", ["side-widget", "scrolling-page", "moving-pane", "moving-main"])
 async def test_inner_scrollport_selection_preserves_the_main_source(
-    layout, capture_fixture_url, operator_network_settings, monkeypatch,
+    layout,
+    capture_fixture_url,
+    operator_network_settings,
+    monkeypatch,
 ):
     from dataclasses import replace
     from playwright.async_api import Error as PlaywrightError
 
     settings = operator_network_settings
-    browser = replace(settings.browser, viewport_overlap_px=40, scroll_settle_ms=5, max_viewport_sweeps=8)
+    browser = replace(
+        settings.browser, viewport_overlap_px=40, scroll_settle_ms=5, max_viewport_sweeps=8
+    )
     monkeypatch.setattr(capture_module, "get_settings", lambda: replace(settings, browser=browser))
     width = "35%" if layout == "side-widget" else "75%" if layout == "moving-main" else "100%"
     html = (
-        '<!doctype html><style>*{box-sizing:border-box}body{margin:0}'
-        f'main{{height:200px;width:{width};overflow-y:auto}}a{{display:block}}</style>'
+        "<!doctype html><style>*{box-sizing:border-box}body{margin:0}"
+        f"main{{height:200px;width:{width};overflow-y:auto}}a{{display:block}}</style>"
         '<main id="pane"><a href="/one">Pane top</a><div style="height:500px"></div>'
         '<a href="/two">Pane end</a></main>'
     )
@@ -1267,9 +1479,16 @@ async def test_inner_scrollport_selection_preserves_the_main_source(
     if layout == "moving-pane":
         html += '<script>pane.onscroll=()=>{if(pane.scrollTop)pane.style.height="190px"}</script>'
     if layout == "moving-main":
-        html += '<script>pane.onscroll=()=>{if(pane.scrollTop)pane.style.marginLeft="20px"}</script>'
-    config = CaptureConfig(url=capture_fixture_url(html.encode()), viewport_width=320,
-                           viewport_height=240, device_scale_factor=1, long_side_px=320)
+        html += (
+            '<script>pane.onscroll=()=>{if(pane.scrollTop)pane.style.marginLeft="20px"}</script>'
+        )
+    config = CaptureConfig(
+        url=capture_fixture_url(html.encode()),
+        viewport_width=320,
+        viewport_height=240,
+        device_scale_factor=1,
+        long_side_px=320,
+    )
     if layout in {"moving-pane", "moving-main"}:
         with pytest.raises(PlaywrightError, match="Reading pane geometry changed"):
             await capture_module.capture_tiles(config)
@@ -1282,11 +1501,15 @@ async def test_inner_scrollport_selection_preserves_the_main_source(
 
 
 async def test_only_small_pictures_without_text_are_recorded_as_icons(
-    capture_fixture_url, operator_network_settings, monkeypatch,
+    capture_fixture_url,
+    operator_network_settings,
+    monkeypatch,
 ):
     monkeypatch.setattr(capture_module, "get_settings", lambda: operator_network_settings)
     path = '<path d="M2 2h16v16z"/>'
-    picture = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20'/%3E"
+    picture = (
+        "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20'/%3E"
+    )
     shapes = [
         f'<svg aria-label="Open">{path}</svg>',
         f'<img alt="Rated A" src="{picture}">',
@@ -1306,15 +1529,23 @@ async def test_only_small_pictures_without_text_are_recorded_as_icons(
         '<i class="number"></i>',
     ]
     html = (
-        '<!doctype html><style>body{margin:0}body>*{position:absolute;left:0;width:20px;height:20px}'
-        'svg,img,span,i{display:block;width:20px;height:20px}'
+        "<!doctype html><style>body{margin:0}body>*{position:absolute;left:0;width:20px;height:20px}"
+        "svg,img,span,i{display:block;width:20px;height:20px}"
         '.glyph::before{content:"\\e001"}.number::before{content:"7."}</style>'
-        + "".join(f'<section style="top:{30 * row}px">{shape}</section>' for row, shape in enumerate(shapes))
+        + "".join(
+            f'<section style="top:{30 * row}px">{shape}</section>'
+            for row, shape in enumerate(shapes)
+        )
     )
-    result = await capture_module.capture_tiles(CaptureConfig(
-        url=capture_fixture_url(html.encode()), viewport_width=320, viewport_height=480,
-        device_scale_factor=1, long_side_px=480,
-    ))
+    result = await capture_module.capture_tiles(
+        CaptureConfig(
+            url=capture_fixture_url(html.encode()),
+            viewport_width=320,
+            viewport_height=480,
+            device_scale_factor=1,
+            long_side_px=480,
+        )
+    )
     icons = {}
     for box in result.dom_overlay:
         if box["source"] == "icon":
@@ -1326,7 +1557,10 @@ async def test_only_small_pictures_without_text_are_recorded_as_icons(
 
 @pytest.mark.parametrize("layout", ["split-readers", "unmarked-reader"])
 async def test_unsupported_readers_refuse_incomplete_capture(
-    layout, capture_fixture_url, operator_network_settings, monkeypatch,
+    layout,
+    capture_fixture_url,
+    operator_network_settings,
+    monkeypatch,
 ):
     from dataclasses import replace
 
@@ -1334,19 +1568,26 @@ async def test_unsupported_readers_refuse_incomplete_capture(
     browser = replace(settings.browser, scroll_settle_ms=5, max_viewport_sweeps=8)
     monkeypatch.setattr(capture_module, "get_settings", lambda: replace(settings, browser=browser))
     html = (
-        '<!doctype html><style>*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden}'
-        'main{position:absolute;top:0;width:45%;height:100%;overflow-y:auto}</style>'
+        "<!doctype html><style>*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden}"
+        "main{position:absolute;top:0;width:45%;height:100%;overflow-y:auto}</style>"
         '<main style="left:0">First reader<div style="height:600px"></div>First end</main>'
         '<main style="right:0">Second reader<div style="height:600px"></div>Second end</main>'
     )
     if layout == "unmarked-reader":
         html = (
-            '<!doctype html><style>*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden}'
-            '#reader{margin-left:25%;width:75%;height:100%;overflow-y:auto}</style>'
+            "<!doctype html><style>*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden}"
+            "#reader{margin-left:25%;width:75%;height:100%;overflow-y:auto}</style>"
             '<div id="reader">Reader top<div style="height:600px"></div>Reader end</div>'
         )
-    with pytest.raises(RuntimeError, match="unsupported or ambiguous independently scrolling reading panes"):
-        await capture_module.capture_tiles(CaptureConfig(
-            url=capture_fixture_url(html.encode()), viewport_width=320, viewport_height=240,
-            device_scale_factor=1, long_side_px=320,
-        ))
+    with pytest.raises(
+        RuntimeError, match="unsupported or ambiguous independently scrolling reading panes"
+    ):
+        await capture_module.capture_tiles(
+            CaptureConfig(
+                url=capture_fixture_url(html.encode()),
+                viewport_width=320,
+                viewport_height=240,
+                device_scale_factor=1,
+                long_side_px=320,
+            )
+        )

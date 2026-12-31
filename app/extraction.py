@@ -175,10 +175,14 @@ class _ArticleSource:
                 right -= 1
             quotation = self.markdown[left:right]
             if any(char.isalnum() for char in quotation):
-                spans.append(ExtractedSourceSpan(
-                    quote=quotation, start_char=left, end_char=right,
-                    source_line=bisect_right(self.line_starts, left),
-                ))
+                spans.append(
+                    ExtractedSourceSpan(
+                        quote=quotation,
+                        start_char=left,
+                        end_char=right,
+                        source_line=bisect_right(self.line_starts, left),
+                    )
+                )
         return GroundedText(text=text, spans=spans) if spans else None
 
     def result(self) -> TextExtraction:
@@ -192,18 +196,22 @@ class _ArticleSource:
 def _sentence_ends(source: _ArticleSource, start: int, end: int) -> list[int]:
     ends = []
     for match in _SENTENCE_END.finditer(source.control, start, end):
-        before = source.visible[max(start, match.start() - 12):match.start()]
-        after = source.visible[match.end():min(end, match.end() + 80)].lstrip()[:1]
-        if after.islower() or (after and match[0] == "." and (
-            _ABBREVIATION.search(before) or (after.isdigit() and _NUMBERED.search(before))
-        )):
+        before = source.visible[max(start, match.start() - 12) : match.start()]
+        after = source.visible[match.end() : min(end, match.end() + 80)].lstrip()[:1]
+        if after.islower() or (
+            after
+            and match[0] == "."
+            and (_ABBREVIATION.search(before) or (after.isdigit() and _NUMBERED.search(before)))
+        ):
             continue
         ends.append(match.end())
     return ends
 
 
 def _article_blocks(
-    source: _ArticleSource, blocks: list[tuple[int, int]], titles: list[int],
+    source: _ArticleSource,
+    blocks: list[tuple[int, int]],
+    titles: list[int],
 ) -> list[tuple[int, int, list[int]]]:
     """Select the paragraphs that hold whole sentences, and where these end.
 
@@ -215,14 +223,19 @@ def _article_blocks(
     everything = [(start, end, _sentence_ends(source, start, end)) for start, end in blocks]
     prose = [
         # Two words with a full stop are a sentence. Without one at the end it takes more.
-        (start, end, ends) for start, end, ends in everything if ends and (
+        (start, end, ends)
+        for start, end, ends in everything
+        if ends
+        and (
             len(_WORD.findall(source.visible, start, end))
             >= (2 * len(ends) if ends[-1] == end else max(5, 3 * len(ends)))
         )
     ]
     if len(titles) == 1:
         below = [block for block in prose if block[0] > titles[0]]
-        if 2 * sum(end - start for start, end, _ in below) >= sum(end - start for start, end, _ in prose):
+        if 2 * sum(end - start for start, end, _ in below) >= sum(
+            end - start for start, end, _ in prose
+        ):
             prose = below
     # "For other uses, see …", a byline or a news banner often comes before the first full paragraph.
     sizes = [len(_WORD.findall(source.visible, start, end)) for start, end, _ in prose]
@@ -232,7 +245,10 @@ def _article_blocks(
 
 
 def summarize_source(
-    markdown: str, *, sentences: int = 5, known_sources: set[tuple[int, str]] | None = None,
+    markdown: str,
+    *,
+    sentences: int = 5,
+    known_sources: set[tuple[int, str]] | None = None,
 ) -> TextExtraction:
     """Select first article sentences with exact, independently citeable spans.
 
@@ -261,7 +277,9 @@ def summarize_source(
             and re.fullmatch(r" {0,3}(?:=+|-+)\s*", lines[index + 1][3]) is not None
         )
         heading = _HEADING.match(control)
-        if (heading and heading[1] == "#") or (setext and control.strip() and "=" in lines[index + 1][3]):
+        if (heading and heading[1] == "#") or (
+            setext and control.strip() and "=" in lines[index + 1][3]
+        ):
             titles.append(start)
         if (
             not control.strip()
@@ -301,7 +319,9 @@ def summarize_source(
             result.sources.append(item)
             if clipped < boundary:
                 result.partial = True
-                result.warnings.append("A source sentence exceeded the quotation limit and was shortened.")
+                result.warnings.append(
+                    "A source sentence exceeded the quotation limit and was shortened."
+                )
             if len(result.sources) >= sentences:
                 return result
     if not result.sources:
@@ -311,7 +331,10 @@ def summarize_source(
 
 
 def extract_source_todos(
-    markdown: str, *, max_tasks: int = 8, heading_keywords: Sequence[str] | None = None,
+    markdown: str,
+    *,
+    max_tasks: int = 8,
+    heading_keywords: Sequence[str] | None = None,
     known_sources: set[tuple[int, str]] | None = None,
 ) -> TextExtraction:
     """Extract explicit unfinished tasks or list items in a task/action section.
@@ -340,10 +363,15 @@ def extract_source_todos(
             depth = len(heading[1])
             while headings and headings[-1][0] >= depth:
                 headings.pop()
-            actionable = any(
-                re.search(rf"(?<!\w){re.escape(keyword)}s?(?!\w)", heading[2], re.I)
-                for keyword in heading_keywords if keyword
-            ) if heading_keywords else bool(_TASK_HEADING.search(_plain_text(heading[2])))
+            actionable = (
+                any(
+                    re.search(rf"(?<!\w){re.escape(keyword)}s?(?!\w)", heading[2], re.I)
+                    for keyword in heading_keywords
+                    if keyword
+                )
+                if heading_keywords
+                else bool(_TASK_HEADING.search(_plain_text(heading[2])))
+            )
             headings.append((depth, actionable))
             continue
         bullet = _LIST_PREFIX.match(control)
@@ -363,7 +391,12 @@ def extract_source_todos(
         elif bullet:
             flush()
             candidate = any(actionable for _, actionable in headings) and bool(body.strip())
-        elif pending and not source.visible[offset:start].strip() and control[:1].isspace() and body.strip():
+        elif (
+            pending
+            and not source.visible[offset:start].strip()
+            and control[:1].isspace()
+            and body.strip()
+        ):
             pending = (pending[0], end)
             continue
         else:
@@ -380,7 +413,9 @@ def extract_source_todos(
         seen.add(item.text)
         if len(result.sources) >= max_tasks:
             result.partial = True
-            result.warnings.append("More source tasks are available; increase limit to retrieve them.")
+            result.warnings.append(
+                "More source tasks are available; increase limit to retrieve them."
+            )
             break
         result.sources.append(item)
         if clipped < end:
@@ -438,12 +473,14 @@ def _table_cells(line: str) -> list[tuple[int, int]]:
     if not pipes:
         return []
     starts, ends = [0, *(p + 1 for p in pipes)], [*pipes, len(line)]
-    first = 0 if line[:pipes[0]].strip() else 1
-    last = len(starts) if line[pipes[-1] + 1:].strip() else len(starts) - 1
+    first = 0 if line[: pipes[0]].strip() else 1
+    last = len(starts) if line[pipes[-1] + 1 :].strip() else len(starts) - 1
     return list(zip(starts[first:last], ends[first:last], strict=True))
 
 
-def _extraction_parts(source: _ArticleSource) -> Iterator[FencedCode | _TableRow | tuple[int, int, str]]:
+def _extraction_parts(
+    source: _ArticleSource,
+) -> Iterator[FencedCode | _TableRow | tuple[int, int, str]]:
     """Read structures from parsed article visibility, retaining canonical offsets.
 
     Hidden link titles can span lines and contain apparent tables or fences.
@@ -482,7 +519,9 @@ def _extraction_parts(source: _ArticleSource) -> Iterator[FencedCode | _TableRow
         if in_table and cells:
             yield row
         elif (
-            cells and possible_header and len(cells) == len(possible_header.cells)
+            cells
+            and possible_header
+            and len(cells) == len(possible_header.cells)
             and all(_TABLE_DELIMITER.fullmatch(value) for value in row.texts())
         ):
             possible_header.header = True
@@ -495,7 +534,11 @@ def _extraction_parts(source: _ArticleSource) -> Iterator[FencedCode | _TableRow
 
 
 def _add_code(
-    source: _ArticleSource, block: FencedCode, kept: list[ExtractedCodeBlock], total: int, wanted: range,
+    source: _ArticleSource,
+    block: FencedCode,
+    kept: list[ExtractedCodeBlock],
+    total: int,
+    wanted: range,
 ) -> int:
     """Count a block of code and keep the wanted ones. The rest of a block from the next screenshot joins it."""
     more = block.continues is not None and total > 0
@@ -507,15 +550,24 @@ def _add_code(
             kept[-1].total_chars += len(code)
         else:
             language = block.info.split(maxsplit=1)
-            kept.append(ExtractedCodeBlock(
-                language=language[0] if language else None, content=code,
-                source_line=bisect_right(source.line_starts, block.start),
-            ))
+            kept.append(
+                ExtractedCodeBlock(
+                    language=language[0] if language else None,
+                    content=code,
+                    source_line=bisect_right(source.line_starts, block.start),
+                )
+            )
     return total
 
 
 def extract_code_page(
-    markdown: str, *, job_id: str, url: str, offset: int, limit: int, markdown_sha256: str | None = None,
+    markdown: str,
+    *,
+    job_id: str,
+    url: str,
+    offset: int,
+    limit: int,
+    markdown_sha256: str | None = None,
     known_sources: set[tuple[int, str]] | None = None,
 ) -> CodePage:
     """Return whole code blocks from a zero-based block on."""
@@ -529,33 +581,51 @@ def extract_code_page(
         if isinstance(part, FencedCode):
             total = _add_code(source, part, kept, total, range(offset, offset + limit))
     return CodePage(
-        job_id=job_id, url=url, markdown_sha256=digest, offset=offset, limit=limit,
-        total_code_blocks=total, code_blocks=kept,
+        job_id=job_id,
+        url=url,
+        markdown_sha256=digest,
+        offset=offset,
+        limit=limit,
+        total_code_blocks=total,
+        code_blocks=kept,
     )
 
 
 def extract_markdown(
-    markdown: str, *, job_id: str, url: str, links: list[ExtractedLink],
+    markdown: str,
+    *,
+    job_id: str,
+    url: str,
+    links: list[ExtractedLink],
     table_preview_rows: int | None = None,
     known_sources: set[tuple[int, str]] | None = None,
 ) -> ExtractResponse:
     """Read document order once, keeping offsets in the original UTF-8-decoded artifact."""
     result = ExtractResponse(
-        job_id=job_id, url=url, links=links, table_preview_rows=table_preview_rows,
+        job_id=job_id,
+        url=url,
+        links=links,
+        table_preview_rows=table_preview_rows,
         markdown_sha256=hashlib.sha256(markdown.encode()).hexdigest(),
     )
     source = _ArticleSource(markdown, known_sources=known_sources)
     for part in _extraction_parts(source):
         if isinstance(part, FencedCode):
             result.total_code_blocks = _add_code(
-                source, part, result.code_blocks, result.total_code_blocks, range(50),
+                source,
+                part,
+                result.code_blocks,
+                result.total_code_blocks,
+                range(50),
             )
             continue
         if isinstance(part, _TableRow):
             if part.header:
                 result.total_tables += 1
                 if result.total_tables <= 50:
-                    result.tables.append(ExtractedTable(headers=part.texts(), source_line=part.line_no))
+                    result.tables.append(
+                        ExtractedTable(headers=part.texts(), source_line=part.line_no)
+                    )
             elif result.total_tables <= 50:
                 table = result.tables[-1]
                 table.total_rows += 1
@@ -584,8 +654,14 @@ def extract_markdown(
 
 
 def extract_value_page(
-    markdown: str, *, job_id: str, url: str, offset: int, limit: int,
-    kind: Literal["number", "date"] | None = None, markdown_sha256: str | None = None,
+    markdown: str,
+    *,
+    job_id: str,
+    url: str,
+    offset: int,
+    limit: int,
+    kind: Literal["number", "date"] | None = None,
+    markdown_sha256: str | None = None,
     known_sources: set[tuple[int, str]] | None = None,
 ) -> ValuePage:
     """Page through visible occurrences, building payloads only for the requested slice.
@@ -601,7 +677,9 @@ def extract_value_page(
         raise ValueError("Value kind must be number or date")
     digest = hashlib.sha256(markdown.encode()).hexdigest()
     if markdown_sha256 is not None and digest != markdown_sha256.lower():
-        raise CitationError(409, "stale_capture", "Captured Markdown changed since value extraction")
+        raise CitationError(
+            409, "stale_capture", "Captured Markdown changed since value extraction"
+        )
     values = []
     total_values = 0
     source = _ArticleSource(markdown, known_sources=known_sources)
@@ -613,14 +691,25 @@ def extract_value_page(
             if kind is not None and value_kind != kind:
                 continue
             if offset <= total_values < offset + limit:
-                values.append(ExtractedValue(
-                    kind=value_kind, text=match[0], source_line=line_no,
-                    start_char=start + match.start(), end_char=start + match.end(),
-                ))
+                values.append(
+                    ExtractedValue(
+                        kind=value_kind,
+                        text=match[0],
+                        source_line=line_no,
+                        start_char=start + match.start(),
+                        end_char=start + match.end(),
+                    )
+                )
             total_values += 1
     return ValuePage(
-        job_id=job_id, url=url, markdown_sha256=digest, kind=kind,
-        offset=offset, limit=limit, total_values=total_values, values=values,
+        job_id=job_id,
+        url=url,
+        markdown_sha256=digest,
+        kind=kind,
+        offset=offset,
+        limit=limit,
+        total_values=total_values,
+        values=values,
     )
 
 
@@ -644,10 +733,14 @@ def _ground_table_cells(source: _ArticleSource, row: _TableRow) -> list[TableCel
                 while quote_end > a and source.visible[quote_end - 1].isspace():
                     quote_end -= 1
                 if quote_end > a:
-                    spans.append(ExtractedSourceSpan(
-                        quote=source.markdown[a:quote_end], start_char=a, end_char=quote_end,
-                        source_line=row.line_no,
-                    ))
+                    spans.append(
+                        ExtractedSourceSpan(
+                            quote=source.markdown[a:quote_end],
+                            start_char=a,
+                            end_char=quote_end,
+                            source_line=row.line_no,
+                        )
+                    )
                 a = stop
             pos += 1
         cells.append(TableCell(text=text, spans=spans))
@@ -655,14 +748,22 @@ def _ground_table_cells(source: _ArticleSource, row: _TableRow) -> list[TableCel
 
 
 def extract_table_page(
-    markdown: str, *, job_id: str, url: str, table_index: int, offset: int, limit: int,
+    markdown: str,
+    *,
+    job_id: str,
+    url: str,
+    table_index: int,
+    offset: int,
+    limit: int,
     markdown_sha256: str | None,
     known_sources: set[tuple[int, str]] | None = None,
 ) -> TablePage:
     """Page through captured rows without retaining skipped cell payloads."""
     digest = hashlib.sha256(markdown.encode()).hexdigest()
     if markdown_sha256 is not None and digest != markdown_sha256.lower():
-        raise CitationError(409, "stale_capture", "Captured Markdown changed since table extraction")
+        raise CitationError(
+            409, "stale_capture", "Captured Markdown changed since table extraction"
+        )
     source = _ArticleSource(markdown, known_sources=known_sources)
     index = -1
     page = None
@@ -675,9 +776,14 @@ def extract_table_page(
                 break
             if index == table_index:
                 page = TablePage(
-                    job_id=job_id, url=url, markdown_sha256=digest, table_index=index,
-                    source_line=part.line_no, headers=_ground_table_cells(source, part),
-                    offset=offset, total_rows=0,
+                    job_id=job_id,
+                    url=url,
+                    markdown_sha256=digest,
+                    table_index=index,
+                    source_line=part.line_no,
+                    headers=_ground_table_cells(source, part),
+                    offset=offset,
+                    total_rows=0,
                 )
         elif page is not None:
             if offset <= page.total_rows < offset + limit:

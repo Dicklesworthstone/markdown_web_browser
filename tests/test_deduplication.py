@@ -543,4 +543,3 @@ class TestOverlapSsimAndDedupSummary:
         assert summary["lines_removed"] == 2
         assert summary["exact_matches"] == 1
         assert summary["avg_similarity"] == 1.0
-

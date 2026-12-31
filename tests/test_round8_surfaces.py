@@ -77,8 +77,8 @@ def test_follow_uses_visible_references_and_complete_markdown_destinations(monke
     markdown = (
         "`[fake](https://example.org/code#rate)`\n\n"
         "![image](https://example.org/image#rate)\n\n"
-        "[**Real** rate][fees] and [Alternative](../a_(b)#rate \"Rates\").\n\n"
-        "[fees]: https://example.org/price_(net)#rate \"Annual rate\"\n\n"
+        '[**Real** rate][fees] and [Alternative](../a_(b)#rate "Rates").\n\n'
+        '[fees]: https://example.org/price_(net)#rate "Annual rate"\n\n'
         "~~~md\n[other](https://example.org/other#rate)\n~~~\n\n"
         "[Local](#r%C3%A9sum%C3%A9)\n\n"
         "## Links Appendix\n<!-- links-appendix: 1 -->\n[duplicate](https://example.org/dup#rate)\n"
@@ -115,7 +115,9 @@ def test_export_strips_provenance(monkeypatch: pytest.MonkeyPatch, client: TestC
 
 @pytest.mark.parametrize("route", ["export.md", "result.md?raw=true", "result.md/raw"])
 def test_clean_markdown_preserves_literal_examples_and_line_boundaries(
-    monkeypatch: pytest.MonkeyPatch, client: TestClient, route: str,
+    monkeypatch: pytest.MonkeyPatch,
+    client: TestClient,
+    route: str,
 ) -> None:
     literal = (
         "    <!-- indented example -->\r\n\r\n"

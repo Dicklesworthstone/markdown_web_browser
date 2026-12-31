@@ -67,23 +67,49 @@ from app.egress import (
     validate_network_url,
 )
 from app.ocr_client import (
-    EarlyReader, OCRCheckpointError, OCRCheckpointStore, OCRRequest, SubmitTilesResult,
-    compatible_ocr_cache_fingerprints, resolve_ocr_backend, submit_tiles,
+    EarlyReader,
+    OCRCheckpointError,
+    OCRCheckpointStore,
+    OCRRequest,
+    SubmitTilesResult,
+    compatible_ocr_cache_fingerprints,
+    resolve_ocr_backend,
+    submit_tiles,
 )
 from app.ocr_policy import resolve_model_policy, settings_for_policy
 from app.profiles import ProfileError, read_profile
 from app.schemas import (
-    BatchJobRequest, CrawlRequest, CrawlResumeRequest, JobCreateRequest, JobReprocessRequest,
-    JobSubmissionRequest, ManifestMetadata, uses_pdf_capture,
+    BatchJobRequest,
+    CrawlRequest,
+    CrawlResumeRequest,
+    JobCreateRequest,
+    JobReprocessRequest,
+    JobSubmissionRequest,
+    ManifestMetadata,
+    uses_pdf_capture,
 )
 from app.settings import (
-    OCRSettings, Settings, load_config, resolve_semantic_post_settings, settings as global_settings,
+    OCRSettings,
+    Settings,
+    load_config,
+    resolve_semantic_post_settings,
+    settings as global_settings,
 )
 from app.store import (
-    PREVIEW_TILE_BYTES, PREVIEW_TILE_LIMIT, CaptureAdmission, CaptureAdmissionGone,
-    CaptureAdmissionReceipt, DispatchCapacityError, PreparedCaptureSourceAdmission,
-    SOURCE_IDENTITY_CHANGED, Store, WEBHOOK_DELIVERY_SLOTS, WEBHOOK_REGISTRATIONS_PER_JOB,
-    WebhookDelivery, WebhookRegistrationUnavailableError, build_store,
+    PREVIEW_TILE_BYTES,
+    PREVIEW_TILE_LIMIT,
+    CaptureAdmission,
+    CaptureAdmissionGone,
+    CaptureAdmissionReceipt,
+    DispatchCapacityError,
+    PreparedCaptureSourceAdmission,
+    SOURCE_IDENTITY_CHANGED,
+    Store,
+    WEBHOOK_DELIVERY_SLOTS,
+    WEBHOOK_REGISTRATIONS_PER_JOB,
+    WebhookDelivery,
+    WebhookRegistrationUnavailableError,
+    build_store,
 )
 from app.queue import JobPriority, JobQueue
 from app.semantic_post import SemanticPostSettings, apply_semantic_post
@@ -116,7 +142,11 @@ class WebhookDeliveryError(RuntimeError):
     """A sanitized callback refusal with an explicit retry classification."""
 
     def __init__(
-        self, code: str, *, retryable: bool, status: int | None = None,
+        self,
+        code: str,
+        *,
+        retryable: bool,
+        status: int | None = None,
         retry_after: float | None = None,
     ) -> None:
         super().__init__(code)
@@ -254,14 +284,23 @@ class JobCapacityError(RuntimeError):
 def validate_idempotency_key(value: str) -> str:
     """Keep the public operation key opaque, bounded, and safe for HTTP headers."""
     if not isinstance(value, str) or re.fullmatch(r"[!-~]{1,200}", value) is None:
-        raise ValueError("Idempotency-Key must contain 1 to 200 visible ASCII characters without spaces")
+        raise ValueError(
+            "Idempotency-Key must contain 1 to 200 visible ASCII characters without spaces"
+        )
     return value
 
 
 def _capture_admission(
-    key: str, operation: str,
-    request: JobCreateRequest | JobReprocessRequest | BatchJobRequest | CrawlRequest | CrawlResumeRequest,
-    *, source_job_id: str | None = None, tags: list[str] | None = None,
+    key: str,
+    operation: str,
+    request: JobCreateRequest
+    | JobReprocessRequest
+    | BatchJobRequest
+    | CrawlRequest
+    | CrawlResumeRequest,
+    *,
+    source_job_id: str | None = None,
+    tags: list[str] | None = None,
     webhooks: _AdmissionWebhooks = (),
 ) -> CaptureAdmission:
     options = request.model_dump(mode="json")
@@ -273,11 +312,15 @@ def _capture_admission(
             options["webhooks"] = webhooks
     payload = json.dumps(
         {"operation": operation, "source_job_id": source_job_id, "request": options},
-        sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
     ).encode("utf-8")
     return CaptureAdmission(
         key_sha256=hashlib.sha256(validate_idempotency_key(key).encode("ascii")).hexdigest(),
-        request_sha256=hashlib.sha256(payload).hexdigest(), operation=operation,
+        request_sha256=hashlib.sha256(payload).hexdigest(),
+        operation=operation,
     )
 
 
@@ -380,7 +423,9 @@ def build_initial_snapshot(
             fallback_chain=list(backend.fallback_chain),
             hardware_capabilities=capability_snapshot.to_dict(),
             long_side_px=(
-                getattr(capture_config, "long_side_px", None) if capture_config is not None else None
+                getattr(capture_config, "long_side_px", None)
+                if capture_config is not None
+                else None
             ),
         )
 
@@ -444,7 +489,9 @@ def request_from_manifest(manifest: Mapping[str, Any]) -> JobCreateRequest:
     if options.get("ocr_policy") is None:
         # Early failures may record the local policy before any backend response.
         options["ocr_policy"] = _recorded_local_ocr(
-            manifest.get("backend_id"), manifest.get("selected_ocr_policy"), manifest.get("requested_ocr_policy"),
+            manifest.get("backend_id"),
+            manifest.get("selected_ocr_policy"),
+            manifest.get("requested_ocr_policy"),
         )
     return JobCreateRequest.model_validate(options)
 
@@ -561,7 +608,6 @@ class JobManager:
     def _occupied_jobs(self) -> int:
         return self._submitting + len(set(self._tasks) | set(self._dispatch_tasks))
 
-
     def _state_is(self, job_id: str, state: JobState) -> bool:
         current = (self._snapshots.get(job_id) or {}).get("state")
         return current in {state, state.value}
@@ -598,7 +644,9 @@ class JobManager:
         finished = getattr(record, "finished_at", None)
         if finished is None:
             return False
-        finished_naive = finished.replace(tzinfo=None) if getattr(finished, "tzinfo", None) else finished
+        finished_naive = (
+            finished.replace(tzinfo=None) if getattr(finished, "tzinfo", None) else finished
+        )
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=float(ttl))).replace(tzinfo=None)
         if finished_naive < cutoff:
             return False
@@ -633,16 +681,21 @@ class JobManager:
             record = self.store.find_cache_hit(cache_key)
         return record if record is not None and self._cache_record_reusable(record) else None
 
-    async def _reusable_capture(self, *, cache_key: str, owner: str | None, ocr: OCRSettings) -> Any:
+    async def _reusable_capture(
+        self, *, cache_key: str, owner: str | None, ocr: OCRSettings
+    ) -> Any:
         """Find a saved capture that the engine installed today would read the same way."""
-        record = await _await_thread_write(self._find_reusable_cache, cache_key=cache_key, owner=owner)
+        record = await _await_thread_write(
+            self._find_reusable_cache, cache_key=cache_key, owner=owner
+        )
         if record is None or ocr.backend != "tesseract":
             return record
         from app.tesseract import TesseractError, probe_identity
 
         try:
             _, installed = await probe_identity(
-                executable=ocr.tesseract_executable, language=ocr.tesseract_language,
+                executable=ocr.tesseract_executable,
+                language=ocr.tesseract_language,
                 timeout_seconds=min(ocr.tesseract_timeout_seconds, 5),
             )
         except TesseractError:
@@ -652,9 +705,15 @@ class JobManager:
         return record if engine.get("recognizer_sha256") == installed else None
 
     async def _finish_local_admission_error(
-        self, job_id: str, state: JobState, message: str, *, cancel_dispatch: bool = False,
+        self,
+        job_id: str,
+        state: JobState,
+        message: str,
+        *,
+        cancel_dispatch: bool = False,
     ) -> None:
         """Finish an interrupted local admission after its storage work drains."""
+
         async def finish() -> None:
             snapshot = self._snapshots.get(job_id)
             if snapshot is None:
@@ -666,8 +725,10 @@ class JobManager:
                     # intent while the writer is still fenced, so another
                     # worker cannot revive it if terminal publication crashes.
                     await asyncio.to_thread(
-                        self.store.request_dispatch_cancel, job_id=job_id,
-                        owner=self._job_owners.get(job_id), reason=message,
+                        self.store.request_dispatch_cancel,
+                        job_id=job_id,
+                        owner=self._job_owners.get(job_id),
+                        reason=message,
                     )
                 durable_reason = await asyncio.to_thread(self.store.dispatch_cancel_reason, job_id)
                 if state == JobState.CANCELLED and durable_reason is None:
@@ -698,6 +759,7 @@ class JobManager:
         immediate_admission: bool = False,
     ) -> None:
         """Commit a cached clone off-loop before publishing its completed snapshot."""
+
         def persist() -> tuple[dict[str, Any], list[dict[str, object]]]:
             # Load source artifacts before writing the clone, so corrupt source
             # data cannot leave a successful RunRecord with no usable snapshot.
@@ -728,7 +790,9 @@ class JobManager:
                 raise asyncio.CancelledError
         except asyncio.CancelledError:
             await self._finish_local_admission_error(
-                job_id, JobState.CANCELLED, "cancelled during cache admission",
+                job_id,
+                JobState.CANCELLED,
+                "cancelled during cache admission",
                 cancel_dispatch=immediate_admission and not self._shutdown,
             )
             raise
@@ -806,13 +870,16 @@ class JobManager:
             fallback_key = self._cache_keys.get(job_id) or config.cache_key
 
             try:
-                source_record = await _await_thread_write(self.store.fetch_run, job_id=source_job_id)
+                source_record = await _await_thread_write(
+                    self.store.fetch_run, job_id=source_job_id
+                )
             except Exception:
                 source_record = None
             target_key = getattr(source_record, "cache_key", None) or fallback_key
             cache_record = (
                 await self._reusable_capture(cache_key=target_key, owner=owner, ocr=ocr)
-                if target_key else None
+                if target_key
+                else None
             )
             if cache_record is not None:
                 await self._complete_as_cache_hit(
@@ -855,9 +922,14 @@ class JobManager:
         """
         webhooks: _AdmissionWebhooks = ()
         if isinstance(request, JobSubmissionRequest):
-            webhooks = tuple(sorted({
-                (hook.url, _webhook_events(hook.url, hook.events)) for hook in request.webhooks
-            }))
+            webhooks = tuple(
+                sorted(
+                    {
+                        (hook.url, _webhook_events(hook.url, hook.events))
+                        for hook in request.webhooks
+                    }
+                )
+            )
             # Keep callback secrets out of queue messages, cache keys, capture
             # checkpoints, published manifests and any future replay.
             request = JobCreateRequest.model_validate(request.model_dump(exclude={"webhooks"}))
@@ -865,15 +937,23 @@ class JobManager:
             active_owner = current_owner()
             if owner is not None and owner != active_owner:
                 raise ValueError("Capture owner does not match the active owner context")
-            identity = _capture_admission(idempotency_key, "capture", request, tags=tags, webhooks=webhooks)
+            identity = _capture_admission(
+                idempotency_key, "capture", request, tags=tags, webhooks=webhooks
+            )
 
             async def submit() -> JobSnapshot:
                 return await self._submit_job(
-                    request, tags=tags, owner=active_owner,
-                    stable_dispatch_id=uuid4().hex, admission=identity, webhooks=webhooks,
+                    request,
+                    tags=tags,
+                    owner=active_owner,
+                    stable_dispatch_id=uuid4().hex,
+                    admission=identity,
+                    webhooks=webhooks,
                 )
 
-            _, snapshot = await self._idempotent_admission(identity, owner=active_owner, submit=submit)
+            _, snapshot = await self._idempotent_admission(
+                identity, owner=active_owner, submit=submit
+            )
             return snapshot
         # Reserve capacity before the first await, including concurrent submissions
         # that are still checking the cache or committing their initial event.
@@ -895,7 +975,10 @@ class JobManager:
             self._submitting -= 1
 
     async def create_batch(
-        self, request: BatchJobRequest, *, idempotency_key: str,
+        self,
+        request: BatchJobRequest,
+        *,
+        idempotency_key: str,
     ) -> dict[str, Any]:
         """Persist the whole ordered request before admitting any member capture."""
         identity = _capture_admission(idempotency_key, "batch", request)
@@ -904,7 +987,9 @@ class JobManager:
 
         async def admit() -> dict[str, Any]:
             receipt = await _await_thread_write(
-                self.store.fetch_capture_admission, owner=owner, admission=identity,
+                self.store.fetch_capture_admission,
+                owner=owner,
+                admission=identity,
             )
             if receipt is not None:
                 batch_id = receipt.job_id
@@ -917,28 +1002,42 @@ class JobManager:
                     for url in request.urls:
                         try:
                             child = JobCreateRequest(
-                                url=url, profile_id=request.profile_id,
+                                url=url,
+                                profile_id=request.profile_id,
                                 capture_mode=request.capture_mode,
-                                reuse_cache=request.reuse_cache, ocr_policy=request.ocr_policy,
-                                tags=request.tags, priority=request.priority,
+                                reuse_cache=request.reuse_cache,
+                                ocr_policy=request.ocr_policy,
+                                tags=request.tags,
+                                priority=request.priority,
                             )
                         except ValueError:
-                            items.append({
-                                "url": url, "request": None,
-                                "error": "Invalid capture URL or options",
-                            })
+                            items.append(
+                                {
+                                    "url": url,
+                                    "request": None,
+                                    "error": "Invalid capture URL or options",
+                                }
+                            )
                         else:
-                            items.append({
-                                "url": url, "request": child.model_dump(mode="json"), "error": None,
-                            })
+                            items.append(
+                                {
+                                    "url": url,
+                                    "request": child.model_dump(mode="json"),
+                                    "error": None,
+                                }
+                            )
                     return items
 
                 items = await _await_thread_write(prepare_items)
                 try:
                     batch_id = await _await_thread_write(
-                        self.store.reserve_batch, owner=owner, admission=identity,
-                        request=request.model_dump(mode="json"), items=items,
-                        limit=self._admission_limit, local_ocr_backend=_local_ocr_backend(),
+                        self.store.reserve_batch,
+                        owner=owner,
+                        admission=identity,
+                        request=request.model_dump(mode="json"),
+                        items=items,
+                        limit=self._admission_limit,
+                        local_ocr_backend=_local_ocr_backend(),
                     )
                 except DispatchCapacityError as exc:
                     raise JobCapacityError(str(exc)) from exc
@@ -957,13 +1056,17 @@ class JobManager:
 
     async def get_batch(self, batch_id: str) -> dict[str, Any] | None:
         return await _await_thread_write(
-            self.store.fetch_batch, batch_id=batch_id, owner=current_owner(),
+            self.store.fetch_batch,
+            batch_id=batch_id,
+            owner=current_owner(),
         )
 
     async def cancel_batch(self, batch_id: str) -> dict[str, Any] | None:
         """Commit cancellation for pending slots and admitted children together."""
         job_ids = await _await_thread_write(
-            self.store.cancel_batch, batch_id=batch_id, owner=current_owner(),
+            self.store.cancel_batch,
+            batch_id=batch_id,
+            owner=current_owner(),
         )
         # The durable dispatch intent reaches workers in other processes too.
         # Wake local writers immediately, without waiting for provider cleanup.
@@ -979,7 +1082,8 @@ class JobManager:
             return
         if self._batch_recovery_task is None or self._batch_recovery_task.done():
             self._batch_recovery_task = asyncio.create_task(
-                self._batch_recovery_loop(), context=Context(),
+                self._batch_recovery_loop(),
+                context=Context(),
             )
 
     async def _batch_recovery_loop(self) -> None:
@@ -1010,13 +1114,17 @@ class JobManager:
         # its OS writer fence proves no capture is still publishing artifacts.
         # This works even when this API replica has no Redis connection.
         await _await_thread_write(
-            _reconcile_idle_dispatch, store=self.store, job_id=job_id, delivery_error=None,
+            _reconcile_idle_dispatch,
+            store=self.store,
+            job_id=job_id,
+            delivery_error=None,
         )
 
     async def _recover_batch_cancellations(self) -> None:
         page_size = min(100, self._admission_limit)
         rows = await _await_thread_write(
-            self.store.pending_batch_cancellations, limit=page_size,
+            self.store.pending_batch_cancellations,
+            limit=page_size,
             offset=self._batch_cancel_scan_offset,
         )
         if not rows:
@@ -1036,7 +1144,9 @@ class JobManager:
             return
         page_size = min(100, self._admission_limit)
         rows = await _await_thread_write(
-            self.store.pending_batch_members, limit=page_size, offset=self._batch_scan_offset,
+            self.store.pending_batch_members,
+            limit=page_size,
+            offset=self._batch_scan_offset,
         )
         if not rows:
             self._batch_scan_offset = 0
@@ -1053,7 +1163,8 @@ class JobManager:
             try:
                 batch_id, ordinal = row["batch_id"], row["ordinal"]
                 lease = await _try_capture_lease(
-                    self.store.db_path, f"batch-admission:{batch_id}:{ordinal}",
+                    self.store.db_path,
+                    f"batch-admission:{batch_id}:{ordinal}",
                 )
                 if lease is None:
                     continue
@@ -1069,7 +1180,9 @@ class JobManager:
                     try:
                         request = JobCreateRequest.model_validate(row["request"])
                         await self._submit_job(
-                            request, tags=None, owner=row["owner"],
+                            request,
+                            tags=None,
+                            owner=row["owner"],
                             stable_dispatch_id=row["job_id"],
                             batch_member=(batch_id, ordinal),
                         )
@@ -1080,15 +1193,21 @@ class JobManager:
                             LOGGER.warning("Batch %s awaits profile storage recovery", batch_id)
                             continue
                         await _await_thread_write(
-                            self.store.fail_batch_member, batch_id=batch_id, ordinal=ordinal,
-                            owner=row["owner"], error="Capture profile is unavailable",
+                            self.store.fail_batch_member,
+                            batch_id=batch_id,
+                            ordinal=ordinal,
+                            owner=row["owner"],
+                            error="Capture profile is unavailable",
                         )
                     except (ValueError, KeyError, CaptureAdmissionGone):
                         # Refused child options are terminal for this slot;
                         # retries cannot turn the same identity into new work.
                         await _await_thread_write(
-                            self.store.fail_batch_member, batch_id=batch_id, ordinal=ordinal,
-                            owner=row["owner"], error="Capture URL, profile, or options are unavailable",
+                            self.store.fail_batch_member,
+                            batch_id=batch_id,
+                            ordinal=ordinal,
+                            owner=row["owner"],
+                            error="Capture URL, profile, or options are unavailable",
                         )
             finally:
                 try:
@@ -1115,20 +1234,30 @@ class JobManager:
             raise KeyError(f"Run {source_job_id} not found")
         if idempotency_key is not None:
             identity = _capture_admission(
-                idempotency_key, "reprocess", request, source_job_id=source_job_id,
+                idempotency_key,
+                "reprocess",
+                request,
+                source_job_id=source_job_id,
             )
 
             async def submit() -> dict[str, Any]:
                 return await self._reprocess_job(
-                    source_job_id, request, owner=active_owner, admission=identity,
+                    source_job_id,
+                    request,
+                    owner=active_owner,
+                    admission=identity,
                 )
 
-            receipt, snapshot = await self._idempotent_admission(identity, owner=active_owner, submit=submit)
+            receipt, snapshot = await self._idempotent_admission(
+                identity, owner=active_owner, submit=submit
+            )
             return {**receipt.result, "state": snapshot["state"]}
         if self._shutdown or self._occupied_jobs() >= self._admission_limit:
             raise JobCapacityError("Capture queue unavailable, retry later")
         self._submitting += 1
-        admission = asyncio.create_task(self._reprocess_job(source_job_id, request, owner=active_owner))
+        admission = asyncio.create_task(
+            self._reprocess_job(source_job_id, request, owner=active_owner)
+        )
         self._admission_tasks.add(admission)
         try:
             return await admission
@@ -1137,7 +1266,10 @@ class JobManager:
             self._submitting -= 1
 
     async def _idempotent_admission(
-        self, identity: CaptureAdmission, *, owner: str | None,
+        self,
+        identity: CaptureAdmission,
+        *,
+        owner: str | None,
         submit: Callable[[], Awaitable[Any]],
     ) -> tuple[CaptureAdmissionReceipt, JobSnapshot]:
         # Each waiter owns its task. Cancelling one disconnected request cannot
@@ -1150,12 +1282,19 @@ class JobManager:
             self._admission_tasks.discard(task)
 
     async def _admit_with_key(
-        self, identity: CaptureAdmission, *, owner: str | None,
+        self,
+        identity: CaptureAdmission,
+        *,
+        owner: str | None,
         submit: Callable[[], Awaitable[Any]],
     ) -> tuple[CaptureAdmissionReceipt, JobSnapshot]:
-        scope = hashlib.sha256(json.dumps(
-            [owner, identity.key_sha256], separators=(",", ":"), ensure_ascii=False,
-        ).encode("utf-8")).hexdigest()
+        scope = hashlib.sha256(
+            json.dumps(
+                [owner, identity.key_sha256],
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()
         lease = None
         while lease is None:
             lease = await _try_capture_lease(self.store.db_path, f"request-admission:{scope}")
@@ -1163,7 +1302,9 @@ class JobManager:
                 await asyncio.sleep(0.05)
         try:
             receipt = await _await_thread_write(
-                self.store.fetch_capture_admission, owner=owner, admission=identity,
+                self.store.fetch_capture_admission,
+                owner=owner,
+                admission=identity,
             )
             if receipt is None:
                 # Existing receipts remain readable under full capacity or
@@ -1176,7 +1317,9 @@ class JobManager:
                 finally:
                     self._submitting -= 1
                 receipt = await _await_thread_write(
-                    self.store.fetch_capture_admission, owner=owner, admission=identity,
+                    self.store.fetch_capture_admission,
+                    owner=owner,
+                    admission=identity,
                 )
                 if receipt is None:
                     raise EventPersistenceError("Capture admission receipt is unavailable")
@@ -1191,7 +1334,10 @@ class JobManager:
             await _await_thread_write(lambda: release(None, None, None))
 
     async def _resume_keyed_local_dispatch(
-        self, job_id: str, owner: str | None, snapshot: JobSnapshot,
+        self,
+        job_id: str,
+        owner: str | None,
+        snapshot: JobSnapshot,
     ) -> None:
         if self._shutdown or self._is_terminal_value(snapshot.get("state")):
             return
@@ -1228,14 +1374,26 @@ class JobManager:
                 self._dispatch_wakeup.set()
 
     async def _reprocess_job(
-        self, source_job_id: str, overrides: JobReprocessRequest, *, owner: str | None,
+        self,
+        source_job_id: str,
+        overrides: JobReprocessRequest,
+        *,
+        owner: str | None,
         admission: CaptureAdmission | None = None,
     ) -> dict[str, Any]:
         job_id = uuid4().hex
 
-        def prepare() -> tuple[JobCreateRequest, Settings, CaptureConfig, PreparedCaptureSourceAdmission]:
-            if admission is not None and owner is not None and not owns_resource(
-                self.store, f"job:{source_job_id}", owner,
+        def prepare() -> tuple[
+            JobCreateRequest, Settings, CaptureConfig, PreparedCaptureSourceAdmission
+        ]:
+            if (
+                admission is not None
+                and owner is not None
+                and not owns_resource(
+                    self.store,
+                    f"job:{source_job_id}",
+                    owner,
+                )
             ):
                 raise KeyError(f"Run {source_job_id} not found")
             resolved = self.store.resolve_capture_source(job_id=source_job_id, owner=owner)
@@ -1244,7 +1402,9 @@ class JobManager:
             saved_identity = resolved.checkpoint.request_identity
             source_digest = resolved.checkpoint.descriptor_sha256
             capture = self.store.read_capture_source(
-                job_id=checkpoint_job_id, owner=owner, request_identity=saved_identity,
+                job_id=checkpoint_job_id,
+                owner=owner,
+                request_identity=saved_identity,
             )
             if capture is None:
                 raise ValueError("Saved capture source lost its durable checkpoint")
@@ -1255,7 +1415,8 @@ class JobManager:
             if options.get("ocr_policy") is None:
                 # Consult only the immutable source, never an edited result manifest.
                 options["ocr_policy"] = _recorded_local_ocr(
-                    capture.manifest.backend_id, capture.manifest.selected_ocr_policy,
+                    capture.manifest.backend_id,
+                    capture.manifest.selected_ocr_policy,
                     capture.manifest.requested_ocr_policy,
                 )
             request = JobCreateRequest.model_validate(options)
@@ -1267,14 +1428,20 @@ class JobManager:
             config = _build_reprocess_config(request, settings)
             captured_profile = _saved_capture_profile(config=config, identity=saved_identity)
             identity = _capture_source_identity(
-                config=config, settings=settings, request=request,
-                captured_profile=captured_profile, reprocess_source_sha256=source_digest,
+                config=config,
+                settings=settings,
+                request=request,
+                captured_profile=captured_profile,
+                reprocess_source_sha256=source_digest,
             )
             config.cache_seed = identity["capture_cache_seed"]
             config.cache_key = identity["capture_cache_key"]
             _validate_reprocess_tiles(capture=capture, config=config)
             prepared = self.store.prepare_capture_source_admission(
-                job_id=job_id, source_job_id=source_job_id, owner=owner, request_identity=identity,
+                job_id=job_id,
+                source_job_id=source_job_id,
+                owner=owner,
+                request_identity=identity,
                 limit=self._admission_limit,
                 expected_source_reference_sha256=resolved.reference_sha256,
             )
@@ -1292,15 +1459,25 @@ class JobManager:
             "source_checkpoint_sha256": prepared.checkpoint.descriptor_sha256,
         }
         snapshot = await self._dispatch_capture(
-            request, config, config.cache_key, settings, None,
-            job_id=job_id, prepared_source=prepared,
-            admission=admission, admission_result=result if admission is not None else None,
+            request,
+            config,
+            config.cache_key,
+            settings,
+            None,
+            job_id=job_id,
+            prepared_source=prepared,
+            admission=admission,
+            admission_result=result if admission is not None else None,
         )
         if self.dispatch_queue is None and admission is None:
             writer = await _try_capture_lease(self.store.db_path, job_id)
             if writer is not None:
                 self._schedule_local_dispatch(
-                    job_id, owner, request.model_dump(mode="json"), config.cache_key, writer,
+                    job_id,
+                    owner,
+                    request.model_dump(mode="json"),
+                    config.cache_key,
+                    writer,
                 )
         return {**result, "state": snapshot["state"]}
 
@@ -1323,24 +1500,31 @@ class JobManager:
             active_settings = settings_for_policy(global_settings, request.ocr_policy)
             saved_identity = (
                 self.store.capture_source_identity(job_id=job_id, owner=owner)
-                if preallocated and job_id is not None else None
+                if preallocated and job_id is not None
+                else None
             )
             capture_config = (
                 _build_reprocess_config(request, active_settings)
-                if saved_identity is not None and saved_identity.get("reprocess_source_sha256") is not None
+                if saved_identity is not None
+                and saved_identity.get("reprocess_source_sha256") is not None
                 else _build_capture_config(request, active_settings)
             )
             captured_profile = (
                 _saved_capture_profile(config=capture_config, identity=saved_identity)
-                if saved_identity is not None else None
+                if saved_identity is not None
+                else None
             )
             if saved_identity is None:
                 bind_profile_snapshot(capture_config, active_settings.storage.profiles_root)
             current_identity = _capture_source_identity(
-                config=capture_config, settings=active_settings, request=request,
+                config=capture_config,
+                settings=active_settings,
+                request=request,
                 captured_profile=captured_profile,
                 reprocess_source_sha256=(
-                    saved_identity.get("reprocess_source_sha256") if saved_identity is not None else None
+                    saved_identity.get("reprocess_source_sha256")
+                    if saved_identity is not None
+                    else None
                 ),
             )
             if saved_identity is not None and current_identity != saved_identity:
@@ -1352,7 +1536,8 @@ class JobManager:
             # choice of its client. A page that is already captured stays bound to
             # the settings it was captured with.
             if (
-                expected_cache_key is not None and expected_cache_key != cache_key
+                expected_cache_key is not None
+                and expected_cache_key != cache_key
                 and (not preallocated or saved_identity is not None)
             ):
                 raise ValueError("Capture cache key disagrees with the request configuration")
@@ -1364,23 +1549,33 @@ class JobManager:
         if expected_cache_key is not None and expected_cache_key != cache_key:
             assert job_id is not None
             await _await_thread_write(
-                self.store.upgrade_dispatch_cache_key, job_id=job_id,
-                previous_key=expected_cache_key, current_key=cache_key,
+                self.store.upgrade_dispatch_cache_key,
+                job_id=job_id,
+                previous_key=expected_cache_key,
+                current_key=cache_key,
             )
         capture_config.cache_key = cache_key
         if admission is not None or batch_member is not None:
             # A cache clone also needs an atomic receipt and durable request.
             # Its claimed worker performs the normal cache lookup afterwards.
             return await self._dispatch_capture(
-                request, capture_config, cache_key, active_settings, tags,
-                job_id=stable_dispatch_id, admission=admission,
-                batch_member=batch_member, webhooks=webhooks,
+                request,
+                capture_config,
+                cache_key,
+                active_settings,
+                tags,
+                job_id=stable_dispatch_id,
+                admission=admission,
+                batch_member=batch_member,
+                webhooks=webhooks,
             )
         # An interrupted job must finish the exact page it already captured.
         # A later cache entry or in-flight peer could contain a changed page.
         # Proving that focr's weights are unchanged means hashing gigabytes for
         # every request, so its captures reuse only their own tile receipts.
-        reuse_cache = request.reuse_cache and active_settings.ocr.backend != "focr" and not has_source
+        reuse_cache = (
+            request.reuse_cache and active_settings.ocr.backend != "focr" and not has_source
+        )
         is_remote = self.dispatch_queue is not None and job_id is None
         cache_record = None
         # A matching capture may have completed between queue admission and
@@ -1391,8 +1586,13 @@ class JobManager:
             )
         if (is_remote or stable_dispatch_id is not None) and cache_record is None:
             return await self._dispatch_capture(
-                request, capture_config, cache_key, active_settings, tags,
-                job_id=stable_dispatch_id, webhooks=webhooks,
+                request,
+                capture_config,
+                cache_key,
+                active_settings,
+                tags,
+                job_id=stable_dispatch_id,
+                webhooks=webhooks,
             )
         local_options: dict[str, Any] | None = None
         inflight_job_id: str | None = None
@@ -1405,8 +1605,14 @@ class JobManager:
                 inflight_job_id = self._inflight_cache_source(cache_key, current_owner())
             job_id = stable_dispatch_id or uuid4().hex
             await self._dispatch_capture(
-                request, capture_config, cache_key, active_settings, tags,
-                job_id=job_id, backend="local", source_job_id=inflight_job_id,
+                request,
+                capture_config,
+                cache_key,
+                active_settings,
+                tags,
+                job_id=job_id,
+                backend="local",
+                source_job_id=inflight_job_id,
                 webhooks=webhooks,
             )
             saved = await _await_thread_write(
@@ -1430,9 +1636,7 @@ class JobManager:
         elif owner and not await _await_thread_write(
             owns_resource, store=self.store, resource=f"job:{job_id}", owner=owner
         ):
-            await _await_thread_write(
-                claim_resource, store=self.store, resource=f"job:{job_id}"
-            )
+            await _await_thread_write(claim_resource, store=self.store, resource=f"job:{job_id}")
         self._job_owners[job_id] = current_owner()
         tags = tags if tags is not None else list(getattr(request, "tags", None) or [])
         snapshot = build_initial_snapshot(
@@ -1460,6 +1664,7 @@ class JobManager:
         self._event_logs[job_id] = []
         self._event_sequences[job_id] = 0
         self._cache_keys[job_id] = cache_key
+
         def _stage_hook(stage: str, done: int | None = None, total: int | None = None) -> None:
             info: dict[str, Any] | None = None
             if done is not None or total is not None:
@@ -1471,17 +1676,23 @@ class JobManager:
             self.report_stage(job_id, stage, info)
 
         capture_config.stage_callback = _stage_hook
-        capture_config.preview_callback = lambda event, data: self.report_preview(job_id, event, data)
+        capture_config.preview_callback = lambda event, data: self.report_preview(
+            job_id, event, data
+        )
         if combined_tags:
             self._job_tags[job_id] = list(combined_tags)
             snapshot["tags"] = list(combined_tags)
         if preallocated or local_options is not None:
             self._resumable_jobs.add(job_id)
         if local_options is None:
-            self._append_event_entry(job_id, {
-                "event": "snapshot", "snapshot": self._snapshot_payload(job_id),
-                "data": {"local_admission": not preallocated},
-            })
+            self._append_event_entry(
+                job_id,
+                {
+                    "event": "snapshot",
+                    "snapshot": self._snapshot_payload(job_id),
+                    "data": {"local_admission": not preallocated},
+                },
+            )
         try:
             await self._publish_committed_job_events(job_id)
         except asyncio.CancelledError:
@@ -1501,6 +1712,7 @@ class JobManager:
             return self._snapshot_payload(job_id)
 
         if cache_record:
+
             async def complete_cache() -> None:
                 await self._complete_as_cache_hit(
                     job_id=job_id,
@@ -1519,28 +1731,38 @@ class JobManager:
             await self.flush_events()
             return self._snapshot_payload(job_id)
 
-        if reuse_cache and (not preallocated or local_dispatch) and cache_key and getattr(self.store, "cache_ttl_hours", 24) > 0:
+        if (
+            reuse_cache
+            and (not preallocated or local_dispatch)
+            and cache_key
+            and getattr(self.store, "cache_ttl_hours", 24) > 0
+        ):
             if inflight_job_id is None and local_options is None and not preallocated:
-                inflight_job_id = self._inflight_cache_source(cache_key, self._job_owners.get(job_id))
+                inflight_job_id = self._inflight_cache_source(
+                    cache_key, self._job_owners.get(job_id)
+                )
             if inflight_job_id is not None:
                 snapshot = self._snapshots[job_id]
                 snapshot["cache_source_job_id"] = inflight_job_id
                 self._snapshots[job_id] = snapshot.copy()
+
                 async def follow_source() -> None:
                     await self._await_inflight_and_clone(
-                            job_id=job_id,
-                            source_job_id=inflight_job_id,
-                            url=request.url,
-                            config=capture_config,
-                            request=request,
-                            ocr=active_settings.ocr,
-                            owner=owner,
-                            tags=list(combined_tags) if combined_tags else None,
-                            allocated=preallocated or local_options is not None,
-                        )
+                        job_id=job_id,
+                        source_job_id=inflight_job_id,
+                        url=request.url,
+                        config=capture_config,
+                        request=request,
+                        ocr=active_settings.ocr,
+                        owner=owner,
+                        tags=list(combined_tags) if combined_tags else None,
+                        allocated=preallocated or local_options is not None,
+                    )
 
                 task = asyncio.create_task(
-                    follow_source() if preallocated else self._run_local_capture(
+                    follow_source()
+                    if preallocated
+                    else self._run_local_capture(
                         job_id, follow_source, durable_request=local_options
                     )
                 )
@@ -1558,9 +1780,9 @@ class JobManager:
             )
 
         task = asyncio.create_task(
-            run() if preallocated else self._run_local_capture(
-                job_id, run, durable_request=local_options
-            )
+            run()
+            if preallocated
+            else self._run_local_capture(job_id, run, durable_request=local_options)
         )
         self._tasks[job_id] = task
         if preallocated or local_options is not None:
@@ -1571,7 +1793,8 @@ class JobManager:
     def _inflight_cache_source(self, cache_key: str, owner: str | None) -> str | None:
         for job_id, task in list(self._tasks.items()):
             if (
-                not task.done() and self._cache_keys.get(job_id) == cache_key
+                not task.done()
+                and self._cache_keys.get(job_id) == cache_key
                 and self._job_owners.get(job_id) == owner
                 and not (self._snapshots.get(job_id) or {}).get("cache_source_job_id")
             ):
@@ -1579,8 +1802,11 @@ class JobManager:
         return None
 
     async def _run_local_capture(
-        self, job_id: str, operation: Callable[[], Awaitable[None]],
-        *, durable_request: dict[str, Any] | None = None,
+        self,
+        job_id: str,
+        operation: Callable[[], Awaitable[None]],
+        *,
+        durable_request: dict[str, Any] | None = None,
     ) -> None:
         """Own local writes until cleanup drains, including before run allocation.
 
@@ -1601,8 +1827,12 @@ class JobManager:
             self._local_writers.add(job_id)
             if durable_request is not None:
                 claimed = await _await_thread_write(
-                    self.store.claim_dispatch, job_id=job_id, owner=current_owner(),
-                    request=durable_request, recover_interrupted=True, expected_backend="local",
+                    self.store.claim_dispatch,
+                    job_id=job_id,
+                    owner=current_owner(),
+                    request=durable_request,
+                    recover_interrupted=True,
+                    expected_backend="local",
                 )
                 if not claimed:
                     await _await_thread_write(
@@ -1615,7 +1845,8 @@ class JobManager:
                     return
                 self._set_state(job_id, JobState.BROWSER_STARTING)
             read_reason = (
-                self.store.dispatch_cancel_reason if durable_request is not None
+                self.store.dispatch_cancel_reason
+                if durable_request is not None
                 else self.store.local_cancel_reason
             )
             reason = await _await_thread_write(read_reason, job_id=job_id)
@@ -1623,12 +1854,14 @@ class JobManager:
                 raise asyncio.CancelledError
             observer = asyncio.create_task(
                 self._watch_dispatch_cancellation(job_id, task)
-                if durable_request is not None else self._watch_local_cancellation(job_id, task)
+                if durable_request is not None
+                else self._watch_local_cancellation(job_id, task)
             )
             operation_started = True
             await operation()
         except asyncio.CancelledError:
             if not operation_started:
+
                 async def finish_admission() -> None:
                     nonlocal lease
                     if durable_request is not None:
@@ -1645,7 +1878,9 @@ class JobManager:
                         await self._finish_local_admission_error(job_id, JobState.CANCELLED, reason)
                         return
                     await asyncio.to_thread(
-                        self.store.request_local_cancel, job_id=job_id, owner=current_owner(),
+                        self.store.request_local_cancel,
+                        job_id=job_id,
+                        owner=current_owner(),
                         reason="cancelled during job admission",
                     )
                     if lease is None and not worker_holds_writer:
@@ -1660,6 +1895,7 @@ class JobManager:
                 await _await_admitted_task(asyncio.create_task(finish_admission()))
             raise
         finally:
+
             async def release() -> None:
                 try:
                     if observer is not None:
@@ -1804,22 +2040,30 @@ class JobManager:
             record = await _await_thread_write(
                 self.store.fetch_queued_run, job_id=job_id, owner=owner
             )
-            saved = await _await_thread_write(
-                self.store.fetch_dispatch, job_id=job_id, owner=owner
-            )
+            saved = await _await_thread_write(self.store.fetch_dispatch, job_id=job_id, owner=owner)
             if record is not None:
                 if (record.owner_key, record.url, record.profile_id) != (
-                    owner, request.url, request.profile_id
+                    owner,
+                    request.url,
+                    request.profile_id,
                 ):
                     raise ValueError("Crawl child conflicts with the existing run")
-                saved_priority = saved[0].get("priority", "normal") if saved is not None else "normal"
+                saved_priority = (
+                    saved[0].get("priority", "normal") if saved is not None else "normal"
+                )
                 if saved_priority != request.priority:
                     raise ValueError("Crawl child priority conflicts with the existing run")
-                saved_mode = saved[0].get("capture_mode", "screenshot") if saved is not None else "screenshot"
+                saved_mode = (
+                    saved[0].get("capture_mode", "screenshot")
+                    if saved is not None
+                    else "screenshot"
+                )
                 if saved_mode != request.capture_mode:
                     raise ValueError("Crawl child capture mode conflicts with the existing run")
                 if saved is not None:
-                    requested = request.model_dump(mode="json", exclude={"reuse_cache", "tags", "priority"})
+                    requested = request.model_dump(
+                        mode="json", exclude={"reuse_cache", "tags", "priority"}
+                    )
                     if any(
                         value is not None and saved[0].get(key) != value
                         for key, value in requested.items()
@@ -1882,7 +2126,9 @@ class JobManager:
         # Recovery serves every stored owner, never the identity of the HTTP
         # request that happened to invoke it. AUTH_CONTEXT otherwise overrides
         # queued_owner and can silently misroute cache/profile access.
-        await _await_admitted_task(asyncio.create_task(self._recover_dispatches(), context=Context()))
+        await _await_admitted_task(
+            asyncio.create_task(self._recover_dispatches(), context=Context())
+        )
 
     async def _recover_dispatches(self) -> None:
         await self._recover_local_dispatches()
@@ -1890,7 +2136,9 @@ class JobManager:
             return
         for _ in range(10):
             rows = await _await_thread_write(
-                self.store.pending_dispatches, backend="redis", limit=100,
+                self.store.pending_dispatches,
+                backend="redis",
+                limit=100,
                 offset=self._redis_scan_offset,
             )
             if not rows:
@@ -1908,8 +2156,14 @@ class JobManager:
                 return
 
     def _schedule_local_dispatch(
-        self, job_id: str, owner: str | None, options: dict[str, Any], cache_key: str,
-        writer: Any, *, expected_backend: str = "local",
+        self,
+        job_id: str,
+        owner: str | None,
+        options: dict[str, Any],
+        cache_key: str,
+        writer: Any,
+        *,
+        expected_backend: str = "local",
     ) -> None:
         execution_started = False
 
@@ -1920,14 +2174,19 @@ class JobManager:
                 with queued_owner(owner):
                     try:
                         return await self.run_queued_capture(
-                            job_id, JobCreateRequest.model_validate(options), retry=True,
-                            cache_key=cache_key, recover_interrupted=True,
+                            job_id,
+                            JobCreateRequest.model_validate(options),
+                            retry=True,
+                            cache_key=cache_key,
+                            recover_interrupted=True,
                             expected_backend=expected_backend,
                         )
                     except Exception as exc:
                         await _await_thread_write(
                             self.store.fail_dispatch_setup,
-                            job_id=job_id, owner=owner, error=str(exc),
+                            job_id=job_id,
+                            owner=owner,
+                            error=str(exc),
                         )
                         raise
             finally:
@@ -1967,7 +2226,9 @@ class JobManager:
                 if self._shutdown or self._occupied_jobs() >= self._admission_limit:
                     return
                 rows = await _await_thread_write(
-                    self.store.pending_dispatches, backend="local", limit=page_size,
+                    self.store.pending_dispatches,
+                    backend="local",
+                    limit=page_size,
                     offset=self._local_scan_offset,
                 )
                 if not rows:
@@ -2015,7 +2276,9 @@ class JobManager:
         preallocated = False
         if record is not None:
             if (record.owner_key, record.url, record.profile_id) != (
-                owner, request.url, request.profile_id
+                owner,
+                request.url,
+                request.profile_id,
             ):
                 raise ValueError("Queued capture conflicts with the existing run")
             preallocated = await _await_thread_write(
@@ -2091,9 +2354,7 @@ class JobManager:
                 await task
         return self._snapshot_payload(job_id)
 
-    async def _watch_dispatch_cancellation(
-        self, job_id: str, task: asyncio.Task[None]
-    ) -> None:
+    async def _watch_dispatch_cancellation(self, job_id: str, task: asyncio.Task[None]) -> None:
         while not task.done():
             reason = await _await_thread_write(self.store.dispatch_cancel_reason, job_id=job_id)
             if reason is not None:
@@ -2388,9 +2649,7 @@ class JobManager:
 
     async def add_tags(self, job_id: str, tags: list[str]) -> list[str]:
         """Append normalized tags, committing before publishing their snapshot."""
-        return await _await_admitted_task(
-            asyncio.create_task(self._mutate_tags(job_id, add=tags))
-        )
+        return await _await_admitted_task(asyncio.create_task(self._mutate_tags(job_id, add=tags)))
 
     async def remove_tag(self, job_id: str, tag: str) -> list[str]:
         """Remove a tag. Returns the new (deduped) tag set.
@@ -2459,7 +2718,9 @@ class JobManager:
                 # A crashed worker can leave a long-lived Redis lease. The
                 # writer fence proves its artifact writes have actually stopped.
                 await _await_thread_write(
-                    _reconcile_idle_dispatch, store=self.store, job_id=job_id,
+                    _reconcile_idle_dispatch,
+                    store=self.store,
+                    job_id=job_id,
                     delivery_error=None,
                 )
             if self.dispatch_queue is not None and backend == "redis":
@@ -2508,7 +2769,8 @@ class JobManager:
                 # live until its finally releases the writer fence. Re-scan
                 # both registries across handoffs without extending the budget.
                 tasks = {
-                    task for task in (self._tasks.get(job_id), self._dispatch_tasks.get(job_id))
+                    task
+                    for task in (self._tasks.get(job_id), self._dispatch_tasks.get(job_id))
                     if task is not None and not task.done()
                 }
                 if not tasks:
@@ -2854,8 +3116,7 @@ class JobManager:
     def shutdown_complete(self) -> bool:
         task = self._shutdown_task
         return (
-            task is not None and task.done() and not task.cancelled()
-            and task.exception() is None
+            task is not None and task.done() and not task.cancelled() and task.exception() is None
         )
 
     @staticmethod
@@ -2946,10 +3207,9 @@ class JobManager:
                         error = value if isinstance(value, str) else None
                         break
                 if record.status == JobState.CANCELLED and error is None:
-                    error = (
-                        self.store.dispatch_cancel_reason(job_id)
-                        or self.store.local_cancel_reason(job_id)
-                    )
+                    error = self.store.dispatch_cancel_reason(
+                        job_id
+                    ) or self.store.local_cancel_reason(job_id)
             return record, error
 
         terminal = await _await_thread_write(read_terminal)
@@ -2960,7 +3220,10 @@ class JobManager:
         if snapshot is not None:
             snapshot.update(state=record.status, error=error, manifest_path=record.manifest_path)
             if record.status == JobState.DONE:
-                snapshot["progress"] = {"done": record.tiles_total or 0, "total": record.tiles_total or 0}
+                snapshot["progress"] = {
+                    "done": record.tiles_total or 0,
+                    "total": record.tiles_total or 0,
+                }
             self._timed_out_jobs.discard(job_id)
             # This reflects a persisted outcome, rather than declaring a new
             # completion or cancelling a task still draining its final write.
@@ -3006,7 +3269,10 @@ class JobManager:
                             continue
                         # The runner can finish while the database read is in
                         # flight. Never time out a completed or replaced task.
-                        if self._is_terminal(job_id) or self._capture_started.get(job_id) != started:
+                        if (
+                            self._is_terminal(job_id)
+                            or self._capture_started.get(job_id) != started
+                        ):
                             continue
                         LOGGER.error(
                             "Job %s timed out after %.1fs in state %s",
@@ -3102,7 +3368,9 @@ class JobManager:
                 allocated = True
                 raise
             if self._capture_slots.locked():
-                await _await_thread_write(storage.update_status, job_id=job_id, status=JobState.QUEUED)
+                await _await_thread_write(
+                    storage.update_status, job_id=job_id, status=JobState.QUEUED
+                )
                 self._set_state(job_id, JobState.QUEUED)
             await self._capture_slots.acquire()
             slot_acquired = True
@@ -3125,7 +3393,9 @@ class JobManager:
                 config=config,
                 request=request,
             )
-            deadline = asyncio.timeout(self._job_timeout_seconds if self._job_timeout_seconds > 0 else None)
+            deadline = asyncio.timeout(
+                self._job_timeout_seconds if self._job_timeout_seconds > 0 else None
+            )
             try:
                 async with deadline:
                     capture_result, tile_artifacts = await runner_coro
@@ -3184,6 +3454,7 @@ class JobManager:
                 terminal = await self._persist_terminal_state(job_id, terminal)
             self._set_state(job_id, terminal)
         except asyncio.CancelledError:
+
             async def finalize_cancellation() -> None:
                 await self._restore_source_artifacts(job_id)
                 reason = await asyncio.to_thread(cancel_reason, job_id)
@@ -3227,6 +3498,7 @@ class JobManager:
 
     async def _restore_source_artifacts(self, job_id: str) -> None:
         """Expose completed browser evidence even when later work cannot run."""
+
         def read() -> tuple[str, dict[str, Any], list[dict[str, Any]]] | None:
             owner = current_owner()
             identity = self.store.capture_source_identity(job_id=job_id, owner=owner)
@@ -3243,16 +3515,21 @@ class JobManager:
                 # Cancellation can arrive after the immutable checkpoint is
                 # published but before ordinary inspection files are written.
                 capture = self.store.read_capture_source(
-                    job_id=job_id, owner=owner, request_identity=identity,
+                    job_id=job_id,
+                    owner=owner,
+                    request_identity=identity,
                 )
                 if capture is None:
                     return None
                 _apply_reprocess_identity(capture=capture, identity=identity)
                 capture.manifest.source_checkpoint_sha256 = self.store.capture_source_digest(
-                    job_id=job_id, owner=owner,
+                    job_id=job_id,
+                    owner=owner,
                 )
                 _persist_capture_source_artifacts(
-                    storage=self.store, job_id=job_id, capture_result=capture,
+                    storage=self.store,
+                    job_id=job_id,
+                    capture_result=capture,
                 )
                 manifest = self.store.read_manifest(job_id)
             return record.manifest_path, manifest, self.store.read_artifacts(job_id)
@@ -3310,7 +3587,16 @@ class JobManager:
             return
         current = snapshot.get("state")
         # Cancellation or failure must not be overwritten by a late success.
-        if current in {JobState.CANCELLED, JobState.FAILED, JobState.CANCELLED.value, JobState.FAILED.value} and state == JobState.DONE:
+        if (
+            current
+            in {
+                JobState.CANCELLED,
+                JobState.FAILED,
+                JobState.CANCELLED.value,
+                JobState.FAILED.value,
+            }
+            and state == JobState.DONE
+        ):
             return
         if self._is_terminal_value(current) and state not in {
             JobState.DONE,
@@ -3341,7 +3627,9 @@ class JobManager:
         self.check_event_journal()
         if self.get_snapshot(job_id) is None:
             raise KeyError(f"Job {job_id} not found")
-        return self._filter_job_events(job_id, self._event_logs.get(job_id, []), since, min_sequence)
+        return self._filter_job_events(
+            job_id, self._event_logs.get(job_id, []), since, min_sequence
+        )
 
     async def replay_job_events(
         self, job_id: str, *, since: datetime | None = None, min_sequence: int | None = None
@@ -3427,7 +3715,8 @@ class JobManager:
             # pending registrations; a missing run must not become a phantom job.
             admission = self.store.read_local_admission(job_id=job_id, owner=owner)
             if (
-                job_id not in self._snapshots or admission is None
+                job_id not in self._snapshots
+                or admission is None
                 or admission.get("state") in {"DONE", "FAILED", "CANCELLED"}
             ):
                 raise
@@ -3513,7 +3802,6 @@ class JobManager:
     def _broadcast(self, job_id: str) -> None:
         payload = self._snapshot_payload(job_id)
         self._record_event(job_id, payload)
-
 
     def _snapshot_payload(self, job_id: str) -> JobSnapshot:
         snapshot = self._snapshots.get(job_id)
@@ -3704,14 +3992,18 @@ class JobManager:
                         continue
                     try:
                         claimed = await _await_thread_write(
-                            self.store.claim_webhook_delivery, slot=slot, job_ids=self._webhook_scope()
+                            self.store.claim_webhook_delivery,
+                            slot=slot,
+                            job_ids=self._webhook_scope(),
                         )
                         if claimed is None or self._shutdown:
                             continue
                         delivery, payload = claimed
                         self._webhook_slots.add(slot)
                         started = asyncio.Event()
-                        task = asyncio.create_task(self._deliver_outbox(delivery, payload, lease, started))
+                        task = asyncio.create_task(
+                            self._deliver_outbox(delivery, payload, lease, started)
+                        )
                         self._webhook_tasks.add(task)
                         task.add_done_callback(self._webhook_finished)
                         try:
@@ -3751,7 +4043,10 @@ class JobManager:
                 pass
 
     async def _deliver_outbox(
-        self, delivery: WebhookDelivery, payload: dict[str, Any], lease: Any,
+        self,
+        delivery: WebhookDelivery,
+        payload: dict[str, Any],
+        lease: Any,
         started: asyncio.Event,
     ) -> None:
         started.set()
@@ -3774,8 +4069,12 @@ class JobManager:
             except EgressDenied:
                 error = "network_policy_denied"
             except (
-                TimeoutError, httpcore.NetworkError, httpcore.TimeoutException,
-                httpcore.RemoteProtocolError, httpx.TransportError, OSError,
+                TimeoutError,
+                httpcore.NetworkError,
+                httpcore.TimeoutException,
+                httpcore.RemoteProtocolError,
+                httpx.TransportError,
+                OSError,
             ):
                 error, retryable = "network_error", True
             except Exception as exc:
@@ -3786,8 +4085,11 @@ class JobManager:
                 assert delivery.lease_token is not None
                 await _await_thread_write(
                     self.store.finish_webhook_delivery,
-                    delivery_id=delivery.id, lease_token=delivery.lease_token,
-                    error=error, retryable=retryable, http_status=http_status,
+                    delivery_id=delivery.id,
+                    lease_token=delivery.lease_token,
+                    error=error,
+                    retryable=retryable,
+                    http_status=http_status,
                     retry_after=retry_after,
                 )
             finally:
@@ -3868,20 +4170,28 @@ class _CaptureOCRCheckpointStore:
     """Bind provider receipts to one admitted capture's immutable source tiles."""
 
     def __init__(
-        self, *, store: Store, job_id: str, owner: str | None,
-        source_sha256: str, capture: CaptureResult,
+        self,
+        *,
+        store: Store,
+        job_id: str,
+        owner: str | None,
+        source_sha256: str,
+        capture: CaptureResult,
     ) -> None:
         self.store = store
         self.job_id = job_id
         self.owner = owner
         self.source_sha256 = source_sha256
         self.tiles = tuple(
-            (tile.index, f"{job_id}-tile-{tile.index:04d}", tile.sha256)
-            for tile in capture.tiles
+            (tile.index, f"{job_id}-tile-{tile.index:04d}", tile.sha256) for tile in capture.tiles
         )
 
     def _identity(
-        self, *, request_index: int, tile_id: str, tile_sha256: str,
+        self,
+        *,
+        request_index: int,
+        tile_id: str,
+        tile_sha256: str,
         request_fingerprint: str,
     ) -> dict[str, Any]:
         if type(request_index) is not int or not 0 <= request_index < len(self.tiles):
@@ -3890,38 +4200,61 @@ class _CaptureOCRCheckpointStore:
         if tile_id != expected_id or tile_sha256 != expected_sha256:
             raise OCRCheckpointError("OCR checkpoint does not match its saved source tile")
         return {
-            "job_id": self.job_id, "owner": self.owner,
-            "source_sha256": self.source_sha256, "tile_index": index,
-            "tile_sha256": tile_sha256, "request_sha256": request_fingerprint,
+            "job_id": self.job_id,
+            "owner": self.owner,
+            "source_sha256": self.source_sha256,
+            "tile_index": index,
+            "tile_sha256": tile_sha256,
+            "request_sha256": request_fingerprint,
         }
 
     async def load(
-        self, *, request_index: int, tile_id: str, tile_sha256: str,
+        self,
+        *,
+        request_index: int,
+        tile_id: str,
+        tile_sha256: str,
         request_fingerprint: str,
     ) -> dict[str, Any] | None:
         identity = self._identity(
-            request_index=request_index, tile_id=tile_id, tile_sha256=tile_sha256,
+            request_index=request_index,
+            tile_id=tile_id,
+            tile_sha256=tile_sha256,
             request_fingerprint=request_fingerprint,
         )
         try:
-            return await self.store._run_file_io(partial(
-                self.store.read_ocr_tile_checkpoint, **identity,
-            ))
+            return await self.store._run_file_io(
+                partial(
+                    self.store.read_ocr_tile_checkpoint,
+                    **identity,
+                )
+            )
         except Exception as exc:
             raise OCRCheckpointError("Saved tile OCR could not be verified") from exc
 
     async def save(
-        self, *, request_index: int, tile_id: str, tile_sha256: str,
-        request_fingerprint: str, result: dict[str, Any],
+        self,
+        *,
+        request_index: int,
+        tile_id: str,
+        tile_sha256: str,
+        request_fingerprint: str,
+        result: dict[str, Any],
     ) -> None:
         identity = self._identity(
-            request_index=request_index, tile_id=tile_id, tile_sha256=tile_sha256,
+            request_index=request_index,
+            tile_id=tile_id,
+            tile_sha256=tile_sha256,
             request_fingerprint=request_fingerprint,
         )
         try:
-            await self.store._run_file_io(partial(
-                self.store.write_ocr_tile_checkpoint, **identity, result=result,
-            ))
+            await self.store._run_file_io(
+                partial(
+                    self.store.write_ocr_tile_checkpoint,
+                    **identity,
+                    result=result,
+                )
+            )
         except Exception as exc:
             raise OCRCheckpointError("Completed tile OCR could not be saved durably") from exc
 
@@ -3938,7 +4271,8 @@ async def execute_capture_job(
 
     storage = store or build_store()
     capture_config = replace(
-        config or CaptureConfig(url=url, capture_mode=request.capture_mode if request else "screenshot"),
+        config
+        or CaptureConfig(url=url, capture_mode=request.capture_mode if request else "screenshot"),
         capacity_db_path=storage.db_path,
     )
     early: EarlyReader | None = None
@@ -3948,38 +4282,51 @@ async def execute_capture_job(
         )
         owner = capture_config.owner if capture_config.owner is not None else current_owner()
         saved_identity = await _await_thread_write(
-            storage.capture_source_identity, job_id=job_id, owner=owner,
+            storage.capture_source_identity,
+            job_id=job_id,
+            owner=owner,
         )
         captured_profile = (
             _saved_capture_profile(config=capture_config, identity=saved_identity)
-            if saved_identity is not None else None
+            if saved_identity is not None
+            else None
         )
         if saved_identity is None:
             await _await_thread_write(
-                bind_profile_snapshot, config=capture_config,
+                bind_profile_snapshot,
+                config=capture_config,
                 profiles_root=capture_settings.storage.profiles_root,
             )
         source_identity = await _await_thread_write(
             _capture_source_identity,
-            config=capture_config, settings=capture_settings, request=request,
+            config=capture_config,
+            settings=capture_settings,
+            request=request,
             captured_profile=captured_profile,
             reprocess_source_sha256=(
-                saved_identity.get("reprocess_source_sha256") if saved_identity is not None else None
+                saved_identity.get("reprocess_source_sha256")
+                if saved_identity is not None
+                else None
             ),
         )
         if saved_identity is not None and source_identity != saved_identity:
             raise ValueError(SOURCE_IDENTITY_CHANGED)
         capture_result = await _await_thread_write(
             storage.read_capture_source,
-            job_id=job_id, request_identity=source_identity, owner=owner,
+            job_id=job_id,
+            request_identity=source_identity,
+            owner=owner,
         )
         if saved_identity is not None and capture_result is None:
             raise ValueError("Saved capture source lost its durable checkpoint")
         if capture_result is None:
             if EarlyReader.helps(capture_settings):
-                early = EarlyReader(replace(
-                    capture_settings, storage=replace(capture_settings.storage, db_path=storage.db_path),
-                ))
+                early = EarlyReader(
+                    replace(
+                        capture_settings,
+                        storage=replace(capture_settings.storage, db_path=storage.db_path),
+                    )
+                )
                 capture_config.tiles_callback = early.offer
             capture_result = await capture_tiles(capture_config)
             # Observed browser builds still define final result-cache identity.
@@ -4000,19 +4347,25 @@ async def execute_capture_job(
                 ),
             )
             capture_result.manifest.cache_seed = await _await_thread_write(
-                _build_cache_seed, config=capture_config, settings=observed_settings,
+                _build_cache_seed,
+                config=capture_config,
+                settings=observed_settings,
             )
             capture_result.manifest.request_options = source_identity["request"]
             capture_result.manifest.source_capture_job_id = job_id
             capture_result.manifest.capture_reused = False
             checkpoint_sha256 = await _await_thread_write(
-                storage.write_capture_source, job_id=job_id, capture=capture_result,
+                storage.write_capture_source,
+                job_id=job_id,
+                capture=capture_result,
                 request_identity=source_identity,
             )
         else:
             capture_result.manifest.capture_reused = True
             checkpoint_sha256 = await _await_thread_write(
-                storage.capture_source_digest, job_id=job_id, owner=owner,
+                storage.capture_source_digest,
+                job_id=job_id,
+                owner=owner,
             )
             if checkpoint_sha256 is None:
                 raise ValueError("Saved capture source lost its durable checkpoint")
@@ -4022,7 +4375,9 @@ async def execute_capture_job(
         capture_result.manifest.source_checkpoint_sha256 = checkpoint_sha256
         source_artifacts = await _await_thread_write(
             _persist_capture_source_artifacts,
-            storage=storage, job_id=job_id, capture_result=capture_result,
+            storage=storage,
+            job_id=job_id,
+            capture_result=capture_result,
         )
         capture_config.report_stage("OCR_SUBMITTING", 0, len(capture_result.tiles))
         markdown, ocr_ms, stitch_ms, ocr_links = await _run_ocr_pipeline(
@@ -4032,8 +4387,11 @@ async def execute_capture_job(
             config=capture_config,
             capacity_db_path=storage.db_path,
             checkpoint_store=_CaptureOCRCheckpointStore(
-                store=storage, job_id=job_id, owner=owner,
-                source_sha256=checkpoint_sha256, capture=capture_result,
+                store=storage,
+                job_id=job_id,
+                owner=owner,
+                source_sha256=checkpoint_sha256,
+                capture=capture_result,
             ),
             early=early,
         )
@@ -4060,7 +4418,9 @@ async def execute_capture_job(
 
 
 def _saved_capture_profile(
-    *, config: CaptureConfig, identity: Mapping[str, Any],
+    *,
+    config: CaptureConfig,
+    identity: Mapping[str, Any],
 ) -> tuple[str, str | None] | None:
     """Use a verified captured revision without reconstructing credentials."""
     if identity["request"].get("profile_id") != config.profile_id:
@@ -4069,33 +4429,53 @@ def _saved_capture_profile(
 
 
 def _capture_source_identity(
-    *, config: CaptureConfig, settings: Settings, request: JobCreateRequest | None,
+    *,
+    config: CaptureConfig,
+    settings: Settings,
+    request: JobCreateRequest | None,
     captured_profile: tuple[str, str | None] | None = None,
     reprocess_source_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Bind source pixels to their public request and original login revision."""
     if request is None:
-        request = JobCreateRequest(**{
-            name: getattr(config, name) for name in (
-                "url", "profile_id", "viewport_width", "viewport_height", "device_scale_factor",
-                "capture_mode", "color_scheme", "long_side_px", "ocr_policy", "semantic_post_enabled",
-                "semantic_post_max_chars",
-            )
-        })
+        request = JobCreateRequest(
+            **{
+                name: getattr(config, name)
+                for name in (
+                    "url",
+                    "profile_id",
+                    "viewport_width",
+                    "viewport_height",
+                    "device_scale_factor",
+                    "capture_mode",
+                    "color_scheme",
+                    "long_side_px",
+                    "ocr_policy",
+                    "semantic_post_enabled",
+                    "semantic_post_max_chars",
+                )
+            }
+        )
     seed = _build_cache_seed(
-        config=config, settings=settings, captured_profile=captured_profile,
+        config=config,
+        settings=settings,
+        captured_profile=captured_profile,
         reprocess_source_sha256=reprocess_source_sha256,
     )
     revision = (
-        captured_profile[1] if captured_profile is not None
-        else config.profile_snapshot.revision if config.profile_snapshot is not None else None
+        captured_profile[1]
+        if captured_profile is not None
+        else config.profile_snapshot.revision
+        if config.profile_snapshot is not None
+        else None
     )
     identity = {
         "schema_version": 1,
         "request": request.model_dump(mode="json"),
         "capture_cache_seed": seed,
         "capture_cache_key": _build_cache_key(
-            config=replace(config, cache_seed=seed), settings=settings,
+            config=replace(config, cache_seed=seed),
+            settings=settings,
         ),
         "profile_state_sha256": revision,
     }
@@ -4128,18 +4508,44 @@ def _apply_reprocess_identity(*, capture: CaptureResult, identity: Mapping[str, 
     # The immutable source describes the original browser capture. Only this
     # hydrated attempt may claim the new OCR result and its actual backend.
     for name in (
-        "backend_id", "backend_mode", "hardware_path", "backend_reevaluate_after_s",
-        "hardware_capabilities", "selected_ocr_policy", "selected_ocr_model", "ocr_model",
-        "served_ocr_model", "ocr_use_fp8", "ocr_prompt_template", "ocr_max_tiles_in_flight",
-        "ocr_global_max_concurrency", "ocr_ms", "stitch_ms", "ocr_quota", "ocr_local_service",
-        "ocr_autotune", "dom_assist_summary", "dedup_summary", "semantic_post_summary",
-        "semantic_post_ms", "embedding_model", "embedding_dim", "sections_embedded",
-        "embedding_requested_model", "embedding_status",
+        "backend_id",
+        "backend_mode",
+        "hardware_path",
+        "backend_reevaluate_after_s",
+        "hardware_capabilities",
+        "selected_ocr_policy",
+        "selected_ocr_model",
+        "ocr_model",
+        "served_ocr_model",
+        "ocr_use_fp8",
+        "ocr_prompt_template",
+        "ocr_max_tiles_in_flight",
+        "ocr_global_max_concurrency",
+        "ocr_ms",
+        "stitch_ms",
+        "ocr_quota",
+        "ocr_local_service",
+        "ocr_autotune",
+        "dom_assist_summary",
+        "dedup_summary",
+        "semantic_post_summary",
+        "semantic_post_ms",
+        "embedding_model",
+        "embedding_dim",
+        "sections_embedded",
+        "embedding_requested_model",
+        "embedding_status",
     ):
         setattr(capture.manifest, name, None)
     for name in (
-        "backend_reason_codes", "fallback_chain", "served_ocr_models", "ocr_batches",
-        "ocr_failover_events", "dom_assists", "seam_marker_events", "dedup_events",
+        "backend_reason_codes",
+        "fallback_chain",
+        "served_ocr_models",
+        "ocr_batches",
+        "ocr_failover_events",
+        "dom_assists",
+        "seam_marker_events",
+        "dedup_events",
     ):
         setattr(capture.manifest, name, [])
 
@@ -4155,9 +4561,15 @@ def _persist_capture_artifacts(
     source_artifacts: list[dict[str, object]] | None = None,
 ) -> list[dict[str, object]]:
     """Write one capture's artifacts in order outside the API event loop."""
-    tile_artifacts = source_artifacts if source_artifacts is not None else (
-        _persist_capture_source_artifacts(
-            storage=storage, job_id=job_id, capture_result=capture_result,
+    tile_artifacts = (
+        source_artifacts
+        if source_artifacts is not None
+        else (
+            _persist_capture_source_artifacts(
+                storage=storage,
+                job_id=job_id,
+                capture_result=capture_result,
+            )
         )
     )
     dom_snapshot = getattr(capture_result, "dom_snapshot", None)
@@ -4165,7 +4577,8 @@ def _persist_capture_artifacts(
     dom_links: Sequence[LinkRecord] = []
     base_url = (
         getattr(capture_result, "document_url", None)
-        or getattr(capture_result.manifest, "url", None) or url
+        or getattr(capture_result.manifest, "url", None)
+        or url
     )
     navigation = dict(getattr(capture_result.manifest, "navigation", {}) or {})
     if getattr(capture_result, "document_url", None):
@@ -4181,7 +4594,9 @@ def _persist_capture_artifacts(
             soup = parse_dom_snapshot(retained if retained is not None else dom_source)
             if retained is not None:
                 capture_result.manifest.source_metadata = retained_source_metadata(
-                    soup, retained, capture_result.manifest.source_metadata,
+                    soup,
+                    retained,
+                    capture_result.manifest.source_metadata,
                 )
             dom_links = list(extract_links_from_dom(soup, base_url=base_url))
         except Exception as exc:  # pragma: no cover - log and continue
@@ -4191,12 +4606,15 @@ def _persist_capture_artifacts(
         # observed targets; let the final snapshot supply fuller metadata for
         # duplicate URLs when the existing blend deduplicates them.
         dom_links = [
-            *extract_links_from_dom_boxes(dom_overlay, base_url=base_url), *dom_links,
+            *extract_links_from_dom_boxes(dom_overlay, base_url=base_url),
+            *dom_links,
         ]
     if markdown and (dom_links or base_url):
         try:
             markdown, ocr_links = resolve_and_extract_markdown_links(
-                markdown, base_url=base_url, dom_links=dom_links,
+                markdown,
+                base_url=base_url,
+                dom_links=dom_links,
             )
         except Exception as exc:  # pragma: no cover - defensive logging
             LOGGER.warning("Failed to normalize markdown links for %s: %s", job_id, exc)
@@ -4219,14 +4637,25 @@ def _persist_capture_artifacts(
     storage.write_markdown(job_id=job_id, content=markdown, index_sections=False)
     if isinstance(storage, Store):
         # Word positions have done their work; citations only claim whole lines.
-        storage.write_ocr_layout(job_id=job_id, layout=[
-            {**row, "lines": [{key: value for key, value in line.items() if key != "words"} for line in row["lines"]]}
-            for row in capture_result.ocr_layout
-        ])
+        storage.write_ocr_layout(
+            job_id=job_id,
+            layout=[
+                {
+                    **row,
+                    "lines": [
+                        {key: value for key, value in line.items() if key != "words"}
+                        for line in row["lines"]
+                    ],
+                }
+                for row in capture_result.ocr_layout
+            ],
+        )
     try:
         count = storage.index_markdown(
-            job_id=job_id, markdown=markdown,
-            model=manifest.embedding_requested_model, tiles_total=manifest.tiles_total,
+            job_id=job_id,
+            markdown=markdown,
+            model=manifest.embedding_requested_model,
+            tiles_total=manifest.tiles_total,
         )
         if count:
             run = storage.fetch_run(job_id)
@@ -4240,11 +4669,14 @@ def _persist_capture_artifacts(
         # Provider exception text can contain credentials or captured input.
         LOGGER.warning("Capture indexing failed for %s: error=%s", job_id, type(exc).__name__)
         manifest.embedding_status = "failed"
-        manifest.warnings.append(CaptureWarningEntry(
-            code="embedding-failed",
-            message="Markdown was saved, but automatic section indexing failed; retry indexing.",
-            count=1, threshold=1,
-        ))
+        manifest.warnings.append(
+            CaptureWarningEntry(
+                code="embedding-failed",
+                message="Markdown was saved, but automatic section indexing failed; retry indexing.",
+                count=1,
+                threshold=1,
+            )
+        )
     append_warning_log(job_id=job_id, url=url, manifest=manifest)
     if blended_links:
         serialized_links = serialize_links(blended_links)
@@ -4264,7 +4696,10 @@ def _persist_capture_artifacts(
 
 
 def _persist_capture_source_artifacts(
-    *, storage: Store, job_id: str, capture_result: CaptureResult,
+    *,
+    storage: Store,
+    job_id: str,
+    capture_result: CaptureResult,
 ) -> list[dict[str, object]]:
     """Publish the captured-source inspection view without requiring Markdown."""
     manifest = capture_result.manifest
@@ -4277,17 +4712,26 @@ def _persist_capture_source_artifacts(
         if path is not None:
             retained = path.read_bytes()
             manifest.source_metadata = retained_source_metadata(
-                parse_dom_snapshot(retained), retained, manifest.source_metadata,
+                parse_dom_snapshot(retained),
+                retained,
+                manifest.source_metadata,
             )
-    storage.write_dom_overlay(job_id=job_id, overlay=[
-        # Plain blocks, icons and the lines of links only helped with reading. Citations need the
-        # elements with a meaning.
-        {key: value for key, value in box.items() if key != "lines"} if box.get("source") in ("a", "code") else box
-        for box in capture_result.dom_overlay if box.get("source") not in ("block", "icon")
-    ])
+    storage.write_dom_overlay(
+        job_id=job_id,
+        overlay=[
+            # Plain blocks, icons and the lines of links only helped with reading. Citations need the
+            # elements with a meaning.
+            {key: value for key, value in box.items() if key != "lines"}
+            if box.get("source") in ("a", "code")
+            else box
+            for box in capture_result.dom_overlay
+            if box.get("source") not in ("block", "icon")
+        ],
+    )
     if capture_result.abandoned_tiles:
         artifacts = storage.write_tiles(
-            job_id=job_id, tiles=capture_result.tiles,
+            job_id=job_id,
+            tiles=capture_result.tiles,
             abandoned_tiles=capture_result.abandoned_tiles,
         )
     else:
@@ -4337,13 +4781,17 @@ async def _post_webhook(url: str, body: bytes, headers: dict[str, str]) -> None:
                         if name.lower() == b"retry-after" and value.isdigit():
                             retry_after = min(300.0, float(value[:10]))
                     raise WebhookDeliveryError(
-                        "http_status", retryable=retryable, status=response.status,
+                        "http_status",
+                        retryable=retryable,
+                        status=response.status,
                         retry_after=retry_after,
                     )
     except Exception as exc:
         LOGGER.warning(
             "Webhook delivery failed: error=%s policy=%s reasons=%s",
-            type(exc).__name__, backend.summary(), backend.denials,
+            type(exc).__name__,
+            backend.summary(),
+            backend.denials,
         )
         raise
 
@@ -4403,8 +4851,12 @@ def _stitch_capture_markdown(
     return stitch_markdown(
         chunks,
         capture_result.tiles,
-        ocr_layouts=[layouts.get(tile.index) for tile in capture_result.tiles] if tesseract_text else None,
-        deduplicate_overlaps=False if capture_result.manifest.browser_transport == "pdfium" else None,
+        ocr_layouts=[layouts.get(tile.index) for tile in capture_result.tiles]
+        if tesseract_text
+        else None,
+        deduplicate_overlaps=False
+        if capture_result.manifest.browser_transport == "pdfium"
+        else None,
         tesseract_text=tesseract_text,
         dom_headings=dom_headings,
         dom_overlays=dom_overlays,
@@ -4489,8 +4941,10 @@ async def _run_ocr_pipeline(
             return
         tile = tiles[index]
         original = data["markdown"]
-        markdown = original[:PREVIEW_TILE_BYTES].encode("utf-8", errors="replace")[:PREVIEW_TILE_BYTES].decode(
-            "utf-8", errors="ignore"
+        markdown = (
+            original[:PREVIEW_TILE_BYTES]
+            .encode("utf-8", errors="replace")[:PREVIEW_TILE_BYTES]
+            .decode("utf-8", errors="ignore")
         )
         previewed.add(index)
         config.preview_callback(
@@ -4537,13 +4991,19 @@ async def _run_ocr_pipeline(
                 continue
             if (layout["width"], layout["height"]) != (tile.width, tile.height):
                 raise ValueError("OCR line geometry disagrees with the captured tile")
-            capture_result.ocr_layout.append({
-                "tile_index": tile.index, "tile_sha256": tile.sha256, **layout,
-            })
+            capture_result.ocr_layout.append(
+                {
+                    "tile_index": tile.index,
+                    "tile_sha256": tile.sha256,
+                    **layout,
+                }
+            )
     capture_result.manifest.requested_ocr_policy = request.ocr_policy if request else None
     capture_result.manifest.selected_ocr_model = effective_settings.ocr.model
     capture_result.manifest.selected_ocr_policy = (
-        effective_settings.ocr.backend if effective_settings.ocr.local_engine else effective_settings.ocr.model
+        effective_settings.ocr.backend
+        if effective_settings.ocr.local_engine
+        else effective_settings.ocr.model
     )
     capture_result.manifest.ocr_model = effective_settings.ocr.model
     capture_result.manifest.ocr_use_fp8 = effective_settings.ocr.use_fp8
@@ -4645,9 +5105,7 @@ async def _run_ocr_pipeline(
     # Links that the page itself gave to recognized text weren't read from its picture.
     read = stitched if "<!-- inline: " in stitched else markdown
     ocr_links = await _await_admitted_task(
-        asyncio.create_task(
-            asyncio.to_thread(extract_links_from_markdown, read, base_url=base_url)
-        )
+        asyncio.create_task(asyncio.to_thread(extract_links_from_markdown, read, base_url=base_url))
     )
     return markdown, ocr_ms, stitch_ms, ocr_links
 
@@ -4873,12 +5331,13 @@ def _build_reprocess_config(request: JobCreateRequest, settings: Settings) -> Ca
     )
 
 
-
 _OCR_PROMPT_VERSION = "v8_plain_text_accepted"
 
 
 def _build_cache_seed(
-    *, config: CaptureConfig, settings: Settings,
+    *,
+    config: CaptureConfig,
+    settings: Settings,
     captured_profile: tuple[str, str | None] | None = None,
     reprocess_source_sha256: str | None = None,
 ) -> str:
@@ -4912,29 +5371,35 @@ def _build_cache_seed(
         # versions even for HTML, so a formerly browser-only auto cache entry
         # cannot hide an opaque PDF or reuse pages from another PDFium build.
         payload["pdf_detection"] = {
-            "protocol": AUTO_DETECT_VERSION, "pypdfium2_version": renderer_version(),
+            "protocol": AUTO_DETECT_VERSION,
+            "pypdfium2_version": renderer_version(),
         }
     if pdf:
         from app.pdf_capture import renderer_version
 
         payload.update(browser_transport="pdfium", pypdfium2_version=renderer_version())
     else:
-        payload.update({
-            "cft_version": settings.browser.cft_version,
-            "browser_transport": resolve_browser_transport(settings.browser.browser_transport),
-            "browser_channel_preferences": settings.browser.playwright_channel,
-            "cft_executable": str(settings.browser.cft_executable)
-            if settings.browser.cft_executable else None,
-            "viewport": {
-                "width": config.viewport_width, "height": config.viewport_height,
-                "device_scale_factor": config.device_scale_factor, "color_scheme": config.color_scheme,
-            },
-            "viewport_overlap_px": settings.browser.viewport_overlap_px,
-            "tile_overlap_px": settings.browser.tile_overlap_px,
-            "scroll_settle_ms": getattr(settings.browser, "scroll_settle_ms", 350),
-            "screenshot_style_hash": effective_screenshot_hash(config, settings.browser),
-            "mask_selectors": list(settings.browser.screenshot_mask_selectors),
-        })
+        payload.update(
+            {
+                "cft_version": settings.browser.cft_version,
+                "browser_transport": resolve_browser_transport(settings.browser.browser_transport),
+                "browser_channel_preferences": settings.browser.playwright_channel,
+                "cft_executable": str(settings.browser.cft_executable)
+                if settings.browser.cft_executable
+                else None,
+                "viewport": {
+                    "width": config.viewport_width,
+                    "height": config.viewport_height,
+                    "device_scale_factor": config.device_scale_factor,
+                    "color_scheme": config.color_scheme,
+                },
+                "viewport_overlap_px": settings.browser.viewport_overlap_px,
+                "tile_overlap_px": settings.browser.tile_overlap_px,
+                "scroll_settle_ms": getattr(settings.browser, "scroll_settle_ms", 350),
+                "screenshot_style_hash": effective_screenshot_hash(config, settings.browser),
+                "mask_selectors": list(settings.browser.screenshot_mask_selectors),
+            }
+        )
     if reprocess_source_sha256 is not None:
         payload["reprocess_source_sha256"] = reprocess_source_sha256
     if settings.embedders.default_model == "openai-compatible":
@@ -4943,10 +5408,16 @@ def _build_cache_seed(
         endpoint = urlparse(settings.embedders.openai_base_url)
         payload["embedding_provider"] = {
             "model": settings.embedders.openai_embedding_model,
-            "endpoint": urlunparse((
-                endpoint.scheme, endpoint.netloc.rsplit("@", 1)[-1],
-                endpoint.path.rstrip("/"), "", "", "",
-            )),
+            "endpoint": urlunparse(
+                (
+                    endpoint.scheme,
+                    endpoint.netloc.rsplit("@", 1)[-1],
+                    endpoint.path.rstrip("/"),
+                    "",
+                    "",
+                    "",
+                )
+            ),
         }
     if settings.ocr.backend == "focr":
         payload["focr_executable"] = settings.ocr.focr_executable
@@ -5214,7 +5685,9 @@ def _slugify(text: str) -> str:
 
 
 def _parse_markdown_sections(
-    markdown: str, *, include_preamble: bool = False,
+    markdown: str,
+    *,
+    include_preamble: bool = False,
     navigation_base: str | None = None,
     source_evidence: _SourceEvidence | None = None,
 ) -> list[dict[str, Any]]:
@@ -5248,19 +5721,24 @@ def _parse_markdown_sections(
         if line_start >= document_end:
             break
         offset += len(raw_line)
-        while region_index < len(evidence.regions) and evidence.regions[region_index][1] <= line_start:
+        while (
+            region_index < len(evidence.regions) and evidence.regions[region_index][1] <= line_start
+        ):
             region_index += 1
         fragments: list[str] = []
         index = region_index
         while index < len(evidence.regions) and evidence.regions[index][0] < offset:
             left, right, _, _ = evidence.regions[index]
-            fragments.append(markdown[max(left, line_start):min(right, offset)])
+            fragments.append(markdown[max(left, line_start) : min(right, offset)])
             index += 1
         line = "".join(fragments).rstrip("\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029")
         if not line.strip() and raw_line.strip():
             continue
 
-        while visible_index < len(evidence.visible) and evidence.visible[visible_index][1] <= line_start:
+        while (
+            visible_index < len(evidence.visible)
+            and evidence.visible[visible_index][1] <= line_start
+        ):
             visible_index += 1
         tiles: list[int] = []
         index = visible_index
@@ -5268,9 +5746,14 @@ def _parse_markdown_sections(
             left, right = evidence.visible[index]
             left, right = max(left, line_start), min(right, offset)
             if markdown[left:right].strip():
-                source_index = bisect.bisect_right(
-                    evidence.regions, left, key=lambda region: region[0],
-                ) - 1
+                source_index = (
+                    bisect.bisect_right(
+                        evidence.regions,
+                        left,
+                        key=lambda region: region[0],
+                    )
+                    - 1
+                )
                 marker = evidence.regions[source_index][2] if source_index >= 0 else ""
                 if prov_match := _PROVENANCE_COMMENT_RE.match(marker):
                     tile = int(prov_match[1])
@@ -5312,17 +5795,30 @@ def _parse_markdown_sections(
                 occurrence = occurrences.get(key, 0)
                 occurrences[key] = occurrence + 1
                 current.update(
-                    occurrence=occurrence, start_char=line_start, body_start_char=body_start,
-                    end_char=document_end, outbound_links=[],
+                    occurrence=occurrence,
+                    start_char=line_start,
+                    body_start_char=body_start,
+                    end_char=document_end,
+                    outbound_links=[],
                 )
         else:
             if current is None:
                 if not include_preamble or not line.strip():
                     continue
-                current = {"level": 0, "heading": "", "anchor": None, "body": "", "tile_indices": []}
+                current = {
+                    "level": 0,
+                    "heading": "",
+                    "anchor": None,
+                    "body": "",
+                    "tile_indices": [],
+                }
                 if source_evidence is not None:
-                    current.update(occurrence=0, start_char=0, body_start_char=0, end_char=document_end)
-            current["tile_indices"].extend(tile for tile in tiles if tile not in current["tile_indices"])
+                    current.update(
+                        occurrence=0, start_char=0, body_start_char=0, end_char=document_end
+                    )
+            current["tile_indices"].extend(
+                tile for tile in tiles if tile not in current["tile_indices"]
+            )
             if line_start < body_start:  # Setext continuation or underline
                 continue
             if line or body_lines:
@@ -5355,7 +5851,9 @@ def _parse_markdown_sections(
 
 
 def _add_observed_links(
-    sections: list[dict[str, Any]], boxes: Sequence[Mapping[str, Any]], base: str,
+    sections: list[dict[str, Any]],
+    boxes: Sequence[Mapping[str, Any]],
+    base: str,
 ) -> None:
     """Give sections without Markdown links the ones seen on the page.
 
@@ -5388,20 +5886,24 @@ def _add_observed_links(
             continue
         page_only = raw.strip().startswith("#") and not is_hash_route(raw.strip())
         target = None if page_only else _http_source_url(box.get("resolved_href"), base)
-        seen.setdefault(label, []).append((float(css.get("y") or 0), float(css.get("x") or 0), target))
+        seen.setdefault(label, []).append(
+            (float(css.get("y") or 0), float(css.get("x") or 0), target)
+        )
     for label, found in seen.items():
         places: list[int] = []
         start = article.find(label)
         while start >= 0:
             end = start + len(label)
-            if not (article[start - 1:start].isalnum() or article[end:end + 1].isalnum()):
+            if not (article[start - 1 : start].isalnum() or article[end : end + 1].isalnum()):
                 places.append(bisect.bisect_right(starts, start) - 1)
             start = article.find(label, end)
         if len(set(places)) == 1:
             places = places[:1] * len(found)
         if len(places) != len(found):
             continue
-        for index, (_, _, target) in zip(places, sorted(found, key=lambda entry: entry[:2]), strict=True):
+        for index, (_, _, target) in zip(
+            places, sorted(found, key=lambda entry: entry[:2]), strict=True
+        ):
             targets = sections[index]["outbound_links"]
             if target and target not in targets and len(targets) < 200:
                 targets.append(target)
@@ -5409,7 +5911,10 @@ def _add_observed_links(
 
 def _extract_markdown_links(markdown: str) -> list[str]:
     """Use the same article anchors as the capture's canonical links artifact."""
-    return list(dict.fromkeys(
-        record.href for record in extract_links_from_markdown(markdown)
-        if record.href.startswith(("http://", "https://"))
-    ))
+    return list(
+        dict.fromkeys(
+            record.href
+            for record in extract_links_from_markdown(markdown)
+            if record.href.startswith(("http://", "https://"))
+        )
+    )

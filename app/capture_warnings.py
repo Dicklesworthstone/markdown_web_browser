@@ -150,7 +150,7 @@ def build_sweep_warning(
             CaptureWarningEntry(
                 code="overlap-low",
                 message="Some neighboring screenshots don't fit together: the page changed in between, "
-                        "so lines there can be missing or repeated.",
+                "so lines there can be missing or repeated.",
                 count=overlap_match_ratio,
                 threshold=settings.overlap_warning_ratio,
             )

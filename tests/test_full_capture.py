@@ -123,34 +123,54 @@ async def test_full_capture(
     ], "Repeated captures must freeze the infinite color animation to identical pixels"
 
 
-@pytest.mark.parametrize(("script", "words"), [
-    ("while (true) {}", "while the page was loading"),
-    ("addEventListener('scroll', () => { while (true) {} })", "while the page was scrolled"),
-    ("setTimeout(() => { while (true) alert('Hello') }, 0)", ""),
-])
+@pytest.mark.parametrize(
+    ("script", "words"),
+    [
+        ("while (true) {}", "while the page was loading"),
+        ("addEventListener('scroll', () => { while (true) {} })", "while the page was scrolled"),
+        ("setTimeout(() => { while (true) alert('Hello') }, 0)", ""),
+    ],
+)
 async def test_a_page_that_blocks_the_browser_ends_the_capture(
-    monkeypatch, capture_fixture_url, operator_network_settings, caplog, script, words,
+    monkeypatch,
+    capture_fixture_url,
+    operator_network_settings,
+    caplog,
+    script,
+    words,
 ):
     monkeypatch.setattr(capture_module, "get_settings", lambda: operator_network_settings)
     monkeypatch.setattr(capture_module, "_STAGE_LIMIT_S", 5)
-    url = capture_fixture_url(f"<!doctype html><p style='height: 3000px'>Text</p><script>{script}</script>".encode())
+    url = capture_fixture_url(
+        f"<!doctype html><p style='height: 3000px'>Text</p><script>{script}</script>".encode()
+    )
     before = set(psutil.Process().children(recursive=True))
-    with pytest.raises(capture_module.CaptureStalledError, match=f"stopped responding {words}.*after 5 seconds"):
+    with pytest.raises(
+        capture_module.CaptureStalledError, match=f"stopped responding {words}.*after 5 seconds"
+    ):
         await asyncio.wait_for(capture_tiles(CaptureConfig(url=url, viewport_height=600)), 60)
     assert set(psutil.Process().children(recursive=True)) <= before
     assert "_perform_viewport_sweeps" in caplog.text  # where it hung
 
 
-@pytest.mark.parametrize("script", [
-    "setInterval(() => { const end = performance.now() + 300; while (performance.now() < end) {} }, 400)",
-    "requestAnimationFrame = () => 0",
-])
+@pytest.mark.parametrize(
+    "script",
+    [
+        "setInterval(() => { const end = performance.now() + 300; while (performance.now() < end) {} }, 400)",
+        "requestAnimationFrame = () => 0",
+    ],
+)
 async def test_a_slow_page_that_goes_on_is_captured(
-    monkeypatch, capture_fixture_url, operator_network_settings, script,
+    monkeypatch,
+    capture_fixture_url,
+    operator_network_settings,
+    script,
 ):
     monkeypatch.setattr(capture_module, "get_settings", lambda: operator_network_settings)
     monkeypatch.setattr(capture_module, "_STAGE_LIMIT_S", 5)
-    url = capture_fixture_url(f"<!doctype html><p style='height: 2600px'>Text</p><script>{script}</script>".encode())
+    url = capture_fixture_url(
+        f"<!doctype html><p style='height: 2600px'>Text</p><script>{script}</script>".encode()
+    )
     began = time.monotonic()
     result = await asyncio.wait_for(capture_tiles(CaptureConfig(url=url, viewport_height=600)), 60)
     assert time.monotonic() - began > 5  # more than one stage may take
@@ -240,7 +260,11 @@ async def test_captured_pages_are_drawn_with_the_fonts_they_name():
         pytest.skip("Only Linux needs its own font configuration")
     async with async_playwright() as playwright:
         browser, _, _ = await capture_module._launch_browser(
-            playwright, "cft", expected_build=settings.cft_version, executable=settings.cft_executable, fontconfig_file=None,
+            playwright,
+            "cft",
+            expected_build=settings.cft_version,
+            executable=settings.cft_executable,
+            fontconfig_file=None,
         )
         try:
             page = await browser.new_page()
@@ -256,7 +280,9 @@ async def test_captured_pages_are_drawn_with_the_fonts_they_name():
         assert widths[font][0] == pytest.approx(widths[font][1]), widths
     assert widths["serif"] == widths["Times"], widths
     assert widths["sans-serif"] == widths["system-ui"] == widths["Helvetica"], widths
-    assert widths["serif"] != widths["sans-serif"] and widths["serif"][0] < widths["serif"][1] / 2, widths
+    assert (
+        widths["serif"] != widths["sans-serif"] and widths["serif"][0] < widths["serif"][1] / 2
+    ), widths
 
 
 def test_effective_style_hash_binds_font_configuration(tmp_path):

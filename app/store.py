@@ -23,18 +23,44 @@ from uuid import UUID, uuid4, uuid5
 import tarfile
 import threading
 import time
-from typing import TYPE_CHECKING, Any, AsyncGenerator, BinaryIO, Callable, Generator, Iterable, Mapping, Sequence, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    AsyncGenerator,
+    BinaryIO,
+    Callable,
+    Generator,
+    Iterable,
+    Mapping,
+    Sequence,
+    cast,
+)
 
 import aiosqlite
 import sqlite_vec
 import zstandard as zstd
 from sqlalchemy import (
-    Column, LargeBinary, String, UniqueConstraint, and_, event, func, literal, or_, text, update,
+    Column,
+    LargeBinary,
+    String,
+    UniqueConstraint,
+    and_,
+    event,
+    func,
+    literal,
+    or_,
+    text,
+    update,
 )
 from sqlalchemy.dialects.sqlite import JSON as SQLITE_JSON
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 from sqlmodel import Field, Session, SQLModel, col, create_engine, select
 from sqlmodel.sql.expression import SelectOfScalar
 
@@ -145,6 +171,7 @@ class _BundleTarInfo(tarfile.TarInfo):
             raise BundleLimitError("Archive extension header exceeds the 4 MiB metadata limit")
         return getattr(super(), "_proc_gnulong")(archive)
 
+
 _TIMESTAMP_FORMAT = "%Y-%m-%d_%H%M%S"
 _SLUG_PATTERN = re.compile(r"[^a-z0-9]+")
 
@@ -163,7 +190,8 @@ class SearchCursorError(ValueError):
         self.stale = stale
         super().__init__(
             "Search sources or rankings changed. Restart the search without a cursor."
-            if stale else "Invalid search cursor for this owner, query, filters or ranking options."
+            if stale
+            else "Invalid search cursor for this owner, query, filters or ranking options."
         )
 
 
@@ -175,7 +203,11 @@ class SearchPage:
     """
 
     def __init__(
-        self, *, owner: str | None, scope: Mapping[str, Any], cursor: str | None,
+        self,
+        *,
+        owner: str | None,
+        scope: Mapping[str, Any],
+        cursor: str | None,
     ) -> None:
         self.offset = 0
         self._expected: str | None = None
@@ -554,7 +586,9 @@ def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def _tile_manifest_lines(artifacts: Sequence[Mapping[str, Any]]) -> Iterable[bytes]:
     """One canonical UTF-8 line per retained tile, in published capture order."""
     for row in artifacts:
-        yield (json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
+        yield (
+            json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
+        ).encode()
 
 
 def _tile_manifest_digest(artifacts: Sequence[Mapping[str, Any]]) -> str:
@@ -577,8 +611,12 @@ def _verify_capture_hashes(manifest: Mapping[str, Any], hashes: Mapping[str, str
     if not bindings:
         return  # Legacy or source-only capture.
     evidence_paths = {
-        "out.md", "links.json", "artifact/artifacts.json", TILE_MANIFEST,
-        "artifact/dom.html", "artifact/dom_overlay.json",
+        "out.md",
+        "links.json",
+        "artifact/artifacts.json",
+        TILE_MANIFEST,
+        "artifact/dom.html",
+        "artifact/dom_overlay.json",
     }
     if "out.md" not in bindings or (evidence_paths & hashes.keys()) - bindings.keys():
         raise ValueError("Incomplete capture file hashes in manifest")
@@ -838,7 +876,9 @@ class Store:
                 "ALTER TABLE capture_dispatch ADD COLUMN backend TEXT NOT NULL DEFAULT 'redis'"
             )
         if "reprocess_source_sha256" not in columns:
-            conn.exec_driver_sql("ALTER TABLE capture_dispatch ADD COLUMN reprocess_source_sha256 TEXT")
+            conn.exec_driver_sql(
+                "ALTER TABLE capture_dispatch ADD COLUMN reprocess_source_sha256 TEXT"
+            )
         conn.exec_driver_sql(
             "CREATE INDEX IF NOT EXISTS ix_capture_dispatch_backend ON capture_dispatch (backend)"
         )
@@ -908,14 +948,18 @@ class Store:
 
     def _record_local_allocation(self, session: Session, run: RunRecord) -> None:
         first = session.exec(
-            select(JobEventRecord)
-            .where(JobEventRecord.job_id == run.id, JobEventRecord.sequence == 0)
+            select(JobEventRecord).where(
+                JobEventRecord.job_id == run.id, JobEventRecord.sequence == 0
+            )
         ).first()
         if first is not None and first.payload.get("data", {}).get("local_admission"):
             self._append_event_in_session(
-                session, job_id=run.id, owner=run.owner_key,
+                session,
+                job_id=run.id,
+                owner=run.owner_key,
                 payload={
-                    "event": "run_allocated", "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "event": "run_allocated",
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
                     "data": {},
                 },
             )
@@ -926,22 +970,32 @@ class Store:
     ) -> dict[str, Any] | None:
         first = session.exec(
             select(JobEventRecord).where(
-                JobEventRecord.job_id == job_id, JobEventRecord.sequence == 0,
+                JobEventRecord.job_id == job_id,
+                JobEventRecord.sequence == 0,
                 JobEventRecord.scope_key == (owner or ""),
             )
         ).first()
         if first is None or not first.payload.get("data", {}).get("local_admission"):
             return None
-        allocated = session.exec(select(JobEventRecord.id).where(
-            JobEventRecord.job_id == job_id,
-            col(JobEventRecord.payload)["event"].as_string() == "run_allocated",
-        ).limit(1)).first()
+        allocated = session.exec(
+            select(JobEventRecord.id)
+            .where(
+                JobEventRecord.job_id == job_id,
+                col(JobEventRecord.payload)["event"].as_string() == "run_allocated",
+            )
+            .limit(1)
+        ).first()
         if allocated is not None:
             return None
-        latest = session.exec(select(JobEventRecord).where(
-            JobEventRecord.job_id == job_id,
-            col(JobEventRecord.payload)["event"].as_string() == "snapshot",
-        ).order_by(col(JobEventRecord.sequence).desc()).limit(1)).first()
+        latest = session.exec(
+            select(JobEventRecord)
+            .where(
+                JobEventRecord.job_id == job_id,
+                col(JobEventRecord.payload)["event"].as_string() == "snapshot",
+            )
+            .order_by(col(JobEventRecord.sequence).desc())
+            .limit(1)
+        ).first()
         return dict(latest.payload["snapshot"]) if latest is not None else None
 
     def read_local_admission(self, *, job_id: str, owner: str | None) -> dict[str, Any] | None:
@@ -1008,13 +1062,18 @@ class Store:
         from app.schemas import JobCreateRequest
 
         required = {
-            "schema_version", "request", "capture_cache_seed", "capture_cache_key",
+            "schema_version",
+            "request",
+            "capture_cache_seed",
+            "capture_cache_key",
             "profile_state_sha256",
         }
         if (
-            not isinstance(identity, Mapping) or not required <= set(identity)
+            not isinstance(identity, Mapping)
+            or not required <= set(identity)
             or set(identity) - required - {"reprocess_source_sha256"}
-            or type(identity["schema_version"]) is not int or identity["schema_version"] != 1
+            or type(identity["schema_version"]) is not int
+            or identity["schema_version"] != 1
         ):
             raise ValueError("Invalid capture source request identity")
         request = identity["request"]
@@ -1030,7 +1089,8 @@ class Store:
                 raise ValueError("Invalid capture source requested fingerprint")
         revision = identity["profile_state_sha256"]
         if revision is not None and (
-            not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision)
+            not isinstance(revision, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", revision)
             or request.get("profile_id") is None
         ):
             raise ValueError("Invalid capture source profile revision")
@@ -1045,7 +1105,9 @@ class Store:
         try:
             return json.loads(cls._capture_source_json(identity))
         except (TypeError, ValueError):
-            raise ValueError("Capture source request identity must contain finite JSON values") from None
+            raise ValueError(
+                "Capture source request identity must contain finite JSON values"
+            ) from None
 
     @staticmethod
     def _capture_source_file(root: Path, relative: str) -> Path:
@@ -1054,7 +1116,9 @@ class Store:
             raise ValueError("Invalid capture source artifact path")
         suffix = PurePosixPath(relative)
         if (
-            not suffix.parts or suffix.is_absolute() or suffix.as_posix() != relative
+            not suffix.parts
+            or suffix.is_absolute()
+            or suffix.as_posix() != relative
             or any(part in {".", ".."} or ":" in part for part in suffix.parts)
         ):
             raise ValueError("Capture source artifact escapes its checkpoint")
@@ -1080,7 +1144,9 @@ class Store:
     @staticmethod
     def _read_capture_source_file(path: Path, *, size: int, sha256: str) -> bytes:
         if (
-            type(size) is not int or size < 0 or not isinstance(sha256, str)
+            type(size) is not int
+            or size < 0
+            or not isinstance(sha256, str)
             or not re.fullmatch(r"[0-9a-f]{64}", sha256)
         ):
             raise ValueError("Invalid capture source artifact receipt")
@@ -1095,14 +1161,21 @@ class Store:
         return payload
 
     def _capture_source_checkpoint(
-        self, *, job_id: str, owner: str | None,
+        self,
+        *,
+        job_id: str,
+        owner: str | None,
     ) -> CaptureSourceCheckpoint | None:
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN")
             return self._capture_source_checkpoint_in_session(session, job_id=job_id, owner=owner)
 
     def _capture_source_checkpoint_in_session(
-        self, session: Session, *, job_id: str, owner: str | None,
+        self,
+        session: Session,
+        *,
+        job_id: str,
+        owner: str | None,
     ) -> CaptureSourceCheckpoint | None:
         """Check a source pointer within the caller's read or write transaction."""
         scope = current_owner()
@@ -1113,7 +1186,8 @@ class Store:
             raise KeyError(f"Run {job_id} not found")
         checkpoint = session.get(CaptureSourceCheckpoint, job_id)
         if checkpoint is not None and (
-            checkpoint.owner_key != owner or checkpoint.url != run.url
+            checkpoint.owner_key != owner
+            or checkpoint.url != run.url
             or checkpoint.profile_id != run.profile_id
         ):
             raise ValueError("Capture source checkpoint conflicts with its admitted run")
@@ -1121,12 +1195,15 @@ class Store:
         dispatch = session.get(CaptureDispatch, job_id)
         reprocess_digest = dispatch.reprocess_source_sha256 if dispatch is not None else None
         if reprocess_digest is not None and (
-            checkpoint is None or checkpoint.descriptor_sha256 != reprocess_digest
-            or identity is None or identity.get("reprocess_source_sha256") != reprocess_digest
+            checkpoint is None
+            or checkpoint.descriptor_sha256 != reprocess_digest
+            or identity is None
+            or identity.get("reprocess_source_sha256") != reprocess_digest
         ):
             raise ValueError("Reprocessing requires its admitted capture source checkpoint")
         if (
-            identity is not None and "reprocess_source_sha256" in identity
+            identity is not None
+            and "reprocess_source_sha256" in identity
             and reprocess_digest is None
         ):
             raise ValueError("Capture source reprocessing admission is missing")
@@ -1155,13 +1232,22 @@ class Store:
             except TesseractError as exc:
                 raise ValueError("Invalid OCR checkpoint line evidence") from exc
         if not isinstance(telemetry, Mapping) or set(telemetry) != {
-            "tile_ids", "latency_ms", "status_code", "request_id", "payload_bytes",
-            "attempts", "requested_model", "served_model", "usage", "reused",
+            "tile_ids",
+            "latency_ms",
+            "status_code",
+            "request_id",
+            "payload_bytes",
+            "attempts",
+            "requested_model",
+            "served_model",
+            "usage",
+            "reused",
         }:
             raise ValueError("Invalid OCR checkpoint telemetry fields")
         if (
             not isinstance(telemetry["tile_ids"], (list, tuple))
-            or list(telemetry["tile_ids"]) != [tile_id] or telemetry["reused"] is not False
+            or list(telemetry["tile_ids"]) != [tile_id]
+            or telemetry["reused"] is not False
         ):
             raise ValueError("OCR checkpoint telemetry does not describe this original request")
         for name, minimum in (("latency_ms", 0), ("payload_bytes", 0), ("attempts", 1)):
@@ -1175,9 +1261,12 @@ class Store:
             raise ValueError("Invalid OCR checkpoint status")
         if result["prompt_template"] in ("tesseract-text", "tesseract-tsv"):
             if (
-                status != 0 or not requested.startswith("tesseract:")
-                or result["served_model"] != requested or telemetry["served_model"] != requested
-                or telemetry["request_id"] is not None or telemetry["usage"]
+                status != 0
+                or not requested.startswith("tesseract:")
+                or result["served_model"] != requested
+                or telemetry["served_model"] != requested
+                or telemetry["request_id"] is not None
+                or telemetry["usage"]
             ):
                 raise ValueError("OCR checkpoint requires a successful local Tesseract receipt")
         elif result["prompt_template"] == "focr-batch":
@@ -1188,14 +1277,20 @@ class Store:
             except FocrError as exc:
                 raise ValueError("Invalid focr checkpoint diagnostics") from exc
             if (
-                status != 0 or result["served_model"] is not None or telemetry["served_model"] is not None
-                or telemetry["request_id"] is not None or telemetry["usage"]
+                status != 0
+                or result["served_model"] is not None
+                or telemetry["served_model"] is not None
+                or telemetry["request_id"] is not None
+                or telemetry["usage"]
             ):
                 raise ValueError("OCR checkpoint requires a complete local focr receipt")
         elif not 200 <= status < 300:
             raise ValueError("OCR checkpoint requires a successful provider response")
         for value in (
-            result["served_model"], result["prompt_template"], telemetry["served_model"], telemetry["request_id"],
+            result["served_model"],
+            result["prompt_template"],
+            telemetry["served_model"],
+            telemetry["request_id"],
         ):
             if value is not None and not isinstance(value, str):
                 raise ValueError("Invalid OCR checkpoint provider metadata")
@@ -1208,7 +1303,10 @@ class Store:
         try:
             encoded = bytearray()
             for part in json.JSONEncoder(
-                sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
             ).iterencode(dict(result)):
                 encoded.extend(part.encode("utf-8"))
                 if len(encoded) > OCR_TILE_CHECKPOINT_MAX_BYTES:
@@ -1218,17 +1316,31 @@ class Store:
             raise ValueError("OCR checkpoint must contain bounded UTF-8 JSON") from None
 
     def _validate_ocr_checkpoint_source(
-        self, session: Session, *, job_id: str, owner: str | None, source_sha256: str,
-        tile_index: int, tile_sha256: str, request_sha256: str, writing: bool = False,
+        self,
+        session: Session,
+        *,
+        job_id: str,
+        owner: str | None,
+        source_sha256: str,
+        tile_index: int,
+        tile_sha256: str,
+        request_sha256: str,
+        writing: bool = False,
     ) -> None:
-        if type(tile_index) is not int or tile_index < 0 or any(
-            not isinstance(value, str) or re.fullmatch(r"[a-f0-9]{64}", value) is None
-            for value in (source_sha256, tile_sha256, request_sha256)
+        if (
+            type(tile_index) is not int
+            or tile_index < 0
+            or any(
+                not isinstance(value, str) or re.fullmatch(r"[a-f0-9]{64}", value) is None
+                for value in (source_sha256, tile_sha256, request_sha256)
+            )
         ):
             raise ValueError("Invalid OCR checkpoint identity")
         checkpoint = self._capture_source_checkpoint_in_session(session, job_id=job_id, owner=owner)
         grant = session.get(ResourceOwner, f"job:{job_id}")
-        if (grant is None and owner is not None) or (grant is not None and grant.owner_key != owner):
+        if (grant is None and owner is not None) or (
+            grant is not None and grant.owner_key != owner
+        ):
             raise KeyError(f"Run {job_id} not found")
         if checkpoint is None or checkpoint.descriptor_sha256 != source_sha256:
             raise ValueError("OCR checkpoint does not match the saved capture source")
@@ -1240,22 +1352,35 @@ class Store:
         if writing:
             run = session.get(RunRecord, job_id)
             dispatch = session.get(CaptureDispatch, job_id)
-            cancellation = dispatch.cancel_reason if dispatch is not None else self._local_cancel_reason(session, job_id)
-            if run is None or run.status in {"DONE", "FAILED", "CANCELLED"} or cancellation is not None:
+            cancellation = (
+                dispatch.cancel_reason
+                if dispatch is not None
+                else self._local_cancel_reason(session, job_id)
+            )
+            if (
+                run is None
+                or run.status in {"DONE", "FAILED", "CANCELLED"}
+                or cancellation is not None
+            ):
                 raise ValueError("OCR checkpoint publication lost its active capture")
         try:
-            root = self._capture_source_file(self.config.cache_root.resolve(), checkpoint.artifact_root)
+            root = self._capture_source_file(
+                self.config.cache_root.resolve(), checkpoint.artifact_root
+            )
             payload = self._read_capture_source_file(
                 self._capture_source_file(root, "capture.json"),
-                size=checkpoint.descriptor_size, sha256=source_sha256,
+                size=checkpoint.descriptor_size,
+                sha256=source_sha256,
             )
             descriptor = json.loads(payload)
             tiles = descriptor["capture"]["tiles"]
             tile = tiles[tile_index]
             relative = f"tiles/{tile_index:06d}.png"
             if (
-                not isinstance(tiles, list) or type(tile["index"]) is not int
-                or tile["index"] != tile_index or tile["sha256"] != tile_sha256
+                not isinstance(tiles, list)
+                or type(tile["index"]) is not int
+                or tile["index"] != tile_index
+                or tile["sha256"] != tile_sha256
                 or tile["png_path"] != relative
             ):
                 raise ValueError("OCR checkpoint does not match its captured tile")
@@ -1266,8 +1391,15 @@ class Store:
             raise ValueError("OCR checkpoint capture source is unavailable or invalid") from None
 
     def _read_ocr_checkpoint_result(
-        self, session: Session, *, job_id: str, owner: str | None, source_sha256: str,
-        tile_index: int, tile_sha256: str, request_sha256: str,
+        self,
+        session: Session,
+        *,
+        job_id: str,
+        owner: str | None,
+        source_sha256: str,
+        tile_index: int,
+        tile_sha256: str,
+        request_sha256: str,
     ) -> tuple[dict[str, Any], bytes] | None:
         """Check the stored byte count before fetching or parsing the result blob."""
         params = (job_id, source_sha256, request_sha256, tile_index)
@@ -1275,58 +1407,89 @@ class Store:
         row = connection.exec_driver_sql(
             "SELECT owner_key, tile_sha256, result_sha256, result_size, length(result_json), typeof(result_json) "
             "FROM ocr_tile_checkpoints WHERE job_id = ? AND source_sha256 = ? "
-            "AND request_sha256 = ? AND tile_index = ?", params,
+            "AND request_sha256 = ? AND tile_index = ?",
+            params,
         ).first()
         if row is None:
             return None
         saved_owner, saved_tile, digest, size, actual_size, storage_type = row
         if (
-            saved_owner != owner or saved_tile != tile_sha256
-            or not isinstance(digest, str) or re.fullmatch(r"[a-f0-9]{64}", digest) is None
-            or type(size) is not int or not 0 < size <= OCR_TILE_CHECKPOINT_MAX_BYTES
-            or storage_type != "blob" or type(actual_size) is not int or actual_size != size
+            saved_owner != owner
+            or saved_tile != tile_sha256
+            or not isinstance(digest, str)
+            or re.fullmatch(r"[a-f0-9]{64}", digest) is None
+            or type(size) is not int
+            or not 0 < size <= OCR_TILE_CHECKPOINT_MAX_BYTES
+            or storage_type != "blob"
+            or type(actual_size) is not int
+            or actual_size != size
         ):
             raise ValueError("OCR checkpoint receipt changed")
         payload = connection.exec_driver_sql(
             "SELECT result_json FROM ocr_tile_checkpoints WHERE job_id = ? AND source_sha256 = ? "
-            "AND request_sha256 = ? AND tile_index = ?", params,
+            "AND request_sha256 = ? AND tile_index = ?",
+            params,
         ).scalar_one()
         if not isinstance(payload, bytes) or hashlib.sha256(payload).hexdigest() != digest:
             raise ValueError("OCR checkpoint result digest changed")
         try:
             result = json.loads(payload)
-            if self._ocr_checkpoint_json(result, tile_id=f"{job_id}-tile-{tile_index:04d}") != payload:
+            if (
+                self._ocr_checkpoint_json(result, tile_id=f"{job_id}-tile-{tile_index:04d}")
+                != payload
+            ):
                 raise ValueError("OCR checkpoint result is not canonical")
         except (TypeError, UnicodeError, RecursionError):
             raise ValueError("OCR checkpoint result is invalid") from None
         return result, payload
 
     def read_ocr_tile_checkpoint(
-        self, *, job_id: str, owner: str | None, source_sha256: str, tile_index: int,
-        tile_sha256: str, request_sha256: str,
+        self,
+        *,
+        job_id: str,
+        owner: str | None,
+        source_sha256: str,
+        tile_index: int,
+        tile_sha256: str,
+        request_sha256: str,
     ) -> dict[str, Any] | None:
         """Restore one complete matching response; published corruption is not a miss."""
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN")
             identity: dict[str, Any] = {
-                "job_id": job_id, "owner": owner, "source_sha256": source_sha256,
-                "tile_index": tile_index, "tile_sha256": tile_sha256, "request_sha256": request_sha256,
+                "job_id": job_id,
+                "owner": owner,
+                "source_sha256": source_sha256,
+                "tile_index": tile_index,
+                "tile_sha256": tile_sha256,
+                "request_sha256": request_sha256,
             }
             self._validate_ocr_checkpoint_source(session, **identity)
             saved = self._read_ocr_checkpoint_result(session, **identity)
             return saved[0] if saved is not None else None
 
     def write_ocr_tile_checkpoint(
-        self, *, job_id: str, owner: str | None, source_sha256: str, tile_index: int,
-        tile_sha256: str, request_sha256: str, result: Mapping[str, Any],
+        self,
+        *,
+        job_id: str,
+        owner: str | None,
+        source_sha256: str,
+        tile_index: int,
+        tile_sha256: str,
+        request_sha256: str,
+        result: Mapping[str, Any],
     ) -> None:
         """Commit a validated immutable response before its progress is acknowledged."""
         payload = self._ocr_checkpoint_json(result, tile_id=f"{job_id}-tile-{tile_index:04d}")
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             identity: dict[str, Any] = {
-                "job_id": job_id, "owner": owner, "source_sha256": source_sha256,
-                "tile_index": tile_index, "tile_sha256": tile_sha256, "request_sha256": request_sha256,
+                "job_id": job_id,
+                "owner": owner,
+                "source_sha256": source_sha256,
+                "tile_index": tile_index,
+                "tile_sha256": tile_sha256,
+                "request_sha256": request_sha256,
             }
             self._validate_ocr_checkpoint_source(session, **identity, writing=True)
             saved = self._read_ocr_checkpoint_result(session, **identity)
@@ -1334,12 +1497,20 @@ class Store:
                 if saved[1] != payload:
                     raise ValueError("A published OCR tile checkpoint cannot be replaced")
                 return
-            session.add(OCRTileCheckpoint(
-                job_id=job_id, owner_key=owner, source_sha256=source_sha256,
-                request_sha256=request_sha256, tile_index=tile_index, tile_sha256=tile_sha256,
-                result_sha256=hashlib.sha256(payload).hexdigest(), result_size=len(payload),
-                result_json=payload, created_at=datetime.now(timezone.utc),
-            ))
+            session.add(
+                OCRTileCheckpoint(
+                    job_id=job_id,
+                    owner_key=owner,
+                    source_sha256=source_sha256,
+                    request_sha256=request_sha256,
+                    tile_index=tile_index,
+                    tile_sha256=tile_sha256,
+                    result_sha256=hashlib.sha256(payload).hexdigest(),
+                    result_size=len(payload),
+                    result_json=payload,
+                    created_at=datetime.now(timezone.utc),
+                )
+            )
             session.commit()
 
     def has_capture_source(self, *, job_id: str, owner: str | None) -> bool:
@@ -1357,10 +1528,14 @@ class Store:
 
     @classmethod
     def _capture_source_identity_from_checkpoint(
-        cls, checkpoint: CaptureSourceCheckpoint,
+        cls,
+        checkpoint: CaptureSourceCheckpoint,
     ) -> dict[str, Any]:
         identity = cls._validate_capture_source_identity(checkpoint.request_identity)
-        if hashlib.sha256(cls._capture_source_json(identity)).hexdigest() != checkpoint.request_sha256:
+        if (
+            hashlib.sha256(cls._capture_source_json(identity)).hexdigest()
+            != checkpoint.request_sha256
+        ):
             raise ValueError("Capture source request identity receipt changed")
         request = identity["request"]
         if (
@@ -1381,7 +1556,11 @@ class Store:
             return self._resolve_capture_source_in_session(session, job_id=job_id, owner=owner)
 
     def _resolve_capture_source_in_session(
-        self, session: Session, *, job_id: str, owner: str | None,
+        self,
+        session: Session,
+        *,
+        job_id: str,
+        owner: str | None,
     ) -> ResolvedCaptureSource:
         from app.schemas import JobCreateRequest
 
@@ -1396,7 +1575,9 @@ class Store:
                 raise ValueError("Capture cache source provenance contains a cycle")
             visited.add(current_id)
             checkpoint = self._capture_source_checkpoint_in_session(
-                session, job_id=current_id, owner=owner,
+                session,
+                job_id=current_id,
+                owner=owner,
             )
             run = session.get(RunRecord, current_id)
             assert run is not None  # The scoped checkpoint lookup verified its run.
@@ -1416,42 +1597,72 @@ class Store:
                 or previous.profile_id != run.profile_id
                 or previous.cache_path != run.cache_path
                 or previous.manifest_path != run.manifest_path
-                or not previous.cache_key or previous.cache_key != run.cache_key
+                or not previous.cache_key
+                or previous.cache_key != run.cache_key
             ):
-                raise ValueError("Capture cache source provenance conflicts with its retained artifacts")
-            dispatch = session.get(CaptureDispatch, current_id)
-            references.append({
-                name: getattr(run, name) for name in (
-                    "id", "owner_key", "url", "profile_id", "status", "cache_path", "manifest_path",
-                    "cache_key", "cache_hit", "cache_source_job_id",
+                raise ValueError(
+                    "Capture cache source provenance conflicts with its retained artifacts"
                 )
-            } | {
-                "dispatch_request": dispatch.request if dispatch is not None else None,
-                "dispatch_cache_key": dispatch.cache_key if dispatch is not None else None,
-                "dispatch_source_sha256": dispatch.reprocess_source_sha256 if dispatch is not None else None,
-                "grant_present": grant is not None,
-                "grant_owner": grant.owner_key if grant is not None else None,
-            })
+            dispatch = session.get(CaptureDispatch, current_id)
+            references.append(
+                {
+                    name: getattr(run, name)
+                    for name in (
+                        "id",
+                        "owner_key",
+                        "url",
+                        "profile_id",
+                        "status",
+                        "cache_path",
+                        "manifest_path",
+                        "cache_key",
+                        "cache_hit",
+                        "cache_source_job_id",
+                    )
+                }
+                | {
+                    "dispatch_request": dispatch.request if dispatch is not None else None,
+                    "dispatch_cache_key": dispatch.cache_key if dispatch is not None else None,
+                    "dispatch_source_sha256": dispatch.reprocess_source_sha256
+                    if dispatch is not None
+                    else None,
+                    "grant_present": grant is not None,
+                    "grant_owner": grant.owner_key if grant is not None else None,
+                }
+            )
             if checkpoint is not None:
                 identity = self._capture_source_identity_from_checkpoint(checkpoint)
                 receipt = {
                     "runs": references,
                     "checkpoint": {
-                        name: getattr(checkpoint, name) for name in (
-                            "job_id", "owner_key", "url", "profile_id", "request_sha256",
-                            "artifact_root", "descriptor_sha256", "descriptor_size",
+                        name: getattr(checkpoint, name)
+                        for name in (
+                            "job_id",
+                            "owner_key",
+                            "url",
+                            "profile_id",
+                            "request_sha256",
+                            "artifact_root",
+                            "descriptor_sha256",
+                            "descriptor_size",
                         )
                     },
                 }
                 return ResolvedCaptureSource(
-                    run=requested, checkpoint=checkpoint,
-                    request=json.loads(self._capture_source_json(
-                        accepted_request if accepted_request is not None else identity["request"],
-                    )),
+                    run=requested,
+                    checkpoint=checkpoint,
+                    request=json.loads(
+                        self._capture_source_json(
+                            accepted_request
+                            if accepted_request is not None
+                            else identity["request"],
+                        )
+                    ),
                     reference_sha256=hashlib.sha256(self._capture_source_json(receipt)).hexdigest(),
                 )
             if (
-                not run.cache_hit or not isinstance(run.cache_source_job_id, str)
+                not run.cache_hit
+                or not isinstance(run.cache_source_job_id, str)
                 or not run.cache_source_job_id
             ):
                 raise ValueError("Reprocessing requires a published capture source checkpoint")
@@ -1465,8 +1676,10 @@ class Store:
             except ValueError:
                 raise ValueError("Capture cache source has an invalid accepted request") from None
             if (
-                request.url != run.url or request.profile_id != run.profile_id
-                or not request.reuse_cache or dispatch.cache_key != run.cache_key
+                request.url != run.url
+                or request.profile_id != run.profile_id
+                or not request.reuse_cache
+                or dispatch.cache_key != run.cache_key
                 or dispatch.reprocess_source_sha256 is not None
             ):
                 raise ValueError("Capture cache source conflicts with its accepted request")
@@ -1476,7 +1689,11 @@ class Store:
             current_id = run.cache_source_job_id
 
     def _persist_capture_source_files(
-        self, *, run: RunRecord, descriptor: bytes, artifacts: Mapping[str, bytes],
+        self,
+        *,
+        run: RunRecord,
+        descriptor: bytes,
+        artifacts: Mapping[str, bytes],
     ) -> str:
         """Make an independent immutable source durable before publishing its pointer."""
         paths = self._paths_for_record(run)
@@ -1514,7 +1731,11 @@ class Store:
         return root.relative_to(cache_root).as_posix()
 
     def write_capture_source(
-        self, *, job_id: str, capture: CaptureResult, request_identity: Mapping[str, Any],
+        self,
+        *,
+        job_id: str,
+        capture: CaptureResult,
+        request_identity: Mapping[str, Any],
     ) -> str:
         """Durably publish complete source evidence before any OCR provider IO.
 
@@ -1542,9 +1763,13 @@ class Store:
             {"path": relative, "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
             for relative, payload in sorted(artifacts.items())
         ]
-        descriptor = self._capture_source_json({
-            "schema_version": 1, "capture": metadata, "artifacts": receipts,
-        })
+        descriptor = self._capture_source_json(
+            {
+                "schema_version": 1,
+                "capture": metadata,
+                "artifacts": receipts,
+            }
+        )
         digest = hashlib.sha256(descriptor).hexdigest()
         existing = self._capture_source_checkpoint(job_id=job_id, owner=run.owner_key)
         if existing is not None:
@@ -1554,15 +1779,19 @@ class Store:
             return digest
 
         artifact_root = self._persist_capture_source_files(
-            run=run, descriptor=descriptor, artifacts=artifacts,
+            run=run,
+            descriptor=descriptor,
+            artifacts=artifacts,
         )
 
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             current = session.get(RunRecord, job_id)
             if current is None or (
-                current.owner_key != run.owner_key or current.url != run.url
-                or current.profile_id != run.profile_id or current.cache_path != run.cache_path
+                current.owner_key != run.owner_key
+                or current.url != run.url
+                or current.profile_id != run.profile_id
+                or current.cache_path != run.cache_path
                 or current.status in {"DONE", "FAILED", "CANCELLED"}
             ):
                 raise ValueError("Capture source publication lost its active run")
@@ -1575,25 +1804,37 @@ class Store:
             existing = session.get(CaptureSourceCheckpoint, job_id)
             if existing is not None:
                 if (
-                    existing.owner_key != run.owner_key or existing.url != run.url
+                    existing.owner_key != run.owner_key
+                    or existing.url != run.url
                     or existing.profile_id != run.profile_id
                     or existing.request_sha256 != request_sha256
                     or existing.descriptor_sha256 != digest
                 ):
                     raise ValueError("A published capture source checkpoint cannot be replaced")
                 return digest
-            session.add(CaptureSourceCheckpoint(
-                job_id=job_id, owner_key=run.owner_key, url=run.url, profile_id=run.profile_id,
-                request_identity=identity, request_sha256=request_sha256,
-                artifact_root=artifact_root,
-                descriptor_sha256=digest, descriptor_size=len(descriptor),
-                created_at=datetime.now(timezone.utc),
-            ))
+            session.add(
+                CaptureSourceCheckpoint(
+                    job_id=job_id,
+                    owner_key=run.owner_key,
+                    url=run.url,
+                    profile_id=run.profile_id,
+                    request_identity=identity,
+                    request_sha256=request_sha256,
+                    artifact_root=artifact_root,
+                    descriptor_sha256=digest,
+                    descriptor_size=len(descriptor),
+                    created_at=datetime.now(timezone.utc),
+                )
+            )
             session.commit()
         return digest
 
     def read_capture_source(
-        self, *, job_id: str, request_identity: Mapping[str, Any], owner: str | None,
+        self,
+        *,
+        job_id: str,
+        request_identity: Mapping[str, Any],
+        owner: str | None,
     ) -> CaptureResult | None:
         """Restore exact browser evidence; published corruption never becomes a cache miss."""
         checkpoint = self._capture_source_checkpoint(job_id=job_id, owner=owner)
@@ -1606,7 +1847,10 @@ class Store:
         return capture
 
     def _read_capture_source_payload(
-        self, *, checkpoint: CaptureSourceCheckpoint, identity: Mapping[str, Any],
+        self,
+        *,
+        checkpoint: CaptureSourceCheckpoint,
+        identity: Mapping[str, Any],
     ) -> tuple[CaptureResult, bytes, dict[str, bytes]]:
         from app.capture import hydrate_capture_source
 
@@ -1617,13 +1861,15 @@ class Store:
                 raise ValueError("Capture source checkpoint directory is missing")
             payload = self._read_capture_source_file(
                 self._capture_source_file(root, "capture.json"),
-                size=checkpoint.descriptor_size, sha256=checkpoint.descriptor_sha256,
+                size=checkpoint.descriptor_size,
+                sha256=checkpoint.descriptor_sha256,
             )
             descriptor = json.loads(payload)
             if (
                 not isinstance(descriptor, dict)
                 or set(descriptor) != {"schema_version", "capture", "artifacts"}
-                or type(descriptor["schema_version"]) is not int or descriptor["schema_version"] != 1
+                or type(descriptor["schema_version"]) is not int
+                or descriptor["schema_version"] != 1
                 or not isinstance(descriptor["capture"], dict)
                 or not isinstance(descriptor["artifacts"], list)
             ):
@@ -1633,11 +1879,16 @@ class Store:
                 if not isinstance(receipt, dict) or set(receipt) != {"path", "size", "sha256"}:
                     raise ValueError("Invalid capture source artifact receipt")
                 relative = receipt["path"]
-                if not isinstance(relative, str) or relative in artifacts or relative == "capture.json":
+                if (
+                    not isinstance(relative, str)
+                    or relative in artifacts
+                    or relative == "capture.json"
+                ):
                     raise ValueError("Invalid or duplicate capture source artifact")
                 artifacts[relative] = self._read_capture_source_file(
                     self._capture_source_file(root, relative),
-                    size=receipt["size"], sha256=receipt["sha256"],
+                    size=receipt["size"],
+                    sha256=receipt["sha256"],
                 )
             capture = hydrate_capture_source(descriptor["capture"], artifacts)
             if (
@@ -1645,14 +1896,21 @@ class Store:
                 or capture.manifest.profile_id != checkpoint.profile_id
                 or capture.manifest.profile_state_sha256 != identity["profile_state_sha256"]
             ):
-                raise ValueError("Capture source does not match its admitted URL or profile revision")
+                raise ValueError(
+                    "Capture source does not match its admitted URL or profile revision"
+                )
             return capture, payload, artifacts
         except (OSError, TypeError, KeyError, ValueError) as exc:
             raise ValueError(f"Invalid published capture source checkpoint: {exc}") from exc
 
     def prepare_capture_source_admission(
-        self, *, job_id: str, source_job_id: str, owner: str | None,
-        request_identity: Mapping[str, Any], limit: int | None = None,
+        self,
+        *,
+        job_id: str,
+        source_job_id: str,
+        owner: str | None,
+        request_identity: Mapping[str, Any],
+        limit: int | None = None,
         expected_source_reference_sha256: str | None = None,
     ) -> PreparedCaptureSourceAdmission:
         """Copy a terminal job's verified source without admitting runnable work yet."""
@@ -1679,32 +1937,50 @@ class Store:
             # Avoid retaining a full copy for ordinary retries against a full
             # durable queue. Admission repeats this check under its writer lock.
             with self.session() as session:
-                count = session.connection().exec_driver_sql(
-                    "SELECT count(*) FROM capture_dispatch d JOIN runs r ON r.id=d.job_id "
-                    "WHERE r.status NOT IN ('DONE','FAILED','CANCELLED')"
-                ).scalar_one()
+                count = (
+                    session.connection()
+                    .exec_driver_sql(
+                        "SELECT count(*) FROM capture_dispatch d JOIN runs r ON r.id=d.job_id "
+                        "WHERE r.status NOT IN ('DONE','FAILED','CANCELLED')"
+                    )
+                    .scalar_one()
+                )
             if count >= limit:
                 raise DispatchCapacityError("Capture queue unavailable, retry later")
         _, descriptor, artifacts = self._read_capture_source_payload(
-            checkpoint=checkpoint, identity=source_identity,
+            checkpoint=checkpoint,
+            identity=source_identity,
         )
         now = datetime.now(timezone.utc)
         run, _ = self._new_run(
-            job_id, request["url"], now, request.get("profile_id"), owner,
-            identity["capture_cache_key"], request.get("tags"), None,
+            job_id,
+            request["url"],
+            now,
+            request.get("profile_id"),
+            owner,
+            identity["capture_cache_key"],
+            request.get("tags"),
+            None,
         )
         run.status = "QUEUED"
         artifact_root = self._persist_capture_source_files(
-            run=run, descriptor=descriptor, artifacts=artifacts,
+            run=run,
+            descriptor=descriptor,
+            artifacts=artifacts,
         )
         return PreparedCaptureSourceAdmission(
             run=run,
             checkpoint=CaptureSourceCheckpoint(
-                job_id=job_id, owner_key=owner, url=run.url, profile_id=run.profile_id,
+                job_id=job_id,
+                owner_key=owner,
+                url=run.url,
+                profile_id=run.profile_id,
                 request_identity=identity,
                 request_sha256=hashlib.sha256(self._capture_source_json(identity)).hexdigest(),
-                artifact_root=artifact_root, descriptor_sha256=checkpoint.descriptor_sha256,
-                descriptor_size=checkpoint.descriptor_size, created_at=now,
+                artifact_root=artifact_root,
+                descriptor_sha256=checkpoint.descriptor_sha256,
+                descriptor_size=checkpoint.descriptor_size,
+                created_at=now,
             ),
             source_job_id=source_job_id,
             source_descriptor_sha256=checkpoint.descriptor_sha256,
@@ -1719,7 +1995,8 @@ class Store:
         if (
             not isinstance(admission, CaptureAdmission)
             or not isinstance(admission.operation, str)
-            or admission.operation not in {"capture", "reprocess", "batch", "crawl", "crawl_resume", "bundle_import"}
+            or admission.operation
+            not in {"capture", "reprocess", "batch", "crawl", "crawl_resume", "bundle_import"}
             or any(
                 not isinstance(value, str) or re.fullmatch(r"[a-f0-9]{64}", value) is None
                 for value in (admission.key_sha256, admission.request_sha256)
@@ -1736,7 +2013,9 @@ class Store:
     @staticmethod
     def _capture_admission_json(result: dict[str, Any], *, job_id: str) -> bytes:
         if (
-            not isinstance(job_id, str) or not job_id or not isinstance(result, dict)
+            not isinstance(job_id, str)
+            or not job_id
+            or not isinstance(result, dict)
             or ("job_id" in result and result["job_id"] != job_id)
             or ("new_job_id" in result and result["new_job_id"] != job_id)
             or ("batch_id" in result and result["batch_id"] != job_id)
@@ -1746,7 +2025,10 @@ class Store:
         try:
             encoded = bytearray()
             for part in json.JSONEncoder(
-                sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
             ).iterencode(result):
                 if len(part) > CAPTURE_ADMISSION_RESULT_MAX_BYTES:
                     raise ValueError("Capture admission result exceeds its limit")
@@ -1761,18 +2043,26 @@ class Store:
             raise ValueError("Capture admission result must be bounded UTF-8 JSON") from None
 
     def _capture_admission_in_session(
-        self, session: Session, *, owner: str | None, owner_scope: str, admission: CaptureAdmission,
+        self,
+        session: Session,
+        *,
+        owner: str | None,
+        owner_scope: str,
+        admission: CaptureAdmission,
     ) -> CaptureAdmissionReceipt | None:
         connection = session.connection()
         params = (owner_scope, admission.key_sha256)
         row = connection.exec_driver_sql(
             "SELECT owner_key, request_sha256, operation, job_id, result_sha256, result_size, "
             "length(result_json), typeof(result_json) FROM capture_admission_receipts "
-            "WHERE owner_scope = ? AND key_sha256 = ?", params,
+            "WHERE owner_scope = ? AND key_sha256 = ?",
+            params,
         ).first()
         if row is None:
             return None
-        saved_owner, request_digest, operation, job_id, digest, size, actual_size, storage_type = row
+        saved_owner, request_digest, operation, job_id, digest, size, actual_size, storage_type = (
+            row
+        )
         if saved_owner != owner:
             raise CaptureAdmissionGone("Capture admission owner is unavailable")
         if request_digest != admission.request_sha256 or operation != admission.operation:
@@ -1792,33 +2082,43 @@ class Store:
         else:
             run = (
                 session.get(BatchRunRecord, job_id)
-                if operation == "batch" else session.get(RunRecord, job_id)
+                if operation == "batch"
+                else session.get(RunRecord, job_id)
             )
             resource_kind = "batch" if operation == "batch" else "job"
             grant = session.get(ResourceOwner, f"{resource_kind}:{job_id}")
             if (
-                run is None or run.owner_key != owner
+                run is None
+                or run.owner_key != owner
                 or (grant is None and owner is not None)
                 or (grant is not None and grant.owner_key != owner)
             ):
                 raise CaptureAdmissionGone("Capture admission target is unavailable")
             if operation == "batch":
                 try:
-                    if not isinstance(run, BatchRunRecord) or self._batch_request_digest(run.request) != request_digest:
+                    if (
+                        not isinstance(run, BatchRunRecord)
+                        or self._batch_request_digest(run.request) != request_digest
+                    ):
                         raise ValueError("Batch request identity changed")
                 except (TypeError, ValueError, UnicodeError, RecursionError):
                     raise CaptureAdmissionGone("Batch admission request is unavailable") from None
         if (
-            not isinstance(digest, str) or re.fullmatch(r"[a-f0-9]{64}", digest) is None
-            or type(size) is not int or not 0 < size <= CAPTURE_ADMISSION_RESULT_MAX_BYTES
-            or storage_type != "blob" or type(actual_size) is not int or actual_size != size
+            not isinstance(digest, str)
+            or re.fullmatch(r"[a-f0-9]{64}", digest) is None
+            or type(size) is not int
+            or not 0 < size <= CAPTURE_ADMISSION_RESULT_MAX_BYTES
+            or storage_type != "blob"
+            or type(actual_size) is not int
+            or actual_size != size
         ):
             raise CaptureAdmissionGone("Capture admission result is unavailable")
         # Size is checked before fetching the blob, within the same SQLite
         # snapshot. A damaged receipt is consumed, never treated as a cache miss.
         payload = connection.exec_driver_sql(
             "SELECT result_json FROM capture_admission_receipts "
-            "WHERE owner_scope = ? AND key_sha256 = ?", params,
+            "WHERE owner_scope = ? AND key_sha256 = ?",
+            params,
         ).scalar_one()
         if not isinstance(payload, bytes) or hashlib.sha256(payload).hexdigest() != digest:
             raise CaptureAdmissionGone("Capture admission result is unavailable")
@@ -1830,9 +2130,11 @@ class Store:
                 raise ValueError("Batch admission result conflicts with its parent")
             if operation == "bundle_import":
                 if (
-                    not isinstance(run, RunRecord) or run.status != "DONE"
+                    not isinstance(run, RunRecord)
+                    or run.status != "DONE"
                     or result.get("schema") != "mdwb.bundle-import.v1"
-                    or result.get("job_id") != job_id or result.get("url") != run.url
+                    or result.get("job_id") != job_id
+                    or result.get("url") != run.url
                     or result.get("bundle_sha256") != request_digest
                     or not isinstance(run.manifest_sha256, str)
                 ):
@@ -1841,11 +2143,19 @@ class Store:
                 size = path.stat().st_size
                 if size > CAPTURE_MANIFEST_MAX_BYTES:
                     raise ValueError("Imported capture publication exceeds its limit")
-                manifest = json.loads(self._read_capture_source_file(
-                    path, size=size, sha256=run.manifest_sha256,
-                ), object_pairs_hook=_unique_fields)
+                manifest = json.loads(
+                    self._read_capture_source_file(
+                        path,
+                        size=size,
+                        sha256=run.manifest_sha256,
+                    ),
+                    object_pairs_hook=_unique_fields,
+                )
                 provenance = manifest.get("bundle_import") if isinstance(manifest, dict) else None
-                if not isinstance(provenance, dict) or provenance.get("bundle_sha256") != request_digest:
+                if (
+                    not isinstance(provenance, dict)
+                    or provenance.get("bundle_sha256") != request_digest
+                ):
                     raise ValueError("Imported capture publication is unavailable")
             if operation in {"crawl", "crawl_resume"}:
                 from app.crawl_store import CrawlStore
@@ -1854,11 +2164,14 @@ class Store:
                     "crawl_id": job_id,
                     "configuration_sha256": (
                         CrawlStore.admission_configuration_digest(crawl.config, crawl.options)
-                        if crawl is not None else None
+                        if crawl is not None
+                        else None
                     ),
                 }
                 if operation == "crawl_resume" and crawl is not None:
-                    expected_crawl.update(source_crawl_id=crawl.source_crawl_id, reused_pages=crawl.reused_pages)
+                    expected_crawl.update(
+                        source_crawl_id=crawl.source_crawl_id, reused_pages=crawl.reused_pages
+                    )
                     if not crawl.source_crawl_id or type(result.get("reused_pages")) is not int:
                         raise ValueError("Crawl continuation lineage is invalid")
                 if crawl is None or result != expected_crawl:
@@ -1868,14 +2181,20 @@ class Store:
         return CaptureAdmissionReceipt(job_id=job_id, result=result)
 
     def fetch_capture_admission(
-        self, *, owner: str | None, admission: CaptureAdmission,
+        self,
+        *,
+        owner: str | None,
+        admission: CaptureAdmission,
     ) -> CaptureAdmissionReceipt | None:
         """Replay only an intact receipt whose original target is still owned."""
         owner_scope = self._capture_admission_scope(owner=owner, admission=admission)
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN")
             return self._capture_admission_in_session(
-                session, owner=owner, owner_scope=owner_scope, admission=admission,
+                session,
+                owner=owner,
+                owner_scope=owner_scope,
+                admission=admission,
             )
 
     @staticmethod
@@ -1884,7 +2203,10 @@ class Store:
         digest = hashlib.sha256()
         size = 0
         for part in json.JSONEncoder(
-            sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
         ).iterencode({"operation": "batch", "source_job_id": None, "request": request}):
             if len(part) > BATCH_REQUEST_MAX_BYTES:
                 raise ValueError("Batch request exceeds its limit")
@@ -1900,10 +2222,12 @@ class Store:
         """Bound caller-supplied safe diagnostics; never stringify provider errors."""
         if not isinstance(error, str):
             raise ValueError("Batch errors must be strings")
-        value = " ".join("".join(
-            character if character.isprintable() else " "
-            for character in error[:BATCH_ERROR_MAX_CHARS]
-        ).split())
+        value = " ".join(
+            "".join(
+                character if character.isprintable() else " "
+                for character in error[:BATCH_ERROR_MAX_CHARS]
+            ).split()
+        )
         return value or "Capture admission failed"
 
     @staticmethod
@@ -1912,8 +2236,12 @@ class Store:
         policy = options.get("ocr_policy")
         selected = policy.casefold() if isinstance(policy, str) else None
         if local_backend is not None:
-            if local_backend not in ("tesseract", "focr") or (policy is not None and selected != local_backend):
-                raise ValueError(f"The server is configured for local {local_backend} captures only")
+            if local_backend not in ("tesseract", "focr") or (
+                policy is not None and selected != local_backend
+            ):
+                raise ValueError(
+                    f"The server is configured for local {local_backend} captures only"
+                )
             selected = local_backend
         if selected in ("tesseract", "focr"):
             return {**options, "ocr_policy": selected}
@@ -1921,20 +2249,25 @@ class Store:
 
     @staticmethod
     def _batch_submission(
-        request: dict[str, Any], items: list[dict[str, Any]],
+        request: dict[str, Any],
+        items: list[dict[str, Any]],
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Freeze a bounded ledger, including expanded per-member requests."""
         from app.schemas import JobCreateRequest
 
         if (
-            not isinstance(request, dict) or not isinstance(items, list)
+            not isinstance(request, dict)
+            or not isinstance(items, list)
             or not 1 <= len(items) <= BATCH_MEMBER_LIMIT
         ):
             raise ValueError("A batch requires between 1 and 200 members")
         try:
             encoded = bytearray()
             for part in json.JSONEncoder(
-                sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
             ).iterencode({"request": request, "items": items}):
                 if len(part) > BATCH_REQUEST_MAX_BYTES:
                     raise ValueError("Batch request exceeds its limit")
@@ -1947,7 +2280,9 @@ class Store:
         except (TypeError, ValueError, UnicodeError, RecursionError):
             raise ValueError("Batch request must be bounded UTF-8 JSON") from None
         saved_request, saved_items = frozen["request"], frozen["items"]
-        if saved_request.get("urls") != [item.get("url") for item in saved_items if isinstance(item, dict)]:
+        if saved_request.get("urls") != [
+            item.get("url") for item in saved_items if isinstance(item, dict)
+        ]:
             raise ValueError("Batch members must preserve the requested URL order")
         for item in saved_items:
             if not isinstance(item, dict) or not isinstance(item.get("url"), str):
@@ -1958,10 +2293,13 @@ class Store:
                     raise ValueError("Invalid batch members require an admission error")
                 item["error"] = "Invalid capture URL or options"
             elif (
-                not isinstance(child, dict) or item.get("error") is not None
+                not isinstance(child, dict)
+                or item.get("error") is not None
                 or JobCreateRequest.model_validate(child).model_dump(mode="json") != child
                 or child["url"] != item["url"].strip()
-                or any(child.get(key) != value for key, value in saved_request.items() if key != "urls")
+                or any(
+                    child.get(key) != value for key, value in saved_request.items() if key != "urls"
+                )
             ):
                 raise ValueError("Batch member conflicts with its validated request")
         return saved_request, saved_items
@@ -1971,14 +2309,21 @@ class Store:
         grants = select(ResourceOwner.resource).where(
             col(ResourceOwner.resource) == "batch:" + col(BatchRunRecord.id),
         )
-        return select(BatchRunRecord).where(or_(
-            col(BatchRunRecord.owner_key).is_(None) & ~grants.exists(),
-            grants.where(col(ResourceOwner.owner_key) == col(BatchRunRecord.owner_key)).exists(),
-        ))
+        return select(BatchRunRecord).where(
+            or_(
+                col(BatchRunRecord.owner_key).is_(None) & ~grants.exists(),
+                grants.where(
+                    col(ResourceOwner.owner_key) == col(BatchRunRecord.owner_key)
+                ).exists(),
+            )
+        )
 
     @staticmethod
     def _batch_parent_in_session(
-        session: Session, *, batch_id: str, owner: str | None,
+        session: Session,
+        *,
+        batch_id: str,
+        owner: str | None,
     ) -> BatchRunRecord | None:
         actor = current_owner()
         if actor is not None and actor != owner:
@@ -1986,7 +2331,8 @@ class Store:
         record = session.get(BatchRunRecord, batch_id)
         grant = session.get(ResourceOwner, f"batch:{batch_id}")
         if (
-            record is None or record.owner_key != owner
+            record is None
+            or record.owner_key != owner
             or (grant is None and owner is not None)
             or (grant is not None and grant.owner_key != owner)
         ):
@@ -1994,8 +2340,13 @@ class Store:
         return record
 
     def reserve_batch(
-        self, *, owner: str | None, admission: CaptureAdmission,
-        request: dict[str, Any], items: list[dict[str, Any]], limit: int,
+        self,
+        *,
+        owner: str | None,
+        admission: CaptureAdmission,
+        request: dict[str, Any],
+        items: list[dict[str, Any]],
+        limit: int,
         local_ocr_backend: str | None = None,
     ) -> str:
         """Commit the complete ordered frontier and consume its caller key once."""
@@ -2005,12 +2356,17 @@ class Store:
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             receipt = self._capture_admission_in_session(
-                session, owner=owner, owner_scope=owner_scope, admission=admission,
+                session,
+                owner=owner,
+                owner_scope=owner_scope,
+                admission=admission,
             )
             if receipt is not None:
                 parent = session.get(BatchRunRecord, receipt.job_id)
                 if parent is None or parent.request != request:
-                    raise CaptureAdmissionConflict("Idempotency key already belongs to a different batch")
+                    raise CaptureAdmissionConflict(
+                        "Idempotency key already belongs to a different batch"
+                    )
                 return receipt.job_id
             if type(limit) is not int or limit < 1:
                 raise ValueError("Batch admission limit must be a positive integer")
@@ -2025,67 +2381,114 @@ class Store:
             if local_ocr_backend is not None and saved_request.get("ocr_policy") is None:
                 # The pinned string takes more space than JSON null in each slot.
                 expanded = json.dumps(
-                    {"request": saved_request, "items": saved_items}, separators=(",", ":"), ensure_ascii=False,
+                    {"request": saved_request, "items": saved_items},
+                    separators=(",", ":"),
+                    ensure_ascii=False,
                 )
                 if len(expanded.encode("utf-8")) > BATCH_REQUEST_MAX_BYTES:
                     raise ValueError("Batch request exceeds its limit")
-            pending = select(BatchMemberRecord.batch_id).where(
-                col(BatchMemberRecord.batch_id) == col(BatchRunRecord.id),
-                col(BatchMemberRecord.admission_status) == "pending",
-            ).exists()
+            pending = (
+                select(BatchMemberRecord.batch_id)
+                .where(
+                    col(BatchMemberRecord.batch_id) == col(BatchRunRecord.id),
+                    col(BatchMemberRecord.admission_status) == "pending",
+                )
+                .exists()
+            )
             active = self._batch_granted_statement().where(
-                col(BatchRunRecord.cancel_requested).is_(False), pending,
+                col(BatchRunRecord.cancel_requested).is_(False),
+                pending,
             )
             count = session.exec(select(func.count()).select_from(active.subquery())).one()
             if count >= limit:
                 raise DispatchCapacityError("Batch admission queue unavailable, retry later")
             batch_id = f"batch_{uuid4().hex}"
             now = datetime.now(timezone.utc)
-            session.add(BatchRunRecord(
-                id=batch_id, owner_key=owner, request=saved_request, created_at=now,
-            ))
+            session.add(
+                BatchRunRecord(
+                    id=batch_id,
+                    owner_key=owner,
+                    request=saved_request,
+                    created_at=now,
+                )
+            )
             session.flush()
             for ordinal, item in enumerate(saved_items):
                 valid = item.get("request") is not None
-                session.add(BatchMemberRecord(
-                    batch_id=batch_id, ordinal=ordinal, url=item["url"], request=item.get("request"),
-                    job_id=uuid4().hex if valid else None,
-                    admission_status="pending" if valid else "failed",
-                    error=None if valid else item["error"],
-                ))
+                session.add(
+                    BatchMemberRecord(
+                        batch_id=batch_id,
+                        ordinal=ordinal,
+                        url=item["url"],
+                        request=item.get("request"),
+                        job_id=uuid4().hex if valid else None,
+                        admission_status="pending" if valid else "failed",
+                        error=None if valid else item["error"],
+                    )
+                )
             if owner is not None:
                 session.add(ResourceOwner(resource=f"batch:{batch_id}", owner_key=owner))
             payload = self._capture_admission_json({"batch_id": batch_id}, job_id=batch_id)
-            session.add(CaptureAdmissionRecord(
-                owner_scope=owner_scope, key_sha256=admission.key_sha256, owner_key=owner,
-                request_sha256=admission.request_sha256, operation="batch", job_id=batch_id,
-                result_json=payload, result_size=len(payload),
-                result_sha256=hashlib.sha256(payload).hexdigest(), created_at=now,
-            ))
+            session.add(
+                CaptureAdmissionRecord(
+                    owner_scope=owner_scope,
+                    key_sha256=admission.key_sha256,
+                    owner_key=owner,
+                    request_sha256=admission.request_sha256,
+                    operation="batch",
+                    job_id=batch_id,
+                    result_json=payload,
+                    result_size=len(payload),
+                    result_sha256=hashlib.sha256(payload).hexdigest(),
+                    created_at=now,
+                )
+            )
             session.commit()
             return batch_id
 
     def _batch_snapshot_in_session(
-        self, session: Session, record: BatchRunRecord,
+        self,
+        session: Session,
+        record: BatchRunRecord,
     ) -> dict[str, Any]:
         rows = session.exec(
             select(BatchMemberRecord, RunRecord, ResourceOwner)
             .outerjoin(RunRecord, col(RunRecord.id) == col(BatchMemberRecord.job_id))
-            .outerjoin(ResourceOwner, col(ResourceOwner.resource) == literal("job:").concat(col(BatchMemberRecord.job_id)))
+            .outerjoin(
+                ResourceOwner,
+                col(ResourceOwner.resource)
+                == literal("job:").concat(col(BatchMemberRecord.job_id)),
+            )
             .where(col(BatchMemberRecord.batch_id) == record.id)
             .order_by(col(BatchMemberRecord.ordinal))
         ).all()
         items: list[dict[str, Any]] = []
-        counts = dict.fromkeys(("pending", "admitted", "failed", "cancelled", "unavailable", "cache_hits", "queued", "completed", "active"), 0)
+        counts = dict.fromkeys(
+            (
+                "pending",
+                "admitted",
+                "failed",
+                "cancelled",
+                "unavailable",
+                "cache_hits",
+                "queued",
+                "completed",
+                "active",
+            ),
+            0,
+        )
         for member, run, grant in rows:
             admission_status = member.admission_status
-            state = {"pending": "PENDING", "failed": "FAILED", "cancelled": "CANCELLED"}.get(admission_status)
+            state = {"pending": "PENDING", "failed": "FAILED", "cancelled": "CANCELLED"}.get(
+                admission_status
+            )
             error = member.error
             cache_hit = False
             if admission_status == "admitted":
                 counts["admitted"] += 1
                 if (
-                    run is None or run.owner_key != record.owner_key
+                    run is None
+                    or run.owner_key != record.owner_key
                     or (grant is None and record.owner_key is not None)
                     or (grant is not None and grant.owner_key != record.owner_key)
                 ):
@@ -2114,11 +2517,17 @@ class Store:
                 error = "Batch member admission is unavailable"
                 counts["unavailable"] += 1
                 counts["failed"] += 1
-            items.append({
-                "index": member.ordinal, "url": member.url, "job_id": member.job_id,
-                "admission_status": admission_status, "state": state,
-                "cache_hit": cache_hit, "error": error,
-            })
+            items.append(
+                {
+                    "index": member.ordinal,
+                    "url": member.url,
+                    "job_id": member.job_id,
+                    "admission_status": admission_status,
+                    "state": state,
+                    "cache_hit": cache_hit,
+                    "error": error,
+                }
+            )
         if counts["pending"] or counts["active"]:
             state = "running"
         elif record.cancel_requested or (items and counts["cancelled"] == len(items)):
@@ -2131,9 +2540,13 @@ class Store:
         if created.tzinfo is None:
             created = created.replace(tzinfo=timezone.utc)
         return {
-            "batch_id": record.id, "created_at": created.isoformat(), "state": state,
-            "cancel_requested": record.cancel_requested, "submitted": len(items),
-            **counts, "items": items,
+            "batch_id": record.id,
+            "created_at": created.isoformat(),
+            "state": state,
+            "cancel_requested": record.cancel_requested,
+            "submitted": len(items),
+            **counts,
+            "items": items,
         }
 
     def fetch_batch(self, *, batch_id: str, owner: str | None) -> dict[str, Any] | None:
@@ -2144,7 +2557,11 @@ class Store:
             return self._batch_snapshot_in_session(session, record) if record is not None else None
 
     def list_batches(
-        self, *, owner: str | None, limit: int = 50, offset: int = 0,
+        self,
+        *,
+        owner: str | None,
+        limit: int = 50,
+        offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("Batch page limit must be between 1 and 100")
@@ -2155,11 +2572,18 @@ class Store:
             return [], 0
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN")
-            statement = self._batch_granted_statement().where(col(BatchRunRecord.owner_key) == owner)
+            statement = self._batch_granted_statement().where(
+                col(BatchRunRecord.owner_key) == owner
+            )
             count = session.exec(select(func.count()).select_from(statement.subquery())).one()
-            rows = session.exec(statement.order_by(
-                col(BatchRunRecord.created_at).desc(), col(BatchRunRecord.id),
-            ).offset(offset).limit(limit)).all()
+            rows = session.exec(
+                statement.order_by(
+                    col(BatchRunRecord.created_at).desc(),
+                    col(BatchRunRecord.id),
+                )
+                .offset(offset)
+                .limit(limit)
+            ).all()
             return [self._batch_snapshot_in_session(session, row) for row in rows], count
 
     def pending_batch_members(self, *, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
@@ -2170,7 +2594,9 @@ class Store:
             raise ValueError("Batch scan offset must be nonnegative")
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN")
-            parents = self._batch_granted_statement().where(col(BatchRunRecord.cancel_requested).is_(False))
+            parents = self._batch_granted_statement().where(
+                col(BatchRunRecord.cancel_requested).is_(False)
+            )
             actor = current_owner()
             if actor is not None:
                 parents = parents.where(col(BatchRunRecord.owner_key) == actor)
@@ -2178,18 +2604,34 @@ class Store:
             rows = session.exec(
                 select(BatchMemberRecord, BatchRunRecord.owner_key)
                 .join(BatchRunRecord, col(BatchRunRecord.id) == col(BatchMemberRecord.batch_id))
-                .where(col(BatchMemberRecord.batch_id).in_(parent_ids), col(BatchMemberRecord.admission_status) == "pending")
-                .order_by(col(BatchRunRecord.created_at), col(BatchRunRecord.id), col(BatchMemberRecord.ordinal))
+                .where(
+                    col(BatchMemberRecord.batch_id).in_(parent_ids),
+                    col(BatchMemberRecord.admission_status) == "pending",
+                )
+                .order_by(
+                    col(BatchRunRecord.created_at),
+                    col(BatchRunRecord.id),
+                    col(BatchMemberRecord.ordinal),
+                )
                 .offset(offset)
                 .limit(limit)
             ).all()
-            return [{
-                "batch_id": member.batch_id, "ordinal": member.ordinal,
-                "job_id": member.job_id, "owner": owner, "request": member.request,
-            } for member, owner in rows]
+            return [
+                {
+                    "batch_id": member.batch_id,
+                    "ordinal": member.ordinal,
+                    "job_id": member.job_id,
+                    "owner": owner,
+                    "request": member.request,
+                }
+                for member, owner in rows
+            ]
 
     def pending_batch_cancellations(
-        self, *, limit: int = 100, offset: int = 0,
+        self,
+        *,
+        limit: int = 100,
+        offset: int = 0,
     ) -> list[dict[str, Any]]:
         """Recover committed cancellation intent independently of the dispatch backend."""
         if type(limit) is not int or not 1 <= limit <= 1000:
@@ -2198,7 +2640,9 @@ class Store:
             raise ValueError("Batch cancellation scan offset must be nonnegative")
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN")
-            parents = self._batch_granted_statement().where(col(BatchRunRecord.cancel_requested).is_(True))
+            parents = self._batch_granted_statement().where(
+                col(BatchRunRecord.cancel_requested).is_(True)
+            )
             actor = current_owner()
             if actor is not None:
                 parents = parents.where(col(BatchRunRecord.owner_key) == actor)
@@ -2219,16 +2663,28 @@ class Store:
                     col(CaptureDispatch.cancel_reason).is_not(None),
                     or_(
                         col(RunRecord.owner_key).is_(None) & ~grants.exists(),
-                        grants.where(col(ResourceOwner.owner_key) == col(RunRecord.owner_key)).exists(),
+                        grants.where(
+                            col(ResourceOwner.owner_key) == col(RunRecord.owner_key)
+                        ).exists(),
                     ),
                 )
-                .order_by(col(BatchRunRecord.created_at), col(BatchRunRecord.id), col(BatchMemberRecord.ordinal))
-                .offset(offset).limit(limit)
+                .order_by(
+                    col(BatchRunRecord.created_at),
+                    col(BatchRunRecord.id),
+                    col(BatchMemberRecord.ordinal),
+                )
+                .offset(offset)
+                .limit(limit)
             ).all()
             return [{"job_id": job_id, "owner": owner} for job_id, owner in rows]
 
     def fail_batch_member(
-        self, *, batch_id: str, ordinal: int, owner: str | None, error: str,
+        self,
+        *,
+        batch_id: str,
+        ordinal: int,
+        owner: str | None,
+        error: str,
     ) -> None:
         safe_error = self._batch_error(error)
         with self.session() as session:
@@ -2251,9 +2707,13 @@ class Store:
             parent = self._batch_parent_in_session(session, batch_id=batch_id, owner=owner)
             if parent is None:
                 raise KeyError("Batch not found")
-            members = session.exec(select(BatchMemberRecord).where(
-                col(BatchMemberRecord.batch_id) == batch_id,
-            ).order_by(col(BatchMemberRecord.ordinal))).all()
+            members = session.exec(
+                select(BatchMemberRecord)
+                .where(
+                    col(BatchMemberRecord.batch_id) == batch_id,
+                )
+                .order_by(col(BatchMemberRecord.ordinal))
+            ).all()
             job_ids: list[str] = []
             changed = False
             for member in members:
@@ -2265,7 +2725,8 @@ class Store:
                     run = session.get(RunRecord, member.job_id)
                     grant = session.get(ResourceOwner, f"job:{member.job_id}")
                     if (
-                        run is None or run.owner_key != owner
+                        run is None
+                        or run.owner_key != owner
                         or (grant is None and owner is not None)
                         or (grant is not None and grant.owner_key != owner)
                         or run.status in {"DONE", "FAILED", "CANCELLED"}
@@ -2281,7 +2742,9 @@ class Store:
                             self._finish_dispatch(session, run, "CANCELLED", dispatch.cancel_reason)
                         else:
                             self._append_event_in_session(
-                                session, job_id=member.job_id, owner=owner,
+                                session,
+                                job_id=member.job_id,
+                                owner=owner,
                                 payload={
                                     "event": "cancellation_requested",
                                     "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -2332,10 +2795,14 @@ class Store:
             if batch_request is not None:
                 raise ValueError("Batch request requires its member identity")
         elif (
-            not isinstance(batch_member, tuple) or len(batch_member) != 2
-            or not isinstance(batch_member[0], str) or not batch_member[0]
-            or type(batch_member[1]) is not int or not 0 <= batch_member[1] < BATCH_MEMBER_LIMIT
-            or not isinstance(batch_request, dict) or admission is not None
+            not isinstance(batch_member, tuple)
+            or len(batch_member) != 2
+            or not isinstance(batch_member[0], str)
+            or not batch_member[0]
+            or type(batch_member[1]) is not int
+            or not 0 <= batch_member[1] < BATCH_MEMBER_LIMIT
+            or not isinstance(batch_request, dict)
+            or admission is not None
             or prepared_source is not None
         ):
             raise ValueError("Invalid batch member admission")
@@ -2347,22 +2814,31 @@ class Store:
             identity = self._capture_source_identity_from_checkpoint(checkpoint)
             reprocess_digest = prepared_source.source_descriptor_sha256
             if (
-                source_job_id is not None or prepared_source.source_job_id == job_id
-                or record.id != job_id or checkpoint.job_id != job_id
-                or record.owner_key != owner or checkpoint.owner_key != owner
-                or record.url != request["url"] or checkpoint.url != record.url
+                source_job_id is not None
+                or prepared_source.source_job_id == job_id
+                or record.id != job_id
+                or checkpoint.job_id != job_id
+                or record.owner_key != owner
+                or checkpoint.owner_key != owner
+                or record.url != request["url"]
+                or checkpoint.url != record.url
                 or record.profile_id != request.get("profile_id")
                 or checkpoint.profile_id != record.profile_id
-                or record.cache_key != cache_key or identity["capture_cache_key"] != cache_key
+                or record.cache_key != cache_key
+                or identity["capture_cache_key"] != cache_key
                 or identity["request"] != request
                 or identity.get("reprocess_source_sha256") != reprocess_digest
-                or record.status != "QUEUED" or record.finished_at is not None
-                or record.cache_hit or record.cache_source_job_id is not None
-                or record.cache_invalidated or list(record.tags or []) != request.get("tags", [])
+                or record.status != "QUEUED"
+                or record.finished_at is not None
+                or record.cache_hit
+                or record.cache_source_job_id is not None
+                or record.cache_invalidated
+                or list(record.tags or []) != request.get("tags", [])
             ):
                 raise ValueError("Prepared capture source conflicts with its admission")
             root = self._capture_source_file(
-                self.config.cache_root.resolve(), checkpoint.artifact_root,
+                self.config.cache_root.resolve(),
+                checkpoint.artifact_root,
             )
             target_root = self._paths_for_record(record).root.resolve()
             if not root.resolve().is_relative_to(target_root / "capture-source"):
@@ -2375,12 +2851,17 @@ class Store:
             receipt = None
             if admission is not None and owner_scope is not None:
                 receipt = self._capture_admission_in_session(
-                    session, owner=owner, owner_scope=owner_scope, admission=admission,
+                    session,
+                    owner=owner,
+                    owner_scope=owner_scope,
+                    admission=admission,
                 )
                 if receipt is not None and (
                     receipt.job_id != job_id or receipt.result != admission_result
                 ):
-                    raise CaptureAdmissionConflict("Idempotency key already belongs to another admission")
+                    raise CaptureAdmissionConflict(
+                        "Idempotency key already belongs to another admission"
+                    )
             existing = session.get(RunRecord, job_id)
             dispatch = session.get(CaptureDispatch, job_id)
             member = None
@@ -2393,12 +2874,15 @@ class Store:
                     raise ValueError("The batch was cancelled")
                 member = session.get(BatchMemberRecord, (batch_id, ordinal))
                 if (
-                    member is None or member.job_id != job_id or member.request != batch_request
+                    member is None
+                    or member.job_id != job_id
+                    or member.request != batch_request
                     or member.admission_status not in {"pending", "admitted"}
                     or batch_request is None
                     or set(request) != set(batch_request)
                     or any(
-                        request[key] != value for key, value in batch_request.items()
+                        request[key] != value
+                        for key, value in batch_request.items()
                         if key not in {"ocr_policy", "long_side_px", "tags"}
                     )
                     or request.get("tags") != list(dict.fromkeys(batch_request.get("tags", [])))
@@ -2407,27 +2891,39 @@ class Store:
                             request.get("ocr_policy") in ("focr", "tesseract")
                             and (
                                 batch_request.get("ocr_policy") is None
-                                or str(batch_request["ocr_policy"]).casefold() == request["ocr_policy"]
+                                or str(batch_request["ocr_policy"]).casefold()
+                                == request["ocr_policy"]
                             )
-                            and batch_request.get("long_side_px") in (None, request.get("long_side_px"))
+                            and batch_request.get("long_side_px")
+                            in (None, request.get("long_side_px"))
                         )
-                        and any(request.get(key) != batch_request.get(key) for key in ("ocr_policy", "long_side_px"))
+                        and any(
+                            request.get(key) != batch_request.get(key)
+                            for key in ("ocr_policy", "long_side_px")
+                        )
                     )
                 ):
                     raise ValueError("Capture conflicts with its saved batch member")
-                if member.admission_status == "pending" and (existing is not None or dispatch is not None):
+                if member.admission_status == "pending" and (
+                    existing is not None or dispatch is not None
+                ):
                     raise ValueError("Pending batch member conflicts with an existing capture")
                 if member.admission_status == "admitted":
                     grant = session.get(ResourceOwner, f"job:{job_id}")
                     if (
-                        existing is None or existing.owner_key != owner
+                        existing is None
+                        or existing.owner_key != owner
                         or (grant is None and owner is not None)
                         or (grant is not None and grant.owner_key != owner)
                     ):
-                        raise CaptureAdmissionGone("The original batch capture is no longer available")
+                        raise CaptureAdmissionGone(
+                            "The original batch capture is no longer available"
+                        )
             if existing is not None or dispatch is not None:
                 if admission is not None and receipt is None:
-                    raise CaptureAdmissionConflict("Capture target already belongs to another admission")
+                    raise CaptureAdmissionConflict(
+                        "Capture target already belongs to another admission"
+                    )
                 if (
                     existing is None
                     or dispatch is None
@@ -2441,11 +2937,14 @@ class Store:
                 if prepared_source is not None:
                     checkpoint = session.get(CaptureSourceCheckpoint, job_id)
                     if (
-                        checkpoint is None or checkpoint.owner_key != owner
+                        checkpoint is None
+                        or checkpoint.owner_key != owner
                         or checkpoint.request_sha256 != prepared_source.checkpoint.request_sha256
                         or checkpoint.descriptor_sha256 != reprocess_digest
                     ):
-                        raise ValueError("Stable reprocessing ID conflicts with its source checkpoint")
+                        raise ValueError(
+                            "Stable reprocessing ID conflicts with its source checkpoint"
+                        )
                 snapshot["manifest_path"] = existing.manifest_path
                 snapshot["state"] = existing.status
                 return False
@@ -2458,21 +2957,30 @@ class Store:
             if source_job_id is not None:
                 source = session.get(RunRecord, source_job_id)
                 if (
-                    backend != "local" or source_job_id == job_id or source is None
-                    or source.owner_key != owner or not request.get("reuse_cache", True)
+                    backend != "local"
+                    or source_job_id == job_id
+                    or source is None
+                    or source.owner_key != owner
+                    or not request.get("reuse_cache", True)
                 ):
                     raise ValueError("Capture cache source conflicts with its admission")
             if prepared_source is not None:
                 if admission is not None and owner is not None:
-                    source_grant = session.get(ResourceOwner, f"job:{prepared_source.source_job_id}")
+                    source_grant = session.get(
+                        ResourceOwner, f"job:{prepared_source.source_job_id}"
+                    )
                     if source_grant is None or source_grant.owner_key != owner:
                         raise KeyError("Reprocessing source is unavailable")
                 try:
                     resolved = self._resolve_capture_source_in_session(
-                        session, job_id=prepared_source.source_job_id, owner=owner,
+                        session,
+                        job_id=prepared_source.source_job_id,
+                        owner=owner,
                     )
                 except KeyError:
-                    raise ValueError("Reprocessing admission lost its terminal source job") from None
+                    raise ValueError(
+                        "Reprocessing admission lost its terminal source job"
+                    ) from None
                 source, checkpoint = resolved.run, resolved.checkpoint
                 if (
                     resolved.reference_sha256 != prepared_source.source_reference_sha256
@@ -2507,21 +3015,34 @@ class Store:
             record.cache_source_job_id = source_job_id
             session.add(record)
             session.flush()
-            session.add(CaptureDispatch(
-                job_id=job_id, request=request, cache_key=cache_key, backend=backend,
-                reprocess_source_sha256=reprocess_digest,
-            ))
+            session.add(
+                CaptureDispatch(
+                    job_id=job_id,
+                    request=request,
+                    cache_key=cache_key,
+                    backend=backend,
+                    reprocess_source_sha256=reprocess_digest,
+                )
+            )
             if prepared_source is not None:
                 session.add(CaptureSourceCheckpoint(**prepared_source.checkpoint.model_dump()))
             if owner:
                 session.add(ResourceOwner(resource=f"job:{job_id}", owner_key=owner))
             if admission is not None and owner_scope is not None and admission_payload is not None:
-                session.add(CaptureAdmissionRecord(
-                    owner_scope=owner_scope, key_sha256=admission.key_sha256, owner_key=owner,
-                    request_sha256=admission.request_sha256, operation=admission.operation,
-                    job_id=job_id, result_json=admission_payload, result_size=len(admission_payload),
-                    result_sha256=hashlib.sha256(admission_payload).hexdigest(), created_at=now,
-                ))
+                session.add(
+                    CaptureAdmissionRecord(
+                        owner_scope=owner_scope,
+                        key_sha256=admission.key_sha256,
+                        owner_key=owner,
+                        request_sha256=admission.request_sha256,
+                        operation=admission.operation,
+                        job_id=job_id,
+                        result_json=admission_payload,
+                        result_size=len(admission_payload),
+                        result_sha256=hashlib.sha256(admission_payload).hexdigest(),
+                        created_at=now,
+                    )
+                )
             if member is not None:
                 member.admission_status, member.error = "admitted", None
                 session.add(member)
@@ -2531,9 +3052,14 @@ class Store:
             if webhooks:
                 first_id = self._next_webhook_id(session)
                 for offset, (url, events) in enumerate(webhooks):
-                    session.add(WebhookRecord(
-                        id=first_id + offset, job_id=job_id, url=url, events=list(events),
-                    ))
+                    session.add(
+                        WebhookRecord(
+                            id=first_id + offset,
+                            job_id=job_id,
+                            url=url,
+                            events=list(events),
+                        )
+                    )
             session.flush()
             snapshot["manifest_path"] = str(paths.manifest_path)
             self._append_event_in_session(
@@ -2703,17 +3229,23 @@ class Store:
             if (
                 session.get(CaptureDispatch, job_id) is not None
                 or (run is not None and (run.owner_key != owner or run.status in terminal))
-                or (run is None and (
-                    previous is None
-                    or previous.scope_key != (owner or "")
-                    or previous.payload["snapshot"].get("state") in terminal
-                    or self._local_admission_snapshot(session, job_id=job_id, owner=owner) is None
-                ))
+                or (
+                    run is None
+                    and (
+                        previous is None
+                        or previous.scope_key != (owner or "")
+                        or previous.payload["snapshot"].get("state") in terminal
+                        or self._local_admission_snapshot(session, job_id=job_id, owner=owner)
+                        is None
+                    )
+                )
                 or self._local_cancel_reason(session, job_id) is not None
             ):
                 return False
             self._append_event_in_session(
-                session, job_id=job_id, owner=owner,
+                session,
+                job_id=job_id,
+                owner=owner,
                 payload={
                     "event": "cancellation_requested",
                     "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -2739,15 +3271,17 @@ class Store:
             ).first()
             if (
                 session.get(CaptureDispatch, job_id) is not None
-                or (run is not None and (
-                    run.owner_key != owner or run.status in {"DONE", "FAILED", "CANCELLED"}
-                ))
+                or (
+                    run is not None
+                    and (run.owner_key != owner or run.status in {"DONE", "FAILED", "CANCELLED"})
+                )
                 or previous is None
                 or previous.scope_key != (owner or "")
                 or previous.payload["snapshot"].get("state") in {"DONE", "FAILED", "CANCELLED"}
-                or (run is None and self._local_admission_snapshot(
-                    session, job_id=job_id, owner=owner
-                ) is None)
+                or (
+                    run is None
+                    and self._local_admission_snapshot(session, job_id=job_id, owner=owner) is None
+                )
             ):
                 return False
             reason = self._local_cancel_reason(session, job_id)
@@ -2759,11 +3293,16 @@ class Store:
                 run.finished_at = now
                 session.add(run)
             self._append_event_in_session(
-                session, job_id=job_id, owner=owner,
+                session,
+                job_id=job_id,
+                owner=owner,
                 payload={
-                    "event": "snapshot", "timestamp": now.isoformat(),
+                    "event": "snapshot",
+                    "timestamp": now.isoformat(),
                     "snapshot": {
-                        **previous.payload["snapshot"], "state": "CANCELLED", "error": reason,
+                        **previous.payload["snapshot"],
+                        "state": "CANCELLED",
+                        "error": reason,
                     },
                 },
             )
@@ -2816,7 +3355,12 @@ class Store:
                 session.commit()
 
     def claim_dispatch(
-        self, *, job_id: str, owner: str | None, request: dict[str, Any], recover_interrupted: bool,
+        self,
+        *,
+        job_id: str,
+        owner: str | None,
+        request: dict[str, Any],
+        recover_interrupted: bool,
         expected_backend: str = "redis",
     ) -> bool:
         if expected_backend not in {"local", "redis"}:
@@ -2829,7 +3373,9 @@ class Store:
                 return False
             run = session.get(RunRecord, job_id)
             if (
-                run is None or run.owner_key != owner or dispatch.request != request
+                run is None
+                or run.owner_key != owner
+                or dispatch.request != request
                 or dispatch.backend != expected_backend
             ):
                 raise ValueError("Queued capture conflicts with its admission")
@@ -2857,7 +3403,12 @@ class Store:
                     # A partial worker clone may have pointed at a source that
                     # has since expired. The new claim selects its own source.
                     run.cache_source_job_id = None
-                for table in ("section_embeddings", "section_embedding_meta", "section_embedding_sources", "links"):
+                for table in (
+                    "section_embeddings",
+                    "section_embedding_meta",
+                    "section_embedding_sources",
+                    "links",
+                ):
                     conn.exec_driver_sql(f"DELETE FROM {table} WHERE run_id = ?", (job_id,))
             elif run.status != "QUEUED":
                 return False
@@ -2867,14 +3418,19 @@ class Store:
             session.commit()
             return True
 
-    def upgrade_dispatch_cache_key(self, *, job_id: str, previous_key: str, current_key: str) -> None:
+    def upgrade_dispatch_cache_key(
+        self, *, job_id: str, previous_key: str, current_key: str
+    ) -> None:
         """Move an exclusively claimed reservation to its worker's artifact identity."""
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             run = session.get(RunRecord, job_id)
             dispatch = session.get(CaptureDispatch, job_id)
-            if run is None or run.status != "CAPTURING" or dispatch is None or (
-                run.cache_key != previous_key or dispatch.cache_key != previous_key
+            if (
+                run is None
+                or run.status != "CAPTURING"
+                or dispatch is None
+                or (run.cache_key != previous_key or dispatch.cache_key != previous_key)
             ):
                 raise ValueError("Capture cache key conflicts with its durable claim")
             dispatch.cache_key = current_key
@@ -2983,7 +3539,8 @@ class Store:
         record = session.get(RunRecord, job_id)
         grant = session.get(ResourceOwner, f"job:{job_id}")
         if (
-            record is None or record.owner_key != scoped_owner
+            record is None
+            or record.owner_key != scoped_owner
             or (grant is None and scoped_owner is not None)
             or (grant is not None and grant.owner_key != scoped_owner)
         ):
@@ -3008,11 +3565,16 @@ class Store:
             try:
                 CrawlStore.validate_search_scope(connection, crawl_id, owner=record.owner_key)
             except CrawlNotFoundError as exc:
-                raise IndexRebuildError("capture_not_found", "Capture not found in this crawl", 404) from exc
-            if connection.exec_driver_sql(
-                "SELECT 1 FROM crawl_pages WHERE crawl_id = ? AND job_id = ? LIMIT 1",
-                (crawl_id, job_id),
-            ).first() is None:
+                raise IndexRebuildError(
+                    "capture_not_found", "Capture not found in this crawl", 404
+                ) from exc
+            if (
+                connection.exec_driver_sql(
+                    "SELECT 1 FROM crawl_pages WHERE crawl_id = ? AND job_id = ? LIMIT 1",
+                    (crawl_id, job_id),
+                ).first()
+                is None
+            ):
                 raise IndexRebuildError("capture_not_found", "Capture not found in this crawl", 404)
         if record.status != "DONE":
             raise IndexRebuildError("capture_not_ready", "Capture is not completed", 409)
@@ -3036,13 +3598,19 @@ class Store:
         if not isinstance(cutoff, datetime):
             raise ValueError("Rebuild cutoff must be a datetime")
         if after is not None and (
-            not isinstance(after, tuple) or len(after) != 2
-            or not isinstance(after[0], datetime) or not isinstance(after[1], str)
+            not isinstance(after, tuple)
+            or len(after) != 2
+            or not isinstance(after[0], datetime)
+            or not isinstance(after[1], str)
         ):
             raise ValueError("Rebuild cursor must contain a timestamp and capture ID")
 
         def in_utc(value: datetime) -> datetime:
-            return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+            return (
+                value.replace(tzinfo=timezone.utc)
+                if value.tzinfo is None
+                else value.astimezone(timezone.utc)
+            )
 
         scoped_owner = current_owner()
         if scoped_owner is None:
@@ -3053,29 +3621,47 @@ class Store:
             if crawl_id is not None:
                 CrawlStore.validate_search_scope(connection, crawl_id, owner=scoped_owner)
             if job_id is not None:
-                self._index_rebuild_record(session, job_id=job_id, owner=scoped_owner, crawl_id=crawl_id)
+                self._index_rebuild_record(
+                    session, job_id=job_id, owner=scoped_owner, crawl_id=crawl_id
+                )
             statement = self._search_run_statement(
-                session, owner=scoped_owner, job_id=job_id, crawl_id=crawl_id,
-                state="DONE", url_contains=None, tag=None,
+                session,
+                owner=scoped_owner,
+                job_id=job_id,
+                crawl_id=crawl_id,
+                state="DONE",
+                url_contains=None,
+                tag=None,
             ).where(
-                func.coalesce(col(RunRecord.finished_at), col(RunRecord.started_at)) <= in_utc(cutoff),
+                func.coalesce(col(RunRecord.finished_at), col(RunRecord.started_at))
+                <= in_utc(cutoff),
             )
             grants = select(ResourceOwner.resource).where(
                 col(ResourceOwner.resource) == "job:" + col(RunRecord.id),
             )
             if scoped_owner is None:
-                statement = statement.where(~grants.where(col(ResourceOwner.owner_key).is_not(None)).exists())
+                statement = statement.where(
+                    ~grants.where(col(ResourceOwner.owner_key).is_not(None)).exists()
+                )
             else:
-                statement = statement.where(grants.where(col(ResourceOwner.owner_key) == scoped_owner).exists())
+                statement = statement.where(
+                    grants.where(col(ResourceOwner.owner_key) == scoped_owner).exists()
+                )
             if after is not None:
                 stamp, last_id = in_utc(after[0]), after[1]
-                statement = statement.where(or_(
-                    col(RunRecord.started_at) > stamp,
-                    (col(RunRecord.started_at) == stamp) & (col(RunRecord.id) > last_id),
-                ))
-            rows = list(session.exec(
-                statement.order_by(col(RunRecord.started_at), col(RunRecord.id)).limit(limit + 1),
-            ))
+                statement = statement.where(
+                    or_(
+                        col(RunRecord.started_at) > stamp,
+                        (col(RunRecord.started_at) == stamp) & (col(RunRecord.id) > last_id),
+                    )
+                )
+            rows = list(
+                session.exec(
+                    statement.order_by(col(RunRecord.started_at), col(RunRecord.id)).limit(
+                        limit + 1
+                    ),
+                )
+            )
             return rows[:limit], len(rows) > limit
 
     def _search_run_statement(
@@ -3091,8 +3677,13 @@ class Store:
     ) -> SelectOfScalar[RunRecord]:
         """Use one scope and one read snapshot for lexical and grounded retrieval."""
         statement = self._run_listing_statement(
-            state=state, profile_id=None, owner=owner, enforce_owner=True,
-            url_contains=url_contains, cache_hit=None, tag=tag,
+            state=state,
+            profile_id=None,
+            owner=owner,
+            enforce_owner=True,
+            url_contains=url_contains,
+            cache_hit=None,
+            tag=tag,
         )
         scoped_owner = current_owner()
         if scoped_owner is None:
@@ -3103,19 +3694,27 @@ class Store:
         if scoped_owner is None:
             # Direct anonymous allocations have no grant. A later private
             # grant must remove their text from anonymous search immediately.
-            statement = statement.where(~grants.where(col(ResourceOwner.owner_key).is_not(None)).exists())
+            statement = statement.where(
+                ~grants.where(col(ResourceOwner.owner_key).is_not(None)).exists()
+            )
         else:
             # The run's original owner alone is not an access grant: revoking
             # or reassigning a job must also exclude its quotes and counts.
-            statement = statement.where(grants.where(col(ResourceOwner.owner_key) == scoped_owner).exists())
+            statement = statement.where(
+                grants.where(col(ResourceOwner.owner_key) == scoped_owner).exists()
+            )
         if job_id is not None:
             statement = statement.where(col(RunRecord.id) == job_id)
         if crawl_id is not None:
             from app.crawl_store import CrawlStore
 
-            statement = statement.where(CrawlStore.search_predicate(
-                session.connection(), crawl_id, owner=scoped_owner,
-            ))
+            statement = statement.where(
+                CrawlStore.search_predicate(
+                    session.connection(),
+                    crawl_id,
+                    owner=scoped_owner,
+                )
+            )
         return statement
 
     def list_runs(
@@ -3156,7 +3755,9 @@ class Store:
         with self.session() as session:
             for start in range(0, len(job_ids), 500):
                 last = (
-                    select(JobEventRecord.job_id, func.max(JobEventRecord.sequence).label("sequence"))
+                    select(
+                        JobEventRecord.job_id, func.max(JobEventRecord.sequence).label("sequence")
+                    )
                     .where(
                         col(JobEventRecord.job_id).in_(job_ids[start : start + 500]),
                         col(JobEventRecord.payload)["event"].as_string() == "snapshot",
@@ -3164,10 +3765,15 @@ class Store:
                     .group_by(col(JobEventRecord.job_id))
                     .subquery()
                 )
-                for row in session.exec(select(JobEventRecord).join(last, and_(
-                    col(JobEventRecord.job_id) == last.c.job_id,
-                    col(JobEventRecord.sequence) == last.c.sequence,
-                ))):
+                for row in session.exec(
+                    select(JobEventRecord).join(
+                        last,
+                        and_(
+                            col(JobEventRecord.job_id) == last.c.job_id,
+                            col(JobEventRecord.sequence) == last.c.sequence,
+                        ),
+                    )
+                ):
                     if error := row.payload["snapshot"].get("error"):
                         errors[row.job_id] = str(error)
         return errors
@@ -3177,15 +3783,21 @@ class Store:
         """Bind the article and its lookup evidence to a completed capture."""
         files = [paths.markdown_path]
         for path in (
-            paths.artifacts_manifest_path, paths.tile_manifest_path, paths.links_path,
-            paths.dom_snapshot_path, paths.dom_overlay_path, paths.ocr_layout_path,
+            paths.artifacts_manifest_path,
+            paths.tile_manifest_path,
+            paths.links_path,
+            paths.dom_snapshot_path,
+            paths.dom_overlay_path,
+            paths.ocr_layout_path,
         ):
             if path.is_file():
                 files.append(path)
         hashes = {}
         for path in files:
             with path.open("rb") as source:
-                hashes[path.relative_to(paths.root).as_posix()] = hashlib.file_digest(source, "sha256").hexdigest()
+                hashes[path.relative_to(paths.root).as_posix()] = hashlib.file_digest(
+                    source, "sha256"
+                ).hexdigest()
         return hashes
 
     def capture_file_hashes(self, job_id: str) -> dict[str, str]:
@@ -3193,7 +3805,9 @@ class Store:
 
     def _cache_artifacts_intact(self, record: RunRecord) -> bool:
         paths = self._paths_for_record(record)
-        if not isinstance(record.manifest_sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", record.manifest_sha256):
+        if not isinstance(record.manifest_sha256, str) or not re.fullmatch(
+            r"[a-f0-9]{64}", record.manifest_sha256
+        ):
             return False
         with paths.manifest_path.open("rb") as source:
             manifest_bytes = source.read(CAPTURE_MANIFEST_MAX_BYTES + 1)
@@ -3203,14 +3817,26 @@ class Store:
         ):
             return False
         manifest = json.loads(manifest_bytes)
-        if not isinstance(manifest, dict) or manifest.get("error") or manifest.get("validation_failures"):
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("error")
+            or manifest.get("validation_failures")
+        ):
             return False
         sweep = manifest.get("sweep_stats") or {}
-        if not isinstance(sweep, dict) or sweep.get("truncated_by_max_steps") or manifest.get("embedding_status") == "failed":
+        if (
+            not isinstance(sweep, dict)
+            or sweep.get("truncated_by_max_steps")
+            or manifest.get("embedding_status") == "failed"
+        ):
             return False
         if not paths.markdown_path.is_file():
             return False
-        hashes = self._capture_file_hashes(paths) if manifest.get("artifact_sha256") or paths.tile_manifest_path.exists() else {}
+        hashes = (
+            self._capture_file_hashes(paths)
+            if manifest.get("artifact_sha256") or paths.tile_manifest_path.exists()
+            else {}
+        )
         if manifest.get("artifact_sha256") and hashes != manifest["artifact_sha256"]:
             return False
         expected = manifest.get("tiles_total", record.tiles_total)
@@ -3298,7 +3924,8 @@ class Store:
         finished_at = datetime.now(timezone.utc)
         source_finished = source.finished_at or source.started_at
         source_finished = (
-            source_finished.replace(tzinfo=timezone.utc) if source_finished.tzinfo is None
+            source_finished.replace(tzinfo=timezone.utc)
+            if source_finished.tzinfo is None
             else source_finished.astimezone(timezone.utc)
         )
         cloned = RunRecord(
@@ -3507,18 +4134,22 @@ class Store:
                 ).select_from(RunRecord)
             ).one()
             if enabled:
-                candidates = select(RunRecord.cache_key, RunRecord.manifest_path).where(
-                    col(RunRecord.status) == "DONE",
-                    col(RunRecord.cache_hit).is_not(True),
-                    col(RunRecord.cache_invalidated).is_not(True),
-                    col(RunRecord.cache_key).is_not(None),
-                    col(RunRecord.cache_key) != "",
-                    or_(
-                        col(RunRecord.validation_failure_count).is_(None),
-                        col(RunRecord.validation_failure_count) == 0,
-                    ),
-                    col(RunRecord.finished_at) >= cutoff_time,
-                ).execution_options(yield_per=128)
+                candidates = (
+                    select(RunRecord.cache_key, RunRecord.manifest_path)
+                    .where(
+                        col(RunRecord.status) == "DONE",
+                        col(RunRecord.cache_hit).is_not(True),
+                        col(RunRecord.cache_invalidated).is_not(True),
+                        col(RunRecord.cache_key).is_not(None),
+                        col(RunRecord.cache_key) != "",
+                        or_(
+                            col(RunRecord.validation_failure_count).is_(None),
+                            col(RunRecord.validation_failure_count) == 0,
+                        ),
+                        col(RunRecord.finished_at) >= cutoff_time,
+                    )
+                    .execution_options(yield_per=128)
+                )
                 for key, manifest_path in session.exec(candidates):
                     if key and Path(manifest_path).is_file():
                         active_keys.add(key)
@@ -3552,16 +4183,22 @@ class Store:
                 if run.owner_key != owner or grant is None or grant.owner_key != owner:
                     raise PermissionError(f"Run {job_id} not found")
             hooks = list(session.exec(select(WebhookRecord).where(WebhookRecord.job_id == job_id)))
-            record = next((
-                hook for hook in hooks
-                if hook.url == url and sorted(set(hook.events)) == normalized_events
-            ), None)
+            record = next(
+                (
+                    hook
+                    for hook in hooks
+                    if hook.url == url and sorted(set(hook.events)) == normalized_events
+                ),
+                None,
+            )
             if record is None:
                 if len(hooks) >= WEBHOOK_REGISTRATIONS_PER_JOB:
                     raise ValueError("This job has reached its webhook subscription limit")
                 record = WebhookRecord(
                     id=self._next_webhook_id(session),
-                    job_id=job_id, url=url, events=normalized_events,
+                    job_id=job_id,
+                    url=url,
+                    events=normalized_events,
                 )
                 session.add(record)
                 session.flush()
@@ -3570,20 +4207,27 @@ class Store:
                 # subscribe. Bind the original completion, not a later metadata
                 # snapshot, while holding the same write fence as event append.
                 terminal = session.exec(
-                    select(JobEventRecord).where(
+                    select(JobEventRecord)
+                    .where(
                         JobEventRecord.job_id == job_id,
                         JobEventRecord.scope_key == (run.owner_key or ""),
                         col(JobEventRecord.payload)["event"].as_string() == "snapshot",
                         col(JobEventRecord.payload)["snapshot"]["state"].as_string() == run.status,
-                    ).order_by(col(JobEventRecord.sequence)).limit(1)
+                    )
+                    .order_by(col(JobEventRecord.sequence))
+                    .limit(1)
                 ).first()
                 if terminal is None or not isinstance(terminal.payload.get("timestamp"), str):
                     # A terminal run whose journal has not committed (or legacy
                     # history cannot be recovered) must remain retryable.
                     raise WebhookRegistrationUnavailableError("terminal-event-unavailable")
                 self._enqueue_webhooks_in_session(
-                    session, job_id=job_id, owner=run.owner_key, payload=terminal.payload,
-                    subscriptions=[record], require_capacity=True,
+                    session,
+                    job_id=job_id,
+                    owner=run.owner_key,
+                    payload=terminal.payload,
+                    subscriptions=[record],
+                    require_capacity=True,
                 )
             session.commit()
             session.refresh(record)
@@ -3602,8 +4246,14 @@ class Store:
             return list(session.exec(statement).all())
 
     def _enqueue_webhooks_in_session(
-        self, session: Session, *, job_id: str, owner: str | None, payload: dict[str, Any],
-        subscriptions: Sequence[WebhookRecord] | None = None, require_capacity: bool = False,
+        self,
+        session: Session,
+        *,
+        job_id: str,
+        owner: str | None,
+        payload: dict[str, Any],
+        subscriptions: Sequence[WebhookRecord] | None = None,
+        require_capacity: bool = False,
     ) -> None:
         """Commit callback obligations in the same transaction as their event."""
         snapshot = payload.get("snapshot")
@@ -3613,25 +4263,30 @@ class Store:
         if not isinstance(state, str):
             return
         hooks = (
-            list(subscriptions) if subscriptions is not None
+            list(subscriptions)
+            if subscriptions is not None
             else list(session.exec(select(WebhookRecord).where(WebhookRecord.job_id == job_id)))
         )
         hooks = [hook for hook in hooks if state in hook.events]
         if not hooks:
             return
         pending = session.exec(
-            select(func.count()).select_from(WebhookDelivery).where(
-                col(WebhookDelivery.status).in_(("pending", "sending"))
-            )
+            select(func.count())
+            .select_from(WebhookDelivery)
+            .where(col(WebhookDelivery.status).in_(("pending", "sending")))
         ).one()
         for hook in hooks:
             assert hook.id is not None
             if state in {"DONE", "FAILED", "CANCELLED"}:
-                previous = session.exec(select(WebhookDelivery.id).where(
-                    WebhookDelivery.webhook_id == hook.id,
-                    WebhookDelivery.job_id == job_id,
-                    WebhookDelivery.state == state,
-                ).limit(1)).first()
+                previous = session.exec(
+                    select(WebhookDelivery.id)
+                    .where(
+                        WebhookDelivery.webhook_id == hook.id,
+                        WebhookDelivery.job_id == job_id,
+                        WebhookDelivery.state == state,
+                    )
+                    .limit(1)
+                ).first()
                 if previous is not None:
                     # Tag edits and other later snapshots retain the terminal
                     # state; they must not redeliver an existing completion.
@@ -3644,18 +4299,27 @@ class Store:
             overflow = pending >= WEBHOOK_BACKLOG_LIMIT
             if overflow and require_capacity:
                 raise WebhookRegistrationUnavailableError("webhook-backlog-full")
-            session.add(WebhookDelivery(
-                id=delivery_id, webhook_id=hook.id, job_id=job_id,
-                event_sequence=payload["sequence"], owner_key=owner,
-                url=hook.url, state=state,
-                status="failed" if overflow else "pending",
-                last_error="backlog_full" if overflow else None,
-                finished_at=datetime.now(timezone.utc) if overflow else None,
-            ))
+            session.add(
+                WebhookDelivery(
+                    id=delivery_id,
+                    webhook_id=hook.id,
+                    job_id=job_id,
+                    event_sequence=payload["sequence"],
+                    owner_key=owner,
+                    url=hook.url,
+                    state=state,
+                    status="failed" if overflow else "pending",
+                    last_error="backlog_full" if overflow else None,
+                    finished_at=datetime.now(timezone.utc) if overflow else None,
+                )
+            )
             pending += int(not overflow)
 
     def claim_webhook_delivery(
-        self, *, slot: int, now: float | None = None,
+        self,
+        *,
+        slot: int,
+        now: float | None = None,
         job_ids: Sequence[str] | None = None,
     ) -> tuple[WebhookDelivery, dict[str, Any]] | None:
         """Claim one due callback while the caller owns the named OS slot."""
@@ -3668,15 +4332,21 @@ class Store:
             # that owner's OS lock has been released. Recover it before new work.
             statement = select(WebhookDelivery).where(
                 or_(
-                    (col(WebhookDelivery.status) == "sending") & (col(WebhookDelivery.claimed_slot) == slot),
-                    (col(WebhookDelivery.status) == "pending") & (col(WebhookDelivery.next_attempt_at) <= current),
+                    (col(WebhookDelivery.status) == "sending")
+                    & (col(WebhookDelivery.claimed_slot) == slot),
+                    (col(WebhookDelivery.status) == "pending")
+                    & (col(WebhookDelivery.next_attempt_at) <= current),
                 )
             )
             if job_ids is not None:
                 statement = statement.where(col(WebhookDelivery.job_id).in_(job_ids))
-            delivery = session.exec(statement.order_by(
-                col(WebhookDelivery.claimed_slot).desc(), col(WebhookDelivery.created_at), col(WebhookDelivery.id)
-            ).limit(1)).first()
+            delivery = session.exec(
+                statement.order_by(
+                    col(WebhookDelivery.claimed_slot).desc(),
+                    col(WebhookDelivery.created_at),
+                    col(WebhookDelivery.id),
+                ).limit(1)
+            ).first()
             if delivery is None:
                 return None
             run = session.get(RunRecord, delivery.job_id)
@@ -3690,9 +4360,13 @@ class Store:
             event_payload = event_record.payload if event_record else {}
             event_snapshot = event_payload.get("snapshot")
             if (
-                run is None or run.owner_key != delivery.owner_key or hook is None
-                or hook.job_id != delivery.job_id or hook.url != delivery.url
-                or delivery.state not in hook.events or event_record is None
+                run is None
+                or run.owner_key != delivery.owner_key
+                or hook is None
+                or hook.job_id != delivery.job_id
+                or hook.url != delivery.url
+                or delivery.state not in hook.events
+                or event_record is None
                 or event_record.scope_key != (delivery.owner_key or "")
                 or not isinstance(event_payload.get("timestamp"), str)
                 or not isinstance(event_snapshot, dict)
@@ -3733,16 +4407,26 @@ class Store:
             return delivery, body
 
     def finish_webhook_delivery(
-        self, *, delivery_id: str, lease_token: str, error: str | None = None,
-        retryable: bool = False, http_status: int | None = None,
-        retry_after: float | None = None, now: float | None = None,
+        self,
+        *,
+        delivery_id: str,
+        lease_token: str,
+        error: str | None = None,
+        retryable: bool = False,
+        http_status: int | None = None,
+        retry_after: float | None = None,
+        now: float | None = None,
     ) -> None:
         """Acknowledge only the current attempt, or retain its bounded retry."""
         current = time.time() if now is None else now
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             delivery = session.get(WebhookDelivery, delivery_id)
-            if delivery is None or delivery.status != "sending" or delivery.lease_token != lease_token:
+            if (
+                delivery is None
+                or delivery.status != "sending"
+                or delivery.lease_token != lease_token
+            ):
                 return
             delivery.last_error = error
             delivery.http_status = http_status
@@ -3763,8 +4447,10 @@ class Store:
 
     def pending_webhook_deliveries(self, *, job_ids: Sequence[str] | None = None) -> int:
         with self.session() as session:
-            statement = select(func.count()).select_from(WebhookDelivery).where(
-                col(WebhookDelivery.status).in_(("pending", "sending"))
+            statement = (
+                select(func.count())
+                .select_from(WebhookDelivery)
+                .where(col(WebhookDelivery.status).in_(("pending", "sending")))
             )
             if job_ids is not None:
                 statement = statement.where(col(WebhookDelivery.job_id).in_(job_ids))
@@ -3780,11 +4466,15 @@ class Store:
             if run is None or (current_owner() is not None and run.owner_key != current_owner()):
                 raise KeyError(f"Run {job_id} not found")
             scope = WebhookDelivery.job_id == job_id
-            total = session.exec(select(func.count()).select_from(WebhookDelivery).where(scope)).one()
+            total = session.exec(
+                select(func.count()).select_from(WebhookDelivery).where(scope)
+            ).one()
             rows = session.exec(
-                select(WebhookDelivery).where(scope).order_by(
-                    col(WebhookDelivery.created_at).desc(), col(WebhookDelivery.id).desc()
-                ).offset(offset).limit(limit)
+                select(WebhookDelivery)
+                .where(scope)
+                .order_by(col(WebhookDelivery.created_at).desc(), col(WebhookDelivery.id).desc())
+                .offset(offset)
+                .limit(limit)
             ).all()
             return list(rows), total
 
@@ -3794,13 +4484,18 @@ class Store:
         if not webhook_ids:
             return
         session.connection().execute(
-            update(WebhookDelivery).where(
+            update(WebhookDelivery)
+            .where(
                 col(WebhookDelivery.job_id) == job_id,
                 col(WebhookDelivery.webhook_id).in_(webhook_ids),
                 col(WebhookDelivery.status).in_(("pending", "sending")),
-            ).values(
-                status="cancelled", last_error="subscription_removed",
-                finished_at=datetime.now(timezone.utc), claimed_slot=None, lease_token=None,
+            )
+            .values(
+                status="cancelled",
+                last_error="subscription_removed",
+                finished_at=datetime.now(timezone.utc),
+                claimed_slot=None,
+                lease_token=None,
             )
         )
 
@@ -3826,8 +4521,9 @@ class Store:
             if not records:
                 return 0
             self._cancel_webhook_deliveries_in_session(
-                session, job_id=job_id,
-                webhook_ids=[record.id for record in records if record.id is not None]
+                session,
+                job_id=job_id,
+                webhook_ids=[record.id for record in records if record.id is not None],
             )
             for record in records:
                 session.delete(record)
@@ -3854,8 +4550,9 @@ class Store:
                 statement = statement.where(col(WebhookRecord.url) == url)
             records = session.exec(statement).all()
             self._cancel_webhook_deliveries_in_session(
-                session, job_id=job_id,
-                webhook_ids=[record.id for record in records if record.id is not None]
+                session,
+                job_id=job_id,
+                webhook_ids=[record.id for record in records if record.id is not None],
             )
             for record in records:
                 session.delete(record)
@@ -3893,7 +4590,8 @@ class Store:
                 return record.status
             if effective in terminal:
                 reason = (
-                    dispatch.cancel_reason if dispatch is not None
+                    dispatch.cancel_reason
+                    if dispatch is not None
                     else self._local_cancel_reason(session, job_id)
                 )
                 if reason is not None:
@@ -3962,7 +4660,11 @@ class Store:
             raw = json.loads(overlay_path.read_text(encoding="utf-8"))
         except Exception:
             return []
-        return [dict(item) for item in raw if isinstance(item, Mapping)] if isinstance(raw, list) else []
+        return (
+            [dict(item) for item in raw if isinstance(item, Mapping)]
+            if isinstance(raw, list)
+            else []
+        )
 
     def write_ocr_layout(self, *, job_id: str, layout: list[dict[str, Any]]) -> Path | None:
         """Persist this attempt's derived evidence before publishing its manifest hashes."""
@@ -4061,8 +4763,16 @@ class Store:
         paths.links_path.parent.mkdir(parents=True, exist_ok=True)
         paths.links_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         try:
-            anchors = payload.get("anchors", payload.get("links", [])) if isinstance(payload, dict) else payload
-            records = [entry for entry in anchors if isinstance(entry, Mapping)] if isinstance(anchors, list) else []
+            anchors = (
+                payload.get("anchors", payload.get("links", []))
+                if isinstance(payload, dict)
+                else payload
+            )
+            records = (
+                [entry for entry in anchors if isinstance(entry, Mapping)]
+                if isinstance(anchors, list)
+                else []
+            )
             self.insert_links(job_id=job_id, links=records, replace=True)
         except Exception as exc:  # pragma: no cover - defensive logging
             LOGGER.warning("Persisting LinkRecord rows for %s failed: %s", job_id, exc)
@@ -4119,9 +4829,14 @@ class Store:
             # Direct allocations can publish the first index before the
             # grant exists. A durable dispatch already committed its grant.
             if (
-                record is None or (actor is not None and record.owner_key != actor)
+                record is None
+                or (actor is not None and record.owner_key != actor)
                 or (grant is not None and grant.owner_key != record.owner_key)
-                or (grant is None and record.owner_key is not None and session.get(CaptureDispatch, job_id) is not None)
+                or (
+                    grant is None
+                    and record.owner_key is not None
+                    and session.get(CaptureDispatch, job_id) is not None
+                )
             ):
                 raise IndexRebuildError("capture_not_found", "Capture not found", 404)
             return record, grant.owner_key if grant else None
@@ -4135,11 +4850,21 @@ class Store:
             record, grant = capture(session)
             owner = record.owner_key
             self._check_index_markdown(record, digest, size)
-            started_at, cache_path, manifest_path = record.started_at, record.cache_path, record.manifest_path
+            started_at, cache_path, manifest_path = (
+                record.started_at,
+                record.cache_path,
+                record.manifest_path,
+            )
         source = IndexWriteSource(
-            job_id=job_id, started_at=started_at, cache_path=cache_path,
-            manifest_path=manifest_path, markdown_sha256=digest, markdown_bytes=size,
-            sections=_extract_sections_for_embedding(markdown, job_id=job_id, tiles_total=tiles_total),
+            job_id=job_id,
+            started_at=started_at,
+            cache_path=cache_path,
+            manifest_path=manifest_path,
+            markdown_sha256=digest,
+            markdown_bytes=size,
+            sections=_extract_sections_for_embedding(
+                markdown, job_id=job_id, tiles_total=tiles_total
+            ),
         )
         target_model = model or DEFAULT_EMBEDDING_MODEL
         sections = []
@@ -4149,7 +4874,9 @@ class Store:
             if not vectors:
                 raise ValueError("Embedding provider returned no vectors")
             sections = build_rebuild_embeddings(
-                source, model=target_model, vectors=vectors,
+                source,
+                model=target_model,
+                vectors=vectors,
                 embedding_space=embedding_space_id(target_model, embedder, dim=len(vectors[0])),
             )
         with self.session() as session:
@@ -4247,10 +4974,19 @@ class Store:
         repairs = SourceRepairs()
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN")
-            statement = self._search_run_statement(
-                session, owner=owner, job_id=job_id, crawl_id=crawl_id,
-                state=state, url_contains=url_contains, tag=tag,
-            ).order_by(col(RunRecord.id)).execution_options(yield_per=128)
+            statement = (
+                self._search_run_statement(
+                    session,
+                    owner=owner,
+                    job_id=job_id,
+                    crawl_id=crawl_id,
+                    state=state,
+                    url_contains=url_contains,
+                    tag=tag,
+                )
+                .order_by(col(RunRecord.id))
+                .execution_options(yield_per=128)
+            )
             if not patterns:
                 return response
             rows = session.exec(statement)
@@ -4273,7 +5009,9 @@ class Store:
                     if source.markdown is None:
                         continue
                     hit = _markdown_search_hit(
-                        source.markdown, patterns, context_chars,
+                        source.markdown,
+                        patterns,
+                        context_chars,
                         segments=source.evidence.visible if source.evidence is not None else None,
                     )
                     if hit is None:
@@ -4286,7 +5024,8 @@ class Store:
                     )
                     group = (
                         (record.url, hit["markdown_sha256"], "", 0)
-                        if distinct_revisions else (record.id, "", "", 0)
+                        if distinct_revisions
+                        else (record.id, "", "", 0)
                     )
                     # Prefer a citable completed copy when all-state searches tie.
                     incomplete = int(distinct_revisions and record.status != "DONE")
@@ -4302,7 +5041,8 @@ class Store:
             page.observe(response["unreadable"], response["oversized"])
             response["rank_window_exhausted"] = end == rank_window and len(best.entries) > end
             response["next_cursor"] = page.finish(
-                returned=response["returned"], has_more=end < rank_window and len(best.entries) > end,
+                returned=response["returned"],
+                has_more=end < rank_window and len(best.entries) > end,
             )
         return response
 
@@ -4344,7 +5084,9 @@ class Store:
                     {
                         "href": row.href,
                         "text": row.text,
-                        "rel": row.rel.split() if isinstance(row.rel, str) and row.rel.strip() else [],
+                        "rel": row.rel.split()
+                        if isinstance(row.rel, str) and row.rel.strip()
+                        else [],
                         "source": row.source,
                     }
                     for row in rows
@@ -4371,7 +5113,9 @@ class Store:
             if paths.manifest_path.exists():
                 include_tiles = clean_rel == "bundle.tar.zst"
                 bundle = paths.root / clean_rel
-                fingerprint = self._bundle_source_fingerprint(paths.root, include_tiles=include_tiles)
+                fingerprint = self._bundle_source_fingerprint(
+                    paths.root, include_tiles=include_tiles
+                )
                 if self._bundle_recorded_fingerprint(bundle) != fingerprint:
                     return self.build_bundle(job_id=job_id, include_tiles=include_tiles)
         for base in (paths.root, paths.artifacts_dir):
@@ -4464,7 +5208,9 @@ class Store:
         raw_artifacts = None
         if paths.artifacts_manifest_path.exists():
             try:
-                raw_artifacts = json.loads(paths.artifacts_manifest_path.read_text(encoding="utf-8"))
+                raw_artifacts = json.loads(
+                    paths.artifacts_manifest_path.read_text(encoding="utf-8")
+                )
             except json.JSONDecodeError as exc:
                 raise ValueError(f"Corrupt artifacts.json for {job_id}: {exc}") from exc
             if isinstance(raw_artifacts, list):
@@ -4675,8 +5421,12 @@ class Store:
             if run.status not in terminal or recorded_state == run.status:
                 return None
             snapshot.update(
-                id=run.id, url=run.url, state=run.status, manifest_path=run.manifest_path,
-                cache_hit=bool(run.cache_hit), cache_source_job_id=run.cache_source_job_id,
+                id=run.id,
+                url=run.url,
+                state=run.status,
+                manifest_path=run.manifest_path,
+                cache_hit=bool(run.cache_hit),
+                cache_source_job_id=run.cache_source_job_id,
             )
             if run.status == "DONE":
                 snapshot["progress"] = {"done": run.tiles_total or 0, "total": run.tiles_total or 0}
@@ -4810,7 +5560,9 @@ class Store:
                     continue
                 # Repeat the publication bound at the read boundary so an old
                 # or malformed journal row cannot inflate a response.
-                limited = markdown[:PREVIEW_TILE_BYTES].encode("utf-8", errors="replace")[:PREVIEW_TILE_BYTES]
+                limited = markdown[:PREVIEW_TILE_BYTES].encode("utf-8", errors="replace")[
+                    :PREVIEW_TILE_BYTES
+                ]
                 content = limited.decode("utf-8", errors="ignore")
                 chunk = {**data, "markdown": content}
                 chunk["truncated"] = bool(data.get("truncated")) or content != markdown
@@ -4890,18 +5642,27 @@ class Store:
             )
             session.exec(_delete(LinkRecord).where(col(LinkRecord.run_id) == job_id))
             session.connection().execute(
-                update(WebhookDelivery).where(
+                update(WebhookDelivery)
+                .where(
                     col(WebhookDelivery.job_id) == job_id,
                     col(WebhookDelivery.status).in_(("pending", "sending")),
-                ).values(
-                    status="cancelled", last_error="capture_removed",
-                    finished_at=datetime.now(timezone.utc), claimed_slot=None, lease_token=None,
+                )
+                .values(
+                    status="cancelled",
+                    last_error="capture_removed",
+                    finished_at=datetime.now(timezone.utc),
+                    claimed_slot=None,
+                    lease_token=None,
                 )
             )
             session.exec(_delete(WebhookRecord).where(col(WebhookRecord.job_id) == job_id))
             session.exec(_delete(CaptureDispatch).where(col(CaptureDispatch.job_id) == job_id))
             session.exec(_delete(OCRTileCheckpoint).where(col(OCRTileCheckpoint.job_id) == job_id))
-            session.exec(_delete(CaptureSourceCheckpoint).where(col(CaptureSourceCheckpoint.job_id) == job_id))
+            session.exec(
+                _delete(CaptureSourceCheckpoint).where(
+                    col(CaptureSourceCheckpoint.job_id) == job_id
+                )
+            )
             # CaptureAdmissionRecord is an enduring consumed-key receipt. Its
             # target becoming unavailable must never admit another paid capture.
             session.exec(
@@ -4966,7 +5727,10 @@ class Store:
         return (
             relative_path.name not in {"bundle.tar.zst", "bundle-no-tiles.tar.zst"}
             and relative_path.parts[:1] != ("capture-source",)
-            and (include_tiles or relative_path.parts[:2] not in {("artifact", "tiles"), ("artifact", "abandoned")})
+            and (
+                include_tiles
+                or relative_path.parts[:2] not in {("artifact", "tiles"), ("artifact", "abandoned")}
+            )
         )
 
     @classmethod
@@ -4991,10 +5755,15 @@ class Store:
                 # directory membership and modes belong to source freshness.
                 pending.extend(sorted(path.iterdir(), reverse=True))
             else:
-                entry.extend([
-                    metadata.st_dev, metadata.st_ino, metadata.st_size,
-                    metadata.st_mtime_ns, metadata.st_ctime_ns,
-                ])
+                entry.extend(
+                    [
+                        metadata.st_dev,
+                        metadata.st_ino,
+                        metadata.st_size,
+                        metadata.st_mtime_ns,
+                        metadata.st_ctime_ns,
+                    ]
+                )
                 if stat.S_ISLNK(metadata.st_mode):
                     entry.append(os.readlink(path))
             encoded = json.dumps(entry, separators=(",", ":")).encode("utf-8") + b"\n"
@@ -5010,7 +5779,11 @@ class Store:
                 with zstd.ZstdDecompressor().stream_reader(handle) as reader:
                     with tarfile.open(mode="r|", fileobj=cast(BinaryIO, reader)) as archive:
                         value = archive.pax_headers.get(BUNDLE_SOURCE_FINGERPRINT_HEADER)
-                        return value if isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) else None
+                        return (
+                            value
+                            if isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)
+                            else None
+                        )
         except (OSError, EOFError, tarfile.TarError, zstd.ZstdError):
             # Older bundles and unreadable receipts cannot establish freshness.
             return None
@@ -5023,7 +5796,9 @@ class Store:
         compression_level: int = 7,
     ) -> Path:
         paths = self._paths_for_job(job_id)
-        bundle_path = paths.bundle_path() if include_tiles else paths.root / "bundle-no-tiles.tar.zst"
+        bundle_path = (
+            paths.bundle_path() if include_tiles else paths.root / "bundle-no-tiles.tar.zst"
+        )
         arcname = str(paths.root.relative_to(paths.root.parent))
 
         def _filter(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
@@ -5033,7 +5808,9 @@ class Store:
             return member if self._bundle_includes(relative, include_tiles=include_tiles) else None
 
         compressor = zstd.ZstdCompressor(level=compression_level)
-        fingerprint, capture = self._bundle_source_fingerprints(paths.root, include_tiles=include_tiles)
+        fingerprint, capture = self._bundle_source_fingerprints(
+            paths.root, include_tiles=include_tiles
+        )
         # Stage beside the run, outside the directory being archived. Readers
         # keep the last complete archive until compression and close succeed.
         with tempfile.TemporaryDirectory(dir=paths.root.parent) as staging:
@@ -5041,7 +5818,9 @@ class Store:
             with staged.open("wb") as bundle_handle:
                 with compressor.stream_writer(bundle_handle) as zstd_stream:
                     with tarfile.open(
-                        mode="w|", fileobj=cast(BinaryIO, zstd_stream), format=tarfile.PAX_FORMAT,
+                        mode="w|",
+                        fileobj=cast(BinaryIO, zstd_stream),
+                        format=tarfile.PAX_FORMAT,
                         pax_headers={
                             BUNDLE_SOURCE_FINGERPRINT_HEADER: fingerprint,
                             BUNDLE_TILE_MODE_HEADER: "full" if include_tiles else "compact",
@@ -5057,8 +5836,13 @@ class Store:
         return bundle_path
 
     def publish_imported_bundle(
-        self, *, staged_root: Path, manifest: dict[str, Any], result: dict[str, Any],
-        owner: str | None, admission: CaptureAdmission | None,
+        self,
+        *,
+        staged_root: Path,
+        manifest: dict[str, Any],
+        result: dict[str, Any],
+        owner: str | None,
+        admission: CaptureAdmission | None,
         cancelled: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Commit an already verified archive as one new terminal publication.
@@ -5070,14 +5854,22 @@ class Store:
         actor = current_owner()
         if actor is not None and actor != owner:
             raise CaptureAdmissionGone("Import is unavailable for this owner")
-        owner_scope = self._capture_admission_scope(owner=owner, admission=admission) if admission else None
+        owner_scope = (
+            self._capture_admission_scope(owner=owner, admission=admission) if admission else None
+        )
         job_id, url = result["job_id"], result["url"]
         if not isinstance(job_id, str) or re.fullmatch(r"[a-f0-9]{32}", job_id) is None:
             raise ValueError("Imported capture requires a fresh local job identity")
-        if manifest.get("url") != url or result.get("state") != "DONE" or result.get("reused") is not False:
+        if (
+            manifest.get("url") != url
+            or result.get("state") != "DONE"
+            or result.get("reused") is not False
+        ):
             raise ValueError("Imported capture publication conflicts with its result")
         payload = self._capture_admission_json(result, job_id=job_id)
-        manifest_bytes = json.dumps(manifest, indent=2, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        manifest_bytes = json.dumps(manifest, indent=2, ensure_ascii=False, allow_nan=False).encode(
+            "utf-8"
+        )
         if len(manifest_bytes) > CAPTURE_MANIFEST_MAX_BYTES:
             raise BundleLimitError("Imported manifest exceeds the 4 MiB metadata limit")
         imports_root = self.config.cache_root.resolve() / "imports"
@@ -5101,16 +5893,33 @@ class Store:
             self._sync_capture_source_directory(directory)
         now = datetime.fromisoformat(result["imported_at"])
         record = RunRecord(
-            id=job_id, url=url, started_at=now, finished_at=now, status="DONE",
-            owner_key=owner, cache_path=str(destination), manifest_path=str(paths.manifest_path),
+            id=job_id,
+            url=url,
+            started_at=now,
+            finished_at=now,
+            status="DONE",
+            owner_key=owner,
+            cache_path=str(destination),
+            manifest_path=str(paths.manifest_path),
             manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
-            tiles_total=result["tiles_verified"], tags=[],
-            purge_at=now + timedelta(hours=self.cache_ttl_hours) if self.cache_ttl_hours > 0 else None,
+            tiles_total=result["tiles_verified"],
+            tags=[],
+            purge_at=now + timedelta(hours=self.cache_ttl_hours)
+            if self.cache_ttl_hours > 0
+            else None,
         )
         # Keep recorded capture metadata useful in listings without adopting
         # archived cache/profile/index claims or fabricating a local backend.
-        for field in ("backend_id", "backend_mode", "hardware_path", "cft_label", "cft_version",
-                      "playwright_version", "browser_transport", "screenshot_style_hash"):
+        for field in (
+            "backend_id",
+            "backend_mode",
+            "hardware_path",
+            "cft_label",
+            "cft_version",
+            "playwright_version",
+            "browser_transport",
+            "screenshot_style_hash",
+        ):
             value = manifest.get(field)
             if isinstance(value, str):
                 setattr(record, field, value)
@@ -5121,7 +5930,10 @@ class Store:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             if admission is not None and owner_scope is not None:
                 previous = self._capture_admission_in_session(
-                    session, owner=owner, owner_scope=owner_scope, admission=admission,
+                    session,
+                    owner=owner,
+                    owner_scope=owner_scope,
+                    admission=admission,
                 )
                 if previous is not None:
                     return {**previous.result, "reused": True}
@@ -5135,22 +5947,37 @@ class Store:
             if owner is not None:
                 session.add(ResourceOwner(resource=f"job:{job_id}", owner_key=owner))
             if admission is not None and owner_scope is not None:
-                session.add(CaptureAdmissionRecord(
-                    owner_scope=owner_scope, key_sha256=admission.key_sha256, owner_key=owner,
-                    request_sha256=admission.request_sha256, operation=admission.operation,
-                    job_id=job_id, result_json=payload, result_size=len(payload),
-                    result_sha256=hashlib.sha256(payload).hexdigest(), created_at=now,
-                ))
+                session.add(
+                    CaptureAdmissionRecord(
+                        owner_scope=owner_scope,
+                        key_sha256=admission.key_sha256,
+                        owner_key=owner,
+                        request_sha256=admission.request_sha256,
+                        operation=admission.operation,
+                        job_id=job_id,
+                        result_json=payload,
+                        result_size=len(payload),
+                        result_sha256=hashlib.sha256(payload).hexdigest(),
+                        created_at=now,
+                    )
+                )
             session.flush()
             self._append_event_in_session(
-                session, job_id=job_id, owner=owner,
+                session,
+                job_id=job_id,
+                owner=owner,
                 payload={
-                    "event": "snapshot", "timestamp": now.isoformat(),
+                    "event": "snapshot",
+                    "timestamp": now.isoformat(),
                     "snapshot": {
-                        "id": job_id, "state": "DONE", "url": url,
+                        "id": job_id,
+                        "state": "DONE",
+                        "url": url,
                         "progress": {"done": record.tiles_total, "total": record.tiles_total},
-                        "manifest_path": str(paths.manifest_path), "profile_id": None,
-                        "cache_hit": False, "tags": [],
+                        "manifest_path": str(paths.manifest_path),
+                        "profile_id": None,
+                        "cache_hit": False,
+                        "tags": [],
                     },
                     "data": {"reason": "bundle-import", "bundle_sha256": result["bundle_sha256"]},
                 },
@@ -5162,8 +5989,12 @@ class Store:
 
     @staticmethod
     def load_bundle(
-        bundle_path: Path, *, require_tiles: bool = False, replay_pixels: bool = False,
-        restore_root: Path | None = None, cancelled: threading.Event | None = None,
+        bundle_path: Path,
+        *,
+        require_tiles: bool = False,
+        replay_pixels: bool = False,
+        restore_root: Path | None = None,
+        cancelled: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Verify an archive, optionally staging bounded public source evidence.
 
@@ -5188,18 +6019,30 @@ class Store:
         retained_bytes = 0
         require_tiles = require_tiles or replay_pixels or restoring
         evidence_paths = {
-            "out.md", "links.json", "artifact/artifacts.json", TILE_MANIFEST,
-            "artifact/dom.html", "artifact/dom_overlay.json", "artifact/ocr_layout.json",
+            "out.md",
+            "links.json",
+            "artifact/artifacts.json",
+            TILE_MANIFEST,
+            "artifact/dom.html",
+            "artifact/dom_overlay.json",
+            "artifact/ocr_layout.json",
         }
         try:
             dctx = zstd.ZstdDecompressor()
             with open(bundle_path, "rb") as fh:
                 with dctx.stream_reader(fh) as reader:
-                    bounded = _BundleReadLimit(
-                        reader, limit=MAX_BUNDLE_EXPANDED_BYTES, cancelled=cancelled,
-                    ) if restoring else reader
+                    bounded = (
+                        _BundleReadLimit(
+                            reader,
+                            limit=MAX_BUNDLE_EXPANDED_BYTES,
+                            cancelled=cancelled,
+                        )
+                        if restoring
+                        else reader
+                    )
                     with tarfile.open(
-                        mode="r|", fileobj=cast(BinaryIO, bounded),
+                        mode="r|",
+                        fileobj=cast(BinaryIO, bounded),
                         tarinfo=_BundleTarInfo if restoring else tarfile.TarInfo,
                     ) as tar:
                         # Paths above are sufficient for duplicate detection. Do
@@ -5209,20 +6052,39 @@ class Store:
                         if mode not in {None, "full", "compact"}:
                             raise ValueError("Invalid bundle tile mode")
                         if restoring and mode == "compact":
-                            raise ValueError("Import requires a full bundle with screenshot tiles; compact bundles cannot be restored")
+                            raise ValueError(
+                                "Import requires a full bundle with screenshot tiles; compact bundles cannot be restored"
+                            )
                         for member in tar:
                             if cancelled is not None and cancelled.is_set():
                                 raise CancelledError("Bundle import cancelled")
                             if restoring and len(member_paths) >= MAX_BUNDLE_MEMBERS:
-                                raise BundleLimitError("Archive exceeds the 8192-member import limit")
+                                raise BundleLimitError(
+                                    "Archive exceeds the 8192-member import limit"
+                                )
                             path = PurePosixPath(member.name)
-                            if (not path.parts or path.is_absolute() or ".." in path.parts
-                                    or "\\" in member.name or path.as_posix() != member.name
-                                    or (restoring and (len(member.name) > 4096 or any(":" in part for part in path.parts)))):
+                            if (
+                                not path.parts
+                                or path.is_absolute()
+                                or ".." in path.parts
+                                or "\\" in member.name
+                                or path.as_posix() != member.name
+                                or (
+                                    restoring
+                                    and (
+                                        len(member.name) > 4096
+                                        or any(":" in part for part in path.parts)
+                                    )
+                                )
+                            ):
                                 raise ValueError(f"Invalid bundle path: {member.name}")
                             if root is None:
                                 # Legacy flat bundles may open with manifest.json.
-                                root = "" if len(path.parts) == 1 and member.isfile() else path.parts[0]
+                                root = (
+                                    ""
+                                    if len(path.parts) == 1 and member.isfile()
+                                    else path.parts[0]
+                                )
                             if root and path.parts[0] != root:
                                 raise ValueError("Bundle combines multiple capture roots")
                             rel = path.relative_to(root).as_posix() if root else path.as_posix()
@@ -5231,26 +6093,41 @@ class Store:
                             member_paths.add(rel)
                             if member.isdir():
                                 continue
-                            if not member.isfile() or rel == "." or (restoring and member.sparse is not None):
+                            if (
+                                not member.isfile()
+                                or rel == "."
+                                or (restoring and member.sparse is not None)
+                            ):
                                 raise ValueError(f"Unsupported bundle member: {rel}")
                             tile_path = re.fullmatch(r"artifact/tiles/tile_[0-9]{4,}\.png", rel)
                             keep_file = restoring and (rel in evidence_paths or bool(tile_path))
                             if restoring:
                                 limit = (
-                                    MAX_BUNDLE_TILE_BYTES if tile_path else
-                                    MAX_BUNDLE_METADATA_BYTES if rel in evidence_paths | {"manifest.json"} else
-                                    MAX_BUNDLE_EXPANDED_BYTES
+                                    MAX_BUNDLE_TILE_BYTES
+                                    if tile_path
+                                    else MAX_BUNDLE_METADATA_BYTES
+                                    if rel in evidence_paths | {"manifest.json"}
+                                    else MAX_BUNDLE_EXPANDED_BYTES
                                 )
                                 if member.size < 0 or member.size > limit:
-                                    raise BundleLimitError(f"Archive member exceeds its import limit: {rel}")
+                                    raise BundleLimitError(
+                                        f"Archive member exceeds its import limit: {rel}"
+                                    )
                             extracted = tar.extractfile(member)
                             if extracted is None:
                                 raise ValueError(f"Unreadable bundle member: {rel}")
                             keep_tile = replay_pixels and tile_path
-                            if keep_tile or rel in {"manifest.json", "out.md", "links.json", "artifact/artifacts.json"}:
+                            if keep_tile or rel in {
+                                "manifest.json",
+                                "out.md",
+                                "links.json",
+                                "artifact/artifacts.json",
+                            }:
                                 retained_bytes += member.size
                                 if replay_pixels and retained_bytes > 256 * 1024 * 1024:
-                                    raise ValueError("Archived OCR inputs exceed the 256 MiB replay limit")
+                                    raise ValueError(
+                                        "Archived OCR inputs exceed the 256 MiB replay limit"
+                                    )
                                 data = extracted.read()
                                 if len(data) != member.size:
                                     raise ValueError(f"Truncated bundle member: {rel}")
@@ -5263,10 +6140,18 @@ class Store:
                                     restored.add(rel)
                             else:
                                 file_hash = hashlib.sha256()
-                                destination = restore_root / rel if keep_file and restore_root is not None else None
+                                destination = (
+                                    restore_root / rel
+                                    if keep_file and restore_root is not None
+                                    else None
+                                )
                                 if destination is not None:
                                     destination.parent.mkdir(parents=True, exist_ok=True)
-                                with destination.open("xb") if destination is not None else nullcontext() as output:
+                                with (
+                                    destination.open("xb")
+                                    if destination is not None
+                                    else nullcontext() as output
+                                ):
                                     seen = 0
                                     while block := extracted.read(64 * 1024):
                                         if cancelled is not None and cancelled.is_set():
@@ -5294,7 +6179,9 @@ class Store:
         if "manifest.json" not in documents:
             raise ValueError(f"Bundle {bundle_path} is missing manifest.json")
         try:
-            manifest = json.loads(documents["manifest.json"].decode("utf-8"), object_pairs_hook=_unique_fields)
+            manifest = json.loads(
+                documents["manifest.json"].decode("utf-8"), object_pairs_hook=_unique_fields
+            )
         except Exception as exc:
             raise ValueError(f"Corrupt manifest.json inside bundle {bundle_path}: {exc}") from exc
         if not isinstance(manifest, Mapping):
@@ -5303,8 +6190,13 @@ class Store:
             bindings = manifest.get("artifact_sha256")
             required = (evidence_paths & inventory.keys()) | {"out.md", "artifact/artifacts.json"}
             if not isinstance(bindings, dict) or not required <= bindings.keys():
-                raise ValueError("Import requires published hashes for Markdown, tile inventory, and every restored evidence file")
-            if any(not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value) for value in bindings.values()):
+                raise ValueError(
+                    "Import requires published hashes for Markdown, tile inventory, and every restored evidence file"
+                )
+            if any(
+                not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value)
+                for value in bindings.values()
+            ):
                 raise ValueError("Invalid published capture file hash")
             if restore_root is not None:
                 original = restore_root / "artifact/imported_manifest.json"
@@ -5318,17 +6210,22 @@ class Store:
 
         declared: set[str] = set()
         included = {rel for rel in inventory if rel.startswith("artifact/tiles/")}
-        if mode == "compact" and (included or any(rel.startswith("artifact/abandoned/") for rel in inventory)):
+        if mode == "compact" and (
+            included or any(rel.startswith("artifact/abandoned/") for rel in inventory)
+        ):
             raise ValueError("Compact bundle contains screenshot tiles")
         artifacts_list = []
         tiles_verified = 0
         if "artifact/artifacts.json" in documents:
             try:
                 artifacts_list = json.loads(
-                    documents["artifact/artifacts.json"].decode("utf-8"), object_pairs_hook=_unique_fields,
+                    documents["artifact/artifacts.json"].decode("utf-8"),
+                    object_pairs_hook=_unique_fields,
                 )
             except Exception as exc:
-                raise ValueError(f"Corrupt artifacts.json inside bundle {bundle_path}: {exc}") from exc
+                raise ValueError(
+                    f"Corrupt artifacts.json inside bundle {bundle_path}: {exc}"
+                ) from exc
             if not isinstance(artifacts_list, list):
                 raise ValueError("Invalid bundle tile inventory: expected a list")
             for index, item in enumerate(artifacts_list):
@@ -5340,7 +6237,11 @@ class Store:
                 # Older inventories identify a tile by path alone. If both
                 # identities exist, they must agree with the published order.
                 ordinal = item.get("index", index)
-                if type(ordinal) is not int or ordinal != index or rel != f"artifact/tiles/tile_{index:04d}.png":
+                if (
+                    type(ordinal) is not int
+                    or ordinal != index
+                    or rel != f"artifact/tiles/tile_{index:04d}.png"
+                ):
                     raise ValueError(f"Invalid bundle tile order or path: {rel!r}")
                 declared.add(rel)
                 tile = inventory.get(rel)
@@ -5348,10 +6249,14 @@ class Store:
                 if tile is None:
                     if require_tiles or mode == "full" or included:
                         raise ValueError(f"Missing declared bundle tile: {rel}")
-                    if TILE_MANIFEST in inventory and not re.fullmatch(r"[a-f0-9]{64}", str(expected_sha)):
+                    if TILE_MANIFEST in inventory and not re.fullmatch(
+                        r"[a-f0-9]{64}", str(expected_sha)
+                    ):
                         raise ValueError(f"Invalid SHA256 for compact bundle tile: {rel}")
                     continue
-                if (require_tiles or TILE_MANIFEST in inventory or expected_sha) and tile["sha256"] != expected_sha:
+                if (require_tiles or TILE_MANIFEST in inventory or expected_sha) and tile[
+                    "sha256"
+                ] != expected_sha:
                     raise ValueError(
                         f"Bundle tile SHA256 mismatch for {rel}: "
                         f"expected {expected_sha}, got {tile['sha256']}"
@@ -5377,7 +6282,9 @@ class Store:
         links: list[dict[str, Any]] = []
         if "links.json" in documents:
             try:
-                raw_links = json.loads(documents["links.json"].decode("utf-8"), object_pairs_hook=_unique_fields)
+                raw_links = json.loads(
+                    documents["links.json"].decode("utf-8"), object_pairs_hook=_unique_fields
+                )
                 if isinstance(raw_links, list):
                     links = [dict(x) for x in raw_links if isinstance(x, Mapping)]
             except Exception as exc:
@@ -5427,8 +6334,12 @@ class Store:
 
     @staticmethod
     def _write_index(
-        session: Session, record: RunRecord, sections: Sequence[SectionEmbedding],
-        *, model: str, replace_run: bool,
+        session: Session,
+        record: RunRecord,
+        sections: Sequence[SectionEmbedding],
+        *,
+        model: str,
+        replace_run: bool,
     ) -> int:
         """Write rows and run metadata together inside the caller's immediate transaction."""
         from app.embeddings import upsert_embeddings as _upsert
@@ -5436,19 +6347,30 @@ class Store:
         connection = session.connection()
         removed = 0
         if replace_run:
-            removed = int(connection.exec_driver_sql(
-                "SELECT count(*) FROM section_embeddings WHERE run_id = ?", (record.id,),
-            ).scalar_one())
+            removed = int(
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM section_embeddings WHERE run_id = ?",
+                    (record.id,),
+                ).scalar_one()
+            )
         if sections:
             metadata = _upsert(
-                session=session, run_id=record.id, sections=sections,
-                model=model, replace_run=replace_run, commit=False,
+                session=session,
+                run_id=record.id,
+                sections=sections,
+                model=model,
+                replace_run=replace_run,
+                commit=False,
             )
             assert metadata is not None
             record.embedding_model, record.embedding_dim = metadata
         elif replace_run:
             # An empty replacement also clears stale metadata left without vectors.
-            for table in ("section_embeddings", "section_embedding_meta", "section_embedding_sources"):
+            for table in (
+                "section_embeddings",
+                "section_embedding_meta",
+                "section_embedding_sources",
+            ):
                 connection.exec_driver_sql(f"DELETE FROM {table} WHERE run_id = ?", (record.id,))
             record.embedding_model = None
             record.embedding_dim = None
@@ -5469,16 +6391,21 @@ class Store:
                 )
         except (OSError, ValueError) as exc:
             raise IndexRebuildError(
-                "source_changed", "Canonical Markdown became unavailable during indexing", 409,
+                "source_changed",
+                "Canonical Markdown became unavailable during indexing",
+                409,
             ) from exc
         if not matched:
-            raise IndexRebuildError("source_changed", "Canonical Markdown changed during indexing", 409)
+            raise IndexRebuildError(
+                "source_changed", "Canonical Markdown changed during indexing", 409
+            )
 
     def _check_index_source(self, record: RunRecord, source: IndexWriteSource) -> None:
         from app.retrieval import IndexRebuildError
 
         if (
-            record.started_at != source.started_at or record.cache_path != source.cache_path
+            record.started_at != source.started_at
+            or record.cache_path != source.cache_path
             or record.manifest_path != source.manifest_path
         ):
             raise IndexRebuildError("source_changed", "Capture changed during indexing", 409)
@@ -5486,15 +6413,22 @@ class Store:
             self._check_index_markdown(record, source.markdown_sha256, source.markdown_bytes)
 
     def publish_index_embeddings(
-        self, source: IndexWriteSource, *, owner: str | None, sections: Sequence[SectionEmbedding],
-        model: str, replace_run: bool,
+        self,
+        source: IndexWriteSource,
+        *,
+        owner: str | None,
+        sections: Sequence[SectionEmbedding],
+        model: str,
+        replace_run: bool,
     ) -> int:
         """Publish only if the authorized capture still matches the provider input."""
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             record = self._owned_index_record(session, job_id=source.job_id, owner=owner)
             self._check_index_source(record, source)
-            removed = self._write_index(session, record, sections, model=model, replace_run=replace_run)
+            removed = self._write_index(
+                session, record, sections, model=model, replace_run=replace_run
+            )
             session.commit()
             return removed
 
@@ -5517,22 +6451,28 @@ class Store:
             connection = session.connection()
             connection.exec_driver_sql("BEGIN IMMEDIATE")
             record = self._index_rebuild_record(
-                session, job_id=job_id, owner=owner, crawl_id=crawl_id,
+                session,
+                job_id=job_id,
+                owner=owner,
+                crawl_id=crawl_id,
             )
             markdown = _read_rebuild_markdown(self, record)
             current_digest = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
             if current_digest != markdown_sha256:
                 raise IndexRebuildError(
-                    "source_changed", "Canonical Markdown changed while rebuilding; retry this capture", 409,
+                    "source_changed",
+                    "Canonical Markdown changed while rebuilding; retry this capture",
+                    409,
                 )
             expected = {
-                spec["section_id"]: spec
-                for spec in _rebuild_sections(markdown, job_id=job_id)
+                spec["section_id"]: spec for spec in _rebuild_sections(markdown, job_id=job_id)
             }
             if not isinstance(model, str) or not model.strip():
                 raise ValueError("A rebuild requires a nonempty embedding model")
             if len(section_list) != len(expected):
-                raise ValueError("Rebuild embeddings must cover every canonical passage exactly once")
+                raise ValueError(
+                    "Rebuild embeddings must cover every canonical passage exactly once"
+                )
             seen: set[str] = set()
             for section in section_list:
                 if not isinstance(section, SectionEmbedding):
@@ -5540,17 +6480,24 @@ class Store:
                 spec = expected.get(section.section_id)
                 source = section.source
                 if (
-                    spec is None or section.section_id in seen or source is None
+                    spec is None
+                    or section.section_id in seen
+                    or source is None
                     or section.model != model
                     or source.markdown_sha256 != current_digest
-                    or source.start_char != spec["start_char"] or source.end_char != spec["end_char"]
-                    or source.text_sha256 != hashlib.sha256(spec["text"].encode("utf-8")).hexdigest()
-                    or section.tile_start != spec["tile_start"] or section.tile_end != spec["tile_end"]
+                    or source.start_char != spec["start_char"]
+                    or source.end_char != spec["end_char"]
+                    or source.text_sha256
+                    != hashlib.sha256(spec["text"].encode("utf-8")).hexdigest()
+                    or section.tile_start != spec["tile_start"]
+                    or section.tile_end != spec["tile_end"]
                 ):
                     raise ValueError("Rebuild embeddings do not match the canonical source")
                 seen.add(section.section_id)
 
-            removed = self._write_index(session, record, section_list, model=model, replace_run=True)
+            removed = self._write_index(
+                session, record, section_list, model=model, replace_run=True
+            )
             session.commit()
             return removed
 
@@ -5643,7 +6590,6 @@ class Store:
                 model=model,
             )
 
-
     async def afetch_run(self, job_id: str) -> RunRecord | None:
         if "fetch_run" in self.__dict__:
             return await asyncio.to_thread(self.fetch_run, job_id)
@@ -5717,7 +6663,9 @@ class Store:
             invalidated = 0
             for r in rows:
                 match_key = r.cache_key == cleaned
-                match_url = normalized_url is not None and normalize_capture_url(r.url) == normalized_url
+                match_url = (
+                    normalized_url is not None and normalize_capture_url(r.url) == normalized_url
+                )
                 if (match_key or match_url) and not bool(getattr(r, "cache_invalidated", False)):
                     r.cache_invalidated = True
                     session.add(r)
@@ -5928,14 +6876,19 @@ def build_store(config: StorageConfig | None = None) -> Store:
 
 
 def _closest_terms(
-    line: str, patterns: Sequence[re.Pattern[str]],
+    line: str,
+    patterns: Sequence[re.Pattern[str]],
 ) -> tuple[re.Match[str], int]:
     """Find the shortest stretch with every term that this line holds: its first match and its end.
 
     A long paragraph often has a word such as "the" far before the passage that was asked for.
     """
     found = sorted(
-        ((match, index) for index, pattern in enumerate(patterns) for match in pattern.finditer(line)),
+        (
+            (match, index)
+            for index, pattern in enumerate(patterns)
+            for match in pattern.finditer(line)
+        ),
         key=lambda item: item[0].start(),
     )
     terms = len({index for _, index in found})
@@ -5952,8 +6905,11 @@ def _closest_terms(
 
 
 def _markdown_search_hit(
-    markdown: str, patterns: Sequence[re.Pattern[str]], context_chars: int,
-    *, segments: Sequence[tuple[int, int]] | None = None,
+    markdown: str,
+    patterns: Sequence[re.Pattern[str]],
+    context_chars: int,
+    *,
+    segments: Sequence[tuple[int, int]] | None = None,
 ) -> dict[str, Any] | None:
     """Match captured content without inventing spans across provenance metadata."""
     from app.citations import _visible_source_regions
@@ -6266,8 +7222,10 @@ def _embedding_passages(
         # prefix; an incomplete trailing code point is retried next iteration,
         # so even a single enormous line is fully retained without splitting
         # any Unicode character or allocating an unbounded encoded remainder.
-        prefix = text[offset:offset + EMBEDDING_PASSAGE_MAX_BYTES]
-        prefix = prefix.encode("utf-8")[:EMBEDDING_PASSAGE_MAX_BYTES].decode("utf-8", errors="ignore")
+        prefix = text[offset : offset + EMBEDDING_PASSAGE_MAX_BYTES]
+        prefix = prefix.encode("utf-8")[:EMBEDDING_PASSAGE_MAX_BYTES].decode(
+            "utf-8", errors="ignore"
+        )
         stop = offset + len(prefix)
         if stop < len(text):
             # Prefer complete paragraphs, then lines, then words in the latter
@@ -6297,8 +7255,9 @@ def _embedding_passages(
         source_start = pieces[first][2] + offset - pieces[first][0]
         source_end = pieces[last][2] + stop - pieces[last][0]
         tiles = {
-            tile for left, right, _, tile in pieces[first:last + 1]
-            if tile is not None and text[max(left, offset):min(right, stop)].strip()
+            tile
+            for left, right, _, tile in pieces[first : last + 1]
+            if tile is not None and text[max(left, offset) : min(right, stop)].strip()
         }
         tile_start, tile_end = (min(tiles), max(tiles)) if tiles else (0, max_tile_default)
         yield passage, source_start, source_end, tile_start, tile_end
@@ -6339,10 +7298,14 @@ def _extract_sections_for_embedding(
     offset = region_index = 0
     for raw_line in markdown.splitlines(keepends=True):
         if max_sections is not None and len(raw_sections) > max_sections:
-            raise EmbeddingSectionLimitError("Canonical Markdown exceeds the embedding passage limit")
+            raise EmbeddingSectionLimitError(
+                "Canonical Markdown exceeds the embedding passage limit"
+            )
         line_start = offset
         offset += len(raw_line)
-        while region_index < len(evidence.visible) and evidence.visible[region_index][1] <= line_start:
+        while (
+            region_index < len(evidence.visible) and evidence.visible[region_index][1] <= line_start
+        ):
             region_index += 1
         fragments: list[str] = []
         line_tiles: list[int] = []
@@ -6353,9 +7316,14 @@ def _extract_sections_for_embedding(
             fragment = markdown[left:right]
             fragments.append(fragment)
             if fragment.strip():
-                source_index = bisect.bisect_right(
-                    evidence.regions, left, key=lambda region: region[0],
-                ) - 1
+                source_index = (
+                    bisect.bisect_right(
+                        evidence.regions,
+                        left,
+                        key=lambda region: region[0],
+                    )
+                    - 1
+                )
                 marker = evidence.regions[source_index][2] if source_index >= 0 else ""
                 if prov_match := _PROVENANCE_TILE_RE.match(marker):
                     current_tile = int(prov_match[1])
@@ -6390,7 +7358,8 @@ def _extract_sections_for_embedding(
                             "start_char": 0,
                             "end_char": line_start,
                             "lines": list(preamble_lines),
-                            "tiles": list(preamble_tiles) or ([current_tile] if seen_any_tile else [0]),
+                            "tiles": list(preamble_tiles)
+                            or ([current_tile] if seen_any_tile else [0]),
                         }
                     )
                 preamble_lines.clear()
@@ -6433,7 +7402,9 @@ def _extract_sections_for_embedding(
     # the ID of a literal "Topic-2" elsewhere in the same document.
     natural_ids = {str(section["anchor"]) for section in raw_sections}
     next_suffix: dict[str, int] = {}
-    max_tile_default = max(0, (tiles_total - 1) if isinstance(tiles_total, int) and tiles_total > 0 else current_tile)
+    max_tile_default = max(
+        0, (tiles_total - 1) if isinstance(tiles_total, int) and tiles_total > 0 else current_tile
+    )
 
     for sec in raw_sections:
         heading = str(sec.get("heading") or "").strip()
@@ -6453,24 +7424,31 @@ def _extract_sections_for_embedding(
         if len(combined.encode("utf-8")) > EMBEDDING_PASSAGE_MAX_BYTES:
             for number, (passage, start, end, tile_start, tile_end) in enumerate(
                 _embedding_passages(
-                    markdown, start=sec["start_char"], end=sec["end_char"],
-                    evidence=evidence, max_tile_default=max_tile_default,
+                    markdown,
+                    start=sec["start_char"],
+                    end=sec["end_char"],
+                    evidence=evidence,
+                    max_tile_default=max_tile_default,
                 ),
                 start=1,
             ):
-                out.append({
-                    # Natural heading slugs contain no colons, so these IDs
-                    # cannot collide with headings or their duplicate suffixes.
-                    "section_id": f"{section_id}::p{number}",
-                    "heading": heading,
-                    "text": passage,
-                    "start_char": start,
-                    "end_char": end,
-                    "tile_start": tile_start,
-                    "tile_end": tile_end,
-                })
+                out.append(
+                    {
+                        # Natural heading slugs contain no colons, so these IDs
+                        # cannot collide with headings or their duplicate suffixes.
+                        "section_id": f"{section_id}::p{number}",
+                        "heading": heading,
+                        "text": passage,
+                        "start_char": start,
+                        "end_char": end,
+                        "tile_start": tile_start,
+                        "tile_end": tile_end,
+                    }
+                )
                 if max_sections is not None and len(out) > max_sections:
-                    raise EmbeddingSectionLimitError("Canonical Markdown exceeds the embedding passage limit")
+                    raise EmbeddingSectionLimitError(
+                        "Canonical Markdown exceeds the embedding passage limit"
+                    )
             continue
 
         tiles = sec.get("tiles") or []
@@ -6493,7 +7471,9 @@ def _extract_sections_for_embedding(
             }
         )
         if max_sections is not None and len(out) > max_sections:
-            raise EmbeddingSectionLimitError("Canonical Markdown exceeds the embedding passage limit")
+            raise EmbeddingSectionLimitError(
+                "Canonical Markdown exceeds the embedding passage limit"
+            )
 
     return out
 

@@ -119,7 +119,9 @@ def ui_server():
 
         def do_POST(self):
             if urlparse(self.path).path == "/auth/session":
-                state["profile_owner"] = "bob" if self.headers.get("X-API-Key") == "bob-key" else "alice"
+                state["profile_owner"] = (
+                    "bob" if self.headers.get("X-API-Key") == "bob-key" else "alice"
+                )
                 self.send('{"ok":true}')
                 return
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
@@ -168,7 +170,9 @@ def ui_server():
             storage = body["storage_state"]
             metadata = {
                 "id": profile_id,
-                "revision": hashlib.sha256(json.dumps(storage, sort_keys=True).encode()).hexdigest(),
+                "revision": hashlib.sha256(
+                    json.dumps(storage, sort_keys=True).encode()
+                ).hexdigest(),
                 "cookie_count": len(storage.get("cookies", [])),
                 "origin_count": len(storage.get("origins", [])),
             }
@@ -224,7 +228,11 @@ def ui_server():
                 self.send(state["markdown"] + f"\n\nURL: {url}\nJob: {job_id}", "text/markdown")
             elif path.startswith("/jobs/"):
                 saved = "saved-copy" in state["jobs"].get(path.split("/")[2], "")
-                self.send(json.dumps({"state": "DONE", "progress": {"done": 3, "total": 3}, "cache_hit": saved}))
+                self.send(
+                    json.dumps(
+                        {"state": "DONE", "progress": {"done": 3, "total": 3}, "cache_hit": saved}
+                    )
+                )
             else:
                 self.send("missing", status=404)
 
@@ -458,14 +466,23 @@ async def test_ocr_policy_isolated_cache_history_and_retry(browser_page, ui_serv
     await page.locator("#retry-btn").click()
     await expect(policy).to_have_value("focr")
     await expect(page.locator("#rendered-content")).to_contain_text("Job: 4")
-    assert state["requests"][-1] == state["requests"][-2] == {
-        "url": url, "reuse_cache": False, "capture_mode": "pdf", "ocr_policy": "focr",
-    }
+    assert (
+        state["requests"][-1]
+        == state["requests"][-2]
+        == {
+            "url": url,
+            "reuse_cache": False,
+            "capture_mode": "pdf",
+            "ocr_policy": "focr",
+        }
+    )
     assert state["idempotency_keys"][-1] == state["idempotency_keys"][-2]
     assert errors == []
 
 
-async def test_browser_reprocess_recovers_lost_receipt_without_live_recapture(browser_page, ui_server):
+async def test_browser_reprocess_recovers_lost_receipt_without_live_recapture(
+    browser_page, ui_server
+):
     page, errors = browser_page
     _, state = ui_server
     url = "https://example.com/report.pdf"
@@ -478,10 +495,16 @@ async def test_browser_reprocess_recovers_lost_receipt_without_live_recapture(br
         state["jobs"]["second"] = url
         if len(calls) == 1:
             return await route.fulfill(status=503, json={"detail": "Lost response"})
-        await route.fulfill(status=202, json={
-            "original_job_id": "1", "new_job_id": "second", "url": url,
-            "state": "QUEUED", "source_checkpoint_sha256": "3" * 64,
-        })
+        await route.fulfill(
+            status=202,
+            json={
+                "original_job_id": "1",
+                "new_job_id": "second",
+                "url": url,
+                "state": "QUEUED",
+                "source_checkpoint_sha256": "3" * 64,
+            },
+        )
 
     await page.route("**/jobs/1/reprocess", reprocess)
     await page.locator("#reprocess-btn").click()
@@ -517,15 +540,18 @@ async def test_saved_versions_preserve_job_and_policy_until_refresh(browser_page
         params = parse_qs(urlparse(route.request.url).query)
         seen.append(params)
         offset = int(params["offset"][0])
-        await route.fulfill(json={"items": jobs[offset:offset + 10], "total": len(jobs)})
+        await route.fulfill(json={"items": jobs[offset : offset + 10], "total": len(jobs)})
 
     await page.route("**/jobs?*", versions)
-    await page.route("**/jobs/old-0/manifest.json", lambda route: route.fulfill(
-        json={"backend_id": "focr"}
-    ))
-    await page.route("**/jobs/old-10/manifest.json", lambda route: route.fulfill(
-        json={"request_options": {"capture_mode": "pdf", "ocr_policy": "Tesseract"}}
-    ))
+    await page.route(
+        "**/jobs/old-0/manifest.json", lambda route: route.fulfill(json={"backend_id": "focr"})
+    )
+    await page.route(
+        "**/jobs/old-10/manifest.json",
+        lambda route: route.fulfill(
+            json={"request_options": {"capture_mode": "pdf", "ocr_policy": "Tesseract"}}
+        ),
+    )
     await page.evaluate("url => window.mdwbBrowser.loadUrl(url)", url)
     await page.locator("#saved-btn").click()
     await page.locator("#saved-results .saved-open").first.click()
@@ -539,8 +565,11 @@ async def test_saved_versions_preserve_job_and_policy_until_refresh(browser_page
     await page.locator("#saved-next").click()
     await expect(page.locator("#saved-status")).to_have_text("11–11 of 11")
     assert seen[-1] == {
-        "state": ["DONE"], "offset": ["10"], "limit": ["10"],
-        "url_contains": ["example.com/report"], "tag": ["work & notes"],
+        "state": ["DONE"],
+        "offset": ["10"],
+        "limit": ["10"],
+        "url_contains": ["example.com/report"],
+        "tag": ["work & notes"],
     }
     await page.route("**/jobs/old-10/result.md", lambda route: route.fulfill(status=404), times=1)
     await page.locator("#saved-results .saved-open").click()
@@ -559,7 +588,10 @@ async def test_saved_versions_preserve_job_and_policy_until_refresh(browser_page
     await page.locator("#refresh-btn").click()
     await expect(content).to_contain_text("Job: 13")
     assert state["requests"][-1] == {
-        "url": url, "reuse_cache": False, "capture_mode": "pdf", "ocr_policy": "tesseract",
+        "url": url,
+        "reuse_cache": False,
+        "capture_mode": "pdf",
+        "ocr_policy": "tesseract",
     }
     assert errors == []
 
@@ -578,16 +610,30 @@ async def test_dashboard_forwards_explicit_pdf_mode(browser_page, ui_server):
 
 def _profile_upload(secret="profile-secret-7319"):
     state = {
-        "cookies": [{
-            "name": "session", "value": secret, "domain": ".example.com", "path": "/",
-            "expires": -1, "httpOnly": True, "secure": True, "sameSite": "Lax",
-        }],
-        "origins": [{
-            "origin": "https://example.com",
-            "localStorage": [{"name": "token", "value": secret}],
-        }],
+        "cookies": [
+            {
+                "name": "session",
+                "value": secret,
+                "domain": ".example.com",
+                "path": "/",
+                "expires": -1,
+                "httpOnly": True,
+                "secure": True,
+                "sameSite": "Lax",
+            }
+        ],
+        "origins": [
+            {
+                "origin": "https://example.com",
+                "localStorage": [{"name": "token", "value": secret}],
+            }
+        ],
     }
-    return state, {"name": "login.json", "mimeType": "application/json", "buffer": json.dumps(state).encode()}
+    return state, {
+        "name": "login.json",
+        "mimeType": "application/json",
+        "buffer": json.dumps(state).encode(),
+    }
 
 
 @pytest.mark.parametrize("view", ["/", "/browser"])
@@ -607,10 +653,18 @@ async def test_saved_login_import_named_default_reaches_capture_without_secret_e
     await page.get_by_role("button", name="Import login", exact=True).click()
     await expect(profile).to_have_value("default")
     await expect(page.locator(".profile-message")).to_have_text("Saved login default imported.")
-    assert state["profile_requests"] == [{
-        "id": "default", "owner": "alice", "storage_state": storage, "expected_revision": None,
-    }]
-    assert await page.get_by_label("Storage-state file", exact=True).evaluate("el => el.files.length") == 0
+    assert state["profile_requests"] == [
+        {
+            "id": "default",
+            "owner": "alice",
+            "storage_state": storage,
+            "expected_revision": None,
+        }
+    ]
+    assert (
+        await page.get_by_label("Storage-state file", exact=True).evaluate("el => el.files.length")
+        == 0
+    )
     assert "profile-secret-7319" not in await page.content()
     assert not await page.evaluate(
         "Object.values(localStorage).concat(Object.values(sessionStorage)).some(value => value.includes('profile-secret-7319'))"
@@ -618,9 +672,13 @@ async def test_saved_login_import_named_default_reaches_capture_without_secret_e
     if view == "/browser":
         await page.evaluate("window.mdwbBrowser.loadUrl('https://example.com/profile')")
         await page.evaluate("window.mdwbBrowser.loadUrl('https://example.com/profile')")
-        assert len(state["requests"]) == 2, "Profile captures must let the server check the saved revision"
+        assert len(state["requests"]) == 2, (
+            "Profile captures must let the server check the saved revision"
+        )
         assert all(request["profile_id"] == "default" for request in state["requests"])
-        await page.locator("#export-preview-frame").evaluate("el => el.srcdoc = '<p>Old export</p>'")
+        await page.locator("#export-preview-frame").evaluate(
+            "el => el.srcdoc = '<p>Old export</p>'"
+        )
         await profile.select_option("")
         assert await page.evaluate("window.mdwbBrowser.state.cache.size") == 0
         assert await page.evaluate("window.mdwbBrowser.state.currentJobId") is None
@@ -655,7 +713,10 @@ async def test_saved_login_replacement_requires_reviewed_revision(browser_page, 
     assert len(state["profile_requests"]) == 1
     assert state["profile_requests"][0]["expected_revision"] == "a" * 64
     assert state["profiles"]["alice"]["research"]["revision"] == "b" * 64
-    assert await page.get_by_label("Storage-state file", exact=True).evaluate("el => el.files.length") == 1
+    assert (
+        await page.get_by_label("Storage-state file", exact=True).evaluate("el => el.files.length")
+        == 1
+    )
     await page.get_by_role("button", name="Refresh profiles", exact=True).click()
     await expect(page.locator(".profile-message")).to_have_text("1 saved login.")
     await page.get_by_role("button", name="Import login", exact=True).click()
@@ -691,7 +752,10 @@ async def test_account_change_clears_profile_form_and_rejects_late_list(browser_
     base, state = ui_server
     state["auth_required"] = True
     state["profiles"]["alice"]["alice-login"] = {
-        "id": "alice-login", "revision": "a" * 64, "cookie_count": 1, "origin_count": 1,
+        "id": "alice-login",
+        "revision": "a" * 64,
+        "cookie_count": 1,
+        "origin_count": 1,
     }
     await page.goto(base + "/browser")
     await expect(page.locator("#profile option[value=alice-login]")).to_have_count(1)
@@ -722,10 +786,17 @@ async def test_account_change_clears_profile_form_and_rejects_late_list(browser_
         await page.get_by_role("button", name="Sign in", exact=True).click()
         await expect(page.locator(".profile-message")).to_have_text("No saved logins yet.")
         await expect(page.get_by_label("Profile name", exact=True)).to_have_value("")
-        assert await page.get_by_label("Storage-state file", exact=True).evaluate("el => el.files.length") == 0
+        assert (
+            await page.get_by_label("Storage-state file", exact=True).evaluate(
+                "el => el.files.length"
+            )
+            == 0
+        )
         release.set()
         await asyncio.wait_for(delivered.wait(), 5)
-        await page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        await page.evaluate(
+            "() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
+        )
         await expect(page.locator("#profile")).to_have_value("")
         await expect(page.locator("#profile option")).to_have_count(1)
         await expect(page.locator(".profile-message")).to_have_text("No saved logins yet.")
@@ -747,9 +818,15 @@ async def test_account_switch_in_another_tab_clears_private_navigation(browser_p
     await page.evaluate("window.mdwbBrowser.loadUrl('https://example.com/private-error')")
     await expect(page.locator("#back-btn")).to_be_enabled()
     await expect(page.locator("#error-message")).to_contain_text("fixture failure")
-    await page.route("**/jobs?*", lambda route: route.fulfill(json={
-        "items": [{"id": "1", "url": "https://example.com/private-success"}], "total": 1,
-    }))
+    await page.route(
+        "**/jobs?*",
+        lambda route: route.fulfill(
+            json={
+                "items": [{"id": "1", "url": "https://example.com/private-success"}],
+                "total": 1,
+            }
+        ),
+    )
     await page.locator("#saved-btn").click()
     await expect(page.locator("#saved-results")).to_contain_text("private-success")
     await page.get_by_label("Exact tag").fill("private-tag")
@@ -963,7 +1040,9 @@ async def test_dashboard_discards_previous_account_responses(browser_page, ui_se
     await page.get_by_role("button", name="Sign in", exact=True).click()
     await expect(page.locator("#job-id")).to_have_value("demo")
     await page.evaluate("window.finishAccountReads()")
-    await page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    await page.evaluate(
+        "() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
+    )
     await expect(page.locator("#job-url")).to_have_value("")
     await expect(page.locator("#job-id")).to_have_value("demo")
     await expect(page.locator("#run-job")).to_be_enabled()
@@ -1050,9 +1129,17 @@ def _fixture_tile(text: str) -> TileSlice:
     ImageDraw.Draw(image).text((8, 40), text, fill="black")
     image.save(png, "PNG")
     return TileSlice(
-        index=0, png_bytes=png.getvalue(), sha256=hashlib.sha256(png.getvalue()).hexdigest(),
-        width=320, height=160, scale=1.0, source_y_offset=0, viewport_y_offset=0,
-        overlap_px=0, top_overlap_sha256=None, bottom_overlap_sha256=None,
+        index=0,
+        png_bytes=png.getvalue(),
+        sha256=hashlib.sha256(png.getvalue()).hexdigest(),
+        width=320,
+        height=160,
+        scale=1.0,
+        source_y_offset=0,
+        viewport_y_offset=0,
+        overlap_px=0,
+        top_overlap_sha256=None,
+        bottom_overlap_sha256=None,
     )
 
 
@@ -1259,7 +1346,9 @@ def crawl_workspace_api(tmp_path, monkeypatch):
 
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     settings = replace(
-        main.settings, REQUIRE_API_KEY=True, API_KEY_HEADER="X-API-Key",
+        main.settings,
+        REQUIRE_API_KEY=True,
+        API_KEY_HEADER="X-API-Key",
         storage=replace(main.settings.storage, profiles_root=tmp_path / "profiles"),
         telemetry=replace(main.settings.telemetry, prometheus_port=0),
         embedders=replace(main.settings.embedders, default_model="hash-bucket-v1"),
@@ -1270,8 +1359,11 @@ def crawl_workspace_api(tmp_path, monkeypatch):
         for owner in ("alice", "bob"):
             keys[owner], _ = create_api_key(session, owner, owner=owner, rate_limit=10000)
     import_profile(
-        settings.storage.profiles_root, "research", {"cookies": [], "origins": []},
-        expected_revision=None, owner=authenticate(keys["alice"], store, settings).owner_key,
+        settings.storage.profiles_root,
+        "research",
+        {"cookies": [], "origins": []},
+        expected_revision=None,
+        owner=authenticate(keys["alice"], store, settings).owner_key,
     )
     journal = CrawlStore(store)
     for owner, count in (("alice", 11), ("bob", 1)):
@@ -1279,9 +1371,11 @@ def crawl_workspace_api(tmp_path, monkeypatch):
         for index in range(count):
             crawl_id = f"{owner}-saved-{index}"
             journal.create(
-                crawl_id=crawl_id, owner=owner_key,
+                crawl_id=crawl_id,
+                owner=owner_key,
                 config=asdict(CrawlConfig(seed_url=f"https://example.org/{crawl_id}")),
-                options={}, limit=20,
+                options={},
+                limit=20,
             )
             journal.request_cancel(crawl_id, owner=owner_key)
             journal.finish_if_idle(crawl_id, owner=owner_key)
@@ -1299,10 +1393,18 @@ def crawl_workspace_api(tmp_path, monkeypatch):
         if url.endswith("/27"):
             raise RuntimeError("Authored page failed <script>fixtureMarker=1</script>")
         result, artifacts = await _fake_runner(
-            job_id=job_id, url=url, store=store, config=config, request=request,
+            job_id=job_id,
+            url=url,
+            store=store,
+            config=config,
+            request=request,
         )
         article = f"# Captured page\n\n🧾 The invoice for {url} is ready."
-        links = [f"https://example.org/workspace/{index}" for index in range(1, 28)] if url.endswith("/workspace/") else []
+        links = (
+            [f"https://example.org/workspace/{index}" for index in range(1, 28)]
+            if url.endswith("/workspace/")
+            else []
+        )
         if url.endswith("/continue/"):
             links = ["https://example.org/continue/1-retry", "https://example.org/continue/2-later"]
         article += "\n\n" + "\n".join(f"[Page {index}]({link})" for index, link in enumerate(links))
@@ -1515,11 +1617,15 @@ function chooseCrawl(seed) {
 """
 
 
-def test_crawl_continuation_modules_recover_receipt_and_reuse_real_capture_sources(crawl_workspace_api):
+def test_crawl_continuation_modules_recover_receipt_and_reuse_real_capture_sources(
+    crawl_workspace_api,
+):
     """Run shipped controls against real admission, capture persistence and export."""
     node = shutil.which("node")
     assert node, "Node is required for browser protocol checks"
-    script = _BROWSER_MODULE_HARNESS + r"""
+    script = (
+        _BROWSER_MODULE_HARNESS
+        + r"""
 (async () => {
   await client.link(() => { throw new Error('Unexpected client import'); });
   await client.evaluate();
@@ -1625,11 +1731,22 @@ def test_crawl_continuation_modules_recover_receipt_and_reuse_real_capture_sourc
   console.log(JSON.stringify({ reused: true, recovered: true, isolated: true }));
 })().catch(error => { console.error(error.stack); process.exit(1); });
 """
+    )
     result = subprocess.run(
-        [node, "--experimental-vm-modules", "-e", script, str(WEB_ROOT),
-         crawl_workspace_api["base"], crawl_workspace_api["keys"]["alice"],
-         crawl_workspace_api["keys"]["bob"]],
-        capture_output=True, text=True, timeout=100, check=False,
+        [
+            node,
+            "--experimental-vm-modules",
+            "-e",
+            script,
+            str(WEB_ROOT),
+            crawl_workspace_api["base"],
+            crawl_workspace_api["keys"]["alice"],
+            crawl_workspace_api["keys"]["bob"],
+        ],
+        capture_output=True,
+        text=True,
+        timeout=100,
+        check=False,
     )
     assert result.returncode == 0, result.stderr[-8000:] + result.stdout[-2000:]
     assert json.loads(result.stdout.splitlines()[-1])["reused"]
@@ -1637,8 +1754,10 @@ def test_crawl_continuation_modules_recover_receipt_and_reuse_real_capture_sourc
     assert len(captured) == 4
     assert len([item for item in captured if item["url"].endswith("/continue/")]) == 1
     assert all(
-        item["request"].profile_id == "research" and item["request"].capture_mode == "auto"
-        and item["request"].ocr_policy == "tesseract" for item in captured
+        item["request"].profile_id == "research"
+        and item["request"].capture_mode == "auto"
+        and item["request"].ocr_policy == "tesseract"
+        for item in captured
     )
 
 
@@ -1646,7 +1765,9 @@ def test_crawl_workspace_modules_use_real_durable_api(crawl_workspace_api):
     """No endpoint stubs: test DOM events, real auth/crawl/search and bad transport."""
     node = shutil.which("node")
     assert node, "Node is required for browser protocol checks"
-    script = _BROWSER_MODULE_HARNESS + r"""
+    script = (
+        _BROWSER_MODULE_HARNESS
+        + r"""
 (async () => {
   await client.link(() => { throw new Error('Unexpected client import'); });
   await client.evaluate();
@@ -1847,11 +1968,22 @@ def test_crawl_workspace_modules_use_real_durable_api(crawl_workspace_api):
   console.log(JSON.stringify({ captures: 28, searches: searches.length, cancelled: true, isolated: true }));
 })().catch(error => { console.error(error.stack); process.exit(1); });
 """
+    )
     result = subprocess.run(
-        [node, "--experimental-vm-modules", "-e", script, str(WEB_ROOT),
-         crawl_workspace_api["base"], crawl_workspace_api["keys"]["alice"],
-         crawl_workspace_api["keys"]["bob"]],
-        capture_output=True, text=True, timeout=100, check=False,
+        [
+            node,
+            "--experimental-vm-modules",
+            "-e",
+            script,
+            str(WEB_ROOT),
+            crawl_workspace_api["base"],
+            crawl_workspace_api["keys"]["alice"],
+            crawl_workspace_api["keys"]["bob"],
+        ],
+        capture_output=True,
+        text=True,
+        timeout=100,
+        check=False,
     )
     assert result.returncode == 0, result.stderr[-8000:] + result.stdout[-2000:]
     assert json.loads(result.stdout.splitlines()[-1])["isolated"]
@@ -1861,7 +1993,8 @@ def test_crawl_workspace_modules_use_real_durable_api(crawl_workspace_api):
         item["request"].profile_id == "research"
         and item["request"].ocr_policy == "tesseract"
         and item["request"].capture_mode == "auto"
-        for item in captured if "/workspace/" in item["url"]
+        for item in captured
+        if "/workspace/" in item["url"]
     )
 
 
@@ -1874,9 +2007,14 @@ async def test_crawl_workspace_native_controls_search_and_owner_reset(crawl_work
         page = await context.new_page()
         errors, captures = [], []
         page.on("pageerror", lambda error: errors.append(str(error)))
-        page.on("request", lambda request: captures.append(request.url) if (
-            request.method == "POST" and urlparse(request.url).path == "/jobs"
-        ) else None)
+        page.on(
+            "request",
+            lambda request: (
+                captures.append(request.url)
+                if (request.method == "POST" and urlparse(request.url).path == "/jobs")
+                else None
+            ),
+        )
 
         async def local_only(route):
             if route.request.url.startswith(base + "/"):
@@ -1909,8 +2047,12 @@ async def test_crawl_workspace_native_controls_search_and_owner_reset(crawl_work
             assert corpus[0]["capture_count"] == 2
             assert corpus[-1]["counts"]["pending"] == 26
             assert corpus[-1]["partial"] is True
-            assert all("invoice" in row["markdown"] for row in corpus if row.get("status") == "success")
-            await expect(page.locator("#crawl-export-status")).to_contain_text("Verified crawl downloaded")
+            assert all(
+                "invoice" in row["markdown"] for row in corpus if row.get("status") == "success"
+            )
+            await expect(page.locator("#crawl-export-status")).to_contain_text(
+                "Verified crawl downloaded"
+            )
             # Page limits leave queued URLs; terminal state must still stop polling.
             await expect(page.locator("#crawl-cancel")).to_be_disabled()
             assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
@@ -1951,7 +2093,10 @@ def data_inspector_api(crawl_workspace_api):
     rows.append("| Repeated | $42 | | " + "x" * 8200 + " |")
     rows.extend("| Repeated | $42 | | plain |" for _ in range(227))
     rows.append("| Last row | $42 | | literal &lt;script&gt;example()&lt;/script&gt; |")
-    body = "# Captured data 🧾\n\nEarlier text\u2028More text.\n\n| Name | Amount | Empty | Note |\n|---|---|---|---|\n" + "\n".join(rows)
+    body = (
+        "# Captured data 🧾\n\nEarlier text\u2028More text.\n\n| Name | Amount | Empty | Note |\n|---|---|---|---|\n"
+        + "\n".join(rows)
+    )
     body += "\n\n" + "\n\n".join("Entry 🧾 $19.50 due on 2026-12-14." for _ in range(215))
     body += "\n\n[Reference](https://example.org/12345)\n\n```text\n$9999 on 2099-01-01\n```\n\n"
     body += "| Label | Value |\n|---|---|\n| Additional table | Tail |\n\n" * 50
@@ -1967,18 +2112,27 @@ def data_inspector_api(crawl_workspace_api):
         try:
             claim_resource(store, f"job:{job_id}")
             url = f"https://example.org/{job_id}"
-            run_paths = store.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
+            run_paths = store.allocate_run(
+                job_id=job_id, url=url, started_at=datetime.now(timezone.utc)
+            )
             store.write_tiles(job_id=job_id, tiles=[tile])
-            store.write_manifest(job_id=job_id, manifest={
-                "url": url, "tiles_total": 1,
-                "sweep_stats": {"truncated_by_max_steps": job_id == "alice-data"},
-            })
+            store.write_manifest(
+                job_id=job_id,
+                manifest={
+                    "url": url,
+                    "tiles_total": 1,
+                    "sweep_stats": {"truncated_by_max_steps": job_id == "alice-data"},
+                },
+            )
             store.write_markdown(
-                job_id=job_id, content=stitch_markdown([article], [tile], job_id=job_id).markdown,
+                job_id=job_id,
+                content=stitch_markdown([article], [tile], job_id=job_id).markdown,
                 index_sections=False,
             )
             store.write_links(job_id=job_id, links=[])
-            store.update_status(job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc))
+            store.update_status(
+                job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc)
+            )
             _publish_source_fixture(store, job_id)
             paths[job_id] = str(run_paths.markdown_path)
         finally:
@@ -1994,7 +2148,9 @@ def test_data_inspector_modules_page_verify_export_and_clear_with_real_api(data_
     """
     node = shutil.which("node")
     assert node, "Node is required for browser protocol checks"
-    script = _BROWSER_MODULE_HARNESS + r"""
+    script = (
+        _BROWSER_MODULE_HARNESS
+        + r"""
 const fixture = JSON.parse(process.argv[5]);
 const source = fs.readFileSync(fixture.path, 'utf8');
 function descendants(node) {
@@ -2229,12 +2385,28 @@ function holdResponse(match) {
   console.log(JSON.stringify({ table_csv: tableCsv, values_csv: valuesCsv, digest, isolated: true, downloads: downloads.length }));
 })().catch(error => { console.error(error.stack); process.exit(1); });
 """
+    )
     result = subprocess.run(
-        [node, "--experimental-vm-modules", "-e", script, str(WEB_ROOT),
-         data_inspector_api["base"], data_inspector_api["keys"]["alice"],
-         data_inspector_api["keys"]["bob"],
-         json.dumps({"path": data_inspector_api["paths"]["alice-data"], "formula": data_inspector_api["formula"]})],
-        capture_output=True, text=True, timeout=100, check=False,
+        [
+            node,
+            "--experimental-vm-modules",
+            "-e",
+            script,
+            str(WEB_ROOT),
+            data_inspector_api["base"],
+            data_inspector_api["keys"]["alice"],
+            data_inspector_api["keys"]["bob"],
+            json.dumps(
+                {
+                    "path": data_inspector_api["paths"]["alice-data"],
+                    "formula": data_inspector_api["formula"],
+                }
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=100,
+        check=False,
     )
     assert result.returncode == 0, result.stderr[-8000:] + result.stdout[-2000:]
     output = json.loads(result.stdout.splitlines()[-1])
@@ -2245,7 +2417,10 @@ function holdResponse(match) {
     assert table[1][-4:] == ["'" + data_inspector_api["formula"], "$42", "", "net | gross"]
     assert table[-1][-4] == "Last row"
     assert [int(row[6]) for row in table[1:]] == list(range(230))
-    assert all(row[0] == "alice-data" and row[2] == output["digest"] and row[3] == "true" for row in table[1:])
+    assert all(
+        row[0] == "alice-data" and row[2] == output["digest"] and row[3] == "true"
+        for row in table[1:]
+    )
     values = list(csv.DictReader(io.StringIO(output["values_csv"])))
     assert len(values) == 215
     assert all(row["kind"] == "date" and row["text"] == "2026-12-14" for row in values)
@@ -2258,13 +2433,20 @@ async def test_data_inspector_native_table_export_source_and_empty_capture(data_
     base, keys = data_inspector_api["base"], data_inspector_api["keys"]
     async with async_playwright() as playwright:
         browser = await _launch_ui_browser(playwright)
-        context = await browser.new_context(viewport={"width": 390, "height": 844}, accept_downloads=True)
+        context = await browser.new_context(
+            viewport={"width": 390, "height": 844}, accept_downloads=True
+        )
         page = await context.new_page()
         errors, captures = [], []
         page.on("pageerror", lambda error: errors.append(str(error)))
-        page.on("request", lambda request: captures.append(request.url) if (
-            request.method == "POST" and urlparse(request.url).path == "/jobs"
-        ) else None)
+        page.on(
+            "request",
+            lambda request: (
+                captures.append(request.url)
+                if (request.method == "POST" and urlparse(request.url).path == "/jobs")
+                else None
+            ),
+        )
 
         async def local_only(route):
             if route.request.url.startswith(base + "/"):
@@ -2282,7 +2464,9 @@ async def test_data_inspector_native_table_export_source_and_empty_capture(data_
             await page.locator(".saved-open").filter(has_text="alice-data").click()
             await page.get_by_role("button", name="Captured data", exact=True).click()
             await expect(page.locator("#data-close")).to_be_focused()
-            await expect(page.locator("#data-status")).to_have_text("Table 1 of 52 · Rows 1–25 of 230")
+            await expect(page.locator("#data-status")).to_have_text(
+                "Table 1 of 52 · Rows 1–25 of 230"
+            )
             await expect(page.locator("#data-content tbody tr")).to_have_count(25)
             assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             await page.locator("#data-table-index").fill("52")
@@ -2337,7 +2521,10 @@ def _persist_search_captures(store: Store, settings):
     tile = _fixture_tile(quote)
     authored = {
         "alice-pricing": (
-            "alice", "# Plans\n\n" + quote + '\n\n## Examples\n\n```html\n<img src=x onerror="window.searchMarker=7319">\n```',
+            "alice",
+            "# Plans\n\n"
+            + quote
+            + '\n\n## Examples\n\n```html\n<img src=x onerror="window.searchMarker=7319">\n```',
         ),
         "alice-guide": ("alice", "# Guide\n\nAn invoice records paid purchases."),
         "bob-private": ("bob", "# Private\n\nPrivate invoice secret 7391."),
@@ -2349,7 +2536,9 @@ def _persist_search_captures(store: Store, settings):
             claim_resource(store, f"job:{job_id}")
             url = f"https://example.org/{job_id}"
             paths = store.allocate_run(
-                job_id=job_id, url=url, started_at=datetime.now(timezone.utc),
+                job_id=job_id,
+                url=url,
+                started_at=datetime.now(timezone.utc),
             )
             store.write_tiles(job_id=job_id, tiles=[tile])
             store.write_manifest(job_id=job_id, manifest={"url": url, "tiles_total": 1})
@@ -2358,11 +2547,21 @@ def _persist_search_captures(store: Store, settings):
             markdown[job_id] = stitch_markdown([body], [tile], job_id=job_id).markdown
             paths.markdown_path.write_text(markdown[job_id], encoding="utf-8")
             store.write_links(job_id=job_id, links=[])
-            store.write_dom_overlay(job_id=job_id, overlay=[{
-                "text": quote, "viewport_y_offset": 0,
-                "css_box": {"x": 8, "y": 40, "width": 250, "height": 20},
-            }] if job_id == "alice-pricing" else [])
-            store.update_status(job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc))
+            store.write_dom_overlay(
+                job_id=job_id,
+                overlay=[
+                    {
+                        "text": quote,
+                        "viewport_y_offset": 0,
+                        "css_box": {"x": 8, "y": 40, "width": 250, "height": 20},
+                    }
+                ]
+                if job_id == "alice-pricing"
+                else [],
+            )
+            store.update_status(
+                job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc)
+            )
             _publish_source_fixture(store, job_id)
         finally:
             AUTH_CONTEXT.reset(token)
@@ -2374,7 +2573,9 @@ async def search_browser(tmp_path, monkeypatch):
     """Actual authenticated HTTP/SQLite/search/citation with a native browser."""
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     settings = replace(
-        main.settings, REQUIRE_API_KEY=True, API_KEY_HEADER="X-Research-Key",
+        main.settings,
+        REQUIRE_API_KEY=True,
+        API_KEY_HEADER="X-Research-Key",
         telemetry=replace(main.settings.telemetry, prometheus_port=0),
         embedders=replace(main.settings.embedders, default_model="hash-bucket-v1"),
     )
@@ -2402,10 +2603,16 @@ async def search_browser(tmp_path, monkeypatch):
             page = await context.new_page()
             requests, errors = [], []
             page.on("pageerror", lambda error: errors.append(str(error)))
-            page.on("request", lambda request: requests.append((
-                request.method, urlparse(request.url).path,
-                request.post_data_json if request.post_data else None,
-            )))
+            page.on(
+                "request",
+                lambda request: requests.append(
+                    (
+                        request.method,
+                        urlparse(request.url).path,
+                        request.post_data_json if request.post_data else None,
+                    )
+                ),
+            )
 
             async def local_only(route):
                 if route.request.url.startswith(base + "/"):
@@ -2435,11 +2642,17 @@ async def search_browser(tmp_path, monkeypatch):
         assert not thread.is_alive(), "actual search API server did not shut down"
 
 
-async def test_saved_browser_opens_owned_markdown_and_exports_without_recapture(search_browser, monkeypatch):
+async def test_saved_browser_opens_owned_markdown_and_exports_without_recapture(
+    search_browser, monkeypatch
+):
     page = search_browser.page
-    monkeypatch.setattr(main, "settings", replace(
-        main.settings, rendering=replace(main.settings.rendering, executable="missing-fmd")
-    ))
+    monkeypatch.setattr(
+        main,
+        "settings",
+        replace(
+            main.settings, rendering=replace(main.settings.rendering, executable="missing-fmd")
+        ),
+    )
     await page.goto(urljoin(page.url, "/browser"))
     await page.set_viewport_size({"width": 390, "height": 844})
     await page.locator("#saved-btn").click()
@@ -2450,7 +2663,9 @@ async def test_saved_browser_opens_owned_markdown_and_exports_without_recapture(
     await page.get_by_label("URL contains").press("Enter")
     await expect(page.locator("#saved-results button")).to_have_count(1)
     await page.locator("#saved-results button").click()
-    await expect(page.locator("#rendered-content")).to_contain_text("The monthly invoice costs $19.")
+    await expect(page.locator("#rendered-content")).to_contain_text(
+        "The monthly invoice costs $19."
+    )
     await expect(page.locator("#url-input")).to_have_value("https://example.org/alice-pricing")
     async with page.expect_download() as saving:
         await page.locator("#download-md-btn").click()
@@ -2460,9 +2675,14 @@ async def test_saved_browser_opens_owned_markdown_and_exports_without_recapture(
     assert (await download.path()).read_bytes() == markdown
     await page.locator("#preview-html-btn").click()
     await expect(page.locator("#status-text")).to_contain_text("Install fmd")
-    assert ("POST", "/jobs/alice-pricing/exports", {
-        "format": "html", "markdown_sha256": hashlib.sha256(markdown).hexdigest(),
-    }) in search_browser.requests
+    assert (
+        "POST",
+        "/jobs/alice-pricing/exports",
+        {
+            "format": "html",
+            "markdown_sha256": hashlib.sha256(markdown).hexdigest(),
+        },
+    ) in search_browser.requests
     assert not any(
         method == "POST" and path == "/jobs" for method, path, _ in search_browser.requests
     )
@@ -2483,8 +2703,10 @@ async def test_reader_cites_verified_search_match_and_selected_occurrence(search
     await expect(page.locator("#source-content img")).to_be_visible()
     await page.locator("#source-close").click()
     await page.locator("#rendered-btn").click()
-    await page.locator("#rendered-content p").filter(has_text="monthly").evaluate(
-        "node => { const sel = window.getSelection(); sel.selectAllChildren(node); }"
+    await (
+        page.locator("#rendered-content p")
+        .filter(has_text="monthly")
+        .evaluate("node => { const sel = window.getSelection(); sel.selectAllChildren(node); }")
     )
     await page.get_by_role("button", name="Verify selection").click()
     await expect(page.locator("#source-content img")).to_be_visible()
@@ -2495,7 +2717,7 @@ async def test_reader_cites_verified_search_match_and_selected_occurrence(search
     assert receipt.span == "The monthly invoice costs $19."
     assert receipt.job_id == "alice-pricing" and receipt.tile_sha256 == search_browser.tile.sha256
     source = search_browser.markdown[receipt.job_id]
-    assert source[receipt.start_char:receipt.end_char] == receipt.span
+    assert source[receipt.start_char : receipt.end_char] == receipt.span
     assert hashlib.sha256(source.encode()).hexdigest() == receipt.markdown_sha256
     await page.locator("#source-close").click()
 
@@ -2505,17 +2727,23 @@ async def test_reader_cites_verified_search_match_and_selected_occurrence(search
     job_id = "alice-guide"
     store.write_tiles(job_id=job_id, tiles=[first, second])
     text = stitch_markdown(
-        ["# Page one 🧭\n\nShared line", "Shared line"], [first, second],
-        job_id=job_id, deduplicate_overlaps=False,
+        ["# Page one 🧭\n\nShared line", "Shared line"],
+        [first, second],
+        job_id=job_id,
+        deduplicate_overlaps=False,
     ).markdown
-    store.write_manifest(job_id=job_id, manifest={"url": "https://example.org/alice-guide", "tiles_total": 2})
+    store.write_manifest(
+        job_id=job_id, manifest={"url": "https://example.org/alice-guide", "tiles_total": 2}
+    )
     store.resolve_artifact(job_id, "out.md").write_text(text, encoding="utf-8")
     _publish_source_fixture(store, job_id)
     await page.locator("#saved-btn").click()
     await page.locator(".saved-open").filter(has_text=job_id).click()
     await expect(page.locator("#rendered-content")).to_contain_text("Shared line")
-    await page.locator("#rendered-content p").filter(has_text="Shared line").last.evaluate(
-        "node => window.getSelection().selectAllChildren(node)"
+    await (
+        page.locator("#rendered-content p")
+        .filter(has_text="Shared line")
+        .last.evaluate("node => window.getSelection().selectAllChildren(node)")
     )
     await page.get_by_role("button", name="Verify selection").click()
     await expect(page.locator("#status-text")).to_contain_text("repeated")
@@ -2529,22 +2757,29 @@ async def test_reader_cites_verified_search_match_and_selected_occurrence(search
     }""")
     await page.get_by_role("button", name="Verify selection").click()
     await expect(page.locator("#source-status")).to_contain_text("Tile 1")
-    assert ("POST", f"/jobs/{job_id}/cite", {
-        "span": "Shared line", "start_char": text.rindex("Shared line"),
-        "markdown_sha256": hashlib.sha256(text.encode()).hexdigest(),
-    }) in search_browser.requests
+    assert (
+        "POST",
+        f"/jobs/{job_id}/cite",
+        {
+            "span": "Shared line",
+            "start_char": text.rindex("Shared line"),
+            "markdown_sha256": hashlib.sha256(text.encode()).hexdigest(),
+        },
+    ) in search_browser.requests
     assert not search_browser.errors
 
 
 async def test_reader_find_pages_unicode_occurrences_and_verifies_selected_match(search_browser):
     page, store = search_browser.page, search_browser.store
     job_id = "alice-guide"
-    body = "# Guide 🧭\n\n" + "\n\n".join(
-        f"Needle invoice {index:02d}." for index in range(28)
-    ) + (
-        '\n\n```html\n<img src=x onerror="window.findMarker=1"> Needle\n```\n\n'
-        "[visible label](https://example.org/hidden-find-token)\n\n"
-        "<!-- hidden-find-token -->\n"
+    body = (
+        "# Guide 🧭\n\n"
+        + "\n\n".join(f"Needle invoice {index:02d}." for index in range(28))
+        + (
+            '\n\n```html\n<img src=x onerror="window.findMarker=1"> Needle\n```\n\n'
+            "[visible label](https://example.org/hidden-find-token)\n\n"
+            "<!-- hidden-find-token -->\n"
+        )
     )
     markdown = stitch_markdown([body], [search_browser.tile], job_id=job_id).markdown
     store.resolve_artifact(job_id, "out.md").write_text(markdown, encoding="utf-8")
@@ -2559,7 +2794,9 @@ async def test_reader_find_pages_unicode_occurrences_and_verifies_selected_match
     field = page.get_by_label("Find captured text", exact=True)
     await expect(field).to_be_focused()
     await field.fill("needle")
-    async with page.expect_response(lambda response: response.url.endswith(f"/{job_id}/find")) as found:
+    async with page.expect_response(
+        lambda response: response.url.endswith(f"/{job_id}/find")
+    ) as found:
         await field.press("Enter")
     first = await (await found.value).json()
     assert first["markdown_sha256"] == digest
@@ -2567,7 +2804,9 @@ async def test_reader_find_pages_unicode_occurrences_and_verifies_selected_match
     await expect(page.locator(".reader-match")).to_have_count(25)
     await expect(page.locator("#reader-status")).to_contain_text("More results available")
     await expect(page.locator("#reader-previous")).to_be_disabled()
-    async with page.expect_response(lambda response: response.url.endswith(f"/{job_id}/find")) as found:
+    async with page.expect_response(
+        lambda response: response.url.endswith(f"/{job_id}/find")
+    ) as found:
         await page.locator("#reader-next").click()
     last = await (await found.value).json()
     assert last["start_char"] == first["next_start_char"] and last["next_start_char"] is None
@@ -2580,12 +2819,21 @@ async def test_reader_find_pages_unicode_occurrences_and_verifies_selected_match
     await expect(page.locator("#raw-content mark")).to_have_text("Needle")
     assert await page.locator("#raw-content").text_content() == markdown
     match = last["matches"][0]
-    assert await page.locator("#raw-content mark").evaluate("node => node.previousSibling.textContent") == markdown[:match["start_char"]]
+    assert (
+        await page.locator("#raw-content mark").evaluate("node => node.previousSibling.textContent")
+        == markdown[: match["start_char"]]
+    )
     await page.get_by_role("button", name="Verify match", exact=True).click()
     await expect(page.locator("#source-content img")).to_be_visible()
-    assert ("POST", f"/jobs/{job_id}/cite", {
-        "span": "Needle", "start_char": match["start_char"], "markdown_sha256": digest,
-    }) in search_browser.requests
+    assert (
+        "POST",
+        f"/jobs/{job_id}/cite",
+        {
+            "span": "Needle",
+            "start_char": match["start_char"],
+            "markdown_sha256": digest,
+        },
+    ) in search_browser.requests
     await page.locator("#source-close").click()
     await page.locator("#reader-previous").click()
     await expect(page.locator(".reader-match")).to_have_count(25)
@@ -2602,7 +2850,9 @@ async def test_reader_find_pages_unicode_occurrences_and_verifies_selected_match
     await page.keyboard.press("Escape")
     await expect(page.locator("#reader-panel")).to_be_hidden()
     await expect(page.locator("#reader-find")).to_be_focused()
-    assert not any(method == "POST" and path == "/jobs" for method, path, _ in search_browser.requests)
+    assert not any(
+        method == "POST" and path == "/jobs" for method, path, _ in search_browser.requests
+    )
     assert search_browser.errors == []
 
 
@@ -2610,10 +2860,12 @@ async def test_reader_contents_pages_duplicate_headings_and_refuses_changed_sour
     page, store = search_browser.page, search_browser.store
     job_id = "alice-guide"
     body = (
-        "# Guide 🧭\n\n## Repeat\n\nFirst section.\n\n## Repeat\n\nSecond section.\n\n"
-        "```markdown\n# Code heading\n```\n\n> # Quoted heading\n\n"
-    ) + "\n\n".join(f"## Part {index:02d}\n\nBody {index}." for index in range(51)) + (
-        "\n\nSetext **title**\n---\n\nFinal body.\n"
+        (
+            "# Guide 🧭\n\n## Repeat\n\nFirst section.\n\n## Repeat\n\nSecond section.\n\n"
+            "```markdown\n# Code heading\n```\n\n> # Quoted heading\n\n"
+        )
+        + "\n\n".join(f"## Part {index:02d}\n\nBody {index}." for index in range(51))
+        + ("\n\nSetext **title**\n---\n\nFinal body.\n")
     )
     markdown = stitch_markdown([body], [search_browser.tile], job_id=job_id).markdown
     path = store.resolve_artifact(job_id, "out.md")
@@ -2628,14 +2880,22 @@ async def test_reader_contents_pages_duplicate_headings_and_refuses_changed_sour
     await expect(page.locator("#reader-status")).to_contain_text("Headings 1–50 of 55")
     assert "Code heading" not in await page.locator("#reader-results").inner_text()
     assert "Quoted heading" not in await page.locator("#reader-results").inner_text()
-    async with page.expect_response(lambda response: "/headings/Repeat?" in response.url) as heading:
+    async with page.expect_response(
+        lambda response: "/headings/Repeat?" in response.url
+    ) as heading:
         await page.locator(".reader-section").filter(has_text="Occurrence 2").click()
     response = await heading.value
-    assert parse_qs(urlparse(response.url).query) == {"occurrence": ["1"], "markdown_sha256": [digest]}
+    assert parse_qs(urlparse(response.url).query) == {
+        "occurrence": ["1"],
+        "markdown_sha256": [digest],
+    }
     await expect(page.locator("#rendered-content .reader-target")).to_have_text("Repeat")
-    assert await page.locator("#rendered-content .reader-target").evaluate(
-        "node => [...node.parentElement.children].filter(el => el.tagName === 'H2').indexOf(node)"
-    ) == 1
+    assert (
+        await page.locator("#rendered-content .reader-target").evaluate(
+            "node => [...node.parentElement.children].filter(el => el.tagName === 'H2').indexOf(node)"
+        )
+        == 1
+    )
     await expect(page.locator("#rendered-view")).to_be_visible()
     await page.locator("#reader-next").click()
     await expect(page.locator(".reader-section")).to_have_count(5)
@@ -2654,11 +2914,15 @@ async def test_reader_contents_pages_duplicate_headings_and_refuses_changed_sour
     await page.locator("#reader-toc").click()
     await expect(page.locator("#reader-status")).to_contain_text("capture changed")
     await expect(page.locator(".reader-section")).to_have_count(0)
-    assert not any(method == "POST" and path == "/jobs" for method, path, _ in search_browser.requests)
+    assert not any(
+        method == "POST" and path == "/jobs" for method, path, _ in search_browser.requests
+    )
     assert search_browser.errors == []
 
 
-async def test_reader_discards_find_results_after_query_navigation_and_account_changes(search_browser):
+async def test_reader_discards_find_results_after_query_navigation_and_account_changes(
+    search_browser,
+):
     page = search_browser.page
     await page.goto(urljoin(page.url, "/browser"))
     await page.locator("#saved-btn").click()
@@ -2695,7 +2959,9 @@ async def test_reader_discards_find_results_after_query_navigation_and_account_c
                 await expect(page.locator("#reader-find")).to_be_disabled()
             release.set()
             await asyncio.wait_for(delivered.wait(), 5)
-            await page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+            await page.evaluate(
+                "() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
+            )
             await expect(page.locator(".reader-match")).to_have_count(0)
             if change != "query":
                 await expect(page.locator("#reader-panel")).to_be_hidden()
@@ -2711,7 +2977,9 @@ async def test_source_gallery_verifies_one_private_page_at_a_time(search_browser
     second = replace(_fixture_tile("Another page."), index=1)
     store.write_tiles(job_id=job_id, tiles=[search_browser.tile, second])
     manifest = {
-        **store.read_manifest(job_id), "tiles_total": 2, "browser_transport": "pdfium",
+        **store.read_manifest(job_id),
+        "tiles_total": 2,
+        "browser_transport": "pdfium",
         "artifact_sha256": store.capture_file_hashes(job_id),
     }
     store.write_manifest(job_id=job_id, manifest=manifest)
@@ -2735,9 +3003,14 @@ async def test_source_gallery_verifies_one_private_page_at_a_time(search_browser
     assert (await download.path()).read_bytes() == second.png_bytes
 
     # A changed screenshot must neither render nor remain downloadable.
-    await page.route("**/tiles/tile_0000.png", lambda route: route.fulfill(
-        content_type="image/png", body=second.png_bytes,
-    ), times=1)
+    await page.route(
+        "**/tiles/tile_0000.png",
+        lambda route: route.fulfill(
+            content_type="image/png",
+            body=second.png_bytes,
+        ),
+        times=1,
+    )
     await page.locator("#source-position").fill("1")
     await page.locator("#source-position").press("Enter")
     await expect(status).to_contain_text("changed after source verification")
@@ -2751,7 +3024,9 @@ async def test_source_gallery_verifies_one_private_page_at_a_time(search_browser
     await page.locator("#source-open").click()
     await expect(status).to_contain_text("screenshot index differs")
     await expect(page.locator("#source-content img")).to_have_count(0)
-    assert not any(method == "POST" and path == "/jobs" for method, path, _ in search_browser.requests)
+    assert not any(
+        method == "POST" and path == "/jobs" for method, path, _ in search_browser.requests
+    )
     assert search_browser.errors == []
 
 
@@ -2761,7 +3036,9 @@ async def test_saved_comparison_pins_both_revisions_and_verifies_the_source(sear
     try:
         url = "https://example.org/alice-pricing"
         claim_resource(store, "job:alice-old")
-        paths = store.allocate_run(job_id="alice-old", url=url, started_at=datetime.now(timezone.utc))
+        paths = store.allocate_run(
+            job_id="alice-old", url=url, started_at=datetime.now(timezone.utc)
+        )
         old_quote = "The monthly invoice costs $9."
         old_tile = _fixture_tile(old_quote)
         store.write_tiles(job_id="alice-old", tiles=[old_tile])
@@ -2772,7 +3049,9 @@ async def test_saved_comparison_pins_both_revisions_and_verifies_the_source(sear
         )
         old_text = stitch_markdown([body], [old_tile], job_id="alice-old").markdown
         paths.markdown_path.write_text(old_text, encoding="utf-8")
-        store.update_status(job_id="alice-old", status="DONE", finished_at=datetime.now(timezone.utc))
+        store.update_status(
+            job_id="alice-old", status="DONE", finished_at=datetime.now(timezone.utc)
+        )
         _publish_source_fixture(store, "alice-old")
     finally:
         AUTH_CONTEXT.reset(token)
@@ -2792,7 +3071,9 @@ async def test_saved_comparison_pins_both_revisions_and_verifies_the_source(sear
     proof = content.locator(".compare-pair > div").filter(has_text="$19.").get_by_role("button")
     await proof.click()
     await expect(page.locator("#source-content img")).to_be_visible()
-    await expect(page.locator("#source-content [aria-label='Matching DOM element band']")).to_be_visible()
+    await expect(
+        page.locator("#source-content [aria-label='Matching DOM element band']")
+    ).to_be_visible()
     await page.keyboard.press("Escape")
     await expect(page.locator("#source-content img")).to_have_count(0)
     await page.set_viewport_size({"width": 390, "height": 844})
@@ -2802,7 +3083,8 @@ async def test_saved_comparison_pins_both_revisions_and_verifies_the_source(sear
     assert await page.evaluate("window.searchMarker || 0") == 0
     assert await content.evaluate("el => el.scrollWidth <= el.clientWidth")
     comparisons = [
-        data for method, path, data in search_browser.requests
+        data
+        for method, path, data in search_browser.requests
         if method == "POST" and path == "/jobs/alice-old/diff"
     ]
     assert len(comparisons) == 2
@@ -2816,7 +3098,9 @@ async def test_saved_comparison_pins_both_revisions_and_verifies_the_source(sear
     await page.locator("#compare-close").click()
     await page.locator("#saved-close").click()
     await expect(page.locator("#rendered-content")).to_contain_text("$19.")
-    assert not any(method == "POST" and path == "/jobs" for method, path, _ in search_browser.requests)
+    assert not any(
+        method == "POST" and path == "/jobs" for method, path, _ in search_browser.requests
+    )
     assert search_browser.errors == []
 
 
@@ -2829,18 +3113,22 @@ async def test_saved_search_paginates_and_opens_exact_unicode_match(search_brows
             job_id = f"ledger-{i}"
             url = f"https://example.org/{job_id}"
             claim_resource(store, f"job:{job_id}")
-            paths = store.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
+            paths = store.allocate_run(
+                job_id=job_id, url=url, started_at=datetime.now(timezone.utc)
+            )
             body = f"# Ledger 🏦 {i}\n\nUnpaid invoice {i} for February."
             paths.markdown_path.write_text(body, encoding="utf-8")
             records[url] = (paths.markdown_path, body)
             store.write_manifest(job_id=job_id, manifest={"url": url})
-            store.update_status(job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc))
+            store.update_status(
+                job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc)
+            )
     finally:
         AUTH_CONTEXT.reset(token)
     await page.goto(urljoin(page.url, "/browser"))
     await page.locator("#saved-btn").click()
     field = page.get_by_label("Captured text", exact=True)
-    await field.fill('invoice')
+    await field.fill("invoice")
     await field.press("Enter")
     await expect(page.locator("#saved-status")).to_contain_text("13 scanned")
     await expect(page.locator("#saved-results")).not_to_contain_text("7391")
@@ -2868,7 +3156,9 @@ async def test_saved_search_paginates_and_opens_exact_unicode_match(search_brows
     path.write_text(body + "\nRevised.", encoding="utf-8")
     await page.locator(".saved-open").click()
     await expect(page.locator("#error-message")).to_contain_text("capture changed")
-    assert not any(method == "POST" and path == "/jobs" for method, path, _ in search_browser.requests)
+    assert not any(
+        method == "POST" and path == "/jobs" for method, path, _ in search_browser.requests
+    )
     assert search_browser.errors == []
 
 
@@ -2880,8 +3170,9 @@ async def _search_captures(page, query, *, mode="lexical", scope="all"):
     if mode != "lexical":
         await page.locator("[data-search-model]").select_option("hash-bucket-v1")
     async with page.expect_response(
-        lambda response: urlparse(response.url).path == "/jobs/search"
-        and response.request.method == "POST"
+        lambda response: (
+            urlparse(response.url).path == "/jobs/search" and response.request.method == "POST"
+        )
     ) as received:
         await page.locator("[data-search-run]").click()
     response = await received.value
@@ -2922,7 +3213,7 @@ async def test_search_owned_captures_and_verify_revision_bound_source(search_bro
     assert "bob-private" not in await page.locator("[data-search-results]").inner_text()
     for hit in result["matches"]:
         original = fixture.markdown[hit["job_id"]]
-        assert original[hit["match_start"]:hit["match_end"]] == hit["quote"]
+        assert original[hit["match_start"] : hit["match_end"]] == hit["quote"]
         assert hit["markdown_sha256"] == hashlib.sha256(original.encode()).hexdigest()
 
     card = page.locator("[data-search-result]").filter(has_text="https://example.org/alice-pricing")
@@ -2935,7 +3226,9 @@ async def test_search_owned_captures_and_verify_revision_bound_source(search_bro
     assert [hit["job_id"] for hit in current["matches"]] == ["alice-pricing"]
     assert current["total_scanned"] == 1
     hit = current["matches"][0]
-    async with page.expect_response(lambda response: response.url.endswith("/alice-pricing/cite")) as received:
+    async with page.expect_response(
+        lambda response: response.url.endswith("/alice-pricing/cite")
+    ) as received:
         await page.locator("[data-search-cite]").click()
     citation_response = await received.value
     assert citation_response.status == 200
@@ -2944,12 +3237,15 @@ async def test_search_owned_captures_and_verify_revision_bound_source(search_bro
     assert (citation["y0_px"], citation["y1_px"]) == (40, 60)
     request_body = [body for _, path, body in fixture.requests if path.endswith("/cite")][-1]
     assert request_body == {
-        "span": hit["quote"], "start_char": hit["match_start"],
+        "span": hit["quote"],
+        "start_char": hit["match_start"],
         "markdown_sha256": hit["markdown_sha256"],
     }
     source = page.locator("[data-search-source-image]")
     await expect(source).to_be_visible()
-    await page.wait_for_function("document.querySelector('[data-search-source-image]')?.naturalWidth === 320")
+    await page.wait_for_function(
+        "document.querySelector('[data-search-source-image]')?.naturalWidth === 320"
+    )
     assert (await source.get_attribute("src")).startswith("blob:")
     digest = await source.evaluate("""async image => {
         const bytes = await (await fetch(image.src)).arrayBuffer();
@@ -2977,7 +3273,9 @@ async def test_search_owned_captures_and_verify_revision_bound_source(search_bro
     artifact = "**/jobs/alice-pricing/artifact/artifact/tiles/tile_0000.png"
     await page.route(artifact, corrupt_screenshot_response)
     try:
-        async with page.expect_response(lambda response: response.url.endswith("/alice-pricing/cite")) as received:
+        async with page.expect_response(
+            lambda response: response.url.endswith("/alice-pricing/cite")
+        ) as received:
             await page.locator("[data-search-cite]").click()
         assert (await received.value).status == 200
         await expect(page.locator("[data-search-source-status]")).to_contain_text(
@@ -2994,7 +3292,9 @@ async def test_search_owned_captures_and_verify_revision_bound_source(search_bro
         fixture.markdown["alice-pricing"] + "\nChanged after the search.\n", encoding="utf-8"
     )
     _publish_source_fixture(fixture.store, "alice-pricing")
-    async with page.expect_response(lambda response: response.url.endswith("/alice-pricing/cite")) as received:
+    async with page.expect_response(
+        lambda response: response.url.endswith("/alice-pricing/cite")
+    ) as received:
         await page.locator("[data-search-cite]").click()
     stale = await received.value
     assert stale.status == 409
@@ -3007,34 +3307,50 @@ async def test_search_owned_captures_and_verify_revision_bound_source(search_bro
 @pytest.fixture
 def portable_bundle_api(crawl_workspace_api, tmp_path):
     """Produce a full published capture in an independent store, then restore elsewhere."""
-    source_store = Store(StorageConfig(tmp_path / "portable-source", tmp_path / "portable-source.db"))
+    source_store = Store(
+        StorageConfig(tmp_path / "portable-source", tmp_path / "portable-source.db")
+    )
     job_id = "portable-original"
     url = "https://example.org/portable-invoice"
     tile = _fixture_tile("Portable invoice $42")
     article = "# Portable invoice 🧾\n\nThe portable amount is $42.\n\n| Item | Amount |\n| --- | --- |\n| Saved invoice | $42 |\n"
-    markdown = "\ufeff" + stitch_markdown([article], [tile], job_id=job_id).markdown.replace("\n", "\r\n")
+    markdown = "\ufeff" + stitch_markdown([article], [tile], job_id=job_id).markdown.replace(
+        "\n", "\r\n"
+    )
     source_store.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
     source_store.write_tiles(job_id=job_id, tiles=[tile])
     source_store.write_markdown(job_id=job_id, content=markdown, index_sections=False)
     source_store.write_links(job_id=job_id, links=[])
-    source_store.write_manifest(job_id=job_id, manifest={
-        "job_id": job_id, "url": url, "tiles_total": 1,
-        "artifact_sha256": source_store.capture_file_hashes(job_id),
-    })
+    source_store.write_manifest(
+        job_id=job_id,
+        manifest={
+            "job_id": job_id,
+            "url": url,
+            "tiles_total": 1,
+            "artifact_sha256": source_store.capture_file_hashes(job_id),
+        },
+    )
     source_store.update_status(job_id=job_id, status="DONE", finished_at=datetime.now(timezone.utc))
     bundle = source_store.build_bundle(job_id=job_id, include_tiles=True)
     source_store.engine.dispose()
     return {
-        **crawl_workspace_api, "bundle": str(bundle), "original_id": job_id,
-        "markdown": markdown, "url": url,
+        **crawl_workspace_api,
+        "bundle": str(bundle),
+        "original_id": job_id,
+        "markdown": markdown,
+        "url": url,
     }
 
 
-def test_bundle_import_modules_restore_verified_capture_and_isolate_late_receipts(portable_bundle_api):
+def test_bundle_import_modules_restore_verified_capture_and_isolate_late_receipts(
+    portable_bundle_api,
+):
     """Shipped client modules against actual import, receipts, search and citations."""
     node = shutil.which("node")
     assert node, "Node is required for browser protocol checks"
-    script = _BROWSER_MODULE_HARNESS + r"""
+    script = (
+        _BROWSER_MODULE_HARNESS
+        + r"""
 const fixture = JSON.parse(process.argv[5]);
 const archive = new Blob([fs.readFileSync(fixture.bundle)], { type: 'application/zstd' });
 const archiveHash = require('node:crypto').createHash('sha256').update(fs.readFileSync(fixture.bundle)).digest('hex');
@@ -3146,25 +3462,48 @@ function importCalls() { return requests.filter(record => record.path === '/jobs
   console.log(JSON.stringify({ restored: true, recovered: true, cited: true, isolated: true }));
 })().catch(error => { console.error(error.stack); process.exit(1); });
 """
-    fixture = {key: portable_bundle_api[key] for key in ("bundle", "markdown", "url", "original_id")}
+    )
+    fixture = {
+        key: portable_bundle_api[key] for key in ("bundle", "markdown", "url", "original_id")
+    }
     result = subprocess.run(
-        [node, "--experimental-vm-modules", "-e", script, str(WEB_ROOT),
-         portable_bundle_api["base"], portable_bundle_api["keys"]["alice"],
-         portable_bundle_api["keys"]["bob"], json.dumps(fixture)],
-        capture_output=True, text=True, timeout=100, check=False,
+        [
+            node,
+            "--experimental-vm-modules",
+            "-e",
+            script,
+            str(WEB_ROOT),
+            portable_bundle_api["base"],
+            portable_bundle_api["keys"]["alice"],
+            portable_bundle_api["keys"]["bob"],
+            json.dumps(fixture),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=100,
+        check=False,
     )
     assert result.returncode == 0, result.stderr[-8000:] + result.stdout[-2000:]
     assert json.loads(result.stdout.splitlines()[-1]) == {
-        "restored": True, "recovered": True, "cited": True, "isolated": True,
+        "restored": True,
+        "recovered": True,
+        "cited": True,
+        "isolated": True,
     }
-    assert portable_bundle_api["captured"] == [], "Import must never visit the archived URL or invoke OCR"
+    assert portable_bundle_api["captured"] == [], (
+        "Import must never visit the archived URL or invoke OCR"
+    )
 
 
-def test_bundle_import_modules_refuse_changed_receipt_or_markdown_and_stop_waiting(portable_bundle_api):
+def test_bundle_import_modules_refuse_changed_receipt_or_markdown_and_stop_waiting(
+    portable_bundle_api,
+):
     """Do not display a successful HTTP response unless both archive and article match."""
     node = shutil.which("node")
     assert node, "Node is required for browser protocol checks"
-    script = _BROWSER_MODULE_HARNESS + r"""
+    script = (
+        _BROWSER_MODULE_HARNESS
+        + r"""
 const fixture = JSON.parse(process.argv[5]);
 const archive = new Blob([fs.readFileSync(fixture.bundle)], { type: 'application/zstd' });
 context.FormData = class extends Map { constructor() { super(); } };
@@ -3224,21 +3563,37 @@ context.FormData = class extends Map { constructor() { super(); } };
   console.log(JSON.stringify({ receiptChecked: true, markdownChecked: true, stopped: true }));
 })().catch(error => { console.error(error.stack); process.exit(1); });
 """
+    )
     fixture = {key: portable_bundle_api[key] for key in ("bundle", "markdown")}
     result = subprocess.run(
-        [node, "--experimental-vm-modules", "-e", script, str(WEB_ROOT),
-         portable_bundle_api["base"], portable_bundle_api["keys"]["alice"],
-         portable_bundle_api["keys"]["bob"], json.dumps(fixture)],
-        capture_output=True, text=True, timeout=100, check=False,
+        [
+            node,
+            "--experimental-vm-modules",
+            "-e",
+            script,
+            str(WEB_ROOT),
+            portable_bundle_api["base"],
+            portable_bundle_api["keys"]["alice"],
+            portable_bundle_api["keys"]["bob"],
+            json.dumps(fixture),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=100,
+        check=False,
     )
     assert result.returncode == 0, result.stderr[-8000:] + result.stdout[-2000:]
     assert json.loads(result.stdout.splitlines()[-1]) == {
-        "receiptChecked": True, "markdownChecked": True, "stopped": True,
+        "receiptChecked": True,
+        "markdownChecked": True,
+        "stopped": True,
     }
     assert portable_bundle_api["captured"] == []
 
 
-def test_bundle_import_cli_restores_actual_api_and_follows_verified_read_action(portable_bundle_api, monkeypatch):
+def test_bundle_import_cli_restores_actual_api_and_follows_verified_read_action(
+    portable_bundle_api, monkeypatch
+):
     import shlex
 
     from typer.testing import CliRunner
@@ -3263,9 +3618,17 @@ def test_bundle_import_cli_restores_actual_api_and_follows_verified_read_action(
     assert page["ok"] and page["verb"] == "read"
     assert page["data"]["job_id"] == receipt["job_id"]
     assert page["data"]["markdown_sha256"] == receipt["markdown_sha256"]
-    again = runner.invoke(mdwb_cli.cli, [
-        "jobs", "import-bundle", fixture["bundle"], "--api-base", fixture["base"], "--json",
-    ])
+    again = runner.invoke(
+        mdwb_cli.cli,
+        [
+            "jobs",
+            "import-bundle",
+            fixture["bundle"],
+            "--api-base",
+            fixture["base"],
+            "--json",
+        ],
+    )
     assert again.exit_code == 0, again.output
     repeated = json.loads(again.stdout)
     assert repeated["job_id"] == receipt["job_id"] and repeated["reused"]
@@ -3282,7 +3645,9 @@ async def test_search_explicit_indexing_hybrid_results_and_literal_excerpts(sear
     assert missing["matches"] == []
     await expect(page.locator("[data-search-warnings]")).to_contain_text("index")
     assert not any(path.endswith("/embeddings/store") for _, path, _ in fixture.requests)
-    async with page.expect_response(lambda response: response.url.endswith("/alice-pricing/embeddings/store")) as received:
+    async with page.expect_response(
+        lambda response: response.url.endswith("/alice-pricing/embeddings/store")
+    ) as received:
         await page.locator("[data-search-index]").click()
     indexed = await received.value
     assert indexed.status == 200
@@ -3339,13 +3704,17 @@ async def test_search_discards_responses_after_query_job_and_account_change(sear
                 await _attach_search_capture(page, "alice-guide")
             else:
                 await page.get_by_role("textbox", name="API key").fill(fixture.keys["bob"])
-                async with page.expect_response(lambda response: response.url.endswith("/auth/session")):
+                async with page.expect_response(
+                    lambda response: response.url.endswith("/auth/session")
+                ):
                     await page.get_by_role("button", name="Sign in", exact=True).click()
                 await expect(page.locator("[data-search-query]")).to_have_value("")
             release.set()
             await asyncio.wait_for(delivered.wait(), 5)
             # Let the fulfilled response and its queued browser callbacks run.
-            await page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+            await page.evaluate(
+                "() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
+            )
             await expect(page.locator("[data-search-result]")).to_have_count(0)
             await expect(page.locator("[data-search-source-image]")).to_have_count(0)
         finally:

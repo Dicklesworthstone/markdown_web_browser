@@ -144,11 +144,21 @@ def test_documented_key_command_creates_a_usable_key(tmp_path, monkeypatch, caps
 
 def _login_state(secret="private-session-cookie"):
     return {
-        "cookies": [{
-            "name": "session", "value": secret, "domain": "example.com", "path": "/",
-            "expires": -1, "httpOnly": True, "secure": True, "sameSite": "Lax",
-        }],
-        "origins": [{"origin": "https://example.com", "localStorage": [{"name": "token", "value": secret}]}],
+        "cookies": [
+            {
+                "name": "session",
+                "value": secret,
+                "domain": "example.com",
+                "path": "/",
+                "expires": -1,
+                "httpOnly": True,
+                "secure": True,
+                "sameSite": "Lax",
+            }
+        ],
+        "origins": [
+            {"origin": "https://example.com", "localStorage": [{"name": "token", "value": secret}]}
+        ],
     }
 
 
@@ -173,7 +183,8 @@ def test_profile_api_metadata_is_private_and_owner_scoped(secured_api):
         assert client.get("/profiles", headers=other_headers).json() == {"profiles": []}
         assert client.get("/profiles/research", headers=other_headers).status_code == 404
     bob_created = client.put(
-        "/profiles/research", json={"storage_state": _login_state("bob-session")},
+        "/profiles/research",
+        json={"storage_state": _login_state("bob-session")},
         headers={settings.API_KEY_HEADER: bob},
     )
     assert bob_created.status_code == 200
@@ -186,7 +197,9 @@ def test_profile_api_metadata_is_private_and_owner_scoped(secured_api):
 def test_profile_api_replacement_requires_the_current_revision(secured_api):
     client, _, _, settings, alice, *_ = secured_api
     headers = {settings.API_KEY_HEADER: alice}
-    first = client.put("/profiles/default", json={"storage_state": _login_state()}, headers=headers).json()
+    first = client.put(
+        "/profiles/default", json={"storage_state": _login_state()}, headers=headers
+    ).json()
     body = {"storage_state": _login_state("renewed-private-session")}
     assert client.put("/profiles/default", json=body, headers=headers).status_code == 409
     body["expected_revision"] = first["revision"]
@@ -197,15 +210,20 @@ def test_profile_api_replacement_requires_the_current_revision(secured_api):
     assert client.get("/profiles/default", headers=headers).json() == updated.json()
 
 
-@pytest.mark.parametrize("payload", [
-    {"storage_state": {"cookies": "private-input-secret", "origins": []}},
-    {"storage_state": _login_state(), "expected_revision": "private-input-secret"},
-    {"storage_state": _login_state(), "extra": "private-input-secret"},
-    {"storage_state": "private-input-secret"},
-])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"storage_state": {"cookies": "private-input-secret", "origins": []}},
+        {"storage_state": _login_state(), "expected_revision": "private-input-secret"},
+        {"storage_state": _login_state(), "extra": "private-input-secret"},
+        {"storage_state": "private-input-secret"},
+    ],
+)
 def test_profile_api_validation_never_echoes_credentials(secured_api, payload):
     client, _, _, settings, alice, *_ = secured_api
-    response = client.put("/profiles/research", json=payload, headers={settings.API_KEY_HEADER: alice})
+    response = client.put(
+        "/profiles/research", json=payload, headers={settings.API_KEY_HEADER: alice}
+    )
     assert response.status_code == 422
     assert response.json()["detail"]["code"] == "invalid_state"
     assert "private-input-secret" not in response.text
@@ -216,12 +234,16 @@ def test_profile_api_validation_never_echoes_credentials(secured_api, payload):
 def test_profile_api_bounds_streamed_imports_and_malformed_json(secured_api):
     client, _, _, settings, alice, *_ = secured_api
     headers = {settings.API_KEY_HEADER: alice, "Content-Type": "application/json"}
-    malformed = client.put("/profiles/research", content=b'{"private-input-secret":', headers=headers)
+    malformed = client.put(
+        "/profiles/research", content=b'{"private-input-secret":', headers=headers
+    )
     assert malformed.status_code == 422 and "private-input-secret" not in malformed.text
     chunks = (b"x" * (1024 * 1024) for _ in range(3))
     oversized = client.put("/profiles/research", content=chunks, headers=headers)
     assert oversized.status_code == 413
-    wrong_type = client.put("/profiles/research", content=b"{}", headers={settings.API_KEY_HEADER: alice})
+    wrong_type = client.put(
+        "/profiles/research", content=b"{}", headers={settings.API_KEY_HEADER: alice}
+    )
     assert wrong_type.status_code == 415
     assert not list(settings.storage.profiles_root.glob("*/research/storage_state.json"))
 
@@ -285,14 +307,18 @@ def test_cold_webhook_registration_preserves_owner_boundary(secured_api):
     assert response.status_code == 202
     assert manager._snapshots == {}
     assert len(store.list_webhooks(job_id)) == 1
-    assert client.get(
-        f"/jobs/{job_id}/webhooks", headers={settings.API_KEY_HEADER: alice}
-    ).status_code == 200
-    assert client.post(
-        f"/jobs/{job_id}/webhooks",
-        headers={settings.API_KEY_HEADER: bob},
-        json={"url": "https://example.com/foreign"},
-    ).status_code == 404
+    assert (
+        client.get(f"/jobs/{job_id}/webhooks", headers={settings.API_KEY_HEADER: alice}).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            f"/jobs/{job_id}/webhooks",
+            headers={settings.API_KEY_HEADER: bob},
+            json={"url": "https://example.com/foreign"},
+        ).status_code
+        == 404
+    )
     # Direct manager access must enforce the same cold-registration boundary.
     token = AUTH_CONTEXT.set(authenticate(bob, store, settings))
     try:
@@ -303,7 +329,9 @@ def test_cold_webhook_registration_preserves_owner_boundary(secured_api):
     assert len(store.list_webhooks(job_id)) == 1
 
 
-def test_webhook_delivery_receipts_are_owner_scoped_paginated_and_redacted(secured_api, monkeypatch):
+def test_webhook_delivery_receipts_are_owner_scoped_paginated_and_redacted(
+    secured_api, monkeypatch
+):
     import app.store as store_module
 
     client, store, _, settings, alice, bob, _ = secured_api
@@ -312,17 +340,25 @@ def test_webhook_delivery_receipts_are_owner_scoped_paginated_and_redacted(secur
     monkeypatch.setattr(store_module, "WEBHOOK_BACKLOG_LIMIT", 0)
     token = AUTH_CONTEXT.set(authenticate(alice, store, settings))
     try:
-        store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
+        store.allocate_run(
+            job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc)
+        )
         claim_resource(store, f"job:{job_id}")
         for index in range(3):
             store.register_webhook(
-                job_id=job_id, url=f"https://example.com/private-hook/{index}?token=sensitive",
+                job_id=job_id,
+                url=f"https://example.com/private-hook/{index}?token=sensitive",
                 events=["DONE"],
             )
-        store.append_job_event(job_id=job_id, owner="owner:alice", entry={
-            "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z",
-            "snapshot": {"state": "DONE", "private": "private-marker"},
-        })
+        store.append_job_event(
+            job_id=job_id,
+            owner="owner:alice",
+            entry={
+                "event": "snapshot",
+                "timestamp": "2026-12-02T00:00:00Z",
+                "snapshot": {"state": "DONE", "private": "private-marker"},
+            },
+        )
     finally:
         AUTH_CONTEXT.reset(token)
 
@@ -741,7 +777,9 @@ def test_cli_exports_owned_history_of_active_job_without_waiting(secured_api, mo
 
     client, _, manager, settings, alice, bob, _ = secured_api
     client.headers[settings.API_KEY_HEADER] = alice
-    job = client.post("/jobs", json={"url": "https://example.com/active", "reuse_cache": False}).json()
+    job = client.post(
+        "/jobs", json={"url": "https://example.com/active", "reuse_cache": False}
+    ).json()
     job_id = job["id"]
 
     history = _history_until(client, job_id, "BROWSER_STARTING")
@@ -761,9 +799,16 @@ def test_cli_exports_owned_history_of_active_job_without_waiting(secured_api, mo
 
     assert client.post(f"/jobs/{job_id}/cancel").status_code == 200
     final = _history_until(client, job_id, "CANCELLED")
-    resumed = runner.invoke(mdwb_cli.cli, [
-        "watch", job_id, "--raw", "--after", str(final[-1]["sequence"]),
-    ])
+    resumed = runner.invoke(
+        mdwb_cli.cli,
+        [
+            "watch",
+            job_id,
+            "--raw",
+            "--after",
+            str(final[-1]["sequence"]),
+        ],
+    )
     assert resumed.exit_code == 1 and resumed.stdout == ""
     assert "Capture cancelled" in resumed.stderr
 
@@ -1083,7 +1128,11 @@ def test_proxy_closes_even_if_a_handler_is_cancelled_before_it_closed_its_connec
             browser.close()
         assert proxy.tasks == set()
 
-    factory = asyncio.new_event_loop if loop == "asyncio" else pytest.importorskip("uvloop").new_event_loop
+    factory = (
+        asyncio.new_event_loop
+        if loop == "asyncio"
+        else pytest.importorskip("uvloop").new_event_loop
+    )
     with asyncio.Runner(loop_factory=factory) as runner:
         runner.run(scenario())
 
@@ -1226,7 +1275,9 @@ async def test_actual_signed_webhook_obeys_job_owner_and_preserves_signature(
         assert "x-api-key" not in request["headers"]
 
 
-@pytest.mark.parametrize("status,retryable", [(403, False), (408, True), (425, True), (429, True), (503, True)])
+@pytest.mark.parametrize(
+    "status,retryable", [(403, False), (408, True), (425, True), (429, True), (503, True)]
+)
 async def test_webhook_http_refusals_preserve_retry_classification_and_delivery_id(
     monkeypatch, operator_network_settings, status, retryable
 ):
@@ -1247,7 +1298,10 @@ async def test_webhook_http_refusals_preserve_retry_classification_and_delivery_
             assert request["body"] == b'{"delivery_id":"durable-delivery-7319","marker":7319}'
             assert hmac.compare_digest(
                 request["headers"]["x-mdwb-signature"],
-                "v1=" + hmac.new(b"controlled-signing-secret", request["body"], hashlib.sha256).hexdigest(),
+                "v1="
+                + hmac.new(
+                    b"controlled-signing-secret", request["body"], hashlib.sha256
+                ).hexdigest(),
             )
     finally:
         AUTH_CONTEXT.reset(token)
@@ -1263,19 +1317,29 @@ async def test_idle_worker_startup_recovers_signed_webhooks_without_new_captures
 
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     job_id = "worker-startup-callback"
-    store.allocate_run(job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc))
+    store.allocate_run(
+        job_id=job_id, url="https://example.com", started_at=datetime.now(timezone.utc)
+    )
     settings = replace(operator_network_settings, webhook_secret="controlled-worker-secret")
     monkeypatch.setattr(jobs, "global_settings", settings)
     monkeypatch.setattr(queue, "get_settings", lambda: settings)
     monkeypatch.setattr(store_module, "build_store", lambda: store)
     ctx: dict[str, Any] = {
-        "handles_capture": True, "_capture_capacity_worker": True, "capture_timeout": 60
+        "handles_capture": True,
+        "_capture_capacity_worker": True,
+        "capture_timeout": 60,
     }
     async with _controlled_http() as (url, received):
         store.register_webhook(job_id=job_id, url=url, events=["DONE"])
-        store.append_job_event(job_id=job_id, owner=None, entry={
-            "event": "snapshot", "timestamp": "2026-12-02T00:00:00Z", "snapshot": {"state": "DONE"},
-        })
+        store.append_job_event(
+            job_id=job_id,
+            owner=None,
+            entry={
+                "event": "snapshot",
+                "timestamp": "2026-12-02T00:00:00Z",
+                "snapshot": {"state": "DONE"},
+            },
+        )
         await queue.worker_startup(ctx)
         manager = ctx["webhook_manager"]
         assert isinstance(manager, JobManager)
@@ -1292,7 +1356,10 @@ async def test_idle_worker_startup_recovers_signed_webhooks_without_new_captures
             assert json.loads(request["body"])["delivery_id"] == row.id
             assert hmac.compare_digest(
                 request["headers"]["x-mdwb-signature"],
-                "v1=" + hmac.new(b"controlled-worker-secret", request["body"], hashlib.sha256).hexdigest(),
+                "v1="
+                + hmac.new(
+                    b"controlled-worker-secret", request["body"], hashlib.sha256
+                ).hexdigest(),
             )
         finally:
             await queue.worker_shutdown(ctx)
@@ -1502,7 +1569,9 @@ async def test_webhook_uses_recorded_owner_and_refuses_redirect_credentials(
             assert len(received) == 1 and "x-mdwb-signature" not in received[0]["headers"]
             secret_url = url.replace("http://", "http://name:secret@")
             with pytest.raises(jobs.EgressDenied):
-                await manager._deliver_webhook(sender, "controlled-job", secret_url, {"marker": 7319})
+                await manager._deliver_webhook(
+                    sender, "controlled-job", secret_url, {"marker": 7319}
+                )
             assert len(received) == 1
     finally:
         AUTH_CONTEXT.reset(token)
@@ -1522,7 +1591,9 @@ async def test_capture_refuses_private_navigation_before_tiling(monkeypatch):
     )
     async with _controlled_http() as (url, received):
         for target in (url, url.replace("http:", "https:")):
-            with pytest.raises(EgressDenied, match="network policy.*NETWORK_PRIVATE_CIDRS") as refusal:
+            with pytest.raises(
+                EgressDenied, match="network policy.*NETWORK_PRIVATE_CIDRS"
+            ) as refusal:
                 await capture.capture_tiles(capture.CaptureConfig(url=target))
             assert "Call log" not in str(refusal.value)
         assert received == []

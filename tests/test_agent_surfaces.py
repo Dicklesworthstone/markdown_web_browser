@@ -34,7 +34,9 @@ def secured_settings(monkeypatch):
     from app import main
 
     settings = replace(
-        main.settings, REQUIRE_API_KEY=True, API_KEY_HEADER="X-API-Key",
+        main.settings,
+        REQUIRE_API_KEY=True,
+        API_KEY_HEADER="X-API-Key",
         webhook_secret=secrets.token_urlsafe(32),
     )
     monkeypatch.setattr(main, "settings", settings)
@@ -94,7 +96,10 @@ def _publish_source_fixture(store, job_id):
 
 
 def test_value_pages_public_api_and_agent_continuations(
-    client, isolated_store, monkeypatch, secured_settings,
+    client,
+    isolated_store,
+    monkeypatch,
+    secured_settings,
 ):
     from contextlib import nullcontext
     from datetime import datetime, timezone
@@ -121,9 +126,17 @@ def test_value_pages_public_api_and_agent_continuations(
     png = io.BytesIO()
     Image.new("RGB", (80, 100), "white").save(png, "PNG")
     tile = TileSlice(
-        index=0, png_bytes=png.getvalue(), sha256=hashlib.sha256(png.getvalue()).hexdigest(),
-        width=80, height=100, scale=1, viewport_y_offset=0, source_y_offset=0, overlap_px=0,
-        top_overlap_sha256=None, bottom_overlap_sha256=None,
+        index=0,
+        png_bytes=png.getvalue(),
+        sha256=hashlib.sha256(png.getvalue()).hexdigest(),
+        width=80,
+        height=100,
+        scale=1,
+        viewport_y_offset=0,
+        source_y_offset=0,
+        overlap_px=0,
+        top_overlap_sha256=None,
+        bottom_overlap_sha256=None,
     )
     body = '# Résultats\n\n[Visible label][ref]\n\n[ref]: https://example.org/999\n "Hidden 888% 2040-12-31"\n\n'
     body += "\n".join(f"Metric {1000 + index}% on 2026-12-10." for index in range(205))
@@ -152,7 +165,10 @@ def test_value_pages_public_api_and_agent_continuations(
     empty = client.get(endpoint, params={"kind": "number", "offset": 205}).json()
     assert empty["values"] == [] and empty["next_offset"] is None
     for params in (
-        {"kind": "currency"}, {"offset": -1}, {"limit": 0}, {"limit": 201},
+        {"kind": "currency"},
+        {"offset": -1},
+        {"limit": 0},
+        {"limit": 201},
         {"markdown_sha256": "invalid"},
     ):
         assert client.get(endpoint, params=params).status_code == 422
@@ -168,20 +184,31 @@ def test_value_pages_public_api_and_agent_continuations(
 
     overview = agent(["extract", job_id], 2)
     assert overview["data"]["values_truncated"] and len(overview["data"]["values"]) == 200
-    resume = next(shlex.split(action) for action in overview["next_actions"] if "--values" in action)
+    resume = next(
+        shlex.split(action) for action in overview["next_actions"] if "--values" in action
+    )
     remainder = agent(resume[2:])
     assert remainder["data"]["offset"] == 200 and remainder["data"]["total_values"] == 410
     assert remainder["data"]["markdown_sha256"] == digest
 
     arguments = [
-        "extract", job_id, "--values", "--kind", "number", "--offset", "199", "--limit", "3",
-        "--markdown-sha256", digest.upper(),
+        "extract",
+        job_id,
+        "--values",
+        "--kind",
+        "number",
+        "--offset",
+        "199",
+        "--limit",
+        "3",
+        "--markdown-sha256",
+        digest.upper(),
     ]
     page = agent(arguments)
     assert page["data"]["total_values"] == 205 and page["data"]["next_offset"] == 202
     assert [value["text"] for value in page["data"]["values"]] == ["1199%", "1200%", "1201%"]
     for value in page["data"]["values"]:
-        assert markdown[value["start_char"]:value["end_char"]] == value["text"]
+        assert markdown[value["start_char"] : value["end_char"]] == value["text"]
         assert value["source_line"] == markdown.count("\n", 0, value["start_char"]) + 1
     continuation = shlex.split(page["next_actions"][0])
     last = agent(continuation[2:])
@@ -193,9 +220,13 @@ def test_value_pages_public_api_and_agent_continuations(
     assert citation["data"]["tile_sha256"] == tile.sha256
     assert citation["data"]["start_char"] == page["data"]["values"][0]["start_char"]
 
-    isolated_store.write_manifest(job_id=job_id, manifest={
-        "url": url, "sweep_stats": {"truncated_by_max_steps": True},
-    })
+    isolated_store.write_manifest(
+        job_id=job_id,
+        manifest={
+            "url": url,
+            "sweep_stats": {"truncated_by_max_steps": True},
+        },
+    )
     _publish_source_fixture(isolated_store, job_id)
     partial = agent(arguments, 2)
     assert partial["data"]["partial"] and partial["warnings"]
@@ -209,7 +240,9 @@ def test_value_pages_public_api_and_agent_continuations(
     # Preserve long literal values while bounding each offered quotation and
     # retaining the exact occurrence offset for every substring.
     long_value = "8" * 9000
-    long_markdown = stitch_markdown([f"Exact identifier: {long_value}"], [tile], job_id=job_id).markdown
+    long_markdown = stitch_markdown(
+        [f"Exact identifier: {long_value}"], [tile], job_id=job_id
+    ).markdown
     isolated_store.write_markdown(job_id=job_id, content=long_markdown)
     isolated_store.write_manifest(job_id=job_id, manifest={"url": url})
     _publish_source_fixture(isolated_store, job_id)
@@ -236,7 +269,9 @@ def test_agent_and_cli_reach_every_whole_code_block(client, isolated_store, monk
     codes[7] = "x = 1\n" * 500
     isolated_store.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
     isolated_store.write_manifest(job_id=job_id, manifest={"url": url})
-    isolated_store.write_markdown(job_id=job_id, content="\n".join(f"```py\n{code}```\n" for code in codes))
+    isolated_store.write_markdown(
+        job_id=job_id, content="\n".join(f"```py\n{code}```\n" for code in codes)
+    )
     _publish_source_fixture(isolated_store, job_id)
     isolated_store.update_status(job_id=job_id, status="DONE")
     monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *a, **kw: nullcontext(client))
@@ -248,7 +283,9 @@ def test_agent_and_cli_reach_every_whole_code_block(client, isolated_store, monk
         return json.loads(run.stdout)
 
     overview = agent(["extract", job_id])
-    assert overview["data"]["total_code_blocks"] == 60 and len(overview["data"]["code_blocks"]) == 50
+    assert (
+        overview["data"]["total_code_blocks"] == 60 and len(overview["data"]["code_blocks"]) == 50
+    )
     assert overview["warnings"] == [
         "The overview shortens or omits code blocks from number 7 on; use --code for all of them.",
     ]
@@ -260,7 +297,9 @@ def test_agent_and_cli_reach_every_whole_code_block(client, isolated_store, monk
         action = next(iter(page["next_actions"]), None)
     assert found == codes
     assert client.get(f"/jobs/{job_id}/code", params={"offset": 60}).json()["code_blocks"] == []
-    assert client.get(f"/jobs/{job_id}/code", params={"markdown_sha256": "0" * 64}).status_code == 409
+    assert (
+        client.get(f"/jobs/{job_id}/code", params={"markdown_sha256": "0" * 64}).status_code == 409
+    )
 
     printed = CliRunner().invoke(mdwb_cli.cli, ["jobs", "extract", job_id, "--only", "code"]).output
     assert "Code block 60 of 60" in printed and codes[7] in printed and codes[59] in printed
@@ -277,7 +316,10 @@ def test_extract_says_how_many_links_a_page_has(client, isolated_store, monkeypa
     from scripts import mdwb_cli
 
     job_id, url = "many-links", "https://example.org/index"
-    links = [{"href": f"{url}/{number}", "text": f"[edit] {number}", "source": "DOM"} for number in range(230)]
+    links = [
+        {"href": f"{url}/{number}", "text": f"[edit] {number}", "source": "DOM"}
+        for number in range(230)
+    ]
     isolated_store.allocate_run(job_id=job_id, url=url, started_at=datetime.now(timezone.utc))
     isolated_store.write_manifest(job_id=job_id, manifest={"url": url})
     isolated_store.write_markdown(job_id=job_id, content="# Index\n")
@@ -296,28 +338,45 @@ def test_extract_says_how_many_links_a_page_has(client, isolated_store, monkeypa
     page = json.loads(CliRunner().invoke(mdwb_cli.cli, ["agent", *shlex.split(action)[2:]]).stdout)
     assert page["data"]["total"] == 230
 
-    printed = CliRunner().invoke(mdwb_cli.cli, ["jobs", "extract", job_id, "--only", "links"]).output
+    printed = (
+        CliRunner().invoke(mdwb_cli.cli, ["jobs", "extract", job_id, "--only", "links"]).output
+    )
     assert "230 outbound links" in printed and "[edit] 19 " in printed and "210 more" in printed
 
-    toc = json.loads(CliRunner().invoke(
-        mdwb_cli.cli, ["jobs", "toc", job_id, "--max-links", "200", "--json"],
-    ).stdout)
+    toc = json.loads(
+        CliRunner()
+        .invoke(
+            mdwb_cli.cli,
+            ["jobs", "toc", job_id, "--max-links", "200", "--json"],
+        )
+        .stdout
+    )
     assert len(toc["outbound_links"]) == 200 and toc["total_outbound_links"] == 230
     assert "230 outbound links" in CliRunner().invoke(mdwb_cli.cli, ["jobs", "toc", job_id]).output
     assert client.get(f"/jobs/{job_id}/toc", params={"max_links": 230}).status_code == 422
     result = client.get(f"/jobs/{job_id}/result.json").json()
     assert len(result["links"]) == 200 and result["total_links"] == 230
-    answers = client.post(f"/jobs/{job_id}/queries", json={"queries": ["links", "toc"]}).json()["results"]
+    answers = client.post(f"/jobs/{job_id}/queries", json={"queries": ["links", "toc"]}).json()[
+        "results"
+    ]
     assert len(answers["links"]) == 200 and answers["total_links"] == 230
     assert answers["toc"]["total_outbound_links"] == 230
 
 
-@pytest.mark.parametrize("arguments", [
-    ["--values", "--table", "0"], ["--values", "--full-tables"],
-    ["--values", "--table-preview-rows", "0"], ["--kind", "date"],
-    ["--values", "--kind", "currency"], ["--offset", "1"],
-    ["--code", "--values"], ["--code", "--table", "0"], ["--code", "--kind", "date"],
-])
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--values", "--table", "0"],
+        ["--values", "--full-tables"],
+        ["--values", "--table-preview-rows", "0"],
+        ["--kind", "date"],
+        ["--values", "--kind", "currency"],
+        ["--offset", "1"],
+        ["--code", "--values"],
+        ["--code", "--table", "0"],
+        ["--code", "--kind", "date"],
+    ],
+)
 def test_agent_value_page_rejects_incompatible_options(monkeypatch, arguments):
     import json
 
@@ -337,7 +396,10 @@ def test_agent_value_page_rejects_incompatible_options(monkeypatch, arguments):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dpr", [1, 2])
 async def test_cite_maps_reader_crop_to_original_viewport(
-    client, isolated_store, secured_settings, dpr,
+    client,
+    isolated_store,
+    secured_settings,
+    dpr,
 ):
     from datetime import datetime, timezone
     import io
@@ -359,9 +421,13 @@ async def test_cite_maps_reader_crop_to_original_viewport(
     screenshot = io.BytesIO()
     Image.new("RGB", (400 * dpr, 240 * dpr), "white").save(screenshot, "PNG")
     tiles = await slice_into_tiles(
-        screenshot.getvalue(), overlap_px=0, viewport_y_offset=100,
-        target_long_side_px=150, device_scale_factor=dpr,
-        start_x_css=100, stop_x_css=400,
+        screenshot.getvalue(),
+        overlap_px=0,
+        viewport_y_offset=100,
+        target_long_side_px=150,
+        device_scale_factor=dpr,
+        start_x_css=100,
+        stop_x_css=400,
     )
     assert len(tiles) == 1
     tile = tiles[0]
@@ -369,20 +435,27 @@ async def test_cite_maps_reader_crop_to_original_viewport(
     isolated_store.write_tiles(job_id=job_id, tiles=tiles)
     isolated_store.write_manifest(job_id=job_id, manifest={"url": url})
     isolated_store.write_markdown(
-        job_id=job_id, content=stitch_markdown([quote], tiles, job_id=job_id).markdown,
+        job_id=job_id,
+        content=stitch_markdown([quote], tiles, job_id=job_id).markdown,
     )
     isolated_store.update_status(job_id=job_id, status="DONE")
 
     for x, width, expected_support in (
         (300, 80, "dom_element"),  # Inside the cropped reader, beyond the tile's own width.
-        (20, 60, "tile"),          # A matching label in the excluded sidebar.
-        (90, 40, "tile"),          # The whole element does not fit in the captured strip.
+        (20, 60, "tile"),  # A matching label in the excluded sidebar.
+        (90, 40, "tile"),  # The whole element does not fit in the captured strip.
         (380, 40, "tile"),
     ):
-        isolated_store.write_dom_overlay(job_id=job_id, overlay=[{
-            "text": quote, "viewport_y_offset": 100,
-            "css_box": {"x": x, "y": 140, "width": width, "height": 16},
-        }])
+        isolated_store.write_dom_overlay(
+            job_id=job_id,
+            overlay=[
+                {
+                    "text": quote,
+                    "viewport_y_offset": 100,
+                    "css_box": {"x": x, "y": 140, "width": width, "height": 16},
+                }
+            ],
+        )
         _publish_source_fixture(isolated_store, job_id)
         response = client.post(f"/jobs/{job_id}/cite", json={"span": quote})
         assert response.status_code == 200, response.text
@@ -411,14 +484,26 @@ def test_legacy_zero_origin_citation_geometry_remains_readable():
     from app.citations import _check_source_geometry, _element_band
 
     tile = {
-        "source_y_offset": 100, "height": 120, "scale_y": 0.5, "device_scale_factor": 1,
-        "viewport_y_offset": 100, "width": 150, "scale_x": 0.5,
+        "source_y_offset": 100,
+        "height": 120,
+        "scale_y": 0.5,
+        "device_scale_factor": 1,
+        "viewport_y_offset": 100,
+        "width": 150,
+        "scale_x": 0.5,
     }
     _check_source_geometry("<!-- source: tile_0000, y=100, height=120, dpr=1 -->", tile)
-    assert _element_band("Legacy paragraph", tile, [{
-        "text": "Legacy paragraph", "viewport_y_offset": 100,
-        "css_box": {"x": 100, "y": 140, "width": 80, "height": 16},
-    }]) == (20, 28)
+    assert _element_band(
+        "Legacy paragraph",
+        tile,
+        [
+            {
+                "text": "Legacy paragraph",
+                "viewport_y_offset": 100,
+                "css_box": {"x": 100, "y": 140, "width": 80, "height": 16},
+            }
+        ],
+    ) == (20, 28)
 
 
 def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secured_settings):
@@ -446,9 +531,11 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     journal = CrawlStore(isolated_store)
     crawl_id = "earnings-crawl"
     journal.create(
-        crawl_id=crawl_id, owner=owner,
+        crawl_id=crawl_id,
+        owner=owner,
         config={"seed_url": url, "max_pages": 1, "max_depth": 0, "max_concurrency": 1},
-        options={}, limit=32,
+        options={},
+        limit=32,
     )
     page = journal.activate_page(crawl_id, url, owner=owner)
     assert page is not None and page.job_id is not None
@@ -458,14 +545,25 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     png = io.BytesIO()
     Image.new("RGB", (160, 200), "white").save(png, "PNG")
     tile = TileSlice(
-        index=2, png_bytes=png.getvalue(), sha256=hashlib.sha256(png.getvalue()).hexdigest(),
-        width=160, height=200, scale=0.75, scale_y=0.75, device_scale_factor=2,
-        viewport_y_offset=90, source_y_offset=100, overlap_px=0,
-        top_overlap_sha256=None, bottom_overlap_sha256=None,
+        index=2,
+        png_bytes=png.getvalue(),
+        sha256=hashlib.sha256(png.getvalue()).hexdigest(),
+        width=160,
+        height=200,
+        scale=0.75,
+        scale_y=0.75,
+        device_scale_factor=2,
+        viewport_y_offset=90,
+        source_y_offset=100,
+        overlap_px=0,
+        top_overlap_sha256=None,
+        bottom_overlap_sha256=None,
     )
     isolated_store.write_tiles(job_id=job_id, tiles=[tile])
     isolated_store.write_manifest(job_id=job_id, manifest={"url": url})
-    markdown = stitch_markdown([f"# Résultats\n\n{quote}"], [tile], job_id=job_id).markdown.replace("\n", "\r\n")
+    markdown = stitch_markdown([f"# Résultats\n\n{quote}"], [tile], job_id=job_id).markdown.replace(
+        "\n", "\r\n"
+    )
     isolated_store.write_markdown(job_id=job_id, content=markdown)
     box = {
         "text": quote,
@@ -475,9 +573,7 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     isolated_store.write_dom_overlay(job_id=job_id, overlay=[box])
     _publish_source_fixture(isolated_store, job_id)
     assert client.post(f"/jobs/{job_id}/cite", json={"span": quote}).status_code == 401
-    denied = client.post(
-        f"/jobs/{job_id}/cite", json={"span": quote}, headers={"X-API-Key": bob}
-    )
+    denied = client.post(f"/jobs/{job_id}/cite", json={"span": quote}, headers={"X-API-Key": bob})
     assert denied.status_code == 404 and denied.json()["detail"] == "Resource not found"
     client.headers["X-API-Key"] = alice
 
@@ -499,7 +595,7 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     assert envelope["schema"] == "mdwb.agent.v1" and envelope["ok"]
     citation = envelope["data"]
     assert citation["job_id"] == job_id and citation["url"] == url
-    assert markdown[citation["start_char"]:citation["end_char"]] == quote
+    assert markdown[citation["start_char"] : citation["end_char"]] == quote
     assert citation["markdown_sha256"] == hashlib.sha256(markdown.encode()).hexdigest()
     assert citation["tile_sha256"] == tile.sha256 and citation["tile_index"] == tile.index
     assert citation["support"] == "dom_element"
@@ -516,10 +612,14 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
         source = stitch_markdown([body], [tile], job_id=job_id).markdown
         isolated_store.write_markdown(job_id=job_id, content=source)
         _publish_source_fixture(isolated_store, job_id)
-        refused = client.post(f"/jobs/{job_id}/cite", json={
-            "span": "hiddenfact", "start_char": source.index("hiddenfact"),
-            "markdown_sha256": hashlib.sha256(source.encode()).hexdigest(),
-        })
+        refused = client.post(
+            f"/jobs/{job_id}/cite",
+            json={
+                "span": "hiddenfact",
+                "start_char": source.index("hiddenfact"),
+                "markdown_sha256": hashlib.sha256(source.encode()).hexdigest(),
+            },
+        )
         assert refused.status_code == 409, refused.text
         assert refused.json()["detail"]["code"] == "source_unavailable"
         visible = client.post(f"/jobs/{job_id}/cite", json={"span": "Visible label"})
@@ -531,7 +631,9 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     # reserved child's identity when search groups exact saved revisions.
     with grant_capture(isolated_store, secured_settings, alice, "outside-crawl"):
         isolated_store.allocate_run(
-            job_id="outside-crawl", url=url, started_at=datetime.now(timezone.utc),
+            job_id="outside-crawl",
+            url=url,
+            started_at=datetime.now(timezone.utc),
         )
         isolated_store.write_markdown(job_id="outside-crawl", content=markdown)
         isolated_store.update_status(job_id="outside-crawl", status="DONE")
@@ -560,9 +662,7 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
         AgentEnvelope.model_validate_json(run.stdout)
         return json.loads(run.stdout)
 
-    submitted_result = agent(
-        ["capture", url, "--no-wait", "--ocr-policy", "focr", "--no-cache"], 2
-    )
+    submitted_result = agent(["capture", url, "--no-wait", "--ocr-policy", "focr", "--no-cache"], 2)
     assert submitted_result["status"] == "partial"
     assert submitted_result["data"]["job_id"] == job_id
     assert submitted_result["data"]["idempotency_key"] == submitted_keys[0]
@@ -579,7 +679,7 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     assert searched["data"]["returned"] == searched["data"]["total_matched"] == 1
     match = searched["data"]["matches"][0]
     assert match["job_id"] == job_id
-    assert markdown[match["match_start"]:match["match_end"]] == match["quote"]
+    assert markdown[match["match_start"] : match["match_end"]] == match["quote"]
     command = shlex.split(searched["next_actions"][0])
     assert command[:3] == ["mdwb", "agent", "cite"]
     assert command[command.index("--start-char") + 1] == str(match["match_start"])
@@ -591,16 +691,26 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     assert cited["data"]["support"] == "dom_element"
 
     for mode in ("vector", "hybrid"):
-        retrieved = agent([
-            "search", '"Revenue grew"', "--mode", mode, "--job-id", job_id,
-            "--crawl-id", crawl_id, "--context-chars", "0",
-        ])
+        retrieved = agent(
+            [
+                "search",
+                '"Revenue grew"',
+                "--mode",
+                mode,
+                "--job-id",
+                job_id,
+                "--crawl-id",
+                crawl_id,
+                "--context-chars",
+                "0",
+            ]
+        )
         assert retrieved["data"]["mode"] == mode
         assert retrieved["data"]["backend"] == "sqlite-vec"
         hit = retrieved["data"]["matches"][0]
         assert hit["job_id"] == job_id and retrieved["data"]["returned"] == 1
         assert hit["vector_rank"] == 1 and hit["section_id"]
-        assert markdown[hit["match_start"]:hit["match_end"]] == hit["quote"]
+        assert markdown[hit["match_start"] : hit["match_end"]] == hit["quote"]
         continuation = shlex.split(retrieved["next_actions"][0])
         supported = agent(continuation[2:])
         assert supported["data"]["span"] == hit["quote"]
@@ -615,18 +725,31 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     assert agent(["todos", job_id])["data"]["todos"] == []
     extracted = agent(["extract", job_id])
     assert extracted["data"]["table_preview_rows"] == 3
-    assert extracted["data"] == client.get(
-        f"/jobs/{job_id}/extract", params={"table_preview_rows": 3},
-    ).json()
+    assert (
+        extracted["data"]
+        == client.get(
+            f"/jobs/{job_id}/extract",
+            params={"table_preview_rows": 3},
+        ).json()
+    )
     full_extract = agent(["extract", job_id, "--full-tables"])
     assert full_extract["data"]["table_preview_rows"] is None
     assert full_extract["data"] == client.get(f"/jobs/{job_id}/extract").json()
-    value, = extracted["data"]["values"]
+    (value,) = extracted["data"]["values"]
     assert value["kind"] == "number" and value["text"] == "12%"
-    assert markdown[value["start_char"]:value["end_char"]] == value["text"]
-    value_citation = agent(["cite", "--markdown-sha256", extracted["data"]["markdown_sha256"],
-                            "--start-char", str(value["start_char"]),
-                            "--", job_id, value["text"]])
+    assert markdown[value["start_char"] : value["end_char"]] == value["text"]
+    value_citation = agent(
+        [
+            "cite",
+            "--markdown-sha256",
+            extracted["data"]["markdown_sha256"],
+            "--start-char",
+            str(value["start_char"]),
+            "--",
+            job_id,
+            value["text"],
+        ]
+    )
     assert value_citation["data"]["tile_sha256"] == tile.sha256
 
     isolated_store.write_markdown(job_id=job_id, content=markdown + "\nRevised capture.\n")
@@ -639,7 +762,8 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     # exercise the geometry checks, independently of publication mismatches.
     isolated_store.write_manifest(job_id=job_id, manifest={"url": url})
     for overlay in (
-        [], [{**box, "viewport_y_offset": 42}],
+        [],
+        [{**box, "viewport_y_offset": 42}],
         [box, {**box, "css_box": {**box["css_box"], "y": 145}}],
         [{**box, "css_box": {**box["css_box"], "y": 98, "height": 20}}],
         [{**box, "css_box": {**box["css_box"], "x": 100}}],
@@ -668,10 +792,14 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     _publish_source_fixture(isolated_store, job_id)
     target = client.post(f"/jobs/{job_id}/cite", json={"span": "earnings/article"})
     assert target.status_code == 409
-    isolated_store.write_manifest(job_id=job_id, manifest={"semantic_post_summary": {"applied": True}})
+    isolated_store.write_manifest(
+        job_id=job_id, manifest={"semantic_post_summary": {"applied": True}}
+    )
     _publish_source_fixture(isolated_store, job_id)
     rewritten = client.post(f"/jobs/{job_id}/cite", json={"span": quote})
-    assert rewritten.status_code == 409 and rewritten.json()["detail"]["code"] == "source_unavailable"
+    assert (
+        rewritten.status_code == 409 and rewritten.json()["detail"]["code"] == "source_unavailable"
+    )
     isolated_store.write_dom_overlay(job_id=job_id, overlay=[box])
     _publish_source_fixture(isolated_store, job_id)
     corroborated = client.post(f"/jobs/{job_id}/cite", json={"span": quote})
@@ -686,15 +814,21 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     manifest_path = isolated_store.resolve_artifact(job_id, "artifact/artifacts.json")
     inventory = manifest_path.read_text()
     for field, altered in (
-        ("source_y_offset", 108), ("scale_y", 0.8), ("width", 161),
-        ("source_y_offset", 10**400), ("device_scale_factor", True), ("scale_x", "0.75"),
+        ("source_y_offset", 108),
+        ("scale_y", 0.8),
+        ("width", 161),
+        ("source_y_offset", 10**400),
+        ("device_scale_factor", True),
+        ("scale_x", "0.75"),
     ):
         artifacts = json.loads(inventory)
         artifacts[0][field] = altered
         manifest_path.write_text(json.dumps(artifacts))
         _publish_source_fixture(isolated_store, job_id)
         mismatch = client.post(f"/jobs/{job_id}/cite", json={"span": quote})
-        assert mismatch.status_code == 409 and mismatch.json()["detail"]["code"] == "source_mismatch"
+        assert (
+            mismatch.status_code == 409 and mismatch.json()["detail"]["code"] == "source_mismatch"
+        )
     manifest_path.write_text(inventory)
     _publish_source_fixture(isolated_store, job_id)
     isolated_store.resolve_artifact(job_id, citation["path"]).write_bytes(b"changed")
@@ -702,7 +836,9 @@ def test_cite_from_persisted_capture(client, isolated_store, monkeypatch, secure
     assert stale.status_code == 409 and stale.json()["detail"]["code"] == "source_mismatch"
 
 
-@pytest.mark.parametrize("change", ["markdown", "inventory", "overlay", "missing_overlay", "added_overlay"])
+@pytest.mark.parametrize(
+    "change", ["markdown", "inventory", "overlay", "missing_overlay", "added_overlay"]
+)
 def test_cite_honors_published_artifact_hashes(client, isolated_store, secured_settings, change):
     from datetime import datetime, timezone
     import hashlib
@@ -724,18 +860,36 @@ def test_cite_honors_published_artifact_hashes(client, isolated_store, secured_s
     ImageDraw.Draw(image).text((8, 12), span, fill="black")
     png = io.BytesIO()
     image.save(png, "PNG")
-    tile = TileSlice(index=0, png_bytes=png.getvalue(), sha256=hashlib.sha256(png.getvalue()).hexdigest(),
-                     width=120, height=90, scale=1, source_y_offset=0, viewport_y_offset=0,
-                     overlap_px=0, top_overlap_sha256=None, bottom_overlap_sha256=None)
+    tile = TileSlice(
+        index=0,
+        png_bytes=png.getvalue(),
+        sha256=hashlib.sha256(png.getvalue()).hexdigest(),
+        width=120,
+        height=90,
+        scale=1,
+        source_y_offset=0,
+        viewport_y_offset=0,
+        overlap_px=0,
+        top_overlap_sha256=None,
+        bottom_overlap_sha256=None,
+    )
     isolated_store.write_tiles(job_id=job_id, tiles=[tile])
     markdown = stitch_markdown([span], [tile], job_id=job_id).markdown.replace("\n", "\r\n")
     isolated_store.write_markdown(job_id=job_id, content=markdown)
-    box = {"text": span, "viewport_y_offset": 0, "css_box": {"x": 8, "y": 12, "width": 60, "height": 14}}
+    box = {
+        "text": span,
+        "viewport_y_offset": 0,
+        "css_box": {"x": 8, "y": 12, "width": 60, "height": 14},
+    }
     if change != "added_overlay":
         isolated_store.write_dom_overlay(job_id=job_id, overlay=[box])
-    isolated_store.write_manifest(job_id=job_id, manifest={
-        "url": url, "artifact_sha256": isolated_store.capture_file_hashes(job_id),
-    })
+    isolated_store.write_manifest(
+        job_id=job_id,
+        manifest={
+            "url": url,
+            "artifact_sha256": isolated_store.capture_file_hashes(job_id),
+        },
+    )
     isolated_store.update_status(job_id=job_id, status="DONE")
     route = f"/jobs/{job_id}/cite"
     original = client.post(route, json={"span": span})
@@ -747,7 +901,10 @@ def test_cite_honors_published_artifact_hashes(client, isolated_store, secured_s
         isolated_store.write_markdown(job_id=job_id, content=modified)
         span = "Invoice 99"
         # A caller who read the modified Markdown can supply its current digest.
-        pinned = client.post(route, json={"span": span, "markdown_sha256": hashlib.sha256(modified.encode()).hexdigest()})
+        pinned = client.post(
+            route,
+            json={"span": span, "markdown_sha256": hashlib.sha256(modified.encode()).hexdigest()},
+        )
         assert pinned.status_code == 409 and pinned.json()["detail"]["code"] == "source_mismatch"
     elif change == "inventory":
         inventory = isolated_store.resolve_artifact(job_id, "artifact/artifacts.json")
@@ -756,17 +913,24 @@ def test_cite_honors_published_artifact_hashes(client, isolated_store, secured_s
         overlay = isolated_store.resolve_artifact(job_id, "artifact/dom_overlay.json")
         overlay.rename(overlay.with_suffix(".unavailable"))
     else:
-        isolated_store.write_dom_overlay(job_id=job_id, overlay=[{**box, "css_box": {**box["css_box"], "y": 52}}])
+        isolated_store.write_dom_overlay(
+            job_id=job_id, overlay=[{**box, "css_box": {**box["css_box"], "y": 52}}]
+        )
     response = client.post(route, json={"span": span})
     if change == "added_overlay":
         assert response.status_code == 200 and response.json()["support"] == "tile"
         assert response.json()["highlight"] is None
     else:
-        assert response.status_code == 409 and response.json()["detail"]["code"] == "source_mismatch"
+        assert (
+            response.status_code == 409 and response.json()["detail"]["code"] == "source_mismatch"
+        )
 
 
 def test_cite_repeated_occurrences_are_revision_bound(
-    client, isolated_store, monkeypatch, secured_settings,
+    client,
+    isolated_store,
+    monkeypatch,
+    secured_settings,
 ):
     from contextlib import nullcontext
     from datetime import datetime, timezone
@@ -795,15 +959,27 @@ def test_cite_repeated_occurrences_are_revision_bound(
     for index, color in enumerate(("white", "blue")):
         png = io.BytesIO()
         Image.new("RGB", (160, 200), color).save(png, "PNG")
-        tiles.append(TileSlice(
-            index=index, png_bytes=png.getvalue(), sha256=hashlib.sha256(png.getvalue()).hexdigest(),
-            width=160, height=200, scale=1, scale_y=1, device_scale_factor=1,
-            viewport_y_offset=index * 200, source_y_offset=index * 200, overlap_px=0,
-            top_overlap_sha256=None, bottom_overlap_sha256=None,
-        ))
+        tiles.append(
+            TileSlice(
+                index=index,
+                png_bytes=png.getvalue(),
+                sha256=hashlib.sha256(png.getvalue()).hexdigest(),
+                width=160,
+                height=200,
+                scale=1,
+                scale_y=1,
+                device_scale_factor=1,
+                viewport_y_offset=index * 200,
+                source_y_offset=index * 200,
+                overlap_px=0,
+                top_overlap_sha256=None,
+                bottom_overlap_sha256=None,
+            )
+        )
     markdown = stitch_markdown(
         [f"# Résultats 🌍\n\nFirst quarter. {quote}", f"# Second quarter\n\n{quote}"],
-        tiles, job_id=job_id,
+        tiles,
+        job_id=job_id,
     ).markdown.replace("\n", "\r\n")
     first, second = markdown.index(quote), markdown.rindex(quote)
     assert first < second
@@ -812,10 +988,17 @@ def test_cite_repeated_occurrences_are_revision_bound(
     isolated_store.write_tiles(job_id=job_id, tiles=tiles)
     isolated_store.write_manifest(job_id=job_id, manifest={"url": url})
     isolated_store.write_markdown(job_id=job_id, content=markdown)
-    isolated_store.write_dom_overlay(job_id=job_id, overlay=[{
-        "text": quote, "viewport_y_offset": index * 200,
-        "css_box": {"x": 5, "y": index * 200 + 20, "width": 100, "height": 12},
-    } for index in range(2)])
+    isolated_store.write_dom_overlay(
+        job_id=job_id,
+        overlay=[
+            {
+                "text": quote,
+                "viewport_y_offset": index * 200,
+                "css_box": {"x": 5, "y": index * 200 + 20, "width": 100, "height": 12},
+            }
+            for index in range(2)
+        ],
+    )
     _publish_source_fixture(isolated_store, job_id)
     isolated_store.update_status(job_id=job_id, status="DONE")
     endpoint = f"/jobs/{job_id}/cite"
@@ -824,9 +1007,14 @@ def test_cite_repeated_occurrences_are_revision_bound(
     assert ambiguous.status_code == 409
     assert ambiguous.json()["detail"]["code"] == "ambiguous_span"
     for index, offset in enumerate((first, second)):
-        response = client.post(endpoint, json={
-            "span": quote, "start_char": offset, "markdown_sha256": digest.upper(),
-        })
+        response = client.post(
+            endpoint,
+            json={
+                "span": quote,
+                "start_char": offset,
+                "markdown_sha256": digest.upper(),
+            },
+        )
         assert response.status_code == 200, response.text
         citation = response.json()
         assert (citation["start_char"], citation["end_char"]) == (offset, offset + len(quote))
@@ -842,15 +1030,26 @@ def test_cite_repeated_occurrences_are_revision_bound(
     for offset in (-1, True, 1.5, str(first)):
         assert client.post(endpoint, json={"span": quote, "start_char": offset}).status_code == 422
     for revision in ("z" * 64, "a" * 63, 1):
-        assert client.post(endpoint, json={"span": quote, "markdown_sha256": revision}).status_code == 422
+        assert (
+            client.post(endpoint, json={"span": quote, "markdown_sha256": revision}).status_code
+            == 422
+        )
 
-    metadata = client.post(endpoint, json={
-        "span": tiles[1].sha256, "start_char": markdown.index(tiles[1].sha256),
-    })
+    metadata = client.post(
+        endpoint,
+        json={
+            "span": tiles[1].sha256,
+            "start_char": markdown.index(tiles[1].sha256),
+        },
+    )
     assert metadata.status_code == 409 and metadata.json()["detail"]["code"] == "source_unavailable"
-    cross_boundary = client.post(endpoint, json={
-        "span": markdown[first:second + len(quote)], "start_char": first,
-    })
+    cross_boundary = client.post(
+        endpoint,
+        json={
+            "span": markdown[first : second + len(quote)],
+            "start_char": first,
+        },
+    )
     assert cross_boundary.status_code == 409
     assert cross_boundary.json()["detail"]["code"] == "source_unavailable"
 
@@ -858,9 +1057,18 @@ def test_cite_repeated_occurrences_are_revision_bound(
     # public CLI/API continuation must retain that selection through citation.
     monkeypatch.setattr(mdwb_cli, "_client_ctx", lambda *a, **kw: nullcontext(client))
     runner = CliRunner()
-    search = runner.invoke(mdwb_cli.cli, [
-        "agent", "search", '"Revenue grew"', "--job-id", job_id, "--context-chars", "0",
-    ])
+    search = runner.invoke(
+        mdwb_cli.cli,
+        [
+            "agent",
+            "search",
+            '"Revenue grew"',
+            "--job-id",
+            job_id,
+            "--context-chars",
+            "0",
+        ],
+    )
     assert search.exit_code == 0, search.output
     found = json.loads(search.stdout)
     match = found["data"]["matches"][0]
@@ -875,10 +1083,14 @@ def test_cite_repeated_occurrences_are_revision_bound(
     repeated_values = [value for value in values["values"] if value["text"] == "12%"]
     assert len(repeated_values) == 2
     for index, value in enumerate(repeated_values):
-        response = client.post(endpoint, json={
-            "span": value["text"], "start_char": value["start_char"],
-            "markdown_sha256": values["markdown_sha256"],
-        })
+        response = client.post(
+            endpoint,
+            json={
+                "span": value["text"],
+                "start_char": value["start_char"],
+                "markdown_sha256": values["markdown_sha256"],
+            },
+        )
         assert response.status_code == 200
         assert response.json()["tile_index"] == index
 
@@ -896,12 +1108,19 @@ def test_cite_repeated_occurrences_are_revision_bound(
     isolated_store.write_markdown(job_id=job_id, content=stitched)
     _publish_source_fixture(isolated_store, job_id)
     for span, index in (
-        ("An unfinished code example.", 0), ("Captured on second tile.", 1),
-        ("After the example.", 1), ("After another comment.", 1),
+        ("An unfinished code example.", 0),
+        ("Captured on second tile.", 1),
+        ("After the example.", 1),
+        ("After another comment.", 1),
     ):
-        response = client.post(endpoint, json={
-            "span": span, "start_char": stitched.index(span), "markdown_sha256": stitched_digest,
-        })
+        response = client.post(
+            endpoint,
+            json={
+                "span": span,
+                "start_char": stitched.index(span),
+                "markdown_sha256": stitched_digest,
+            },
+        )
         assert response.status_code == 200, response.text
         citation = response.json()
         assert citation["tile_index"] == index and citation["tile_sha256"] == tiles[index].sha256
@@ -910,10 +1129,10 @@ def test_cite_repeated_occurrences_are_revision_bound(
         found = runner.invoke(mdwb_cli.cli, ["agent", "find", job_id, span])
         assert found.exit_code == 0, found.output
         result = json.loads(found.stdout)
-        match, = result["data"]["matches"]
+        (match,) = result["data"]["matches"]
         assert match["tile_index"] == index and match["start_char"] == stitched.index(span)
         assert tiles[index].sha256 not in match["context"]
-        cite, = (args for args in map(shlex.split, result["next_actions"]) if args[2] == "cite")
+        (cite,) = (args for args in map(shlex.split, result["next_actions"]) if args[2] == "cite")
         selected = runner.invoke(mdwb_cli.cli, cite[1:])
         # These lines have a verified PNG but no corresponding DOM element.
         assert selected.exit_code == 2, selected.output
@@ -924,7 +1143,9 @@ def test_cite_repeated_occurrences_are_revision_bound(
     # Legacy captures can have a real marker inside an open fence. Inline
     # code still crosses tiles this way. Retain the original, ambiguous bytes
     # so this test also exercises old captures after the stitcher changes.
-    first_marker, second_marker = (line for line in markdown.splitlines() if line.startswith("<!-- source:"))
+    first_marker, second_marker = (
+        line for line in markdown.splitlines() if line.startswith("<!-- source:")
+    )
     for opening, closing in (("```html", "```"), ("`", "`")):
         chunks = code_chunks(opening, closing)
         crossed = "\n\n".join((first_marker, chunks[0], second_marker, chunks[1]))
@@ -938,16 +1159,20 @@ def test_cite_repeated_occurrences_are_revision_bound(
         isolated_store.write_markdown(job_id=job_id, content=crossed)
         _publish_source_fixture(isolated_store, job_id)
         for span in ("Captured on second tile.", "After the example.", "After another comment."):
-            refused = client.post(endpoint, json={
-                "span": span, "start_char": crossed.index(span),
-                "markdown_sha256": hashlib.sha256(crossed.encode()).hexdigest(),
-            })
+            refused = client.post(
+                endpoint,
+                json={
+                    "span": span,
+                    "start_char": crossed.index(span),
+                    "markdown_sha256": hashlib.sha256(crossed.encode()).hexdigest(),
+                },
+            )
             assert refused.status_code == 409, refused.text
             assert refused.json()["detail"]["code"] == "source_unavailable"
             found = runner.invoke(mdwb_cli.cli, ["agent", "find", job_id, span])
             assert found.exit_code == 0, found.output
             result = json.loads(found.stdout)
-            match, = result["data"]["matches"]
+            (match,) = result["data"]["matches"]
             assert match["tile_index"] is None and match["start_char"] == crossed.index(span)
             assert tiles[1].sha256 not in match["context"]
             assert not any(shlex.split(cmd)[2] == "cite" for cmd in result["next_actions"])
@@ -958,9 +1183,14 @@ def test_cite_repeated_occurrences_are_revision_bound(
 
     isolated_store.write_markdown(job_id=job_id, content="A revised introduction.\r\n" + markdown)
     _publish_source_fixture(isolated_store, job_id)
-    stale = client.post(endpoint, json={
-        "span": quote, "start_char": first, "markdown_sha256": digest,
-    })
+    stale = client.post(
+        endpoint,
+        json={
+            "span": quote,
+            "start_char": first,
+            "markdown_sha256": digest,
+        },
+    )
     assert stale.status_code == 409 and stale.json()["detail"]["code"] == "stale_capture"
     stale_cli = runner.invoke(mdwb_cli.cli, command[1:])
     assert stale_cli.exit_code == 1
@@ -968,36 +1198,58 @@ def test_cite_repeated_occurrences_are_revision_bound(
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
-@pytest.mark.parametrize("fence,close", [
-    ("```html", "```"), ("~~~html", "~~~~"), ("   ````html", "   ````"),
-])
+@pytest.mark.parametrize(
+    "fence,close",
+    [
+        ("```html", "```"),
+        ("~~~html", "~~~~"),
+        ("   ````html", "   ````"),
+    ],
+)
 def test_citation_ignores_literal_source_and_appendix_markers_in_fences(newline, fence, close):
     from app.citations import CitationError, _locate_span
 
     digest = "a" * 64
     real = f"<!-- source: tile_0, sha256={digest} -->"
     fake = f"<!-- source: tile_99, sha256={'b' * 64} -->"
-    markdown = newline.join([
-        real, "", fence, fake, "## Links Appendix", "<!-- links-appendix: example -->",
-        "[example](https://example.org/code)", close, "", "Actual captured prose.",
-        "## Links Appendix", "<!-- links-appendix: total=1 -->", "Generated only.",
-    ])
+    markdown = newline.join(
+        [
+            real,
+            "",
+            fence,
+            fake,
+            "## Links Appendix",
+            "<!-- links-appendix: example -->",
+            "[example](https://example.org/code)",
+            close,
+            "",
+            "Actual captured prose.",
+            "## Links Appendix",
+            "<!-- links-appendix: total=1 -->",
+            "Generated only.",
+        ]
+    )
     for text in (fake, "https://example.org/code", "Actual captured prose."):
         assert _locate_span(markdown, text)[:3] == (markdown.index(text), 0, digest)
         assert _locate_span(markdown, text, start_char=markdown.index(text))[:3] == (
-            markdown.index(text), 0, digest,
+            markdown.index(text),
+            0,
+            digest,
         )
     with pytest.raises(CitationError) as absent:
         _locate_span(markdown, "Generated only.")
     assert absent.value.code == "span_not_found"
 
 
-@pytest.mark.parametrize("body", [
-    "```html\n{fake}\n~~~\nStill literal.\n",
-    "````html\n```\n{fake}\nStill literal.\n",
-    "`{fake}`\n\nStill literal.\n",
-    "    {fake}\n\nStill literal.\n",
-])
+@pytest.mark.parametrize(
+    "body",
+    [
+        "```html\n{fake}\n~~~\nStill literal.\n",
+        "````html\n```\n{fake}\nStill literal.\n",
+        "`{fake}`\n\nStill literal.\n",
+        "    {fake}\n\nStill literal.\n",
+    ],
+)
 def test_citation_code_examples_do_not_replace_real_provenance(body):
     from app.citations import _locate_span
 
@@ -1008,18 +1260,21 @@ def test_citation_code_examples_do_not_replace_real_provenance(body):
     assert _locate_span(markdown, fake)[1:3] == (0, digest)
 
 
-@pytest.mark.parametrize("body,hidden", [
-    ("[Visible label](https://example.org/(group)/hiddenfact)", "hiddenfact"),
-    (r"[Visible label](https://example.org/a\)hiddenfact)", "hiddenfact"),
-    ('[Visible label](https://example.org "a (nested) hiddentitle")', "hiddentitle"),
-    ('[Visible label](<https://example.org/(a)/hiddenfact>)', "hiddenfact"),
-    ('[Visible label](https://example.org/a`b`hiddenfact)', "hiddenfact"),
-    ('[Visible label](https://example.org "a `code` hiddentitle")', "hiddentitle"),
-    ("[Visible label][ref]\n\n[ref]: https://example.org/hiddenfact", "hiddenfact"),
-    ('[Visible label][ref]\n\n[ref]:\n  <https://example.org>\n  "hiddentitle"', "hiddentitle"),
-    ("> [Visible label][ref]\n>\n> [ref]: https://example.org/hiddenfact", "hiddenfact"),
-    ("- [Visible label][ref]\n\n  [ref]: https://example.org/hiddenfact", "hiddenfact"),
-])
+@pytest.mark.parametrize(
+    "body,hidden",
+    [
+        ("[Visible label](https://example.org/(group)/hiddenfact)", "hiddenfact"),
+        (r"[Visible label](https://example.org/a\)hiddenfact)", "hiddenfact"),
+        ('[Visible label](https://example.org "a (nested) hiddentitle")', "hiddentitle"),
+        ("[Visible label](<https://example.org/(a)/hiddenfact>)", "hiddenfact"),
+        ("[Visible label](https://example.org/a`b`hiddenfact)", "hiddenfact"),
+        ('[Visible label](https://example.org "a `code` hiddentitle")', "hiddentitle"),
+        ("[Visible label][ref]\n\n[ref]: https://example.org/hiddenfact", "hiddenfact"),
+        ('[Visible label][ref]\n\n[ref]:\n  <https://example.org>\n  "hiddentitle"', "hiddentitle"),
+        ("> [Visible label][ref]\n>\n> [ref]: https://example.org/hiddenfact", "hiddenfact"),
+        ("- [Visible label][ref]\n\n  [ref]: https://example.org/hiddenfact", "hiddenfact"),
+    ],
+)
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
 def test_citation_does_not_treat_link_metadata_as_visible_source(body, hidden, newline):
     from app.citations import CitationError, _locate_span
@@ -1031,7 +1286,9 @@ def test_citation_does_not_treat_link_metadata_as_visible_source(body, hidden, n
             _locate_span(markdown, hidden, start_char=offset)
         assert refused.value.code in {"source_unavailable", "span_not_found"}
     assert _locate_span(markdown, "Visible label")[:3] == (
-        markdown.index("Visible label"), 0, digest,
+        markdown.index("Visible label"),
+        0,
+        digest,
     )
     # The same bytes printed as code are actual visible evidence.
     literal = f"<!-- source: tile_0, sha256={digest} -->\n\n~~~~markdown\n{body}\n~~~~\n"
@@ -1050,17 +1307,20 @@ def test_visible_citation_is_not_ambiguous_with_an_invisible_link_destination():
     assert _locate_span(markdown, "needle")[:3] == (markdown.rindex("needle"), 0, digest)
 
 
-@pytest.mark.parametrize("body", [
-    "    [label](https://example.org/literalfact)\n    [ref]: https://example.org/other\n",
-    "\t[label](https://example.org/literalfact)\n",
-    "> ```markdown\n> [label](https://example.org/literalfact)\n> ```\n",
-    "- ```markdown\n  [label](https://example.org/literalfact)\n  ```\n",
-    ">     [label](https://example.org/literalfact)\n",
-    "`[label](https://example.org/literalfact)`\n",
-    "[label](https://example.org/literalfact\n",
-    r"\[label](https://example.org/literalfact)",
-    "A paragraph.\n[ref]: https://example.org/literalfact\n",
-])
+@pytest.mark.parametrize(
+    "body",
+    [
+        "    [label](https://example.org/literalfact)\n    [ref]: https://example.org/other\n",
+        "\t[label](https://example.org/literalfact)\n",
+        "> ```markdown\n> [label](https://example.org/literalfact)\n> ```\n",
+        "- ```markdown\n  [label](https://example.org/literalfact)\n  ```\n",
+        ">     [label](https://example.org/literalfact)\n",
+        "`[label](https://example.org/literalfact)`\n",
+        "[label](https://example.org/literalfact\n",
+        r"\[label](https://example.org/literalfact)",
+        "A paragraph.\n[ref]: https://example.org/literalfact\n",
+    ],
+)
 def test_citation_preserves_visible_link_syntax_in_code_and_invalid_markdown(body):
     from app.citations import _locate_span
 
@@ -1189,16 +1449,22 @@ def test_parse_markdown_sections_anchor_slug() -> None:
     assert sections[0]["anchor"] == "hello-world"
 
 
-@pytest.mark.parametrize("example", [
-    "```markdown\n# False heading\n<!-- source: tile_9999, example -->\n[literal](https://example.com/literal)\n```\n",
-    "    # False heading\n    <!-- source: tile_9999, example -->\n    [literal](https://example.com/literal)\n",
-    "> ```markdown\n> # False heading\n> <!-- source: tile_9999, example -->\n> [literal](https://example.com/literal)\n> ```\n",
-    "- Example:\n\n  ```markdown\n  # False heading\n  <!-- source: tile_9999, example -->\n  [literal](https://example.com/literal)\n  ```\n",
-    "`# False heading\n<!-- source: tile_9999, example -->\n[literal](https://example.com/literal)`\n",
-    '[entry](https://example.com "title\n# False heading\n<!-- source: tile_9999, example -->\n[literal](https://example.com/literal)\n")\n',
-], ids=["fenced", "indented", "blockquote", "list", "multiline-inline", "link-title"])
+@pytest.mark.parametrize(
+    "example",
+    [
+        "```markdown\n# False heading\n<!-- source: tile_9999, example -->\n[literal](https://example.com/literal)\n```\n",
+        "    # False heading\n    <!-- source: tile_9999, example -->\n    [literal](https://example.com/literal)\n",
+        "> ```markdown\n> # False heading\n> <!-- source: tile_9999, example -->\n> [literal](https://example.com/literal)\n> ```\n",
+        "- Example:\n\n  ```markdown\n  # False heading\n  <!-- source: tile_9999, example -->\n  [literal](https://example.com/literal)\n  ```\n",
+        "`# False heading\n<!-- source: tile_9999, example -->\n[literal](https://example.com/literal)`\n",
+        '[entry](https://example.com "title\n# False heading\n<!-- source: tile_9999, example -->\n[literal](https://example.com/literal)\n")\n',
+    ],
+    ids=["fenced", "indented", "blockquote", "list", "multiline-inline", "link-title"],
+)
 def test_public_sections_ignore_code_headings_and_preserve_real_provenance(
-    client: TestClient, isolated_store, example: str,
+    client: TestClient,
+    isolated_store,
+    example: str,
 ) -> None:
     from datetime import datetime, timezone
 
@@ -1207,14 +1473,15 @@ def test_public_sections_ignore_code_headings_and_preserve_real_provenance(
         "Preamble stays outside the sections API.\n\n"
         "```markdown\n# Preamble example\n```\n\n"
         "<!-- source: tile_0001, example -->\n# Guide\n"
-        "Read [manual](https://example.com/manual \"Reference\").\n\n"
-        + example + "\n"
+        'Read [manual](https://example.com/manual "Reference").\n\n' + example + "\n"
         "<!-- source: tile_0002, example -->\n## Next Steps\nReal instructions.\n"
         "\n## Links Appendix\n<!-- links-appendix: generated -->\n"
         "- [Generated link](https://example.com/generated)\n"
     )
     isolated_store.allocate_run(
-        job_id=job_id, url="https://example.com/guide", started_at=datetime.now(timezone.utc),
+        job_id=job_id,
+        url="https://example.com/guide",
+        started_at=datetime.now(timezone.utc),
     )
     isolated_store.write_markdown(job_id=job_id, content=markdown)
     isolated_store.write_manifest(job_id=job_id, manifest={"url": "https://example.com/guide"})
@@ -1224,7 +1491,8 @@ def test_public_sections_ignore_code_headings_and_preserve_real_provenance(
     assert response.status_code == 200, response.text
     sections = response.json()["sections"]
     assert [(section["level"], section["heading"], section["anchor"]) for section in sections] == [
-        (1, "Guide", "guide"), (2, "Next Steps", "next-steps"),
+        (1, "Guide", "guide"),
+        (2, "Next Steps", "next-steps"),
     ]
     assert [section["tile_indices"] for section in sections] == [[1], [2]]
     body = sections[0]["body"]
@@ -1233,7 +1501,10 @@ def test_public_sections_ignore_code_headings_and_preserve_real_provenance(
     assert "Preamble stays" not in body and "Generated link" not in sections[1]["body"]
     navigation = client.get(f"/jobs/{job_id}/sections")
     assert navigation.status_code == 200, navigation.text
-    assert [section["anchor"] for section in navigation.json()["sections"]] == ["guide", "next-steps"]
+    assert [section["anchor"] for section in navigation.json()["sections"]] == [
+        "guide",
+        "next-steps",
+    ]
     heading = client.get(f"/jobs/{job_id}/headings/Guide")
     assert heading.status_code == 200, heading.text
     assert heading.json()["body"] == body
@@ -1489,13 +1760,13 @@ def test_api_key_auth_enforced_when_required(
     assert resp_header.status_code == 200
     assert "X-RateLimit-Limit" in resp_header.headers
 
-    resp_bearer = client.get(
-        "/jobs", headers={"Authorization": f"Bearer {plaintext_valid}"}
-    )
+    resp_bearer = client.get("/jobs", headers={"Authorization": f"Bearer {plaintext_valid}"})
     assert resp_bearer.status_code == 200
 
     # Custom API_KEY_HEADER also works
-    monkeypatch.setattr(main, "settings", replace(secured_settings, API_KEY_HEADER="X-Custom-Token"))
+    monkeypatch.setattr(
+        main, "settings", replace(secured_settings, API_KEY_HEADER="X-Custom-Token")
+    )
     assert client.get("/jobs", headers={"X-API-Key": plaintext_valid}).status_code == 401
     resp_custom = client.get("/jobs", headers={"X-Custom-Token": plaintext_valid})
     assert resp_custom.status_code == 200
@@ -1517,8 +1788,12 @@ def test_multi_tenant_owner_isolation_across_jobs_and_cache(
     now = datetime.now(UTC)
     with grant_capture(isolated_store, secured_settings, alice_key, "job_alice_1") as alice_owner:
         isolated_store.allocate_run(
-            job_id="job_alice_1", url="https://example.com/secret-a", started_at=now,
-            profile_id="work", cache_key="shared-cache-key", tags=["alice-tag"],
+            job_id="job_alice_1",
+            url="https://example.com/secret-a",
+            started_at=now,
+            profile_id="work",
+            cache_key="shared-cache-key",
+            tags=["alice-tag"],
         )
     isolated_store.write_markdown(
         job_id="job_alice_1", content="# Alice Secret Heading\n\nAlice confidential body."
@@ -1535,8 +1810,11 @@ def test_multi_tenant_owner_isolation_across_jobs_and_cache(
 
     with grant_capture(isolated_store, secured_settings, bob_key, "job_bob_1") as bob_owner:
         isolated_store.allocate_run(
-            job_id="job_bob_1", url="https://example.com/secret-b", started_at=now,
-            profile_id="work", tags=["bob-tag"],
+            job_id="job_bob_1",
+            url="https://example.com/secret-b",
+            started_at=now,
+            profile_id="work",
+            tags=["bob-tag"],
         )
     isolated_store.write_markdown(job_id="job_bob_1", content="# Bob Heading\n\nBob body.")
     isolated_store.write_manifest(
@@ -2489,8 +2767,19 @@ const context = vm.createContext({
 
     def run(selected_value: str, profile: str = ""):
         result = subprocess.run(
-            [node_bin, "--experimental-vm-modules", "-e", node_script, str(app_js), selected_value, profile],
-            check=True, capture_output=True, text=True, timeout=15,
+            [
+                node_bin,
+                "--experimental-vm-modules",
+                "-e",
+                node_script,
+                str(app_js),
+                selected_value,
+                profile,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
         )
         return json.loads(result.stdout)
 
@@ -2498,7 +2787,9 @@ const context = vm.createContext({
 
 
 @pytest.mark.parametrize("policy", [None, "luna", "haiku", "hydrogen", "focr", "tesseract"])
-def test_frontend_capture_policy_submission_matches_public_schema(policy, run_stream_controls_in_node):
+def test_frontend_capture_policy_submission_matches_public_schema(
+    policy, run_stream_controls_in_node
+):
     from pathlib import Path
 
     from bs4 import BeautifulSoup
@@ -2506,7 +2797,9 @@ def test_frontend_capture_policy_submission_matches_public_schema(policy, run_st
     from app.schemas import JobCreateRequest
 
     html = Path(__file__).resolve().parents[1] / "web" / "index.html"
-    selector = BeautifulSoup(html.read_text(encoding="utf-8"), "html.parser").select_one("#ocr-policy")
+    selector = BeautifulSoup(html.read_text(encoding="utf-8"), "html.parser").select_one(
+        "#ocr-policy"
+    )
     assert selector is not None
     options = selector.select("option")
     selected = [option for option in options if option.has_attr("selected")]
@@ -2517,15 +2810,16 @@ def test_frontend_capture_policy_submission_matches_public_schema(policy, run_st
 
     payload = run_stream_controls_in_node(policy if policy is not None else selected[0]["value"])
     validated = JobCreateRequest.model_validate(payload)
-    assert payload == {"url": "https://example.com/article", **({"ocr_policy": policy} if policy else {})}
+    assert payload == {
+        "url": "https://example.com/article",
+        **({"ocr_policy": policy} if policy else {}),
+    }
     assert validated.ocr_policy == policy and validated.profile_id is None
 
 
 def test_frontend_named_default_profile_is_in_capture_payload(run_stream_controls_in_node):
     payload = run_stream_controls_in_node("", "default")
     assert payload == {"url": "https://example.com/article", "profile_id": "default"}
-
-
 
 
 def test_markdown_preview_is_durable_ordered_private_and_never_a_final_result(
@@ -2558,21 +2852,31 @@ def test_markdown_preview_is_durable_ordered_private_and_never_a_final_result(
 
     snapshot("OCR_WAITING")
     append("markdown-reset", {"generation": "first", "total_tiles": 2})
-    append("markdown-chunk", {
-        "generation": "first", "index": 1, "tile_index": 8,
-        "source_sha256": "b" * 64, "markdown": "Second tile.",
-    })
-    append("markdown-chunk", {
-        "generation": "first", "index": 0, "tile_index": 7,
-        "source_sha256": "a" * 64, "markdown": "First tile.",
-    })
+    append(
+        "markdown-chunk",
+        {
+            "generation": "first",
+            "index": 1,
+            "tile_index": 8,
+            "source_sha256": "b" * 64,
+            "markdown": "Second tile.",
+        },
+    )
+    append(
+        "markdown-chunk",
+        {
+            "generation": "first",
+            "index": 0,
+            "tile_index": 7,
+            "source_sha256": "a" * 64,
+            "markdown": "First tile.",
+        },
+    )
     # Move the preview outside the normal 500-event replay page.
     for _ in range(501):
         snapshot("OCR_WAITING")
     assert client.get(f"/jobs/{job_id}/preview").status_code == 401
-    assert client.get(
-        f"/jobs/{job_id}/preview", headers={"X-API-Key": bob}
-    ).status_code == 404
+    assert client.get(f"/jobs/{job_id}/preview", headers={"X-API-Key": bob}).status_code == 404
     client.headers["X-API-Key"] = alice
     preview = client.get(f"/jobs/{job_id}/preview")
     assert preview.status_code == 200 and "no-store" in preview.headers["Cache-Control"]
@@ -2581,13 +2885,12 @@ def test_markdown_preview_is_durable_ordered_private_and_never_a_final_result(
     assert [chunk["tile_index"] for chunk in payload["chunks"]] == [7, 8]
     assert payload["chunks"][0]["source_sha256"] == "a" * 64
     assert payload["incomplete"] is True and payload["final_url"] is None
-    assert client.get(
-        f"/jobs/{job_id}/preview", params={"after": payload["sequence"]}
-    ).status_code == 204
+    assert (
+        client.get(f"/jobs/{job_id}/preview", params={"after": payload["sequence"]}).status_code
+        == 204
+    )
     assert client.get(f"/jobs/{job_id}/result.md").status_code == 404
-    assert client.post(
-        f"/jobs/{job_id}/exports", json={"format": "html"}
-    ).status_code == 409
+    assert client.post(f"/jobs/{job_id}/exports", json={"format": "html"}).status_code == 409
 
     # A fresh API/Store process can rebuild the projection without manager RAM.
     from app import main
@@ -2598,10 +2901,16 @@ def test_markdown_preview_is_durable_ordered_private_and_never_a_final_result(
     assert client.get(f"/jobs/{job_id}/preview").json() == payload
 
     append("markdown-reset", {"generation": "replacement", "total_tiles": 2})
-    append("markdown-chunk", {
-        "generation": "replacement", "index": 0, "tile_index": 7,
-        "source_sha256": "a" * 64, "markdown": "Retried text.",
-    })
+    append(
+        "markdown-chunk",
+        {
+            "generation": "replacement",
+            "index": 0,
+            "tile_index": 7,
+            "source_sha256": "a" * 64,
+            "markdown": "Retried text.",
+        },
+    )
     replaced = client.get(f"/jobs/{job_id}/preview").json()
     assert replaced["markdown"] == "Retried text." and replaced["completed_tiles"] == 1
     isolated_store.update_status(job_id=job_id, status="CANCELLED")
@@ -2621,14 +2930,18 @@ def test_markdown_preview_bounds_unicode_and_page_count(client, isolated_store):
         job_id=job_id, url="https://example.com/long", started_at=datetime.now(timezone.utc)
     )
     isolated_store.append_job_event(
-        job_id=job_id, owner=None, entry={
+        job_id=job_id,
+        owner=None,
+        entry={
             "event": "markdown-reset",
             "data": {"generation": "long", "total_tiles": PREVIEW_TILE_LIMIT + 10},
         },
     )
     for index in range(PREVIEW_TILE_LIMIT + 10):
         isolated_store.append_job_event(
-            job_id=job_id, owner=None, entry={
+            job_id=job_id,
+            owner=None,
+            entry={
                 "event": "markdown-chunk",
                 "data": {"generation": "long", "index": index, "markdown": "界" * 4000},
             },
@@ -2864,7 +3177,10 @@ exercisePreviewUi(
 """
     result = subprocess.run(
         [node_bin, "-e", script, str(web_root)],
-        check=True, capture_output=True, text=True, timeout=15,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
     )
     assert len(json.loads(result.stdout)) == 22
 
@@ -2891,9 +3207,11 @@ def test_cli_retrieval_modes_and_partial_indexes_use_actual_api(
     crawl_id = "billing-crawl"
     url = "https://example.com/billing"
     journal.create(
-        crawl_id=crawl_id, owner=owner,
+        crawl_id=crawl_id,
+        owner=owner,
         config={"seed_url": url, "max_pages": 1, "max_depth": 0, "max_concurrency": 1},
-        options={}, limit=32,
+        options={},
+        limit=32,
     )
     page = journal.activate_page(crawl_id, url, owner=owner)
     assert page is not None and page.job_id is not None
@@ -2901,7 +3219,9 @@ def test_cli_retrieval_modes_and_partial_indexes_use_actual_api(
     markdown = "# Pricing\nMonthly subscription cost, invoice billing and enterprise quota tiers.\n"
     with grant_capture(isolated_store, secured_settings, key, job_id):
         isolated_store.allocate_run(
-            job_id=job_id, url=url, started_at=datetime.now(timezone.utc),
+            job_id=job_id,
+            url=url,
+            started_at=datetime.now(timezone.utc),
             tags=["research"],
         )
         isolated_store.write_markdown(job_id=job_id, content=markdown)
@@ -2914,19 +3234,43 @@ def test_cli_retrieval_modes_and_partial_indexes_use_actual_api(
     runner = CliRunner()
     query = "tariff fee payment plan"
     for mode in ("vector", "hybrid"):
-        output = runner.invoke(mdwb_cli.cli, [
-            "search", query, "--mode", mode, "--model", "hash-bucket-v1",
-            "--crawl-id", crawl_id, "--job-id", job_id, "--tag", "research", "--json",
-        ])
+        output = runner.invoke(
+            mdwb_cli.cli,
+            [
+                "search",
+                query,
+                "--mode",
+                mode,
+                "--model",
+                "hash-bucket-v1",
+                "--crawl-id",
+                crawl_id,
+                "--job-id",
+                job_id,
+                "--tag",
+                "research",
+                "--json",
+            ],
+        )
         assert output.exit_code == 0, output.output
         data = json.loads(output.stdout)
         assert data["mode"] == mode and data["returned"] == 1
         hit = data["matches"][0]
         assert hit["job_id"] == job_id and hit["vector_rank"] == 1
-        assert markdown[hit["match_start"]:hit["match_end"]] == hit["quote"]
-    pretty = runner.invoke(mdwb_cli.cli, [
-        "search", query, "--mode", "vector", "--crawl-id", crawl_id, "--url-contains", "/billing",
-    ])
+        assert markdown[hit["match_start"] : hit["match_end"]] == hit["quote"]
+    pretty = runner.invoke(
+        mdwb_cli.cli,
+        [
+            "search",
+            query,
+            "--mode",
+            "vector",
+            "--crawl-id",
+            crawl_id,
+            "--url-contains",
+            "/billing",
+        ],
+    )
     assert pretty.exit_code == 0 and "subscription" in pretty.output
     unknown = runner.invoke(mdwb_cli.cli, ["search", query, "--mode", "unknown"])
     assert unknown.exit_code == 2 and "Invalid search" in unknown.output
@@ -2938,10 +3282,25 @@ def test_cli_retrieval_modes_and_partial_indexes_use_actual_api(
             "DELETE FROM section_embedding_sources WHERE run_id = ?", (job_id,)
         )
         session.commit()
-    partial = runner.invoke(mdwb_cli.cli, [
-        "agent", "search", "subscription", "--mode", "hybrid", "--job-id", job_id,
-        "--crawl-id", crawl_id, "--tag", "research", "--url-contains", "/billing", "--json",
-    ])
+    partial = runner.invoke(
+        mdwb_cli.cli,
+        [
+            "agent",
+            "search",
+            "subscription",
+            "--mode",
+            "hybrid",
+            "--job-id",
+            job_id,
+            "--crawl-id",
+            crawl_id,
+            "--tag",
+            "research",
+            "--url-contains",
+            "/billing",
+            "--json",
+        ],
+    )
     assert partial.exit_code == 2, partial.output
     result = json.loads(partial.stdout)
     assert result["ok"] is True and result["status"] == "partial"
@@ -2960,9 +3319,17 @@ def test_cli_retrieval_modes_and_partial_indexes_use_actual_api(
         resumed_data = json.loads(resumed.stdout)["data"]
         assert resumed_data["returned"] == 1 and resumed_data["matches"][0]["job_id"] == job_id
         match = resumed_data["matches"][0]
-        assert markdown[match["match_start"]:match["match_end"]] == match["quote"]
-    invalid = runner.invoke(mdwb_cli.cli, [
-        "agent", "search", query, "--mode", "unknown", "--json",
-    ])
+        assert markdown[match["match_start"] : match["match_end"]] == match["quote"]
+    invalid = runner.invoke(
+        mdwb_cli.cli,
+        [
+            "agent",
+            "search",
+            query,
+            "--mode",
+            "unknown",
+            "--json",
+        ],
+    )
     assert invalid.exit_code == 1
     assert json.loads(invalid.stdout)["diagnostics"]["error"]["code"] == "invalid_request"

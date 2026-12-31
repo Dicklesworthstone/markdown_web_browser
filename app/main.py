@@ -35,8 +35,13 @@ from prometheus_fastapi_instrumentator import Instrumentator
 
 from app import metrics
 from app.citations import (
-    CitationError, PublishedArticleSource, SpanCitation, cite_span, consume_published_article,
-    _source_evidence, strip_markdown_comments,
+    CitationError,
+    PublishedArticleSource,
+    SpanCitation,
+    cite_span,
+    consume_published_article,
+    _source_evidence,
+    strip_markdown_comments,
 )
 from app.auth import AUTH_CONTEXT, authenticate, current_owner, owns_resource
 from app.comparison import ComparisonCapture, compare_captures
@@ -46,11 +51,24 @@ from app.crawler import CrawlStatus, get_crawler
 from app.crawl_store import CrawlNotFoundError, CrawlResumeError
 from app.crawl_export import CrawlExportDownload, CrawlExportError, export_crawl
 from app.dom_links import (
-    _http_source_url, blend_dom_with_ocr, demo_dom_links, demo_ocr_links, is_hash_route,
-    serialize_links, source_identity,
+    _http_source_url,
+    blend_dom_with_ocr,
+    demo_dom_links,
+    demo_ocr_links,
+    is_hash_route,
+    serialize_links,
+    source_identity,
 )
 from app.egress import validate_network_url
-from app.extraction import TextExtraction, extract_code_page, extract_markdown, extract_source_todos, extract_table_page, extract_value_page, summarize_source
+from app.extraction import (
+    TextExtraction,
+    extract_code_page,
+    extract_markdown,
+    extract_source_todos,
+    extract_table_page,
+    extract_value_page,
+    summarize_source,
+)
 from app.profiles import (
     MAX_PROFILE_STATE_BYTES,
     ProfileError,
@@ -184,11 +202,23 @@ from app.schemas import (
 from app import bundled_path
 from app.settings import settings
 from app.store import (
-    BundleNotReadyError, CaptureAdmissionConflict, CaptureAdmissionGone, RunPaths, build_store,
+    BundleNotReadyError,
+    CaptureAdmissionConflict,
+    CaptureAdmissionGone,
+    RunPaths,
+    build_store,
     WebhookRegistrationUnavailableError,
-    MAX_SEARCH_WINDOW, SearchCursorError, SearchPage,
+    MAX_SEARCH_WINDOW,
+    SearchCursorError,
+    SearchPage,
 )
-from app.retrieval import RetrievalRequest, RetrievalResponse, find_occurrences, read_article_page, retrieve
+from app.retrieval import (
+    RetrievalRequest,
+    RetrievalResponse,
+    find_occurrences,
+    read_article_page,
+    retrieve,
+)
 from app.warning_log import summarize_dom_assists
 
 WEB_ROOT = bundled_path("web")
@@ -390,9 +420,12 @@ async def event_journal_unavailable(request: Request, exc: EventPersistenceError
 
 
 @app.exception_handler(CaptureAdmissionConflict)
-async def capture_admission_conflict(request: Request, exc: CaptureAdmissionConflict) -> JSONResponse:
+async def capture_admission_conflict(
+    request: Request, exc: CaptureAdmissionConflict
+) -> JSONResponse:
     return JSONResponse(
-        status_code=409, headers={"Cache-Control": "private, no-store"},
+        status_code=409,
+        headers={"Cache-Control": "private, no-store"},
         content={"detail": {"code": "idempotency-key-conflict", "message": str(exc)}},
     )
 
@@ -400,7 +433,8 @@ async def capture_admission_conflict(request: Request, exc: CaptureAdmissionConf
 @app.exception_handler(CaptureAdmissionGone)
 async def capture_admission_gone(request: Request, exc: CaptureAdmissionGone) -> JSONResponse:
     return JSONResponse(
-        status_code=410, headers={"Cache-Control": "private, no-store"},
+        status_code=410,
+        headers={"Cache-Control": "private, no-store"},
         content={"detail": {"code": "idempotency-result-unavailable", "message": str(exc)}},
     )
 
@@ -473,11 +507,15 @@ async def access_control(request: Request, call_next):
                 )
                 and bool(request.headers.getlist("Idempotency-Key"))
             )
-            if resource is not None and not keyed_continuation and not await asyncio.to_thread(
-                owns_resource,
-                store,
-                resource,
-                context.owner_key,
+            if (
+                resource is not None
+                and not keyed_continuation
+                and not await asyncio.to_thread(
+                    owns_resource,
+                    store,
+                    resource,
+                    context.owner_key,
+                )
             ):
                 return JSONResponse({"detail": "Resource not found"}, status_code=404)
             # Demo routes expose fixtures, never a tenant's artifacts.
@@ -537,26 +575,44 @@ async def browser_profile(profile_id: str, response: Response) -> dict[str, Any]
     return asdict(profile)
 
 
-@app.put("/profiles/{profile_id}", openapi_extra={
-    "requestBody": {
-        "required": True,
-        "content": {"application/json": {"schema": {
-            "type": "object",
-            "required": ["storage_state"],
-            "additionalProperties": False,
-            "properties": {
-                "storage_state": {"type": "object", "description": "Playwright storage state; at most 2 MiB."},
-                "expected_revision": {
-                    "anyOf": [{"type": "string", "pattern": "^[0-9a-f]{64}$"}, {"type": "null"}],
-                    "description": "Omit to create; use the current revision to replace existing state.",
-                },
+@app.put(
+    "/profiles/{profile_id}",
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["storage_state"],
+                        "additionalProperties": False,
+                        "properties": {
+                            "storage_state": {
+                                "type": "object",
+                                "description": "Playwright storage state; at most 2 MiB.",
+                            },
+                            "expected_revision": {
+                                "anyOf": [
+                                    {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                                    {"type": "null"},
+                                ],
+                                "description": "Omit to create; use the current revision to replace existing state.",
+                            },
+                        },
+                    }
+                }
             },
-        }}},
+        },
     },
-})
-async def browser_profile_import(profile_id: str, request: Request, response: Response) -> dict[str, Any]:
+)
+async def browser_profile_import(
+    profile_id: str, request: Request, response: Response
+) -> dict[str, Any]:
     """Import bounded credentials without echoing them in validation errors."""
-    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+    if (
+        request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        != "application/json"
+    ):
         raise HTTPException(status_code=415, detail="Use application/json for profile imports")
     body = bytearray()
     async for chunk in request.stream():
@@ -572,9 +628,13 @@ async def browser_profile_import(profile_id: str, request: Request, response: Re
         or set(payload) - {"storage_state", "expected_revision"}
         or not isinstance(payload.get("storage_state"), dict)
     ):
-        raise ProfileError("invalid_state", "Provide storage_state and an optional expected_revision.")
+        raise ProfileError(
+            "invalid_state", "Provide storage_state and an optional expected_revision."
+        )
     revision = payload.get("expected_revision")
-    if revision is not None and (not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision)):
+    if revision is not None and (
+        not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision)
+    ):
         raise ProfileError("invalid_state", "expected_revision must be a SHA-256 revision or null.")
     profile = await _await_thread_write(
         import_profile,
@@ -1131,11 +1191,15 @@ async def create_job(request: JobSubmissionRequest, http_request: Request) -> Jo
 
 
 @app.post(
-    "/jobs/import", response_model=BundleImportResponse, status_code=status.HTTP_201_CREATED,
-    openapi_extra={"requestBody": {
-        "required": True,
-        "content": {"application/zstd": {"schema": {"type": "string", "format": "binary"}}},
-    }},
+    "/jobs/import",
+    response_model=BundleImportResponse,
+    status_code=status.HTTP_201_CREATED,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {"application/zstd": {"schema": {"type": "string", "format": "binary"}}},
+        }
+    },
 )
 async def import_capture_bundle(request: Request, response: Response) -> BundleImportResponse:
     """Restore a full capture archive without visiting its URL or running OCR."""
@@ -1145,24 +1209,41 @@ async def import_capture_bundle(request: Request, response: Response) -> BundleI
     media_type = request.headers.get("Content-Type", "").partition(";")[0].strip().lower()
     encoding = request.headers.get("Content-Encoding", "identity").strip().lower()
     if media_type not in {"application/zstd", "application/octet-stream"} or encoding != "identity":
-        raise HTTPException(status_code=415, detail={
-            "code": "bundle_media_type", "message": "Send a tar.zst archive as application/zstd or application/octet-stream.",
-        })
+        raise HTTPException(
+            status_code=415,
+            detail={
+                "code": "bundle_media_type",
+                "message": "Send a tar.zst archive as application/zstd or application/octet-stream.",
+            },
+        )
     lengths = request.headers.getlist("Content-Length")
     if len(lengths) > 1 or (lengths and re.fullmatch(r"[0-9]{1,12}", lengths[0]) is None):
-        raise HTTPException(status_code=400, detail={
-            "code": "bundle_invalid", "message": "Invalid upload length.",
-        })
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "bundle_invalid",
+                "message": "Invalid upload length.",
+            },
+        )
     declared = int(lengths[0]) if lengths else None
     if declared is not None and declared > MAX_BUNDLE_IMPORT_BYTES:
-        raise HTTPException(status_code=413, detail={
-            "code": "bundle_too_large", "message": "Capture archives may contain at most 128 MiB of compressed data.",
-        })
+        raise HTTPException(
+            status_code=413,
+            detail={
+                "code": "bundle_too_large",
+                "message": "Capture archives may contain at most 128 MiB of compressed data.",
+            },
+        )
     slots = _BUNDLE_IMPORT_SLOTS
     if not slots.acquire(blocking=False):
-        raise HTTPException(status_code=429, headers={"Retry-After": "1"}, detail={
-            "code": "import_capacity", "message": "Capture imports are busy; retry after another import finishes.",
-        })
+        raise HTTPException(
+            status_code=429,
+            headers={"Retry-After": "1"},
+            detail={
+                "code": "import_capacity",
+                "message": "Capture imports are busy; retry after another import finishes.",
+            },
+        )
     cancelled = Event()
     try:
         active_store = _active_store()
@@ -1177,15 +1258,27 @@ async def import_capture_bundle(request: Request, response: Response) -> BundleI
                     async for chunk in request.stream():
                         received += len(chunk)
                         if received > MAX_BUNDLE_IMPORT_BYTES:
-                            raise BundleImportError(413, "bundle_too_large", "Capture archive exceeds the compressed upload limit.")
+                            raise BundleImportError(
+                                413,
+                                "bundle_too_large",
+                                "Capture archive exceeds the compressed upload limit.",
+                            )
                         if chunk:
                             await _await_thread_write(partial(upload.write, chunk))
                 if not received or (declared is not None and received != declared):
-                    raise BundleImportError(400, "bundle_invalid", "The capture archive upload is empty or incomplete.")
-                worker = asyncio.create_task(asyncio.to_thread(
-                    import_bundle, active_store, bundle, owner=owner,
-                    idempotency_key=key, cancelled=cancelled,
-                ))
+                    raise BundleImportError(
+                        400, "bundle_invalid", "The capture archive upload is empty or incomplete."
+                    )
+                worker = asyncio.create_task(
+                    asyncio.to_thread(
+                        import_bundle,
+                        active_store,
+                        bundle,
+                        owner=owner,
+                        idempotency_key=key,
+                        cancelled=cancelled,
+                    )
+                )
                 try:
                     result = await asyncio.shield(worker)
                 except asyncio.CancelledError:
@@ -1205,20 +1298,34 @@ async def import_capture_bundle(request: Request, response: Response) -> BundleI
         response.headers["Cache-Control"] = "private, no-store"
         return receipt
     except BundleImportError as exc:
-        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc
+        raise HTTPException(
+            status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}
+        ) from exc
     except TimeoutError as exc:
         cancelled.set()
-        raise HTTPException(status_code=408, detail={
-            "code": "import_timeout", "message": "The import timed out. Retry the same archive and Idempotency-Key to recover any committed result.",
-        }) from exc
+        raise HTTPException(
+            status_code=408,
+            detail={
+                "code": "import_timeout",
+                "message": "The import timed out. Retry the same archive and Idempotency-Key to recover any committed result.",
+            },
+        ) from exc
     except ClientDisconnect as exc:
-        raise HTTPException(status_code=400, detail={
-            "code": "bundle_invalid", "message": "The archive upload was interrupted.",
-        }) from exc
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "bundle_invalid",
+                "message": "The archive upload was interrupted.",
+            },
+        ) from exc
     except OSError as exc:
-        raise HTTPException(status_code=503, detail={
-            "code": "import_unavailable", "message": "Capture import storage is unavailable; retry the same request.",
-        }) from exc
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "import_unavailable",
+                "message": "Capture import storage is unavailable; retry the same request.",
+            },
+        ) from exc
     finally:
         cancelled.set()
         slots.release()
@@ -1336,11 +1443,17 @@ async def list_batches(limit: int = 50, offset: int = 0) -> BatchListResponse:
     if not 1 <= limit <= 100 or offset < 0:
         raise HTTPException(status_code=422, detail="Invalid batch catalog bounds")
     items, total = await _await_thread_write(
-        JOB_MANAGER.store.list_batches, owner=current_owner(), limit=limit, offset=offset,
+        JOB_MANAGER.store.list_batches,
+        owner=current_owner(),
+        limit=limit,
+        offset=offset,
     )
     return BatchListResponse(
-        items=[BatchJobResponse(**item) for item in items], total=total,
-        filtered=len(items), limit=limit, offset=offset,
+        items=[BatchJobResponse(**item) for item in items],
+        total=total,
+        filtered=len(items),
+        limit=limit,
+        offset=offset,
     )
 
 
@@ -1437,9 +1550,15 @@ async def cancel_crawl(crawl_id: str, http_request: Request) -> CrawlStatusRespo
     return await get_crawl_status(crawl_id, http_request)
 
 
-@app.post("/crawl/{crawl_id}/resume", response_model=CrawlStatusResponse, status_code=status.HTTP_202_ACCEPTED)
+@app.post(
+    "/crawl/{crawl_id}/resume",
+    response_model=CrawlStatusResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
 async def resume_crawl(
-    crawl_id: str, request: CrawlResumeRequest, http_request: Request,
+    crawl_id: str,
+    request: CrawlResumeRequest,
+    http_request: Request,
 ) -> CrawlStatusResponse:
     """Continue a terminal crawl in a new parent, reusing its completed captures."""
     key = _request_idempotency_key(http_request)
@@ -1447,12 +1566,15 @@ async def resume_crawl(
         resumed_id = await _crawler.resume_crawl_request(crawl_id, request, idempotency_key=key)
     except CrawlResumeError as exc:
         raise HTTPException(
-            status_code=exc.status, detail={"code": exc.code, "message": str(exc)},
+            status_code=exc.status,
+            detail={"code": exc.code, "message": str(exc)},
         ) from exc
     except CaptureAdmissionConflict:
         raise
     except CrawlNotFoundError as exc:
-        raise HTTPException(status_code=404, detail="Crawl or a captured page is unavailable") from exc
+        raise HTTPException(
+            status_code=404, detail="Crawl or a captured page is unavailable"
+        ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return await get_crawl_status(resumed_id, http_request)
@@ -1463,7 +1585,10 @@ async def crawl_export_failed(request: Request, exc: CrawlExportError) -> JSONRe
     return JSONResponse(
         status_code=exc.status,
         content={"detail": {"code": exc.code, "message": str(exc)}},
-        headers={"Cache-Control": "private, no-store", **({"Retry-After": "1"} if exc.status == 429 else {})},
+        headers={
+            "Cache-Control": "private, no-store",
+            **({"Retry-After": "1"} if exc.status == 429 else {}),
+        },
     )
 
 
@@ -1492,7 +1617,11 @@ async def crawl_export_document(crawl_id: str) -> Response:
 
 
 async def _request_for_recapture(
-    job_id: str, snapshot: JobSnapshot, *, owner: str | None, reuse_cache: bool,
+    job_id: str,
+    snapshot: JobSnapshot,
+    *,
+    owner: str | None,
+    reuse_cache: bool,
 ) -> JobCreateRequest:
     """Reconstruct the admitted request even if the job never produced a manifest."""
     url = snapshot.get("url")
@@ -1522,7 +1651,9 @@ async def rerun_job(
     job_id: str,
     http_request: Request,
     reuse_cache: bool = False,
-    priority: CapturePriority | None = Query(None, description="Queue override; omitted inherits the source request"),
+    priority: CapturePriority | None = Query(
+        None, description="Queue override; omitted inherits the source request"
+    ),
 ) -> JobRerunResponse:
     """Re-capture the same URL with the same profile/OCR/tags.
 
@@ -1536,7 +1667,10 @@ async def rerun_job(
         raise HTTPException(status_code=404, detail="Job not found")
     try:
         new_request = await _request_for_recapture(
-            job_id, snapshot, owner=owner, reuse_cache=reuse_cache,
+            job_id,
+            snapshot,
+            owner=owner,
+            reuse_cache=reuse_cache,
         )
         if priority is not None:
             new_request.priority = priority
@@ -1566,20 +1700,35 @@ async def diff_jobs(job_id: str, request: JobDiffRequest, http_request: Request)
             # A separate worker may have committed after this API cached its snapshot.
             run = await _async_fetch_run(active_store, identifier)
             if run is None or run.status != JobState.DONE:
-                raise HTTPException(status_code=409, detail=f"Job {identifier} has no completed capture")
+                raise HTTPException(
+                    status_code=409, detail=f"Job {identifier} has no completed capture"
+                )
         try:
             return await asyncio.to_thread(
-                ComparisonCapture, active_store, identifier, str(snapshot.get("url") or ""), pin,
-                request.include_links, _normalize_links_anchors,
+                ComparisonCapture,
+                active_store,
+                identifier,
+                str(snapshot.get("url") or ""),
+                pin,
+                request.include_links,
+                _normalize_links_anchors,
             )
         except CitationError as exc:
-            raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": str(exc)}) from exc
+            raise HTTPException(
+                status_code=exc.status, detail={"code": exc.code, "message": str(exc)}
+            ) from exc
         except (FileNotFoundError, KeyError) as exc:
-            raise HTTPException(status_code=404, detail=f"Capture artifacts missing for {identifier}") from exc
+            raise HTTPException(
+                status_code=404, detail=f"Capture artifacts missing for {identifier}"
+            ) from exc
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise HTTPException(status_code=409, detail={
-                "code": "source_mismatch", "message": f"Unreadable capture evidence for {identifier}",
-            }) from exc
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "source_mismatch",
+                    "message": f"Unreadable capture evidence for {identifier}",
+                },
+            ) from exc
 
     before = await read_capture(job_id, request.a_markdown_sha256)
     after = await read_capture(request.other_job_id, request.b_markdown_sha256)
@@ -1587,7 +1736,9 @@ async def diff_jobs(job_id: str, request: JobDiffRequest, http_request: Request)
     for capture in (before, after):
         start = len(result.warnings)
         _article_capture_warnings(result, capture.manifest)
-        result.warnings[start:] = [f"{capture.job_id}: {warning}" for warning in result.warnings[start:]]
+        result.warnings[start:] = [
+            f"{capture.job_id}: {warning}" for warning in result.warnings[start:]
+        ]
     return result
 
 
@@ -1619,7 +1770,9 @@ async def search_jobs(
             # Refuse inaccessible collections before asking an embedding backend
             # to process the query. The scan rechecks scope in its own snapshot.
             await asyncio.to_thread(
-                active_store.validate_crawl_scope, request.crawl_id, owner=owner,
+                active_store.validate_crawl_scope,
+                request.crawl_id,
+                owner=owner,
             )
         except CrawlNotFoundError as exc:
             raise HTTPException(status_code=404, detail="Crawl not found") from exc
@@ -1807,7 +1960,9 @@ async def fetch_job(job_id: str) -> JobSnapshotResponse:
 
 
 @app.get("/jobs/{job_id}/preview")
-async def job_markdown_preview(job_id: str, after: int | None = Query(default=None, ge=-1)) -> Response:
+async def job_markdown_preview(
+    job_id: str, after: int | None = Query(default=None, ge=-1)
+) -> Response:
     """Return provisional tile text without publishing an unfinished result."""
     try:
         payload = await asyncio.to_thread(_active_store().read_markdown_preview, job_id)
@@ -2288,11 +2443,19 @@ async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> Embed
     active_store = _active_store()
     owner = current_owner()
     try:
-        source = await active_store._run_file_io(partial(
-            read_index_source, active_store, job_id, owner=owner, sections=request.sections,
-        ))
+        source = await active_store._run_file_io(
+            partial(
+                read_index_source,
+                active_store,
+                job_id,
+                owner=owner,
+                sections=request.sections,
+            )
+        )
     except IndexRebuildError as exc:
-        raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
+        raise HTTPException(
+            exc.status_code, detail={"code": exc.code, "message": exc.message}
+        ) from exc
     except (KeyError, FileNotFoundError) as exc:
         raise HTTPException(status_code=404, detail="Capture Markdown not found") from exc
     except UnicodeError as exc:
@@ -2302,19 +2465,33 @@ async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> Embed
 
     try:
         dim, vectors, space = await _embed_texts(model, [spec["text"] for spec in source.sections])
-        sections = await active_store._run_file_io(partial(
-            build_rebuild_embeddings, source, model=model, vectors=vectors, embedding_space=space,
-        ))
+        sections = await active_store._run_file_io(
+            partial(
+                build_rebuild_embeddings,
+                source,
+                model=model,
+                vectors=vectors,
+                embedding_space=space,
+            )
+        )
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"embedder {model} failed") from exc
 
     try:
-        removed = await active_store._run_file_io(partial(
-            active_store.publish_index_embeddings, source, owner=owner, sections=sections,
-            model=model, replace_run=request.replace,
-        ))
+        removed = await active_store._run_file_io(
+            partial(
+                active_store.publish_index_embeddings,
+                source,
+                owner=owner,
+                sections=sections,
+                model=model,
+                replace_run=request.replace,
+            )
+        )
     except IndexRebuildError as exc:
-        raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
+        raise HTTPException(
+            exc.status_code, detail={"code": exc.code, "message": exc.message}
+        ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -2331,8 +2508,10 @@ async def store_embeddings(job_id: str, request: EmbeddingStoreRequest) -> Embed
 
 
 def _rebuild_continuation(
-    request: EmbeddingRebuildRequest | SourceIndexRebuildRequest, owner: str | None,
-    *, source_index_version: int | None = None,
+    request: EmbeddingRebuildRequest | SourceIndexRebuildRequest,
+    owner: str | None,
+    *,
+    source_index_version: int | None = None,
 ) -> tuple[str, datetime, tuple[datetime, str] | None, dict[str, Any]]:
     """Validate continuation as untrusted input; every page separately authorizes its scope."""
     scope = request.model_dump(include={"job_id", "crawl_id", "all"})
@@ -2341,27 +2520,43 @@ def _rebuild_continuation(
     requested_identity = (
         f"source-index-v{source_index_version}"
         if source_index_version is not None
-        else request.model if isinstance(request, EmbeddingRebuildRequest) else None
+        else request.model
+        if isinstance(request, EmbeddingRebuildRequest)
+        else None
     )
     now = datetime.now(timezone.utc)
     if request.cursor is None:
         model = requested_identity or settings.embedders.default_model
-        return model, now, None, {
-            "version": 1, "scope": scope, "owner": owner_binding,
-            identity_key: model, "cutoff": now.isoformat(),
-        }
+        return (
+            model,
+            now,
+            None,
+            {
+                "version": 1,
+                "scope": scope,
+                "owner": owner_binding,
+                identity_key: model,
+                "cutoff": now.isoformat(),
+            },
+        )
     try:
         encoded = request.cursor + "=" * (-len(request.cursor) % 4)
         saved = json.loads(base64.b64decode(encoded, altchars=b"-_", validate=True))
         if (
             not isinstance(saved, dict)
             or set(saved) != {"version", "scope", "owner", identity_key, "cutoff", "after"}
-            or type(saved["version"]) is not int or saved["version"] != 1
-            or saved["scope"] != scope or saved["owner"] != owner_binding
-            or not isinstance(saved[identity_key], str) or not 1 <= len(saved[identity_key]) <= 128
-            or requested_identity is not None and saved[identity_key] != requested_identity
-            or not isinstance(saved["after"], list) or len(saved["after"]) != 2
-            or not isinstance(saved["after"][1], str) or not 1 <= len(saved["after"][1]) <= 128
+            or type(saved["version"]) is not int
+            or saved["version"] != 1
+            or saved["scope"] != scope
+            or saved["owner"] != owner_binding
+            or not isinstance(saved[identity_key], str)
+            or not 1 <= len(saved[identity_key]) <= 128
+            or requested_identity is not None
+            and saved[identity_key] != requested_identity
+            or not isinstance(saved["after"], list)
+            or len(saved["after"]) != 2
+            or not isinstance(saved["after"][1], str)
+            or not 1 <= len(saved["after"][1]) <= 128
         ):
             raise ValueError("Invalid continuation identity")
         cutoff = datetime.fromisoformat(saved["cutoff"])
@@ -2371,7 +2566,11 @@ def _rebuild_continuation(
         return saved[identity_key], cutoff, (after, saved["after"][1]), saved
     except (ValueError, TypeError, KeyError, UnicodeError) as exc:
         raise HTTPException(
-            400, detail={"code": "invalid_cursor", "message": "Rebuild cursor is invalid for this owner, scope or index"},
+            400,
+            detail={
+                "code": "invalid_cursor",
+                "message": "Rebuild cursor is invalid for this owner, scope or index",
+            },
         ) from exc
 
 
@@ -2379,44 +2578,71 @@ def _encode_rebuild_cursor(continuation: dict[str, Any], started: datetime, job_
     if started.tzinfo is None:
         started = started.replace(tzinfo=timezone.utc)
     continuation["after"] = [started.isoformat(), job_id]
-    return base64.urlsafe_b64encode(
-        json.dumps(continuation, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).decode("ascii").rstrip("=")
+    return (
+        base64.urlsafe_b64encode(
+            json.dumps(continuation, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        )
+        .decode("ascii")
+        .rstrip("=")
+    )
 
 
 @app.post("/source-index/rebuild", response_model=SourceIndexRebuildResponse)
-async def rebuild_local_source_index(request: SourceIndexRebuildRequest) -> SourceIndexRebuildResponse:
+async def rebuild_local_source_index(
+    request: SourceIndexRebuildRequest,
+) -> SourceIndexRebuildResponse:
     """Rebuild one bounded page of local indexes without an embedding provider."""
     from app.retrieval import IndexRebuildError
     from app.source_index import SOURCE_INDEX_VERSION, rebuild_source_index
 
     owner = current_owner()
     _, cutoff, after, continuation = _rebuild_continuation(
-        request, owner, source_index_version=SOURCE_INDEX_VERSION,
+        request,
+        owner,
+        source_index_version=SOURCE_INDEX_VERSION,
     )
     active_store = _active_store()
     try:
-        records, has_more = await active_store._run_file_io(partial(
-            active_store.index_rebuild_page, owner=owner, cutoff=cutoff, after=after,
-            limit=request.limit, job_id=request.job_id, crawl_id=request.crawl_id,
-        ))
+        records, has_more = await active_store._run_file_io(
+            partial(
+                active_store.index_rebuild_page,
+                owner=owner,
+                cutoff=cutoff,
+                after=after,
+                limit=request.limit,
+                job_id=request.job_id,
+                crawl_id=request.crawl_id,
+            )
+        )
     except CrawlNotFoundError as exc:
         raise HTTPException(404, detail="Crawl not found") from exc
     except IndexRebuildError as exc:
-        raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
+        raise HTTPException(
+            exc.status_code, detail={"code": exc.code, "message": exc.message}
+        ) from exc
     if request.job_id is not None and not records and request.cursor is None:
-        raise HTTPException(404, detail={"code": "capture_not_found", "message": "Capture not found"})
+        raise HTTPException(
+            404, detail={"code": "capture_not_found", "message": "Capture not found"}
+        )
 
     result = SourceIndexRebuildResponse(version=SOURCE_INDEX_VERSION)
     for record in records:
         item = SourceIndexRebuildItem(
-            job_id=record.id, url=record.url, version=SOURCE_INDEX_VERSION, status="failed",
+            job_id=record.id,
+            url=record.url,
+            version=SOURCE_INDEX_VERSION,
+            status="failed",
         )
         try:
-            rebuilt = await active_store._run_file_io(partial(
-                rebuild_source_index, active_store, job_id=record.id, owner=owner,
-                crawl_id=request.crawl_id,
-            ))
+            rebuilt = await active_store._run_file_io(
+                partial(
+                    rebuild_source_index,
+                    active_store,
+                    job_id=record.id,
+                    owner=owner,
+                    crawl_id=request.crawl_id,
+                )
+            )
             if rebuilt["job_id"] != record.id or rebuilt["version"] != SOURCE_INDEX_VERSION:
                 raise ValueError("Source index returned an inconsistent capture identity")
             item = SourceIndexRebuildItem(status="rebuilt", **rebuilt)
@@ -2437,34 +2663,54 @@ async def rebuild_embeddings(request: EmbeddingRebuildRequest) -> EmbeddingRebui
     """Repair existing captures' search indexes without changing their capture artifacts."""
     from app.embedders import list_embedders
     from app.retrieval import (
-        IndexRebuildError, build_rebuild_embeddings, read_rebuild_source,
+        IndexRebuildError,
+        build_rebuild_embeddings,
+        read_rebuild_source,
     )
 
     owner = current_owner()
     model, cutoff, after, continuation = _rebuild_continuation(request, owner)
     if model not in list_embedders():
-        raise HTTPException(400, detail={"code": "unknown_embedder", "message": "Unknown embedding backend"})
+        raise HTTPException(
+            400, detail={"code": "unknown_embedder", "message": "Unknown embedding backend"}
+        )
     active_store = _active_store()
     try:
-        records, has_more = await active_store._run_file_io(partial(
-            active_store.index_rebuild_page, owner=owner, cutoff=cutoff, after=after,
-            limit=request.limit, job_id=request.job_id, crawl_id=request.crawl_id,
-        ))
+        records, has_more = await active_store._run_file_io(
+            partial(
+                active_store.index_rebuild_page,
+                owner=owner,
+                cutoff=cutoff,
+                after=after,
+                limit=request.limit,
+                job_id=request.job_id,
+                crawl_id=request.crawl_id,
+            )
+        )
     except CrawlNotFoundError as exc:
         raise HTTPException(404, detail="Crawl not found") from exc
     except IndexRebuildError as exc:
-        raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
+        raise HTTPException(
+            exc.status_code, detail={"code": exc.code, "message": exc.message}
+        ) from exc
     if request.job_id is not None and not records and request.cursor is None:
-        raise HTTPException(404, detail={"code": "capture_not_found", "message": "Capture not found"})
+        raise HTTPException(
+            404, detail={"code": "capture_not_found", "message": "Capture not found"}
+        )
 
     result = EmbeddingRebuildResponse(model=model)
     for record in records:
         item = EmbeddingRebuildItem(job_id=record.id, url=record.url, model=model, status="failed")
         try:
-            source = await active_store._run_file_io(partial(
-                read_rebuild_source, active_store, job_id=record.id, owner=owner,
-                crawl_id=request.crawl_id,
-            ))
+            source = await active_store._run_file_io(
+                partial(
+                    read_rebuild_source,
+                    active_store,
+                    job_id=record.id,
+                    owner=owner,
+                    crawl_id=request.crawl_id,
+                )
+            )
             item.markdown_sha256 = source.markdown_sha256
         except IndexRebuildError as exc:
             item.error_code, item.error = exc.code, exc.message
@@ -2472,10 +2718,18 @@ async def rebuild_embeddings(request: EmbeddingRebuildRequest) -> EmbeddingRebui
             continue
         try:
             if source.sections:
-                _dim, vectors, space = await _embed_texts(model, [spec["text"] for spec in source.sections])
-                sections = await active_store._run_file_io(partial(
-                    build_rebuild_embeddings, source, model=model, vectors=vectors, embedding_space=space,
-                ))
+                _dim, vectors, space = await _embed_texts(
+                    model, [spec["text"] for spec in source.sections]
+                )
+                sections = await active_store._run_file_io(
+                    partial(
+                        build_rebuild_embeddings,
+                        source,
+                        model=model,
+                        vectors=vectors,
+                        embedding_space=space,
+                    )
+                )
             else:
                 sections = []
         except Exception:
@@ -2484,11 +2738,17 @@ async def rebuild_embeddings(request: EmbeddingRebuildRequest) -> EmbeddingRebui
             result.items.append(item)
             continue
         try:
-            replaced = await active_store._run_file_io(partial(
-                active_store.replace_rebuilt_embeddings, job_id=record.id, owner=owner,
-                markdown_sha256=source.markdown_sha256, sections=sections, model=model,
-                crawl_id=request.crawl_id,
-            ))
+            replaced = await active_store._run_file_io(
+                partial(
+                    active_store.replace_rebuilt_embeddings,
+                    job_id=record.id,
+                    owner=owner,
+                    markdown_sha256=source.markdown_sha256,
+                    sections=sections,
+                    model=model,
+                    crawl_id=request.crawl_id,
+                )
+            )
         except IndexRebuildError as exc:
             item.error_code, item.error = exc.code, exc.message
         except Exception:
@@ -2523,7 +2783,8 @@ def _toc_entry(section: dict[str, Any]) -> TocEntry:
 
 @app.get("/jobs/{job_id}/headings/{heading:path}", response_model=HeadingBodyResponse)
 async def job_heading(
-    job_id: str, heading: str,
+    job_id: str,
+    heading: str,
     occurrence: Annotated[int, Query(ge=0)] = 0,
     markdown_sha256: Annotated[str | None, Query(pattern=r"^[a-fA-F0-9]{64}$")] = None,
 ) -> HeadingBodyResponse:
@@ -2534,14 +2795,20 @@ async def job_heading(
         raise HTTPException(status_code=404, detail="Job not found") from exc
     digest = structured.get("markdown_sha256")
     if markdown_sha256 is not None and markdown_sha256.lower() != digest:
-        raise HTTPException(status_code=409, detail={
-            "code": "stale_capture", "message": "Captured Markdown changed. Read the new revision first.",
-        })
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "stale_capture",
+                "message": "Captured Markdown changed. Read the new revision first.",
+            },
+        )
     sections = structured.get("sections", []) or []
     target = heading.casefold()
     matches = [i for i, s in enumerate(sections) if s["heading"].casefold() == target]
     if occurrence >= len(matches):
-        raise HTTPException(status_code=404, detail=f"Heading {heading!r} occurrence {occurrence} not found")
+        raise HTTPException(
+            status_code=404, detail=f"Heading {heading!r} occurrence {occurrence} not found"
+        )
     match_idx = matches[occurrence]
     matched = sections[match_idx]
     entry = _toc_entry(matched)
@@ -2589,9 +2856,13 @@ async def job_follow(
     def resolve() -> FollowResponse:
         digest = hashlib.sha256(md.encode("utf-8")).hexdigest()
         if markdown_sha256 is not None and markdown_sha256.lower() != digest:
-            raise HTTPException(status_code=409, detail={
-                "code": "stale_capture", "message": "Captured Markdown changed. Read the new revision first.",
-            })
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "stale_capture",
+                    "message": "Captured Markdown changed. Read the new revision first.",
+                },
+            )
         result = FollowResponse(job_id=job_id, anchor=anchor, markdown_sha256=digest)
         seen: set[str] = set()
         for link in inline_markdown_links(md):
@@ -2671,8 +2942,10 @@ async def batch_queries(job_id: str, request: BatchQueryRequest) -> BatchQueryRe
                 anchors = _normalize_links_anchors(source.links)
                 outbound = sorted({str(a.get("href")) for a in anchors if a.get("href")})
                 results["toc"] = {
-                    "sections": entries, "markdown_sha256": source.markdown_sha256,
-                    "outbound_links": outbound[:200], "total_outbound_links": len(outbound),
+                    "sections": entries,
+                    "markdown_sha256": source.markdown_sha256,
+                    "outbound_links": outbound[:200],
+                    "total_outbound_links": len(outbound),
                 }
         if "links" in qset:
             links = _normalize_links_anchors(source.links)
@@ -2849,21 +3122,29 @@ async def job_sections(job_id: str) -> JobSectionsResponse:
 
 @app.get("/jobs/{job_id}/extract", response_model=ExtractResponse)
 async def job_extract(
-    job_id: str, table_preview_rows: Annotated[int | None, Query(ge=0, le=200)] = None,
+    job_id: str,
+    table_preview_rows: Annotated[int | None, Query(ge=0, le=200)] = None,
 ) -> ExtractResponse:
     """Extract links, tables, code and literal numeric or date spans from one capture."""
+
     def extract(source: PublishedArticleSource) -> ExtractResponse:
         anchors = [a for a in _normalize_links_anchors(source.links) if a.get("href")]
         links = [
             ExtractedLink(
-                href=a["href"], text=a.get("text"),
-                title=a.get("title"), source=a.get("source"),
+                href=a["href"],
+                text=a.get("text"),
+                title=a.get("title"),
+                source=a.get("source"),
             )
             for a in anchors[:200]
         ]
         result = extract_markdown(
-            source.markdown, job_id=job_id, url=source.url, links=links,
-            table_preview_rows=table_preview_rows, known_sources=source.known_sources,
+            source.markdown,
+            job_id=job_id,
+            url=source.url,
+            links=links,
+            table_preview_rows=table_preview_rows,
+            known_sources=source.known_sources,
         )
         result.total_links = len(anchors)
         return result
@@ -2873,17 +3154,25 @@ async def job_extract(
 
 @app.get("/jobs/{job_id}/tables/{table_index}", response_model=TablePage)
 async def job_table_page(
-    job_id: str, table_index: int,
-    offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=200),
+    job_id: str,
+    table_index: int,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(25, ge=1, le=200),
     markdown_sha256: str | None = Query(None, pattern=r"^[a-fA-F0-9]{64}$"),
 ) -> TablePage:
     """Return headers and a page of source-bound cells from a zero-based table index."""
     if table_index < 0:
         raise HTTPException(status_code=422, detail="Table index must be nonnegative")
+
     def extract(source: PublishedArticleSource) -> TablePage:
         return extract_table_page(
-            source.markdown, job_id=job_id, url=source.url, table_index=table_index,
-            offset=offset, limit=limit, markdown_sha256=markdown_sha256,
+            source.markdown,
+            job_id=job_id,
+            url=source.url,
+            table_index=table_index,
+            offset=offset,
+            limit=limit,
+            markdown_sha256=markdown_sha256,
             known_sources=source.known_sources,
         )
 
@@ -2893,14 +3182,21 @@ async def job_table_page(
 @app.get("/jobs/{job_id}/code", response_model=CodePage)
 async def job_code_page(
     job_id: str,
-    offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    limit: int = Query(25, ge=1, le=200),
     markdown_sha256: str | None = Query(None, pattern=r"^[a-fA-F0-9]{64}$"),
 ) -> CodePage:
     """Return whole code blocks from a zero-based block on, with an optional revision pin."""
+
     def extract(source: PublishedArticleSource) -> CodePage:
         return extract_code_page(
-            source.markdown, job_id=job_id, url=source.url, offset=offset, limit=limit,
-            markdown_sha256=markdown_sha256, known_sources=source.known_sources,
+            source.markdown,
+            job_id=job_id,
+            url=source.url,
+            offset=offset,
+            limit=limit,
+            markdown_sha256=markdown_sha256,
+            known_sources=source.known_sources,
         )
 
     return await _article_extraction_input(job_id, extract)
@@ -2909,15 +3205,22 @@ async def job_code_page(
 @app.get("/jobs/{job_id}/values", response_model=ValuePage)
 async def job_value_page(
     job_id: str,
-    offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    limit: int = Query(25, ge=1, le=200),
     kind: Literal["number", "date"] | None = Query(None),
     markdown_sha256: str | None = Query(None, pattern=r"^[a-fA-F0-9]{64}$"),
 ) -> ValuePage:
     """Page through visible values with exact offsets and an optional revision pin."""
+
     def extract(source: PublishedArticleSource) -> ValuePage:
         page = extract_value_page(
-            source.markdown, job_id=job_id, url=source.url, offset=offset,
-            limit=limit, kind=kind, markdown_sha256=markdown_sha256,
+            source.markdown,
+            job_id=job_id,
+            url=source.url,
+            offset=offset,
+            limit=limit,
+            kind=kind,
+            markdown_sha256=markdown_sha256,
             known_sources=source.known_sources,
         )
         _article_capture_warnings(page, source.manifest)
@@ -2948,7 +3251,11 @@ def _navigation_target(href: str, base: str) -> str | None:
     if not target:
         return None
     # A section of this same document is already in the captured article.
-    if "#" in target and not is_hash_route(target) and target.partition("#")[0] == base.partition("#")[0]:
+    if (
+        "#" in target
+        and not is_hash_route(target)
+        and target.partition("#")[0] == base.partition("#")[0]
+    ):
         return None
     try:
         validate_network_url(target)
@@ -2958,22 +3265,37 @@ def _navigation_target(href: str, base: str) -> str | None:
 
 
 def _link_page(
-    job_id: str, url: str, manifest: dict[str, Any], payload: Any, *,
-    offset: int, limit: int, q: str | None, source: LinkSource | None, links_sha256: str | None,
+    job_id: str,
+    url: str,
+    manifest: dict[str, Any],
+    payload: Any,
+    *,
+    offset: int,
+    limit: int,
+    q: str | None,
+    source: LinkSource | None,
+    links_sha256: str | None,
 ) -> LinkPage:
     recorded = source_identity(url, manifest).get("document_url")
     base = _http_source_url(recorded) or url
     # Include the complete, unfiltered stored payload. A change to a hidden
     # row, a capture alias or the redirect base must invalidate every selection.
     canonical = json.dumps(
-        [job_id, url, base, payload], sort_keys=True, separators=(",", ":"),
-        ensure_ascii=False, allow_nan=False,
+        [job_id, url, base, payload],
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
     ).encode("utf-8")
     digest = hashlib.sha256(canonical).hexdigest()
     if links_sha256 is not None and links_sha256.lower() != digest:
-        raise HTTPException(409, detail={
-            "code": "stale_links", "message": "Captured links changed. List them again before following.",
-        })
+        raise HTTPException(
+            409,
+            detail={
+                "code": "stale_links",
+                "message": "Captured links changed. List them again before following.",
+            },
+        )
     rows = payload
     if isinstance(payload, dict):
         rows = payload.get("anchors") or payload.get("links") or []
@@ -3002,16 +3324,27 @@ def _link_page(
             continue
         if offset <= total < offset + limit:
             is_form = str(entry.get("kind") or "").strip().casefold() == "form"
-            selected.append(NavigationLink(
-                index=index, href=href, text=text, source=origin,
-                pdf_pages=entry.get("pdf_pages", []) if origin == "pdf" else [],
-                target_url=None if is_form else _navigation_target(href, base),
-            ))
+            selected.append(
+                NavigationLink(
+                    index=index,
+                    href=href,
+                    text=text,
+                    source=origin,
+                    pdf_pages=entry.get("pdf_pages", []) if origin == "pdf" else [],
+                    target_url=None if is_form else _navigation_target(href, base),
+                )
+            )
         total += 1
     after = offset + len(selected)
     page = LinkPage(
-        job_id=job_id, url=url, links_sha256=digest, offset=offset, limit=limit,
-        total=total, next_offset=after if after < total else None, links=selected,
+        job_id=job_id,
+        url=url,
+        links_sha256=digest,
+        offset=offset,
+        limit=limit,
+        total=total,
+        next_offset=after if after < total else None,
+        links=selected,
     )
     _article_capture_warnings(page, manifest)
     return page
@@ -3019,24 +3352,34 @@ def _link_page(
 
 @app.get("/jobs/{job_id}/navigation", response_model=LinkPage)
 async def job_links_page(
-    job_id: str, offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100),
+    job_id: str,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(25, ge=1, le=100),
     q: str | None = Query(None, min_length=1, max_length=512, pattern=r"\S"),
     source: LinkSource | None = Query(None),
     links_sha256: str | None = Query(None, pattern=r"^[a-fA-F0-9]{64}$"),
 ) -> LinkPage:
     """List stored links in capture order without accessing any destination."""
     if offset and links_sha256 is None:
-        raise HTTPException(422, detail={
-            "code": "missing_links_sha256", "message": "Supply links_sha256 to resume a link list.",
-        })
+        raise HTTPException(
+            422,
+            detail={
+                "code": "missing_links_sha256",
+                "message": "Supply links_sha256 to resume a link list.",
+            },
+        )
     active_store = _active_store()
     record = await _async_fetch_run(active_store, job_id)
     if record is None:
         raise HTTPException(status_code=404, detail="Job not found")
     if record.status != "DONE":
-        raise HTTPException(409, detail={
-            "code": "capture_incomplete", "message": "Links require a completed capture.",
-        })
+        raise HTTPException(
+            409,
+            detail={
+                "code": "capture_incomplete",
+                "message": "Links require a completed capture.",
+            },
+        )
     try:
         payload = await _async_read_links(active_store, job_id)
         try:
@@ -3046,15 +3389,27 @@ async def job_links_page(
         if not isinstance(manifest, dict):
             raise ValueError("Invalid capture manifest")
         return await asyncio.to_thread(
-            _link_page, job_id, record.url, manifest, payload, offset=offset, limit=limit,
-            q=q, source=source, links_sha256=links_sha256,
+            _link_page,
+            job_id,
+            record.url,
+            manifest,
+            payload,
+            offset=offset,
+            limit=limit,
+            q=q,
+            source=source,
+            links_sha256=links_sha256,
         )
     except (KeyError, FileNotFoundError) as exc:
         raise HTTPException(404, detail="Capture links not found") from exc
     except (ValueError, TypeError, RecursionError) as exc:
-        raise HTTPException(422, detail={
-            "code": "invalid_links", "message": "Stored links or capture metadata are invalid.",
-        }) from exc
+        raise HTTPException(
+            422,
+            detail={
+                "code": "invalid_links",
+                "message": "Stored links or capture metadata are invalid.",
+            },
+        ) from exc
 
 
 @app.get("/jobs/{job_id}/links/{query:path}", response_model=LinkLookupResponse)
@@ -3228,7 +3583,8 @@ async def admin_cache_clear() -> AdminCacheClearResponse:
 
 @app.get("/jobs/{job_id}/toc", response_model=JobTocResponse)
 async def job_toc(
-    job_id: str, max_links: Annotated[int, Query(ge=0, le=200)] = 50,
+    job_id: str,
+    max_links: Annotated[int, Query(ge=0, le=200)] = 50,
 ) -> JobTocResponse:
     """Text-only table of contents: headings + a bounded outbound link list.
 
@@ -3267,26 +3623,35 @@ async def job_toc(
 
 
 async def _article_extraction_input[T](
-    job_id: str, consume: Callable[[PublishedArticleSource], T],
+    job_id: str,
+    consume: Callable[[PublishedArticleSource], T],
 ) -> T:
     """Process one bounded publication and recheck it before exposing its facts."""
     try:
         return await consume_published_article(_active_store(), job_id, consume)
     except CitationError as exc:
         raise HTTPException(
-            exc.status, detail={"code": exc.code, "message": str(exc)},
+            exc.status,
+            detail={"code": exc.code, "message": str(exc)},
             headers={"Retry-After": "1"} if exc.status == 429 else None,
         ) from exc
 
 
 def _article_capture_warnings(
-    result: TextExtraction | FindResponse | ArticleReadPage | ValuePage | LinkPage | JobDiffResponse,
+    result: TextExtraction
+    | FindResponse
+    | ArticleReadPage
+    | ValuePage
+    | LinkPage
+    | JobDiffResponse,
     manifest: dict[str, Any],
 ) -> None:
     sweeps = manifest.get("sweep_stats")
     if isinstance(sweeps, dict) and sweeps.get("truncated_by_max_steps"):
         result.partial = True
-        result.warnings.append("Capture reached its viewport-sweep limit; the document may be incomplete.")
+        result.warnings.append(
+            "Capture reached its viewport-sweep limit; the document may be incomplete."
+        )
     if manifest.get("validation_failures"):
         result.partial = True
         result.warnings.append("Capture completed with validation failures; inspect its manifest.")
@@ -3295,9 +3660,14 @@ def _article_capture_warnings(
 @app.post("/jobs/{job_id}/read", response_model=ArticleReadPage)
 async def read_in_capture(job_id: str, request: ArticleReadRequest) -> ArticleReadPage:
     """Read one bounded page of visible article text with exact source offsets."""
+
     def read(source: PublishedArticleSource) -> ArticleReadPage:
         page = read_article_page(
-            source.markdown, job_id=job_id, url=source.url, request=request, known_sources=source.known_sources,
+            source.markdown,
+            job_id=job_id,
+            url=source.url,
+            request=request,
+            known_sources=source.known_sources,
         )
         _article_capture_warnings(page, source.manifest)
         return page
@@ -3308,9 +3678,14 @@ async def read_in_capture(job_id: str, request: ArticleReadRequest) -> ArticleRe
 @app.post("/jobs/{job_id}/find", response_model=FindResponse)
 async def find_in_capture(job_id: str, request: FindRequest) -> FindResponse:
     """Find each visible occurrence in capture order and return its exact source offsets."""
+
     def find(source: PublishedArticleSource) -> FindResponse:
         result = find_occurrences(
-            source.markdown, job_id=job_id, url=source.url, request=request, known_sources=source.known_sources,
+            source.markdown,
+            job_id=job_id,
+            url=source.url,
+            request=request,
+            known_sources=source.known_sources,
         )
         _article_capture_warnings(result, source.manifest)
         return result
@@ -3319,43 +3694,62 @@ async def find_in_capture(job_id: str, request: FindRequest) -> FindResponse:
 
 
 def _summarize_article_source(
-    source: PublishedArticleSource, *, sentences: int,
+    source: PublishedArticleSource,
+    *,
+    sentences: int,
 ) -> JobSummaryResponse:
-    result = summarize_source(source.markdown, sentences=sentences, known_sources=source.known_sources)
+    result = summarize_source(
+        source.markdown, sentences=sentences, known_sources=source.known_sources
+    )
     _article_capture_warnings(result, source.manifest)
     return JobSummaryResponse(
-        job_id=source.job_id, url=source.url, summary=" ".join(result.texts),
-        section_count=result.section_count, char_count=result.char_count,
+        job_id=source.job_id,
+        url=source.url,
+        summary=" ".join(result.texts),
+        section_count=result.section_count,
+        char_count=result.char_count,
         outbound_link_count=len(_normalize_links_anchors(source.links)),
         embedding_model=source.manifest.get("embedding_model"),
-        markdown_sha256=result.markdown_sha256, sources=result.sources,
-        partial=result.partial, warnings=result.warnings,
+        markdown_sha256=result.markdown_sha256,
+        sources=result.sources,
+        partial=result.partial,
+        warnings=result.warnings,
         generated_at=datetime.now(timezone.utc).isoformat(),
     )
 
 
 @app.get("/jobs/{job_id}/summary", response_model=JobSummaryResponse)
 async def job_summary(
-    job_id: str, sentences: int = Query(default=5, ge=1, le=12),
+    job_id: str,
+    sentences: int = Query(default=5, ge=1, le=12),
 ) -> JobSummaryResponse:
     """Return first article sentences with exact revision-bound source quotations."""
     return await _article_extraction_input(
-        job_id, lambda source: _summarize_article_source(source, sentences=sentences),
+        job_id,
+        lambda source: _summarize_article_source(source, sentences=sentences),
     )
 
 
 @app.get("/jobs/{job_id}/todos", response_model=JobTodosResponse)
 async def job_todos(
-    job_id: str, limit: int = Query(default=8, ge=1, le=200),
+    job_id: str,
+    limit: int = Query(default=8, ge=1, le=200),
 ) -> JobTodosResponse:
     """Extract unfinished tasks already present in the captured source."""
+
     def extract(source: PublishedArticleSource) -> JobTodosResponse:
-        result = extract_source_todos(source.markdown, max_tasks=limit, known_sources=source.known_sources)
+        result = extract_source_todos(
+            source.markdown, max_tasks=limit, known_sources=source.known_sources
+        )
         _article_capture_warnings(result, source.manifest)
         return JobTodosResponse(
-            job_id=job_id, url=source.url, todos=result.texts,
-            markdown_sha256=result.markdown_sha256, sources=result.sources,
-            partial=result.partial, warnings=result.warnings,
+            job_id=job_id,
+            url=source.url,
+            todos=result.texts,
+            markdown_sha256=result.markdown_sha256,
+            sources=result.sources,
+            partial=result.partial,
+            warnings=result.warnings,
             generated_at=datetime.now(timezone.utc).isoformat(),
         )
 
@@ -3469,7 +3863,9 @@ async def job_reprocess(
     key = _request_idempotency_key(http_request)
     try:
         receipt = await JOB_MANAGER.reprocess_job(
-            job_id, request, owner=get_request_owner(http_request),
+            job_id,
+            request,
+            owner=get_request_owner(http_request),
             **({"idempotency_key": key} if key is not None else {}),
         )
     except CaptureAdmissionConflict:
@@ -3496,7 +3892,10 @@ async def job_replay(
         raise HTTPException(status_code=404, detail="Job not found")
     try:
         new_request = await _request_for_recapture(
-            job_id, snap, owner=owner, reuse_cache=request.reuse_cache,
+            job_id,
+            snap,
+            owner=owner,
+            reuse_cache=request.reuse_cache,
         )
         if request.profile_id is not None:
             new_request.profile_id = request.profile_id
@@ -3552,7 +3951,9 @@ async def job_delete(
             cache_root = active_store.config.cache_root.resolve()
             if not candidate_root.is_relative_to(cache_root) or candidate_root == cache_root:
                 if purge_artifacts:
-                    raise HTTPException(status_code=409, detail="Artifact root is outside the cache")
+                    raise HTTPException(
+                        status_code=409, detail="Artifact root is outside the cache"
+                    )
                 result.inventory_complete = False
             else:
                 artifact_root = candidate_root
@@ -3673,7 +4074,11 @@ async def job_links_structured(job_id: str) -> JobLinksResponse:
                 "href": entry.get("href") or "",
                 "text": entry.get("text"),
                 "delta": entry.get("delta"),
-                **({"pdf_pages": entry["pdf_pages"]} if src == "pdf" and entry.get("pdf_pages") else {}),
+                **(
+                    {"pdf_pages": entry["pdf_pages"]}
+                    if src == "pdf" and entry.get("pdf_pages")
+                    else {}
+                ),
             }
         )
     return JobLinksResponse(
@@ -3772,16 +4177,17 @@ async def job_result_json(job_id: str) -> StructuredResult:
 
 
 @app.post("/jobs/{job_id}/cite", response_model=SpanCitation)
-async def job_citation(
-    job_id: str, request: CitationRequest
-) -> SpanCitation:
+async def job_citation(job_id: str, request: CitationRequest) -> SpanCitation:
     """Cite literal evidence, with optional revision and exact occurrence checks."""
     active_store = _active_store()
 
     def cite(source: PublishedArticleSource) -> SpanCitation:
         return cite_span(
-            active_store, job_id, request.span,
-            start_char=request.start_char, markdown_sha256=request.markdown_sha256,
+            active_store,
+            job_id,
+            request.span,
+            start_char=request.start_char,
+            markdown_sha256=request.markdown_sha256,
             publication=source,
         )
 
@@ -3851,14 +4257,18 @@ class ExportDocumentResponse(StreamingResponse):
     """Hold verified download capacity through success, disconnect and send errors."""
 
     def __init__(
-        self, document: ExportDownload | CrawlExportDownload, *, media_type: str, headers: dict[str, str],
+        self,
+        document: ExportDownload | CrawlExportDownload,
+        *,
+        media_type: str,
+        headers: dict[str, str],
     ) -> None:
         self.document = document
         super().__init__(self.chunks(), media_type=media_type, headers=headers)
 
     async def chunks(self):
         for start in range(0, len(self.document.content), 64 * 1024):
-            yield self.document.content[start:start + 64 * 1024]
+            yield self.document.content[start : start + 64 * 1024]
 
     async def __call__(self, scope, receive, send) -> None:
         try:
@@ -3889,7 +4299,9 @@ async def job_export_document(
             "Content-Length": str(receipt.size_bytes),
         }
         return ExportDocumentResponse(
-            document, media_type="text/html" if format == "html" else "application/pdf", headers=headers
+            document,
+            media_type="text/html" if format == "html" else "application/pdf",
+            headers=headers,
         )
     except BaseException:
         document.release()
@@ -4079,7 +4491,8 @@ async def delete_webhook(job_id: str, payload: WebhookDeleteRequest) -> dict[str
 
 @app.get("/jobs/{job_id}/webhooks/deliveries", response_model=WebhookDeliveryList)
 async def webhook_deliveries(
-    job_id: str, limit: int = Query(default=100, ge=1, le=1000),
+    job_id: str,
+    limit: int = Query(default=100, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
 ) -> WebhookDeliveryList:
     """Inspect durable callback attempts, retries and permanent refusals."""
@@ -4090,7 +4503,10 @@ async def webhook_deliveries(
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Job not found") from exc
     return WebhookDeliveryList(
-        job_id=job_id, total=total, limit=limit, offset=offset,
+        job_id=job_id,
+        total=total,
+        limit=limit,
+        offset=offset,
         deliveries=[
             WebhookDeliveryReceipt.model_validate(record, from_attributes=True)
             for record in records

@@ -521,9 +521,7 @@ def get_settings(env_path: str = ".env") -> Settings:
         openai_api_key=cfg("OPENAI_API_KEY", default=None) or None,
         anthropic_api_key=cfg("ANTHROPIC_API_KEY", default=None) or None,
         gemini_api_key=(
-            cfg("GEMINI_API_KEY", default=None)
-            or cfg("GOOGLE_API_KEY", default=None)
-            or None
+            cfg("GEMINI_API_KEY", default=None) or cfg("GOOGLE_API_KEY", default=None) or None
         ),
         openai_base_url=str(
             cfg("OPENAI_BASE_URL", default="") or "https://api.openai.com/v1"
@@ -532,8 +530,7 @@ def get_settings(env_path: str = ".env") -> Settings:
             cfg("ANTHROPIC_BASE_URL", default="") or "https://api.anthropic.com/v1"
         ).rstrip("/"),
         gemini_base_url=str(
-            cfg("GEMINI_BASE_URL", default="")
-            or "https://generativelanguage.googleapis.com/v1beta"
+            cfg("GEMINI_BASE_URL", default="") or "https://generativelanguage.googleapis.com/v1beta"
         ).rstrip("/"),
         transport=str(cfg("OCR_REMOTE_TRANSPORT", default="asupersync")).strip().lower(),
         runtime_binary=str(cfg("MDWB_RUNTIME_BINARY", default="mdwb-runtime")),
@@ -649,7 +646,9 @@ def get_settings(env_path: str = ".env") -> Settings:
         ).strip(),
     )
     if embedders_cfg.default_model not in {
-        "hash-bucket-v1", "openai-compatible", "sentence-transformers"
+        "hash-bucket-v1",
+        "openai-compatible",
+        "sentence-transformers",
     }:
         raise ValueError(
             "EMBEDDING_MODEL must be hash-bucket-v1, openai-compatible, or sentence-transformers"
@@ -720,13 +719,9 @@ def resolve_semantic_post_settings(
         if enabled_override is not None
         else _bool(cfg, "SEMANTIC_POST_ENABLED", default=s.semantic_post.enabled)
     )
-    endpoint = str(
-        cfg("SEMANTIC_POST_ENDPOINT", default=s.semantic_post.endpoint) or ""
-    ).strip()
+    endpoint = str(cfg("SEMANTIC_POST_ENDPOINT", default=s.semantic_post.endpoint) or "").strip()
     model = str(cfg("SEMANTIC_POST_MODEL", default=s.semantic_post.model) or "").strip()
-    api_key = str(
-        cfg("SEMANTIC_POST_API_KEY", default=s.semantic_post.api_key) or ""
-    ).strip()
+    api_key = str(cfg("SEMANTIC_POST_API_KEY", default=s.semantic_post.api_key) or "").strip()
     timeout_ms = max(
         1000,
         _int(cfg, "SEMANTIC_POST_TIMEOUT_MS", default=s.semantic_post.timeout_ms),
@@ -753,9 +748,7 @@ def resolve_openai_embedder_settings(
 
     s = active_settings or settings
     cfg = load_config(s.env_path)
-    base_url = str(
-        cfg("OPENAI_BASE_URL", default=s.embedders.openai_base_url) or ""
-    ).strip()
+    base_url = str(cfg("OPENAI_BASE_URL", default=s.embedders.openai_base_url) or "").strip()
     api_key = str(cfg("OPENAI_API_KEY", default=s.embedders.openai_api_key) or "").strip()
     model = str(
         cfg("OPENAI_EMBEDDING_MODEL", default=s.embedders.openai_embedding_model)

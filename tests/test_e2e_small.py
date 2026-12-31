@@ -42,11 +42,24 @@ def test_cached_capture_is_served_through_real_api_and_store(
     Image.new("RGB", (4, 4), "white").save(image, format="PNG")
     png = image.getvalue()
     digest = hashlib.sha256(png).hexdigest()
-    store.write_tiles(job_id="source-run", tiles=[TileSlice(
-        index=0, png_bytes=png, sha256=digest, width=4, height=4, scale=1.0,
-        source_y_offset=0, viewport_y_offset=0, overlap_px=0,
-        top_overlap_sha256=None, bottom_overlap_sha256=None,
-    )])
+    store.write_tiles(
+        job_id="source-run",
+        tiles=[
+            TileSlice(
+                index=0,
+                png_bytes=png,
+                sha256=digest,
+                width=4,
+                height=4,
+                scale=1.0,
+                source_y_offset=0,
+                viewport_y_offset=0,
+                overlap_px=0,
+                top_overlap_sha256=None,
+                bottom_overlap_sha256=None,
+            )
+        ],
+    )
     markdown = (
         "# Invoice\n\n| Item | Amount |\n| --- | --- |\n| Widget | 42 |\n\n"
         f"<!-- source: tile_0000, y=0, sha256={digest} -->\n"

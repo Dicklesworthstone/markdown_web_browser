@@ -58,7 +58,9 @@ def ensure_source_index(connection: Connection) -> bool:
             filter_safe INTEGER NOT NULL
         )
     """)
-    columns = {row[1] for row in connection.exec_driver_sql("PRAGMA table_info(source_index_documents)")}
+    columns = {
+        row[1] for row in connection.exec_driver_sql("PRAGMA table_info(source_index_documents)")
+    }
     if "terms_sha256" not in columns:
         # A derived row without its terms checksum must take the canonical
         # fallback until an ordinary read or explicit rebuild repairs it.
@@ -87,10 +89,14 @@ def ensure_source_index(connection: Connection) -> bool:
             )
         """)
     except OperationalError as exc:
-        if not any(message in str(exc).lower() for message in ("no such module", "no such tokenizer")):
+        if not any(
+            message in str(exc).lower() for message in ("no such module", "no such tokenizer")
+        ):
             raise
         has_terms = False
-        LOGGER.warning("FTS5 trigram is unavailable; source sections remain indexed and search uses exact scans")
+        LOGGER.warning(
+            "FTS5 trigram is unavailable; source sections remain indexed and search uses exact scans"
+        )
     else:
         has_terms = True
     connection.exec_driver_sql("""
@@ -125,9 +131,17 @@ def _identity(record: RunRecord) -> str:
     stamp = record.started_at
     if stamp.tzinfo is not None:
         stamp = stamp.astimezone(timezone.utc).replace(tzinfo=None)
-    return _sha(_json([
-        record.id, record.owner_key, stamp.isoformat(), record.cache_path, record.manifest_path,
-    ]))
+    return _sha(
+        _json(
+            [
+                record.id,
+                record.owner_key,
+                stamp.isoformat(),
+                record.cache_path,
+                record.manifest_path,
+            ]
+        )
+    )
 
 
 def _file_signature(store: Store, record: RunRecord) -> list[str | int]:
@@ -136,17 +150,32 @@ def _file_signature(store: Store, record: RunRecord) -> list[str | int]:
     if not stat.S_ISREG(info.st_mode):
         raise OSError("Canonical Markdown is not a regular file")
     return [
-        str(path.resolve()), info.st_dev, info.st_ino, info.st_size,
-        info.st_mtime_ns, info.st_ctime_ns, info.st_mode,
+        str(path.resolve()),
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+        info.st_mode,
     ]
 
 
 def _metadata_hash(row: dict[str, Any]) -> str:
-    return _sha(_json([
-        row["identity_sha256"], row["version"], row["markdown_sha256"],
-        row["source_bytes"], row["source_chars"], row["file_signature"],
-        row["payload_sha256"], row["terms_sha256"], row["filter_safe"],
-    ]))
+    return _sha(
+        _json(
+            [
+                row["identity_sha256"],
+                row["version"],
+                row["markdown_sha256"],
+                row["source_bytes"],
+                row["source_chars"],
+                row["file_signature"],
+                row["payload_sha256"],
+                row["terms_sha256"],
+                row["filter_safe"],
+            ]
+        )
+    )
 
 
 def _prefilter_terms(query: str | None) -> list[str]:
@@ -162,7 +191,8 @@ def _prefilter_terms(query: str | None) -> list[str]:
         return []
     terms = re.sub(r'"[^"]+"', " ", query).split() + re.findall(r'"([^"]+)"', query)
     eligible = [
-        part.lower() for term in terms
+        part.lower()
+        for term in terms
         if all(32 <= ord(char) < 127 for char in term) and "](" not in term and "`" not in term
         for part in re.findall(r"[A-Za-z0-9]{3,}", term)
     ]
@@ -180,21 +210,32 @@ class IndexedSource:
     cached: bool = False
 
 
-def _receipt(store: Store, session: Session, record: RunRecord, terms: list[str]) -> dict[str, Any] | None:
+def _receipt(
+    store: Store, session: Session, record: RunRecord, terms: list[str]
+) -> dict[str, Any] | None:
     try:
         has_terms = getattr(store, "_source_index_fts", False)
         term_columns = (
             "t.markdown_sha256 AS indexed_source_sha256, t.version AS terms_version "
-            if has_terms else "d.markdown_sha256 AS indexed_source_sha256, d.version AS terms_version "
+            if has_terms
+            else "d.markdown_sha256 AS indexed_source_sha256, d.version AS terms_version "
         )
         term_join = "LEFT JOIN source_index_terms t ON t.rowid = d.id " if has_terms else ""
-        row = session.connection().exec_driver_sql(
-            "SELECT d.id, d.identity_sha256, d.version, d.markdown_sha256, "
-            "d.source_bytes, d.source_chars, d.file_signature, d.payload_sha256, "
-            "d.terms_sha256, d.metadata_sha256, d.filter_safe, " + term_columns +
-            "FROM source_index_documents d " + term_join + "WHERE d.run_id = ?",
-            (record.id,),
-        ).mappings().first()
+        row = (
+            session.connection()
+            .exec_driver_sql(
+                "SELECT d.id, d.identity_sha256, d.version, d.markdown_sha256, "
+                "d.source_bytes, d.source_chars, d.file_signature, d.payload_sha256, "
+                "d.terms_sha256, d.metadata_sha256, d.filter_safe, "
+                + term_columns
+                + "FROM source_index_documents d "
+                + term_join
+                + "WHERE d.run_id = ?",
+                (record.id,),
+            )
+            .mappings()
+            .first()
+        )
         if row is None:
             return None
         result = dict(row)
@@ -212,17 +253,29 @@ def _receipt(store: Store, session: Session, record: RunRecord, terms: list[str]
         result["may_match"] = True
         if has_terms and terms and result["filter_safe"]:
             expression = " AND ".join('"' + term.replace('"', '""') + '"' for term in terms)
-            result["may_match"] = session.connection().exec_driver_sql(
-                "SELECT 1 FROM source_index_terms WHERE rowid = ? AND source_index_terms MATCH ?",
-                (result["id"], expression),
-            ).first() is not None
+            result["may_match"] = (
+                session.connection()
+                .exec_driver_sql(
+                    "SELECT 1 FROM source_index_terms WHERE rowid = ? AND source_index_terms MATCH ?",
+                    (result["id"], expression),
+                )
+                .first()
+                is not None
+            )
             if not result["may_match"]:
-                cached_terms = session.connection().exec_driver_sql(
-                    "SELECT terms FROM source_index_terms WHERE rowid = ? "
-                    "AND length(CAST(terms AS BLOB)) <= ?",
-                    (result["id"], MAX_INDEX_PAYLOAD_BYTES),
-                ).scalar_one_or_none()
-                if not isinstance(cached_terms, str) or _sha(cached_terms) != result["terms_sha256"]:
+                cached_terms = (
+                    session.connection()
+                    .exec_driver_sql(
+                        "SELECT terms FROM source_index_terms WHERE rowid = ? "
+                        "AND length(CAST(terms AS BLOB)) <= ?",
+                        (result["id"], MAX_INDEX_PAYLOAD_BYTES),
+                    )
+                    .scalar_one_or_none()
+                )
+                if (
+                    not isinstance(cached_terms, str)
+                    or _sha(cached_terms) != result["terms_sha256"]
+                ):
                     return None
                 # A broken FTS posting list must not silently remove a real
                 # result. Confirm literal absence independently in checksummed
@@ -235,14 +288,25 @@ def _receipt(store: Store, session: Session, record: RunRecord, terms: list[str]
         return None
 
 
-def _decode_payload(session: Session, receipt: dict[str, Any], markdown: str) -> tuple[
-    _SourceEvidence, list[dict[str, Any]] | None,
-] | None:
+def _decode_payload(
+    session: Session, receipt: dict[str, Any], markdown: str
+) -> (
+    tuple[
+        _SourceEvidence,
+        list[dict[str, Any]] | None,
+    ]
+    | None
+):
     try:
-        payload = session.connection().exec_driver_sql(
-            "SELECT payload FROM source_index_documents WHERE id = ? "
-            "AND length(CAST(payload AS BLOB)) <= ?", (receipt["id"], MAX_INDEX_PAYLOAD_BYTES),
-        ).scalar_one_or_none()
+        payload = (
+            session.connection()
+            .exec_driver_sql(
+                "SELECT payload FROM source_index_documents WHERE id = ? "
+                "AND length(CAST(payload AS BLOB)) <= ?",
+                (receipt["id"], MAX_INDEX_PAYLOAD_BYTES),
+            )
+            .scalar_one_or_none()
+        )
         if not isinstance(payload, str) or _sha(payload) != receipt["payload_sha256"]:
             return None
         data = json.loads(payload)
@@ -256,7 +320,8 @@ def _decode_payload(session: Session, receipt: dict[str, Any], markdown: str) ->
             previous = 0
             for span in spans:
                 if (
-                    not isinstance(span, list) or len(span) != 2
+                    not isinstance(span, list)
+                    or len(span) != 2
                     or any(type(value) is not int for value in span)
                     or not previous <= span[0] <= span[1] <= size
                 ):
@@ -265,10 +330,13 @@ def _decode_payload(session: Session, receipt: dict[str, Any], markdown: str) ->
             intervals[name] = [tuple(span) for span in spans]
         regions = evidence_data["regions"]
         if not isinstance(regions, list) or any(
-            not isinstance(region, list) or len(region) != 4
-            or type(region[0]) is not int or type(region[1]) is not int
+            not isinstance(region, list)
+            or len(region) != 4
+            or type(region[0]) is not int
+            or type(region[1]) is not int
             or not 0 <= region[0] <= region[1] <= size
-            or not isinstance(region[2], str) or type(region[3]) is not int
+            or not isinstance(region[2], str)
+            or type(region[3]) is not int
             for region in regions
         ):
             return None
@@ -284,9 +352,15 @@ def _decode_payload(session: Session, receipt: dict[str, Any], markdown: str) ->
                     or section["section_id"] in ids
                     or not isinstance(section.get("text"), str)
                     or not isinstance(section.get("heading"), str)
-                    or any(type(section.get(key)) is not int for key in (
-                        "start_char", "end_char", "tile_start", "tile_end",
-                    ))
+                    or any(
+                        type(section.get(key)) is not int
+                        for key in (
+                            "start_char",
+                            "end_char",
+                            "tile_start",
+                            "tile_end",
+                        )
+                    )
                     or not 0 <= section["start_char"] <= section["end_char"] <= size
                     or not 0 <= section["tile_start"] <= section["tile_end"]
                 ):
@@ -298,17 +372,28 @@ def _decode_payload(session: Session, receipt: dict[str, Any], markdown: str) ->
 
 
 def read_source(
-    store: Store, session: Session, record: RunRecord, *, query: str | None = None,
-    allow_skip: bool = False, use_cache: bool = True,
+    store: Store,
+    session: Session,
+    record: RunRecord,
+    *,
+    query: str | None = None,
+    allow_skip: bool = False,
+    use_cache: bool = True,
 ) -> IndexedSource:
     """Read current evidence, or prove an unchanged source is not a candidate."""
     from app.retrieval import _read_markdown
     from app.store import EmbeddingSectionLimitError, _extract_sections_for_embedding
 
     before = _file_signature(store, record)
-    receipt = _receipt(store, session, record, _prefilter_terms(query) if allow_skip else []) if use_cache else None
+    receipt = (
+        _receipt(store, session, record, _prefilter_terms(query) if allow_skip else [])
+        if use_cache
+        else None
+    )
     if receipt is not None and receipt["signature"] == before and not receipt["may_match"]:
-        return IndexedSource(None, receipt["markdown_sha256"], receipt["source_bytes"], before, cached=True)
+        return IndexedSource(
+            None, receipt["markdown_sha256"], receipt["source_bytes"], before, cached=True
+        )
     markdown = _read_markdown(store, record.id, record=record)
     digest = _sha(markdown)
     after = _file_signature(store, record)
@@ -324,7 +409,10 @@ def read_source(
     source.evidence = _source_evidence(markdown)
     try:
         source.sections = _extract_sections_for_embedding(
-            markdown, job_id=record.id, evidence=source.evidence, max_sections=MAX_INDEX_SECTIONS,
+            markdown,
+            job_id=record.id,
+            evidence=source.evidence,
+            max_sections=MAX_INDEX_SECTIONS,
         )
     except EmbeddingSectionLimitError:
         # The bounded derived cache is optional; existing exact matchers can
@@ -334,7 +422,11 @@ def read_source(
 
 
 def publish_source(
-    store: Store, record: RunRecord, source: IndexedSource, *, best_effort: bool = False,
+    store: Store,
+    record: RunRecord,
+    source: IndexedSource,
+    *,
+    best_effort: bool = False,
 ) -> bool:
     """Publish all derived rows atomically after checking the current owner/source."""
     from app.retrieval import IndexRebuildError, _read_markdown
@@ -345,7 +437,9 @@ def publish_source(
     if len(payload.encode("utf-8")) > MAX_INDEX_PAYLOAD_BYTES:
         if best_effort:
             return False
-        raise IndexRebuildError("source_too_large", "Source index structure exceeds the 16 MiB limit", 413)
+        raise IndexRebuildError(
+            "source_too_large", "Source index structure exceeds the 16 MiB limit", 413
+        )
     terms = "\n".join(source.markdown[left:right] for left, right in source.evidence.visible)
     terms = terms.translate(_ASCII_EQUIVALENTS).lower()
     with store.session() as session:
@@ -357,21 +451,35 @@ def publish_source(
             connection.exec_driver_sql("BEGIN IMMEDIATE")
             current = store._owned_index_record(session, job_id=record.id, owner=record.owner_key)
             if _identity(current) != _identity(record):
-                raise IndexRebuildError("capture_changed", "Capture identity changed; retry indexing", 409)
+                raise IndexRebuildError(
+                    "capture_changed", "Capture identity changed; retry indexing", 409
+                )
             if _file_signature(store, current) != source.file_signature:
-                raise IndexRebuildError("source_changed", "Canonical Markdown changed; retry indexing", 409)
+                raise IndexRebuildError(
+                    "source_changed", "Canonical Markdown changed; retry indexing", 409
+                )
             if _sha(_read_markdown(store, current.id, record=current)) != source.markdown_sha256:
-                raise IndexRebuildError("source_changed", "Canonical Markdown changed; retry indexing", 409)
+                raise IndexRebuildError(
+                    "source_changed", "Canonical Markdown changed; retry indexing", 409
+                )
             if _file_signature(store, current) != source.file_signature:
-                raise IndexRebuildError("source_changed", "Canonical Markdown changed; retry indexing", 409)
+                raise IndexRebuildError(
+                    "source_changed", "Canonical Markdown changed; retry indexing", 409
+                )
             values = {
-                "run_id": current.id, "identity_sha256": _identity(current),
-                "version": SOURCE_INDEX_VERSION, "markdown_sha256": source.markdown_sha256,
-                "source_bytes": source.source_bytes, "source_chars": len(source.markdown),
-                "file_signature": _json(source.file_signature), "payload": payload,
+                "run_id": current.id,
+                "identity_sha256": _identity(current),
+                "version": SOURCE_INDEX_VERSION,
+                "markdown_sha256": source.markdown_sha256,
+                "source_bytes": source.source_bytes,
+                "source_chars": len(source.markdown),
+                "file_signature": _json(source.file_signature),
+                "payload": payload,
                 "payload_sha256": _sha(payload),
                 "terms_sha256": _sha(terms),
-                "filter_safe": int("\0" not in source.markdown and getattr(store, "_source_index_fts", False)),
+                "filter_safe": int(
+                    "\0" not in source.markdown and getattr(store, "_source_index_fts", False)
+                ),
             }
             values["metadata_sha256"] = _metadata_hash(values)
             # Queued orphan IDs remain reserved until their FTS cleanup
@@ -397,9 +505,12 @@ def publish_source(
             )
             if getattr(store, "_source_index_fts", False):
                 row_id = connection.exec_driver_sql(
-                    "SELECT id FROM source_index_documents WHERE run_id = ?", (current.id,),
+                    "SELECT id FROM source_index_documents WHERE run_id = ?",
+                    (current.id,),
                 ).scalar_one()
-                connection.exec_driver_sql("DELETE FROM source_index_terms WHERE rowid = ?", (row_id,))
+                connection.exec_driver_sql(
+                    "DELETE FROM source_index_terms WHERE rowid = ?", (row_id,)
+                )
                 connection.exec_driver_sql(
                     "INSERT INTO source_index_terms(rowid, terms, markdown_sha256, version) VALUES (?, ?, ?, ?)",
                     (row_id, terms, source.markdown_sha256, SOURCE_INDEX_VERSION),
@@ -430,7 +541,8 @@ def prune_source_index(store: Store) -> None:
                 connection.exec_driver_sql("PRAGMA busy_timeout = 0")
                 connection.exec_driver_sql("BEGIN IMMEDIATE")
                 rows = connection.exec_driver_sql(
-                    "SELECT row_id FROM source_index_garbage ORDER BY row_id LIMIT ?", (MAX_REPAIRS,),
+                    "SELECT row_id FROM source_index_garbage ORDER BY row_id LIMIT ?",
+                    (MAX_REPAIRS,),
                 ).all()
                 for (row_id,) in rows:
                     connection.exec_driver_sql(
@@ -439,7 +551,8 @@ def prune_source_index(store: Store) -> None:
                         (row_id, row_id),
                     )
                     connection.exec_driver_sql(
-                        "DELETE FROM source_index_garbage WHERE row_id = ?", (row_id,),
+                        "DELETE FROM source_index_garbage WHERE row_id = ?",
+                        (row_id,),
                     )
             finally:
                 if not connection.closed:
@@ -466,7 +579,9 @@ class SourceRepairs:
         # double-counting shared immutable objects is deliberately conservative.
         budget = MAX_REPAIR_BYTES - self.bytes
         pending: list[Any] = [
-            source.markdown, source.sections, source.file_signature,
+            source.markdown,
+            source.sections,
+            source.file_signature,
             vars(source.evidence) if source.evidence is not None else None,
         ]
         size = 0
@@ -506,7 +621,11 @@ def index_saved_source(store: Store, *, job_id: str) -> None:
 
 
 def rebuild_source_index(
-    store: Store, *, job_id: str, owner: str | None, crawl_id: str | None = None,
+    store: Store,
+    *,
+    job_id: str,
+    owner: str | None,
+    crawl_id: str | None = None,
 ) -> dict[str, Any]:
     """Explicit local rebuild; never resolve or call an embedding provider."""
     from app.retrieval import IndexRebuildError, _MarkdownTooLargeError
@@ -514,16 +633,27 @@ def rebuild_source_index(
     try:
         with store.session() as session:
             session.connection().exec_driver_sql("BEGIN")
-            record = store._index_rebuild_record(session, job_id=job_id, owner=owner, crawl_id=crawl_id)
+            record = store._index_rebuild_record(
+                session, job_id=job_id, owner=owner, crawl_id=crawl_id
+            )
             source = read_source(store, session, record, use_cache=False)
         if source.sections is None:
-            raise IndexRebuildError("source_too_large", "Source exceeds the 4096-passage index limit", 413)
+            raise IndexRebuildError(
+                "source_too_large", "Source exceeds the 4096-passage index limit", 413
+            )
         publish_source(store, record, source)
         return {
-            "job_id": record.id, "url": record.url, "markdown_sha256": source.markdown_sha256,
-            "stored": len(source.sections), "version": SOURCE_INDEX_VERSION,
+            "job_id": record.id,
+            "url": record.url,
+            "markdown_sha256": source.markdown_sha256,
+            "stored": len(source.sections),
+            "version": SOURCE_INDEX_VERSION,
         }
     except _MarkdownTooLargeError as exc:
-        raise IndexRebuildError("source_too_large", "Canonical Markdown exceeds the 4 MiB index limit", 413) from exc
+        raise IndexRebuildError(
+            "source_too_large", "Canonical Markdown exceeds the 4 MiB index limit", 413
+        ) from exc
     except (OSError, UnicodeError) as exc:
-        raise IndexRebuildError("source_unavailable", "Canonical Markdown is unavailable or invalid UTF-8", 422) from exc
+        raise IndexRebuildError(
+            "source_unavailable", "Canonical Markdown is unavailable or invalid UTF-8", 422
+        ) from exc

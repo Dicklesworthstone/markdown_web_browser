@@ -37,7 +37,9 @@ class DeduplicationResult:
     """Result of overlap deduplication attempt."""
 
     lines_removed: int
-    method: str  # "disabled", "no_overlap", "exact", "sequence", "fuzzy", "position", "no_match", etc.
+    method: (
+        str  # "disabled", "no_overlap", "exact", "sequence", "fuzzy", "position", "no_match", etc.
+    )
     similarity: float | None
     prev_tile_index: int
     curr_tile_index: int
@@ -67,17 +69,11 @@ def summarize_dedup_events(events: Sequence[DeduplicationResult]) -> dict[str, A
     sequence_matches = sum(1 for e in events if e.method == "sequence")
     fuzzy_matches = sum(1 for e in events if e.method == "fuzzy")
     position_matches = sum(1 for e in events if e.method == "position")
-    no_matches = sum(
-        1 for e in events if e.method in ("no_match", "insufficient_content")
-    )
+    no_matches = sum(1 for e in events if e.method in ("no_match", "insufficient_content"))
     similarities = [
-        float(e.similarity)
-        for e in events
-        if e.lines_removed > 0 and e.similarity is not None
+        float(e.similarity) for e in events if e.lines_removed > 0 and e.similarity is not None
     ]
-    avg_similarity = (
-        round(sum(similarities) / len(similarities), 4) if similarities else None
-    )
+    avg_similarity = round(sum(similarities) / len(similarities), 4) if similarities else None
     return {
         "total_events": total_events,
         "lines_removed": lines_removed,
@@ -135,9 +131,7 @@ def compute_overlap_ssim(
     prev_overlap_px = int(
         getattr(prev_tile, "bottom_overlap_px", getattr(prev_tile, "overlap_px", 0))
     )
-    curr_overlap_px = int(
-        getattr(curr_tile, "top_overlap_px", getattr(curr_tile, "overlap_px", 0))
-    )
+    curr_overlap_px = int(getattr(curr_tile, "top_overlap_px", getattr(curr_tile, "overlap_px", 0)))
     # Zero is observed absence of overlap, not a missing value. In particular,
     # the previous tile's incoming overlap says nothing about its outgoing edge.
     strip_px = min(prev_overlap_px, curr_overlap_px)
@@ -373,9 +367,7 @@ def _tiles_share_overlap(
         return False, False
 
     ssim = (
-        precomputed_ssim
-        if precomputed_ssim is not None
-        else compute_overlap_ssim(prev_tile, tile)
+        precomputed_ssim if precomputed_ssim is not None else compute_overlap_ssim(prev_tile, tile)
     )
 
     # If real PNG bytes were decoded and SSIM shows strong visual disagreement,

@@ -118,7 +118,11 @@ def _profile_public_metadata(value: Any) -> dict[str, Any]:
         raise ValueError("Invalid profile identifier")
     validate_profile_id(profile_id)
     revision = value["revision"]
-    if not isinstance(revision, str) or len(revision) != 64 or any(c not in "0123456789abcdef" for c in revision):
+    if (
+        not isinstance(revision, str)
+        or len(revision) != 64
+        or any(c not in "0123456789abcdef" for c in revision)
+    ):
         raise ValueError("Invalid profile revision")
     updated_at = value["updated_at"]
     datetime.fromisoformat(updated_at)
@@ -137,7 +141,11 @@ def _profile_command_error(code: str, message: str, json_output: bool) -> NoRetu
 
 
 def _profile_api_request(
-    method: str, path: str, *, api_base: str | None, json_output: bool,
+    method: str,
+    path: str,
+    *,
+    api_base: str | None,
+    json_output: bool,
     payload: dict[str, Any] | None = None,
 ) -> Any:
     try:
@@ -160,13 +168,18 @@ def _profile_api_request(
         }
         _profile_command_error(
             f"http_{exc.response.status_code}",
-            messages.get(exc.response.status_code, f"Profile request failed (HTTP {exc.response.status_code})."),
+            messages.get(
+                exc.response.status_code,
+                f"Profile request failed (HTTP {exc.response.status_code}).",
+            ),
             json_output,
         )
     except httpx.RequestError:
         _profile_command_error("unavailable", "Could not reach the profile API.", json_output)
     except (ValueError, TypeError, KeyError):
-        _profile_command_error("invalid_response", "The API returned invalid profile metadata.", json_output)
+        _profile_command_error(
+            "invalid_response", "The API returned invalid profile metadata.", json_output
+        )
 
 
 def _print_profile_metadata(result: dict[str, Any], json_output: bool) -> None:
@@ -177,7 +190,9 @@ def _print_profile_metadata(result: dict[str, Any], json_output: bool) -> None:
     if not rows:
         typer.echo("No saved logins. Import Playwright storage state with mdwb profiles import.")
     for row in rows:
-        typer.echo(f"{row['id']}: {row['cookie_count']} cookies, {row['origin_count']} origins; updated {row['updated_at']}")
+        typer.echo(
+            f"{row['id']}: {row['cookie_count']} cookies, {row['origin_count']} origins; updated {row['updated_at']}"
+        )
         typer.echo(f"  revision: {row['revision']}")
 
 
@@ -199,7 +214,10 @@ def profiles_show(
 ) -> None:
     """Inspect the revision needed to replace a saved login."""
     result = _profile_api_request(
-        "GET", f"/profiles/{quote(profile_id, safe='')}", api_base=api_base, json_output=json_output,
+        "GET",
+        f"/profiles/{quote(profile_id, safe='')}",
+        api_base=api_base,
+        json_output=json_output,
     )
     _print_profile_metadata(result, json_output)
 
@@ -207,8 +225,12 @@ def profiles_show(
 @profiles_cli.command("import")
 def profiles_import(
     profile_id: str = typer.Argument(...),
-    state_file: Path = typer.Argument(..., help="Playwright storage-state JSON, including cookies and origins."),
-    expected_revision: Optional[str] = typer.Option(None, "--expected-revision", help="Current SHA-256 required to replace an existing login."),
+    state_file: Path = typer.Argument(
+        ..., help="Playwright storage-state JSON, including cookies and origins."
+    ),
+    expected_revision: Optional[str] = typer.Option(
+        None, "--expected-revision", help="Current SHA-256 required to replace an existing login."
+    ),
     api_base: Optional[str] = typer.Option(None, "--api-base"),
     json_output: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -219,22 +241,30 @@ def profiles_import(
     try:
         validate_profile_id(profile_id)
         if expected_revision is not None and (
-            len(expected_revision) != 64 or any(c not in "0123456789abcdef" for c in expected_revision)
+            len(expected_revision) != 64
+            or any(c not in "0123456789abcdef" for c in expected_revision)
         ):
             raise ValueError
         with state_file.expanduser().open("rb") as handle:
             encoded = handle.read(MAX_PROFILE_STATE_BYTES + 1)
         if len(encoded) > MAX_PROFILE_STATE_BYTES:
-            _profile_command_error("too_large", "Profile storage state exceeds the 2 MiB limit.", json_output)
+            _profile_command_error(
+                "too_large", "Profile storage state exceeds the 2 MiB limit.", json_output
+            )
         state = json.loads(encoded)
         if not isinstance(state, dict):
             raise ValueError
     except (OSError, ValueError, RecursionError):
         _profile_command_error(
-            "invalid_input", "Use a valid profile ID, revision, and readable Playwright storage-state JSON file.", json_output,
+            "invalid_input",
+            "Use a valid profile ID, revision, and readable Playwright storage-state JSON file.",
+            json_output,
         )
     result = _profile_api_request(
-        "PUT", f"/profiles/{quote(profile_id, safe='')}", api_base=api_base, json_output=json_output,
+        "PUT",
+        f"/profiles/{quote(profile_id, safe='')}",
+        api_base=api_base,
+        json_output=json_output,
         payload={"storage_state": state, "expected_revision": expected_revision},
     )
     _print_profile_metadata(result, json_output)
@@ -259,7 +289,8 @@ async def _check_browser(settings: Settings) -> _Check:
     try:
         async with async_playwright() as playwright:
             browser, channel, _ = await _launch_browser(
-                playwright, browser_settings.playwright_channel,
+                playwright,
+                browser_settings.playwright_channel,
                 expected_build=browser_settings.cft_version,
                 transport=browser_settings.browser_transport,
                 executable=browser_settings.cft_executable,
@@ -269,7 +300,9 @@ async def _check_browser(settings: Settings) -> _Check:
             await browser.close()
     except (PlaywrightError, OSError, RuntimeError, ValueError) as exc:
         return _Check(
-            "Browser", False, str(exc).strip().splitlines()[0],
+            "Browser",
+            False,
+            str(exc).strip().splitlines()[0],
             "Run the installer again, or set CFT_EXECUTABLE to this Chrome for Testing build.",
         )
     return _Check("Browser", True, f"{channel} {version} starts and draws text")
@@ -297,7 +330,10 @@ async def _check_ocr(settings: Settings) -> _Check:
         )
         image = Image.new("RGB", (480, 128), "white")
         ImageDraw.Draw(image).text(
-            (24, 28), "INVOICE 7319", fill="black", font=ImageFont.load_default(size=42),
+            (24, 28),
+            "INVOICE 7319",
+            fill="black",
+            font=ImageFont.load_default(size=42),
         )
         png = BytesIO()
         image.save(png, format="PNG")
@@ -313,11 +349,15 @@ async def _check_ocr(settings: Settings) -> _Check:
             root: BaseException = exc
             while root.__cause__ is not None:
                 root = root.__cause__
-            status = f" {root.response.status_code}" if isinstance(root, httpx.HTTPStatusError) else ""
+            status = (
+                f" {root.response.status_code}" if isinstance(root, httpx.HTTPStatusError) else ""
+            )
             error = f"{exc} ({type(root).__name__}{status})"
     if error is not None:
         return _Check("OCR", False, f"{engine}: {error}", fix)
-    return _Check("OCR", True, f"{engine} read the test image in {time.perf_counter() - started:.1f} s")
+    return _Check(
+        "OCR", True, f"{engine} read the test image in {time.perf_counter() - started:.1f} s"
+    )
 
 
 async def _check_exports(settings: Settings) -> _Check:
@@ -328,7 +368,8 @@ async def _check_exports(settings: Settings) -> _Check:
     except ExportError as exc:
         missing = exc.code == "renderer_unavailable"
         return _Check(
-            "Exports", None if missing else False,
+            "Exports",
+            None if missing else False,
             f"HTML and PDF export are off; to turn them on: {INSTALL_FMD}" if missing else str(exc),
             None if missing else f"Run: {INSTALL_FMD} (and leave MDWB_FMD_EXECUTABLE at fmd)",
         )
@@ -367,7 +408,9 @@ def _check_machine(ocr_policy: str | None) -> list[_Check]:
         except ValueError as exc:
             return [_Check("Settings", False, str(exc), "Correct the value in .env or the option.")]
         return [
-            await _check_browser(settings), await _check_ocr(settings), await _check_exports(settings),
+            await _check_browser(settings),
+            await _check_ocr(settings),
+            await _check_exports(settings),
         ]
 
     return [*asyncio.run(machine()), _check_server(_load_env_settings())]
@@ -375,7 +418,9 @@ def _check_machine(ocr_policy: str | None) -> list[_Check]:
 
 @cli.command()
 def doctor(
-    ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy", help="Check this OCR policy instead of the configured one."),
+    ocr_policy: Optional[str] = typer.Option(
+        None, "--ocr-policy", help="Check this OCR policy instead of the configured one."
+    ),
     json_output: bool = typer.Option(False, "--json", help="Print the checks as JSON."),
 ) -> None:
     """Check that this machine can capture, read and export pages.
@@ -393,7 +438,11 @@ def doctor(
             typer.echo(f"{mark} {check.name:<8} {check.detail}")
             if check.fix:
                 typer.echo(f"  {'':<8} {check.fix}")
-        typer.echo("This machine can capture pages." if ok else "Fix the lines marked ✗, then run: mdwb doctor")
+        typer.echo(
+            "This machine can capture pages."
+            if ok
+            else "Fix the lines marked ✗, then run: mdwb doctor"
+        )
     if not ok:
         raise typer.Exit(1)
 
@@ -403,22 +452,29 @@ def export_capture(
     job_id: str = typer.Argument(..., help="Completed capture job identifier."),
     out: Path = typer.Option(..., "--out", help="Save the verified document to this path."),
     export_format: str = typer.Option("html", "--format", help="Document format: html or pdf."),
-    markdown_sha256: Optional[str] = typer.Option(None, "--markdown-sha256", help="Require this captured revision."),
+    markdown_sha256: Optional[str] = typer.Option(
+        None, "--markdown-sha256", help="Require this captured revision."
+    ),
     api_base: Optional[str] = typer.Option(None, "--api-base", help="Override API base URL."),
     timeout: float = typer.Option(65.0, "--timeout", min=1, max=600),
-    json_output: bool = typer.Option(False, "--json", help="Print the receipt and saved path as JSON."),
+    json_output: bool = typer.Option(
+        False, "--json", help="Print the receipt and saved path as JSON."
+    ),
 ) -> None:
     """Export captured Markdown to standalone HTML or PDF using server-side fmd."""
     from app.rendering import ExportRequest, ExportResponse
 
     try:
-        request = ExportRequest.model_validate({"format": export_format, "markdown_sha256": markdown_sha256})
+        request = ExportRequest.model_validate(
+            {"format": export_format, "markdown_sha256": markdown_sha256}
+        )
     except ValueError as exc:
         raise typer.BadParameter("Use --format html or pdf and a valid SHA-256 revision.") from exc
     try:
         with _client_ctx(_resolve_settings(api_base), timeout=timeout) as client:
             response = client.post(
-                f"/jobs/{quote(job_id, safe='')}/exports", json=request.model_dump(exclude_none=True)
+                f"/jobs/{quote(job_id, safe='')}/exports",
+                json=request.model_dump(exclude_none=True),
             )
             response.raise_for_status()
             receipt = ExportResponse.model_validate(response.json())
@@ -435,9 +491,14 @@ def export_capture(
                 staged = Path(temporary) / "document"
                 digest = hashlib.sha256()
                 size = 0
-                with client.stream("GET", path, params={
-                    "markdown_sha256": receipt.source_sha256, "download": "true",
-                }) as download:
+                with client.stream(
+                    "GET",
+                    path,
+                    params={
+                        "markdown_sha256": receipt.source_sha256,
+                        "download": "true",
+                    },
+                ) as download:
                     download.raise_for_status()
                     with staged.open("wb") as handle:
                         for chunk in download.iter_bytes():
@@ -450,7 +511,9 @@ def export_capture(
                     raise ValueError("Downloaded export does not match its SHA-256 receipt.")
                 staged.replace(target)
         if json_output:
-            typer.echo(json.dumps({**receipt.model_dump(), "saved_to": str(target)}, ensure_ascii=False))
+            typer.echo(
+                json.dumps({**receipt.model_dump(), "saved_to": str(target)}, ensure_ascii=False)
+            )
         else:
             typer.echo(f"Saved {export_format.upper()} to {target} ({receipt.size_bytes} bytes)")
             for warning in receipt.warnings:
@@ -610,7 +673,9 @@ def _resolve_settings(override_base: Optional[str]) -> APISettings:
 
 
 def _auth_headers(settings: APISettings) -> dict[str, str]:
-    headers: dict[str, str] = {"User-Agent": "mdwb (+https://github.com/Dicklesworthstone/markdown_web_browser)"}
+    headers: dict[str, str] = {
+        "User-Agent": "mdwb (+https://github.com/Dicklesworthstone/markdown_web_browser)"
+    }
     if settings.api_key:
         headers["Authorization"] = f"Bearer {settings.api_key}"
         headers["X-API-Key"] = settings.api_key
@@ -719,7 +784,9 @@ def _admission_key(value: str | None) -> str:
     if value is None:
         return "mdwb-" + uuid4().hex
     if not isinstance(value, str) or re.fullmatch(r"[!-~]{1,200}", value) is None:
-        raise ValueError("Idempotency keys must contain 1–200 visible ASCII characters without spaces.")
+        raise ValueError(
+            "Idempotency keys must contain 1–200 visible ASCII characters without spaces."
+        )
     return value
 
 
@@ -738,17 +805,30 @@ def _resume_admission_key(root: Path, api_base: str, request: Mapping[str, Any])
     # Userinfo, query tokens and fragments never enter a resume identity.
     api = urlunsplit((scheme, host, endpoint.path.rstrip("/"), "", ""))
     identity = {
-        "schema": "mdwb.cli-admission.v1", "operation": "POST /jobs",
-        "api_base": api, "resume_root": str(root.resolve()), "request": dict(request),
+        "schema": "mdwb.cli-admission.v1",
+        "operation": "POST /jobs",
+        "api_base": api,
+        "resume_root": str(root.resolve()),
+        "request": dict(request),
     }
-    digest = hashlib.sha256(json.dumps(
-        identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
-    ).encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(
+        json.dumps(
+            identity,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
     return "mdwb-resume-v1-" + digest
 
 
 def _post_job_admission(
-    client: httpx.Client, path: str, *, payload: Mapping[str, Any], idempotency_key: str,
+    client: httpx.Client,
+    path: str,
+    *,
+    payload: Mapping[str, Any],
+    idempotency_key: str,
 ) -> httpx.Response:
     """Retry only keyed admissions, at most three transport attempts.
 
@@ -1411,7 +1491,9 @@ def _stream_job(
                 data = _parse_json_payload(payload)
                 entry = {"event": event, "payload": payload if data is None else data}
                 if raw:
-                    typer.echo(json.dumps(entry, ensure_ascii=False) if watch else f"{event}\t{payload}")
+                    typer.echo(
+                        json.dumps(entry, ensure_ascii=False) if watch else f"{event}\t{payload}"
+                    )
                 else:
                     formatted = payload
                     if event == "progress" and progress_meter and isinstance(data, dict):
@@ -1430,8 +1512,12 @@ def _stream_job(
 
 
 def _event_feed_error(job_id: str, detail: Any) -> NoReturn:
-    code = detail.get("code", "event-feed-error") if isinstance(detail, dict) else "event-feed-error"
-    typer.echo(f"{code}: event history interrupted. Inspect /jobs/{job_id} before resuming.", err=True)
+    code = (
+        detail.get("code", "event-feed-error") if isinstance(detail, dict) else "event-feed-error"
+    )
+    typer.echo(
+        f"{code}: event history interrupted. Inspect /jobs/{job_id} before resuming.", err=True
+    )
     raise typer.Exit(1)
 
 
@@ -1461,7 +1547,9 @@ def _iter_event_lines(
         connected = False
         while True:
             try:
-                with active_client.stream("GET", f"/jobs/{job_id}/events", params=params) as response:
+                with active_client.stream(
+                    "GET", f"/jobs/{job_id}/events", params=params
+                ) as response:
                     if response.status_code == 409:
                         response.read()
                         _event_feed_error(job_id, response.json().get("detail"))
@@ -1573,7 +1661,9 @@ def _watch_job_events_pretty(
                 return
 
 
-SAVED_COPY_NOTICE = "This is a saved copy, up to 24 hours old. Use --no-cache to load the page again."
+SAVED_COPY_NOTICE = (
+    "This is a saved copy, up to 24 hours old. Use --no-cache to load the page again."
+)
 
 
 def _exit_unless_captured(state: str, snapshot: dict[str, Any] | None) -> None:
@@ -1618,7 +1708,12 @@ def _watch_events_with_fallback(
             on_terminal=on_terminal,
         )
     except httpx.HTTPStatusError as exc:
-        if not follow or cursor or after is not None or exc.response.status_code not in {404, 405, 406, 501}:
+        if (
+            not follow
+            or cursor
+            or after is not None
+            or exc.response.status_code not in {404, 405, 406, 501}
+        ):
             raise
         typer.echo("Events endpoint unavailable; falling back to SSE stream.", err=True)
         _stream_job(
@@ -1686,13 +1781,21 @@ def _render_snapshot(
 def fetch(
     url: str = typer.Argument(..., help="URL to capture"),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
-    capture_mode: CaptureMode = typer.Option("screenshot", "--capture-mode", help=_CAPTURE_MODE_HELP),
+    capture_mode: CaptureMode = typer.Option(
+        "screenshot", "--capture-mode", help=_CAPTURE_MODE_HELP
+    ),
     profile: Optional[str] = typer.Option(None, "--profile", help="Browser profile identifier"),
     ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy", help="OCR policy/model id"),
-    priority: CapturePriority = typer.Option("normal", "--priority", help="Redis queue for this capture."),
-    tag: Optional[list[str]] = typer.Option(None, "--tag", help="Tag for the job (repeat for multiple)."),
+    priority: CapturePriority = typer.Option(
+        "normal", "--priority", help="Redis queue for this capture."
+    ),
+    tag: Optional[list[str]] = typer.Option(
+        None, "--tag", help="Tag for the job (repeat for multiple)."
+    ),
     idempotency_key: Optional[str] = typer.Option(
-        None, "--idempotency-key", help="Recover the same admission after a lost response; generated when omitted.",
+        None,
+        "--idempotency-key",
+        help="Recover the same admission after a lost response; generated when omitted.",
     ),
     watch: bool = typer.Option(
         False, "--watch/--no-watch", help="Stream job progress after submission"
@@ -1841,13 +1944,16 @@ def fetch(
         # independently of option order, matching the server's receipt.
         validated = submission.model_dump(mode="json", exclude={"webhooks"})
         if submission.webhooks:
-            validated["webhooks"] = sorted({
-                (hook.url, tuple(sorted(set(hook.events or ("DONE", "FAILED")))))
-                for hook in submission.webhooks
-            })
+            validated["webhooks"] = sorted(
+                {
+                    (hook.url, tuple(sorted(set(hook.events or ("DONE", "FAILED")))))
+                    for hook in submission.webhooks
+                }
+            )
         admission_key = idempotency_key or (
             _resume_admission_key(resume_manager.root, settings.base_url, validated)
-            if resume_manager is not None else _admission_key(None)
+            if resume_manager is not None
+            else _admission_key(None)
         )
     except ValueError as exc:
         raise typer.BadParameter("Invalid capture options or API base.") from exc
@@ -1857,23 +1963,32 @@ def fetch(
         with _client_ctx_or_shared(shared_client, settings, http2=http2) as client:
             try:
                 response = _post_job_admission(
-                    client, "/jobs", payload=payload, idempotency_key=admission_key,
+                    client,
+                    "/jobs",
+                    payload=payload,
+                    idempotency_key=admission_key,
                 )
                 response.raise_for_status()
                 job = response.json()
-                if not isinstance(job, dict) or not isinstance(job.get("id"), str) or not job["id"].strip():
+                if (
+                    not isinstance(job, dict)
+                    or not isinstance(job.get("id"), str)
+                    or not job["id"].strip()
+                ):
                     raise ValueError("Invalid admission receipt")
             except httpx.HTTPStatusError as exc:
                 typer.echo(
                     f"Capture admission failed (HTTP {exc.response.status_code}). "
-                    f"Idempotency key: {admission_key}", err=True,
+                    f"Idempotency key: {admission_key}",
+                    err=True,
                 )
                 raise typer.Exit(1) from exc
             except (httpx.RequestError, ValueError, KeyboardInterrupt) as exc:
                 if isinstance(exc, httpx.ConnectError):
                     typer.echo(
                         f"No server answers at {_server_address(settings)}. "
-                        "Start one in another terminal with: mdwb serve", err=True,
+                        "Start one in another terminal with: mdwb serve",
+                        err=True,
                     )
                 typer.echo(_uncertain_admission_message(admission_key), err=True)
                 raise typer.Exit(1) from exc
@@ -1913,7 +2028,8 @@ def fetch(
                     typer.echo(SAVED_COPY_NOTICE, err=True)
         if not raw:
             typer.echo(
-                f"Read the page with: mdwb jobs result {job_id}" if watch
+                f"Read the page with: mdwb jobs result {job_id}"
+                if watch
                 else f"Follow it with: mdwb watch {job_id}"
             )
     finally:
@@ -2042,7 +2158,13 @@ def events(
     output, should_close = _open_output_stream(output_path)
     try:
         _watch_job_events(
-            job_id, settings, cursor=since, follow=follow, interval=interval, output=output, after=after
+            job_id,
+            settings,
+            cursor=since,
+            follow=follow,
+            interval=interval,
+            output=output,
+            after=after,
         )
     finally:
         if should_close:
@@ -2121,7 +2243,11 @@ def watch(
 
 
 def _crawl_receipt(
-    value: Any, *, seed_url: str, crawl_id: str | None = None, max_concurrency: int | None = None,
+    value: Any,
+    *,
+    seed_url: str,
+    crawl_id: str | None = None,
+    max_concurrency: int | None = None,
 ) -> dict[str, Any]:
     """Require the acknowledged parent and seed before following any crawl."""
     from pydantic import HttpUrl
@@ -2138,12 +2264,14 @@ def _crawl_receipt(
     if value.get("status") not in {"pending", "running", "completed", "failed", "cancelled"}:
         raise ValueError("Crawl response has an unknown state")
     if "max_concurrency" in value and (
-        type(value["max_concurrency"]) is not int or not 1 <= value["max_concurrency"] <= 16
+        type(value["max_concurrency"]) is not int
+        or not 1 <= value["max_concurrency"] <= 16
         or (max_concurrency is not None and value["max_concurrency"] != max_concurrency)
     ):
         raise ValueError("Crawl response concurrency changed")
     if "started_at" in value and (
-        not isinstance(value["started_at"], str) or not value["started_at"]
+        not isinstance(value["started_at"], str)
+        or not value["started_at"]
         or datetime.fromisoformat(value["started_at"]).tzinfo is None
     ):
         raise ValueError("Invalid crawl admission time")
@@ -2154,11 +2282,19 @@ def _crawl_receipt(
 def crawl(
     url: str = typer.Argument(..., help="Seed URL to crawl"),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
-    capture_mode: CaptureMode = typer.Option("screenshot", "--capture-mode", help=_CAPTURE_MODE_HELP),
-    max_pages: int = typer.Option(10, "--max-pages", min=1, max=200, help="Hard cap on captured pages"),
+    capture_mode: CaptureMode = typer.Option(
+        "screenshot", "--capture-mode", help=_CAPTURE_MODE_HELP
+    ),
+    max_pages: int = typer.Option(
+        10, "--max-pages", min=1, max=200, help="Hard cap on captured pages"
+    ),
     max_depth: int = typer.Option(1, "--max-depth", min=0, max=2, help="Maximum link depth (0-2)"),
     max_concurrency: int = typer.Option(
-        1, "--max-concurrency", min=1, max=16, help="Maximum active page captures (1-16)",
+        1,
+        "--max-concurrency",
+        min=1,
+        max=16,
+        help="Maximum active page captures (1-16)",
     ),
     domain_allowlist: Optional[str] = typer.Option(
         None,
@@ -2169,21 +2305,31 @@ def crawl(
         True, "--respect-robots/--no-respect-robots", help="Honor robots.txt"
     ),
     crawl_delay_ms: int = typer.Option(
-        500, "--crawl-delay-ms", min=0, max=60_000, help="Minimum spacing between page admissions (ms)",
+        500,
+        "--crawl-delay-ms",
+        min=0,
+        max=60_000,
+        help="Minimum spacing between page admissions (ms)",
     ),
     reuse_cache: bool = typer.Option(True, "--reuse-cache/--no-cache"),
     idempotency_key: Optional[str] = typer.Option(
-        None, "--idempotency-key", help="Recover the same crawl; use a fresh key for intentional new work.",
+        None,
+        "--idempotency-key",
+        help="Recover the same crawl; use a fresh key for intentional new work.",
     ),
     profile: Optional[str] = typer.Option(None, "--profile"),
     ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy"),
-    priority: CapturePriority = typer.Option("normal", "--priority", help="Redis queue for every captured page."),
+    priority: CapturePriority = typer.Option(
+        "normal", "--priority", help="Redis queue for every captured page."
+    ),
     watch: bool = typer.Option(
         True,
         "--watch/--no-watch",
         help="Poll /crawl/{id} until completion and print live progress.",
     ),
-    poll_interval: float = typer.Option(2.0, "--poll-interval", min=0.01, help="Seconds between polls."),
+    poll_interval: float = typer.Option(
+        2.0, "--poll-interval", min=0.01, help="Seconds between polls."
+    ),
     json_output: bool = typer.Option(False, "--json", help="Emit final crawl status as JSON."),
     http2: bool = typer.Option(True, "--http2/--no-http2"),
 ) -> None:
@@ -2201,7 +2347,9 @@ def crawl(
         api_root = _batch_api_root(api_settings.base_url)
         httpx.URL(api_root)
     except (httpx.InvalidURL, OSError, ValueError, TypeError, typer.BadParameter):
-        _crawl_command_error("configuration_error", "Could not load a valid API configuration.", json_output)
+        _crawl_command_error(
+            "configuration_error", "Could not load a valid API configuration.", json_output
+        )
     payload: dict[str, Any] = {
         "url": url,
         "max_pages": max_pages,
@@ -2223,7 +2371,9 @@ def crawl(
     try:
         payload = CrawlRequest.model_validate(payload).model_dump(mode="json", exclude_unset=True)
     except ValueError as exc:
-        raise typer.BadParameter("Invalid crawl seed, domain scope, profile, or OCR policy.") from exc
+        raise typer.BadParameter(
+            "Invalid crawl seed, domain scope, profile, or OCR policy."
+        ) from exc
     arguments = ["mdwb", "crawl", f"--idempotency-key={admission_key}"]
     for option in ("max_pages", "max_depth", "max_concurrency", "crawl_delay_ms"):
         arguments.extend(["--" + option.replace("_", "-"), str(payload[option])])
@@ -2232,34 +2382,63 @@ def crawl(
     arguments.append("--respect-robots" if payload["respect_robots_txt"] else "--no-respect-robots")
     arguments.append("--reuse-cache" if payload["reuse_cache"] else "--no-cache")
     for option, field in (
-        ("--capture-mode", "capture_mode"), ("--profile", "profile_id"),
-        ("--ocr-policy", "ocr_policy"), ("--priority", "priority"),
+        ("--capture-mode", "capture_mode"),
+        ("--profile", "profile_id"),
+        ("--ocr-policy", "ocr_policy"),
+        ("--priority", "priority"),
     ):
         if payload.get(field) is not None:
             arguments.append(f"{option}={payload[field]}")
-    arguments.extend(["--watch" if watch else "--no-watch", "--poll-interval", str(poll_interval), payload["url"]])
-    next_actions = [_batch_command(arguments, api_root=api_root, http2=http2, json_output=json_output)]
+    arguments.extend(
+        [
+            "--watch" if watch else "--no-watch",
+            "--poll-interval",
+            str(poll_interval),
+            payload["url"],
+        ]
+    )
+    next_actions = [
+        _batch_command(arguments, api_root=api_root, http2=http2, json_output=json_output)
+    ]
     typer.echo(f"Idempotency key: {admission_key}", err=True)
     snapshot: dict[str, Any] | None = None
     try:
         with _client(api_settings, http2=http2, timeout=30.0) as client:
             response = _post_job_admission(
-                client, f"{api_root}/jobs/crawl", payload=payload, idempotency_key=admission_key,
+                client,
+                f"{api_root}/jobs/crawl",
+                payload=payload,
+                idempotency_key=admission_key,
             )
             response.raise_for_status()
             snapshot = _crawl_receipt(
-                response.json(), seed_url=payload["url"], max_concurrency=payload["max_concurrency"],
+                response.json(),
+                seed_url=payload["url"],
+                max_concurrency=payload["max_concurrency"],
             )
             crawl_id = snapshot["crawl_id"]
-            started_at = datetime.fromisoformat(snapshot["started_at"]) if snapshot.get("started_at") else None
-            next_actions = [_batch_command(
-                ["mdwb", "crawls", "show", crawl_id], api_root=api_root, http2=http2, json_output=json_output,
-            )]
+            started_at = (
+                datetime.fromisoformat(snapshot["started_at"])
+                if snapshot.get("started_at")
+                else None
+            )
+            next_actions = [
+                _batch_command(
+                    ["mdwb", "crawls", "show", crawl_id],
+                    api_root=api_root,
+                    http2=http2,
+                    json_output=json_output,
+                )
+            ]
             if not json_output:
                 if watch:
-                    typer.echo(f"crawl_id={crawl_id} seed={snapshot['seed_url']} queued={snapshot.get('queued_urls', [])}")
+                    typer.echo(
+                        f"crawl_id={crawl_id} seed={snapshot['seed_url']} queued={snapshot.get('queued_urls', [])}"
+                    )
                 else:
-                    typer.echo(f"crawl_id={crawl_id} seed={snapshot['seed_url']} status={snapshot['status']}")
+                    typer.echo(
+                        f"crawl_id={crawl_id} seed={snapshot['seed_url']} status={snapshot['status']}"
+                    )
             # A completed replay may contain failed pages. Even --no-watch
             # reads that already-terminal parent once before reporting success.
             observe = watch or snapshot["status"] == "completed"
@@ -2283,25 +2462,44 @@ def crawl(
                     time.sleep(poll_interval)
                     continue
                 candidate = _crawl_receipt(
-                    CrawlStatusResponse.model_validate(poll.json(), strict=True).model_dump(mode="json"),
-                    seed_url=payload["url"], crawl_id=crawl_id, max_concurrency=payload["max_concurrency"],
+                    CrawlStatusResponse.model_validate(poll.json(), strict=True).model_dump(
+                        mode="json"
+                    ),
+                    seed_url=payload["url"],
+                    crawl_id=crawl_id,
+                    max_concurrency=payload["max_concurrency"],
                 )
                 candidate_started = datetime.fromisoformat(candidate["started_at"])
                 if started_at is not None and candidate_started != started_at:
                     raise ValueError("Crawl admission time changed")
-                if any(candidate[field] < 0 for field in ("visited", "active", "completed", "failed", "pending")):
+                if any(
+                    candidate[field] < 0
+                    for field in ("visited", "active", "completed", "failed", "pending")
+                ):
                     raise ValueError("Invalid crawl counters")
-                if any(item["status"] not in {"pending", "success", "failed", "skipped", "cancelled"} for item in candidate["results"]):
+                if any(
+                    item["status"] not in {"pending", "success", "failed", "skipped", "cancelled"}
+                    for item in candidate["results"]
+                ):
                     raise ValueError("Invalid crawl member state")
                 if candidate["status"] in {"completed", "failed", "cancelled"}:
                     finished_at = candidate.get("finished_at")
-                    if (candidate["active"] != 0 or not isinstance(finished_at, str) or not finished_at
-                            or datetime.fromisoformat(finished_at).tzinfo is None):
-                        raise ValueError("Terminal crawl has no verified completion time or still has active captures")
+                    if (
+                        candidate["active"] != 0
+                        or not isinstance(finished_at, str)
+                        or not finished_at
+                        or datetime.fromisoformat(finished_at).tzinfo is None
+                    ):
+                        raise ValueError(
+                            "Terminal crawl has no verified completion time or still has active captures"
+                        )
                 snapshot = candidate
                 started_at = candidate_started
                 failures = 0
-                progress = tuple(snapshot.get(key) for key in ("status", "visited", "active", "completed", "failed", "pending"))
+                progress = tuple(
+                    snapshot.get(key)
+                    for key in ("status", "visited", "active", "completed", "failed", "pending")
+                )
                 if progress != last_progress and not json_output:
                     typer.echo(
                         f"[{snapshot['visited']} visited / {snapshot['active']} active / "
@@ -2312,23 +2510,45 @@ def crawl(
                 if not watch or snapshot["status"] in {"completed", "failed", "cancelled"}:
                     break
                 time.sleep(poll_interval)
-    except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError, TypeError, KeyError, KeyboardInterrupt) as exc:
+    except (
+        httpx.HTTPError,
+        httpx.InvalidURL,
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        KeyboardInterrupt,
+    ) as exc:
         if isinstance(exc, httpx.HTTPStatusError):
             error = _agent_http_error(exc.response)
         elif isinstance(exc, (httpx.InvalidURL, OSError)):
-            error = {"code": "configuration_error", "message": "Could not load a valid API configuration."}
+            error = {
+                "code": "configuration_error",
+                "message": "Could not load a valid API configuration.",
+            }
         elif snapshot is None:
             error = {
                 "code": "admission_uncertain",
                 "message": "Could not confirm crawl admission. Retry the recovery command with the same key.",
             }
         elif isinstance(exc, KeyboardInterrupt):
-            error = {"code": "interrupted", "message": "Stopped waiting. Inspect the persisted crawl to continue."}
+            error = {
+                "code": "interrupted",
+                "message": "Stopped waiting. Inspect the persisted crawl to continue.",
+            }
         elif isinstance(exc, httpx.RequestError):
             error = {"code": "unavailable", "message": "Could not read the persisted crawl status."}
         else:
-            error = {"code": "invalid_response", "message": "The API returned an invalid crawl result."}
-        output = {**(snapshot or {}), "idempotency_key": admission_key, "error": error, "next_actions": next_actions}
+            error = {
+                "code": "invalid_response",
+                "message": "The API returned an invalid crawl result.",
+            }
+        output = {
+            **(snapshot or {}),
+            "idempotency_key": admission_key,
+            "error": error,
+            "next_actions": next_actions,
+        }
         if isinstance(exc, KeyboardInterrupt):
             output["interrupted"] = True
         if json_output:
@@ -2346,8 +2566,11 @@ def crawl(
     elif watch:
         for item in snapshot.get("results", []):
             typer.echo(f"  - [{item['status']:>7}] {item['url']} job_id={item['job_id']}")
-    if (snapshot["status"] in {"failed", "cancelled"} or snapshot.get("failed", 0)
-            or any(item["status"] in {"failed", "cancelled"} for item in snapshot.get("results", []))):
+    if (
+        snapshot["status"] in {"failed", "cancelled"}
+        or snapshot.get("failed", 0)
+        or any(item["status"] in {"failed", "cancelled"} for item in snapshot.get("results", []))
+    ):
         raise typer.Exit(1)
 
 
@@ -2360,8 +2583,14 @@ def _crawl_command_error(code: str, message: str, json_output: bool) -> NoReturn
 
 
 def _crawl_api_request(
-    method: str, path: str, *, api_base: str | None, json_output: bool, http2: bool,
-    params: dict[str, str | int] | None = None, crawl_id: str | None = None,
+    method: str,
+    path: str,
+    *,
+    api_base: str | None,
+    json_output: bool,
+    http2: bool,
+    params: dict[str, str | int] | None = None,
+    crawl_id: str | None = None,
 ) -> dict[str, Any]:
     from app.crawler import CrawlStatus
     from app.schemas import CrawlListResponse, CrawlStatusResponse
@@ -2392,24 +2621,36 @@ def _crawl_api_request(
         }
         _crawl_command_error(
             f"http_{exc.response.status_code}",
-            messages.get(exc.response.status_code, f"Crawl request failed (HTTP {exc.response.status_code})."),
+            messages.get(
+                exc.response.status_code, f"Crawl request failed (HTTP {exc.response.status_code})."
+            ),
             json_output,
         )
     except httpx.RequestError:
         _crawl_command_error("unavailable", "Could not reach the crawl API.", json_output)
     except (ValueError, TypeError, KeyError):
-        _crawl_command_error("invalid_response", "The API returned an invalid crawl result.", json_output)
+        _crawl_command_error(
+            "invalid_response", "The API returned an invalid crawl result.", json_output
+        )
     except (httpx.InvalidURL, OSError):
-        _crawl_command_error("configuration_error", "Could not load a valid API configuration.", json_output)
+        _crawl_command_error(
+            "configuration_error", "Could not load a valid API configuration.", json_output
+        )
 
 
 def _print_crawl_summary(snapshot: Mapping[str, Any]) -> None:
-    typer.echo(f"crawl_id={snapshot['crawl_id']} status={snapshot['status']} seed={snapshot['seed_url']}")
+    typer.echo(
+        f"crawl_id={snapshot['crawl_id']} status={snapshot['status']} seed={snapshot['seed_url']}"
+    )
     typer.echo(
         f"  {snapshot['visited']} visited / {snapshot.get('active', 0)} active / "
         f"{snapshot['completed']} done / {snapshot['failed']} failed / {snapshot['pending']} pending"
     )
-    if snapshot.get("cancel_requested") and snapshot["status"] not in {"completed", "failed", "cancelled"}:
+    if snapshot.get("cancel_requested") and snapshot["status"] not in {
+        "completed",
+        "failed",
+        "cancelled",
+    }:
         typer.echo("  Cancellation requested; waiting for the crawler to stop.")
     if snapshot.get("error"):
         typer.echo(f"  error: {snapshot['error']}")
@@ -2418,7 +2659,9 @@ def _print_crawl_summary(snapshot: Mapping[str, Any]) -> None:
 @crawls_cli.command("list")
 def crawls_list(
     status: Optional[str] = typer.Option(
-        None, "--status", help="pending, running, completed, failed, or cancelled",
+        None,
+        "--status",
+        help="pending, running, completed, failed, or cancelled",
     ),
     limit: int = typer.Option(50, "--limit", min=1, max=100),
     offset: int = typer.Option(0, "--offset", min=0),
@@ -2433,12 +2676,19 @@ def crawls_list(
         try:
             CrawlStatus(status)
         except ValueError as exc:
-            raise typer.BadParameter("Status must be pending, running, completed, failed, or cancelled.") from exc
+            raise typer.BadParameter(
+                "Status must be pending, running, completed, failed, or cancelled."
+            ) from exc
     params: dict[str, str | int] = {"limit": limit, "offset": offset}
     if status is not None:
         params["status"] = status
     result = _crawl_api_request(
-        "GET", "/crawl", api_base=api_base, json_output=json_output, http2=http2, params=params,
+        "GET",
+        "/crawl",
+        api_base=api_base,
+        json_output=json_output,
+        http2=http2,
+        params=params,
     )
     if json_output:
         typer.echo(json.dumps(result, ensure_ascii=False))
@@ -2459,8 +2709,12 @@ def crawls_show(
 ) -> None:
     """Inspect persisted crawl progress and exact child capture identifiers."""
     result = _crawl_api_request(
-        "GET", f"/crawl/{quote(crawl_id, safe='')}", crawl_id=crawl_id,
-        api_base=api_base, json_output=json_output, http2=http2,
+        "GET",
+        f"/crawl/{quote(crawl_id, safe='')}",
+        crawl_id=crawl_id,
+        api_base=api_base,
+        json_output=json_output,
+        http2=http2,
     )
     if json_output:
         typer.echo(json.dumps(result, ensure_ascii=False))
@@ -2482,12 +2736,18 @@ def crawls_cancel(
 ) -> None:
     """Request cancellation and report its observed state without waiting."""
     result = _crawl_api_request(
-        "POST", f"/crawl/{quote(crawl_id, safe='')}/cancel", crawl_id=crawl_id,
-        api_base=api_base, json_output=json_output, http2=http2,
+        "POST",
+        f"/crawl/{quote(crawl_id, safe='')}/cancel",
+        crawl_id=crawl_id,
+        api_base=api_base,
+        json_output=json_output,
+        http2=http2,
     )
     terminal = result["status"] in {"completed", "failed", "cancelled"}
     if not terminal and not result.get("cancel_requested"):
-        _crawl_command_error("cancel_not_acknowledged", "The API did not acknowledge cancellation.", json_output)
+        _crawl_command_error(
+            "cancel_not_acknowledged", "The API did not acknowledge cancellation.", json_output
+        )
     if json_output:
         typer.echo(json.dumps(result, ensure_ascii=False))
         return
@@ -2513,13 +2773,20 @@ def crawls_cancel(
 
 @crawls_cli.command("resume")
 def crawls_resume(
-    crawl_id: str = typer.Argument(..., help="Terminal crawl whose unfinished pages should be continued."),
+    crawl_id: str = typer.Argument(
+        ..., help="Terminal crawl whose unfinished pages should be continued."
+    ),
     max_pages: Optional[int] = typer.Option(
-        None, "--max-pages", min=1, max=200,
+        None,
+        "--max-pages",
+        min=1,
+        max=200,
         help="Total page budget, including reused successes; defaults to the original limit.",
     ),
     idempotency_key: Optional[str] = typer.Option(
-        None, "--idempotency-key", help="Recover the same continuation after an interrupted response.",
+        None,
+        "--idempotency-key",
+        help="Recover the same continuation after an interrupted response.",
     ),
     api_base: Optional[str] = typer.Option(None, "--api-base"),
     json_output: bool = typer.Option(False, "--json"),
@@ -2540,53 +2807,98 @@ def crawls_resume(
         api_root = _batch_api_root(settings.base_url)
         httpx.URL(api_root)
     except (httpx.InvalidURL, OSError, ValueError, TypeError, typer.BadParameter):
-        _crawl_command_error("configuration_error", "Could not load a valid API configuration.", json_output)
+        _crawl_command_error(
+            "configuration_error", "Could not load a valid API configuration.", json_output
+        )
     arguments = ["mdwb", "crawls", "resume", f"--idempotency-key={key}"]
     if max_pages is not None:
         arguments.extend(["--max-pages", str(max_pages)])
-    recovery = _batch_command(
-        arguments, api_root=api_root, http2=http2, json_output=json_output,
-    ) + " -- " + shlex.quote(crawl_id)
+    recovery = (
+        _batch_command(
+            arguments,
+            api_root=api_root,
+            http2=http2,
+            json_output=json_output,
+        )
+        + " -- "
+        + shlex.quote(crawl_id)
+    )
     typer.echo(f"Idempotency key: {key}", err=True)
     try:
         with _client_ctx(settings, http2=http2, timeout=60.0) as client:
             response = _post_job_admission(
-                client, f"{api_root}/crawl/{quote(crawl_id, safe='')}/resume",
-                payload=payload, idempotency_key=key,
+                client,
+                f"{api_root}/crawl/{quote(crawl_id, safe='')}/resume",
+                payload=payload,
+                idempotency_key=key,
             )
             response.raise_for_status()
-            result = CrawlStatusResponse.model_validate(response.json(), strict=True).model_dump(mode="json")
+            result = CrawlStatusResponse.model_validate(response.json(), strict=True).model_dump(
+                mode="json"
+            )
         result = _crawl_receipt(result, seed_url=result["seed_url"])
         if (
-            result.get("source_crawl_id") != crawl_id or result["crawl_id"] == crawl_id
+            result.get("source_crawl_id") != crawl_id
+            or result["crawl_id"] == crawl_id
             or type(result.get("reused_pages")) is not int
             or not 0 <= result["reused_pages"] <= result["completed"]
             or not 1 <= result["max_pages"] <= 200
-            or max_pages is not None and result["max_pages"] != max_pages
-            or any(result[field] < 0 for field in ("visited", "active", "completed", "failed", "pending"))
+            or max_pages is not None
+            and result["max_pages"] != max_pages
+            or any(
+                result[field] < 0
+                for field in ("visited", "active", "completed", "failed", "pending")
+            )
         ):
             raise ValueError("Invalid crawl continuation receipt")
-        result.update(idempotency_key=key, next_actions=[_batch_command(
-            ["mdwb", "crawls", "show"],
-            api_root=api_root, http2=http2, json_output=json_output,
-        ) + " -- " + shlex.quote(result["crawl_id"])])
+        result.update(
+            idempotency_key=key,
+            next_actions=[
+                _batch_command(
+                    ["mdwb", "crawls", "show"],
+                    api_root=api_root,
+                    http2=http2,
+                    json_output=json_output,
+                )
+                + " -- "
+                + shlex.quote(result["crawl_id"])
+            ],
+        )
         if json_output:
             typer.echo(json.dumps(result, ensure_ascii=False))
         else:
             _print_crawl_summary(result)
-            typer.echo(f"  continued from {crawl_id}; reused {result['reused_pages']} completed pages")
+            typer.echo(
+                f"  continued from {crawl_id}; reused {result['reused_pages']} completed pages"
+            )
             typer.echo(f"Inspect progress with {result['next_actions'][0]}")
-    except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError, TypeError, KeyError, KeyboardInterrupt) as exc:
+    except (
+        httpx.HTTPError,
+        httpx.InvalidURL,
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        KeyboardInterrupt,
+    ) as exc:
         if isinstance(exc, httpx.HTTPStatusError):
             error = _agent_http_error(exc.response)
         elif isinstance(exc, (httpx.InvalidURL, OSError)):
-            error = {"code": "configuration_error", "message": "Could not load a valid API configuration."}
+            error = {
+                "code": "configuration_error",
+                "message": "Could not load a valid API configuration.",
+            }
         else:
             error = {
                 "code": "admission_uncertain",
                 "message": "Could not confirm crawl continuation. Recover it with the same source, page limit, and key.",
             }
-        output = {"source_crawl_id": crawl_id, "idempotency_key": key, "error": error, "next_actions": [recovery]}
+        output = {
+            "source_crawl_id": crawl_id,
+            "idempotency_key": key,
+            "error": error,
+            "next_actions": [recovery],
+        }
         if json_output:
             typer.echo(json.dumps(output, ensure_ascii=False))
         else:
@@ -2597,11 +2909,15 @@ def crawls_resume(
 
 @crawls_cli.command("export")
 def crawls_export(
-    crawl_id: str = typer.Argument(..., help="Identifier of a completed, failed, or cancelled crawl."),
+    crawl_id: str = typer.Argument(
+        ..., help="Identifier of a completed, failed, or cancelled crawl."
+    ),
     out: Path = typer.Option(..., "--out", help="Save the verified JSONL corpus to this path."),
     api_base: Optional[str] = typer.Option(None, "--api-base"),
     timeout: float = typer.Option(60.0, "--timeout", min=1, max=600),
-    json_output: bool = typer.Option(False, "--json", help="Print the export receipt and saved path."),
+    json_output: bool = typer.Option(
+        False, "--json", help="Print the export receipt and saved path."
+    ),
     http2: bool = typer.Option(True, "--http2/--no-http2"),
 ) -> None:
     """Download exact captured text, source evidence, and every crawl page outcome."""
@@ -2612,7 +2928,9 @@ def crawls_export(
     try:
         with _client_ctx(_resolve_settings(api_base), http2=http2, timeout=timeout) as client:
             with client.stream(
-                "GET", f"/crawl/{quote(crawl_id, safe='')}/export.jsonl", follow_redirects=False,
+                "GET",
+                f"/crawl/{quote(crawl_id, safe='')}/export.jsonl",
+                follow_redirects=False,
             ) as response:
                 response.raise_for_status()
                 length = response.headers.get("Content-Length", "")
@@ -2621,7 +2939,8 @@ def crawls_export(
                     not re.fullmatch(r"[0-9]{1,10}", length)
                     or not 0 < int(length) <= MAX_EXPORT_BYTES
                     or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256)
-                    or response.headers.get("Content-Type", "").split(";", 1)[0] != "application/x-ndjson"
+                    or response.headers.get("Content-Type", "").split(";", 1)[0]
+                    != "application/x-ndjson"
                 ):
                     raise ValueError("Invalid crawl export receipt")
                 payload = bytearray()
@@ -2632,7 +2951,9 @@ def crawls_export(
             if len(payload) != int(length):
                 raise ValueError("Incomplete crawl export")
             receipt = validate_crawl_export(
-                bytes(payload), crawl_id=crawl_id, expected_sha256=expected_sha256,
+                bytes(payload),
+                crawl_id=crawl_id,
+                expected_sha256=expected_sha256,
             )
         target = out.expanduser()
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -2641,13 +2962,21 @@ def crawls_export(
             staged = Path(temporary) / "crawl.jsonl"
             staged.write_bytes(payload)
             staged.replace(target)
-        result = {**receipt, "sha256": expected_sha256, "size_bytes": len(payload), "saved_to": str(target)}
+        result = {
+            **receipt,
+            "sha256": expected_sha256,
+            "size_bytes": len(payload),
+            "saved_to": str(target),
+        }
         if json_output:
             typer.echo(json.dumps(result, ensure_ascii=False))
         else:
             typer.echo(f"Saved verified crawl corpus to {target} ({len(payload)} bytes)")
             if receipt.get("partial"):
-                typer.echo("The corpus records incomplete or unsuccessful pages; inspect its summary.", err=True)
+                typer.echo(
+                    "The corpus records incomplete or unsuccessful pages; inspect its summary.",
+                    err=True,
+                )
     except httpx.HTTPStatusError as exc:
         messages = {
             401: "A valid API key is required to export crawls.",
@@ -2660,20 +2989,34 @@ def crawls_export(
         }
         _crawl_command_error(
             f"http_{exc.response.status_code}",
-            messages.get(exc.response.status_code, f"Crawl export failed (HTTP {exc.response.status_code})."),
+            messages.get(
+                exc.response.status_code, f"Crawl export failed (HTTP {exc.response.status_code})."
+            ),
             json_output,
         )
     except httpx.RequestError:
-        _crawl_command_error("unavailable", "Could not download a complete crawl corpus.", json_output)
+        _crawl_command_error(
+            "unavailable", "Could not download a complete crawl corpus.", json_output
+        )
     except (ValueError, TypeError, KeyError, UnicodeError):
-        _crawl_command_error("invalid_export", "The downloaded crawl corpus failed verification.", json_output)
+        _crawl_command_error(
+            "invalid_export", "The downloaded crawl corpus failed verification.", json_output
+        )
     except (httpx.InvalidURL, OSError):
-        _crawl_command_error("configuration_error", "Could not load the API configuration or save the corpus.", json_output)
+        _crawl_command_error(
+            "configuration_error",
+            "Could not load the API configuration or save the corpus.",
+            json_output,
+        )
 
 
 def _watch_jobs_blocking(
-    job_ids: list[str], api_root: str, poll_interval: float = 1.0,
-    *, quiet: bool = False, http2: bool = True,
+    job_ids: list[str],
+    api_root: str,
+    poll_interval: float = 1.0,
+    *,
+    quiet: bool = False,
+    http2: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """Collect terminal snapshots, bounding consecutive status-request failures.
 
@@ -2687,8 +3030,17 @@ def _watch_jobs_blocking(
     failures: Counter[str] = Counter()
     terminal = {"DONE", "FAILED", "CANCELLED"}
     running = {
-        "PENDING", "QUEUED", "BROWSER_STARTING", "NAVIGATING", "SCROLLING", "CAPTURING",
-        "TILING", "OCR_SUBMITTING", "OCR_WAITING", "STITCHING", "PERSISTING",
+        "PENDING",
+        "QUEUED",
+        "BROWSER_STARTING",
+        "NAVIGATING",
+        "SCROLLING",
+        "CAPTURING",
+        "TILING",
+        "OCR_SUBMITTING",
+        "OCR_WAITING",
+        "STITCHING",
+        "PERSISTING",
     }
     if not pending:
         return outcomes
@@ -2716,7 +3068,9 @@ def _watch_jobs_blocking(
                     if (status_code in {408, 429} or status_code >= 500) and failures[jid] < 3:
                         continue
                     outcome = {
-                        "job_id": jid, "state": "UNAVAILABLE", "http_status": status_code,
+                        "job_id": jid,
+                        "state": "UNAVAILABLE",
+                        "http_status": status_code,
                         "error": _agent_http_error(exc.response)["message"],
                     }
                 except httpx.RequestError as exc:
@@ -2724,12 +3078,14 @@ def _watch_jobs_blocking(
                     if failures[jid] < 3:
                         continue
                     outcome = {
-                        "job_id": jid, "state": "UNAVAILABLE",
+                        "job_id": jid,
+                        "state": "UNAVAILABLE",
                         "error": f"Capture API request failed after 3 attempts ({type(exc).__name__})",
                     }
                 except ValueError as exc:
                     outcome = {
-                        "job_id": jid, "state": "UNAVAILABLE",
+                        "job_id": jid,
+                        "state": "UNAVAILABLE",
                         "error": f"Invalid job status response: {exc}",
                     }
                 outcomes[jid] = outcome
@@ -2740,7 +3096,8 @@ def _watch_jobs_blocking(
                         detail += f"  {outcome['error']}"
                     console.print(
                         f"  {outcome['state'].lower()}  {jid}  {detail}",
-                        style="green" if outcome["state"] == "DONE" else "red", markup=False,
+                        style="green" if outcome["state"] == "DONE" else "red",
+                        markup=False,
                     )
             if pending:
                 time.sleep(poll_interval)
@@ -2748,11 +3105,18 @@ def _watch_jobs_blocking(
 
 
 def _complete_job_submissions(
-    items: list[dict[str, Any]], api_root: str, *, quiet: bool, http2: bool,
+    items: list[dict[str, Any]],
+    api_root: str,
+    *,
+    quiet: bool,
+    http2: bool,
 ) -> dict[str, Any]:
     """Retain one outcome per submitted URL, including admission failures."""
-    job_ids = [item["job_id"] for item in items
-               if isinstance(item.get("job_id"), str) and item["job_id"] and not item.get("error")]
+    job_ids = [
+        item["job_id"]
+        for item in items
+        if isinstance(item.get("job_id"), str) and item["job_id"] and not item.get("error")
+    ]
     outcomes = _watch_jobs_blocking(job_ids, api_root, quiet=quiet, http2=http2)
     completed = []
     for item in items:
@@ -2762,16 +3126,24 @@ def _complete_job_submissions(
         elif isinstance(jid, str) and jid in outcomes:
             completed.append({**item, **outcomes[jid]})
         else:
-            completed.append({
-                **item, "state": "UNAVAILABLE", "error": "Submission returned no job identifier",
-            })
+            completed.append(
+                {
+                    **item,
+                    "state": "UNAVAILABLE",
+                    "error": "Submission returned no job identifier",
+                }
+            )
     if not completed:
         completed.append({"state": "UNAVAILABLE", "error": "Submission returned no job outcomes"})
     counts = Counter(item["state"] for item in completed)
     summary = {
-        "ok": counts["DONE"] == len(completed), "total": len(completed),
-        "done": counts["DONE"], "failed": counts["FAILED"], "cancelled": counts["CANCELLED"],
-        "unavailable": counts["UNAVAILABLE"], "items": completed,
+        "ok": counts["DONE"] == len(completed),
+        "total": len(completed),
+        "done": counts["DONE"],
+        "failed": counts["FAILED"],
+        "cancelled": counts["CANCELLED"],
+        "unavailable": counts["UNAVAILABLE"],
+        "items": completed,
     }
     if not quiet:
         console.print(
@@ -2786,7 +3158,9 @@ def rerun(
     job_id: str = typer.Argument(..., help="Job to re-capture (URL + profile + tags persist)"),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     reuse_cache: bool = typer.Option(False, "--reuse-cache/--no-cache"),
-    priority: Optional[CapturePriority] = typer.Option(None, "--priority", help="Override the source job's Redis queue."),
+    priority: Optional[CapturePriority] = typer.Option(
+        None, "--priority", help="Override the source job's Redis queue."
+    ),
     watch: bool = typer.Option(True, "--watch/--no-watch"),
     http2: bool = typer.Option(True, "--http2/--no-http2"),
     json_output: bool = typer.Option(False, "--json"),
@@ -2807,8 +3181,10 @@ def rerun(
         )
     if watch:
         data["completion"] = _complete_job_submissions(
-            [{"job_id": data.get("new_job_id"), "url": data.get("url")}], api_root,
-            quiet=json_output, http2=http2,
+            [{"job_id": data.get("new_job_id"), "url": data.get("url")}],
+            api_root,
+            quiet=json_output,
+            http2=http2,
         )
     if json_output:
         typer.echo(json.dumps(data, indent=2))
@@ -2883,7 +3259,8 @@ def search(
         None, "--crawl-id", help="Search completed captures belonging to one owned crawl"
     ),
     distinct_revisions: bool = typer.Option(
-        True, "--distinct-revisions/--all-captures",
+        True,
+        "--distinct-revisions/--all-captures",
         help="Group repeated captures of the same URL and exact Markdown revision.",
     ),
     state: Optional[str] = typer.Option(None, "--state", help="Restrict to a job state"),
@@ -2892,7 +3269,9 @@ def search(
     ),
     tag: Optional[str] = typer.Option(None, "--tag"),
     limit: int = typer.Option(25, "--limit"),
-    cursor: Optional[str] = typer.Option(None, "--cursor", help="Resume the same ranked search page"),
+    cursor: Optional[str] = typer.Option(
+        None, "--cursor", help="Resume the same ranked search page"
+    ),
     rank_window: Optional[int] = typer.Option(
         None, "--rank-window", help="Fixed candidate budget per ranking tier (200–2000)"
     ),
@@ -2905,11 +3284,22 @@ def search(
 
     api_root = _resolve_settings(api_base).base_url
     try:
-        body = JobSearchRequest.model_validate({
-            "query": query, "mode": mode, "model": model, "job_id": job_id, "crawl_id": crawl_id,
-            "limit": limit, "state": state, "url_contains": url_contains, "tag": tag,
-            "distinct_revisions": distinct_revisions, "cursor": cursor, "rank_window": rank_window,
-        }).model_dump(mode="json", exclude_none=True)
+        body = JobSearchRequest.model_validate(
+            {
+                "query": query,
+                "mode": mode,
+                "model": model,
+                "job_id": job_id,
+                "crawl_id": crawl_id,
+                "limit": limit,
+                "state": state,
+                "url_contains": url_contains,
+                "tag": tag,
+                "distinct_revisions": distinct_revisions,
+                "cursor": cursor,
+                "rank_window": rank_window,
+            }
+        ).model_dump(mode="json", exclude_none=True)
     except ValueError as exc:
         raise typer.BadParameter("Invalid search query, mode, or filters.") from exc
     with _client(_resolve_settings(api_root), http2=http2, timeout=60.0) as client:
@@ -2982,7 +3372,11 @@ def _run_agent(
     started_at = datetime.now(timezone.utc)
     clock = time.monotonic()
     outcome: dict[str, Any] = {
-        "status": "complete", "data": {}, "diagnostics": {}, "warnings": [], "next_actions": []
+        "status": "complete",
+        "data": {},
+        "diagnostics": {},
+        "warnings": [],
+        "next_actions": [],
     }
     error: dict[str, Any] | None = None
     safe_api_base: str | None = None
@@ -2992,7 +3386,9 @@ def _run_agent(
 
             endpoint = urlsplit(api_base)
             if endpoint.scheme not in {"http", "https"} or not endpoint.netloc:
-                raise _AgentFailure("invalid_request", "API base must be an absolute HTTP or HTTPS URL.")
+                raise _AgentFailure(
+                    "invalid_request", "API base must be an absolute HTTP or HTTPS URL."
+                )
             # Continuations retain the endpoint and path without exposing
             # userinfo, query tokens, or fragments in machine-readable output.
             safe_api_base = urlunsplit(
@@ -3010,21 +3406,36 @@ def _run_agent(
                 "Timed out reading the capture. Use agent watch to resume; the remote job was not cancelled."
             )
         else:
-            error = {"code": "transport_error", "message": f"Capture API request timed out ({type(exc).__name__})"}
+            error = {
+                "code": "transport_error",
+                "message": f"Capture API request timed out ({type(exc).__name__})",
+            }
     except httpx.RequestError as exc:
         # Request exceptions can contain credential-bearing URLs; report the
         # failure category without copying the request or authentication data.
-        error = {"code": "transport_error", "message": f"Capture API request failed ({type(exc).__name__})"}
+        error = {
+            "code": "transport_error",
+            "message": f"Capture API request failed ({type(exc).__name__})",
+        }
     except (ValueError, KeyError, TypeError) as exc:
-        error = {"code": "invalid_response", "message": f"Capture API returned an invalid result ({type(exc).__name__})"}
+        error = {
+            "code": "invalid_response",
+            "message": f"Capture API returned an invalid result ({type(exc).__name__})",
+        }
     except OSError as exc:
-        error = {"code": "configuration_error", "message": f"Cannot read the local client configuration ({type(exc).__name__})"}
+        error = {
+            "code": "configuration_error",
+            "message": f"Cannot read the local client configuration ({type(exc).__name__})",
+        }
     except KeyboardInterrupt:
         if outcome["data"].get("job_id"):
             outcome["status"] = "partial"
             outcome["warnings"].append("Stopped waiting. The remote capture was not cancelled.")
         else:
-            error = {"code": "interrupted", "message": "Command interrupted before a job was acknowledged."}
+            error = {
+                "code": "interrupted",
+                "message": "Command interrupted before a job was acknowledged.",
+            }
     except Exception as exc:
         error = {"code": "command_error", "message": f"Agent command failed ({type(exc).__name__})"}
     if error is not None:
@@ -3034,18 +3445,27 @@ def _run_agent(
         actions = []
         for action in outcome["next_actions"]:
             arguments = shlex.split(action)
-            actions.append(shlex.join([
-                *arguments[:3], "--api-base", safe_api_base, *arguments[3:],
-            ]))
+            actions.append(
+                shlex.join(
+                    [
+                        *arguments[:3],
+                        "--api-base",
+                        safe_api_base,
+                        *arguments[3:],
+                    ]
+                )
+            )
         outcome["next_actions"] = actions
-    envelope = AgentEnvelope.model_validate({
-        "verb": verb,
-        "ok": error is None,
-        "started_at": started_at,
-        "finished_at": datetime.now(timezone.utc),
-        "elapsed_ms": max(0, round((time.monotonic() - clock) * 1000)),
-        **outcome,
-    })
+    envelope = AgentEnvelope.model_validate(
+        {
+            "verb": verb,
+            "ok": error is None,
+            "started_at": started_at,
+            "finished_at": datetime.now(timezone.utc),
+            "elapsed_ms": max(0, round((time.monotonic() - clock) * 1000)),
+            **outcome,
+        }
+    )
     payload = envelope.model_dump(mode="json", by_alias=True, exclude_none=True)
     if json_output:
         typer.echo(json.dumps(payload, ensure_ascii=False, allow_nan=False))
@@ -3109,13 +3529,26 @@ def _agent_search_command(request: Mapping[str, Any], *, mode: str | None = None
     selected_mode = mode or request["mode"]
     arguments = ["search", "--mode", selected_mode]
     for name in (
-        "model", "crawl_id", "job_id", "tag", "state", "url_contains", "limit",
-        "context_chars", "rank_window", "cursor",
+        "model",
+        "crawl_id",
+        "job_id",
+        "tag",
+        "state",
+        "url_contains",
+        "limit",
+        "context_chars",
+        "rank_window",
+        "cursor",
     ):
         value = request.get(name)
         if name == "cursor" and selected_mode != request["mode"]:
             continue
-        if name == "state" and value is None and selected_mode == "lexical" and request["mode"] != "lexical":
+        if (
+            name == "state"
+            and value is None
+            and selected_mode == "lexical"
+            and request["mode"] != "lexical"
+        ):
             # Semantic search defaults to DONE. Lexical's broader default must
             # not introduce unfinished captures into the fallback corpus.
             value = "DONE"
@@ -3127,7 +3560,10 @@ def _agent_search_command(request: Mapping[str, Any], *, mode: str | None = None
 
 
 def _agent_reindex_command(
-    request: Mapping[str, Any], *, timeout: float = 300.0, lexical: bool = False,
+    request: Mapping[str, Any],
+    *,
+    timeout: float = 300.0,
+    lexical: bool = False,
 ) -> str:
     """Resume one bounded rebuild page without broadening its capture scope."""
     arguments = ["reindex"]
@@ -3158,7 +3594,13 @@ def _agent_observed_diagnostics(snapshot: dict[str, Any]) -> dict[str, Any]:
     environment = manifest.get("environment")
     if not isinstance(environment, dict):
         environment = {}
-    for key in ("cft_version", "cft_label", "playwright_version", "browser_transport", "screenshot_style_hash"):
+    for key in (
+        "cft_version",
+        "cft_label",
+        "playwright_version",
+        "browser_transport",
+        "screenshot_style_hash",
+    ):
         value = environment.get(key, manifest.get(key))
         if value is not None:
             observed[key] = value
@@ -3171,14 +3613,26 @@ def _agent_capture_warnings(outcome: dict[str, Any], snapshot: dict[str, Any]) -
         sweeps = manifest.get("sweep_stats")
         if isinstance(sweeps, dict) and sweeps.get("truncated_by_max_steps"):
             outcome["status"] = "partial"
-            outcome["warnings"].append("Capture reached its viewport-sweep limit; the document may be incomplete.")
+            outcome["warnings"].append(
+                "Capture reached its viewport-sweep limit; the document may be incomplete."
+            )
         if manifest.get("validation_failures"):
             outcome["status"] = "partial"
-            outcome["warnings"].append("Capture completed with validation failures; inspect its manifest.")
+            outcome["warnings"].append(
+                "Capture completed with validation failures; inspect its manifest."
+            )
+
 
 def _agent_validate_wait_options(timeout: float, poll_interval: float) -> None:
-    if not math.isfinite(timeout) or timeout <= 0 or not math.isfinite(poll_interval) or poll_interval <= 0:
-        raise _AgentFailure("invalid_request", "Timeout and poll interval must be finite and positive.")
+    if (
+        not math.isfinite(timeout)
+        or timeout <= 0
+        or not math.isfinite(poll_interval)
+        or poll_interval <= 0
+    ):
+        raise _AgentFailure(
+            "invalid_request", "Timeout and poll interval must be finite and positive."
+        )
 
 
 def _agent_navigation_policy(value: str | None) -> str | None:
@@ -3192,7 +3646,10 @@ def _agent_navigation_policy(value: str | None) -> str | None:
 
 
 def _agent_watch_command(
-    job_id: str, *, read_chars: int | None = None, ocr_policy: str | None = None,
+    job_id: str,
+    *,
+    read_chars: int | None = None,
+    ocr_policy: str | None = None,
 ) -> str:
     arguments = ["watch"]
     if read_chars is not None:
@@ -3204,27 +3661,51 @@ def _agent_watch_command(
 
 def _agent_read_command(job_id: str, digest: str, start_char: int, max_chars: int = 4096) -> str:
     return _agent_command(
-        "read", "--markdown-sha256", digest, "--start-char", str(start_char),
-        "--max-chars", str(max_chars), "--", job_id,
+        "read",
+        "--markdown-sha256",
+        digest,
+        "--start-char",
+        str(start_char),
+        "--max-chars",
+        str(max_chars),
+        "--",
+        job_id,
     )
 
 
 def _agent_read_page(
-    client: httpx.Client, job_id: str, *, start_char: int, max_chars: int,
-    markdown_sha256: str | None = None, timeout: float | None = None,
+    client: httpx.Client,
+    job_id: str,
+    *,
+    start_char: int,
+    max_chars: int,
+    markdown_sha256: str | None = None,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
     from app.schemas import ArticleReadPage, ArticleReadRequest
 
     try:
-        request = ArticleReadRequest(start_char=start_char, max_chars=max_chars, markdown_sha256=markdown_sha256)
+        request = ArticleReadRequest(
+            start_char=start_char, max_chars=max_chars, markdown_sha256=markdown_sha256
+        )
     except ValueError as exc:
-        raise _AgentFailure("invalid_request", "Invalid article offset, page size, or Markdown revision.") from exc
-    data = _agent_json(client.post(
-        f"/jobs/{quote(job_id, safe='')}/read", json=request.model_dump(exclude_none=True),
-        timeout=timeout if timeout is not None else httpx.USE_CLIENT_DEFAULT,
-    ), ArticleReadPage)
-    if (data["job_id"] != job_id or data["start_char"] != start_char or data["max_chars"] != max_chars
-            or (markdown_sha256 and data["markdown_sha256"] != markdown_sha256.lower())):
+        raise _AgentFailure(
+            "invalid_request", "Invalid article offset, page size, or Markdown revision."
+        ) from exc
+    data = _agent_json(
+        client.post(
+            f"/jobs/{quote(job_id, safe='')}/read",
+            json=request.model_dump(exclude_none=True),
+            timeout=timeout if timeout is not None else httpx.USE_CLIENT_DEFAULT,
+        ),
+        ArticleReadPage,
+    )
+    if (
+        data["job_id"] != job_id
+        or data["start_char"] != start_char
+        or data["max_chars"] != max_chars
+        or (markdown_sha256 and data["markdown_sha256"] != markdown_sha256.lower())
+    ):
         raise ValueError("Read response identity changed")
     return data
 
@@ -3244,14 +3725,18 @@ def _agent_capture_result(
     job_id = snapshot["id"]
     path = f"/jobs/{quote(job_id, safe='')}"
     outcome["data"].update(job_id=job_id, snapshot=snapshot)
-    outcome["next_actions"] = [_agent_watch_command(job_id, read_chars=read_chars, ocr_policy=ocr_policy)]
+    outcome["next_actions"] = [
+        _agent_watch_command(job_id, read_chars=read_chars, ocr_policy=ocr_policy)
+    ]
     deadline = time.monotonic() + timeout
     pause = min(0.1, poll_interval)  # a saved copy is there almost at once
     while snapshot["state"] not in {"DONE", "FAILED", "CANCELLED"}:
         remaining = deadline - time.monotonic()
         if not follow or remaining <= 0:
             outcome["status"] = "partial"
-            outcome["warnings"].append("Capture is still active. Use agent watch to retrieve its result.")
+            outcome["warnings"].append(
+                "Capture is still active. Use agent watch to retrieve its result."
+            )
             return
         time.sleep(min(pause, remaining))
         pause = min(pause * 2, poll_interval)
@@ -3269,7 +3754,9 @@ def _agent_capture_result(
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         outcome["status"] = "partial"
-        outcome["warnings"].append("Capture finished; the wait budget expired before reading its artifact.")
+        outcome["warnings"].append(
+            "Capture finished; the wait budget expired before reading its artifact."
+        )
         return
     if read_chars is None:
         response = client.get(f"{path}/result.md", timeout=remaining)
@@ -3279,21 +3766,28 @@ def _agent_capture_result(
         outcome["data"]["markdown"] = markdown
         read_actions = [_agent_read_command(job_id, digest, 0)]
     else:
-        page = _agent_read_page(client, job_id, start_char=0, max_chars=read_chars, timeout=remaining)
+        page = _agent_read_page(
+            client, job_id, start_char=0, max_chars=read_chars, timeout=remaining
+        )
         digest = page["markdown_sha256"]
         outcome["data"]["reading_page"] = page
         if page["partial"]:
             outcome["status"] = "partial"
         outcome["warnings"].extend(page["warnings"])
-        read_actions = [] if page["next_start_char"] is None else [
-            _agent_read_command(job_id, digest, page["next_start_char"], read_chars),
-        ]
+        read_actions = (
+            []
+            if page["next_start_char"] is None
+            else [
+                _agent_read_command(job_id, digest, page["next_start_char"], read_chars),
+            ]
+        )
     outcome["data"]["markdown_sha256"] = digest
     from app.dom_links import source_identity
 
     manifest = snapshot.get("manifest")
     outcome["data"]["source_metadata"] = source_identity(
-        snapshot["url"], manifest if isinstance(manifest, dict) else {},
+        snapshot["url"],
+        manifest if isinstance(manifest, dict) else {},
     )
     outcome["next_actions"] = [
         _agent_command("extract", job_id),
@@ -3307,26 +3801,46 @@ def _agent_capture_result(
 
 
 def _agent_submit_capture(
-    client: httpx.Client, outcome: dict[str, Any], payload: Mapping[str, Any], *,
-    admission_key: str, retry: str, follow: bool, timeout: float, poll_interval: float,
+    client: httpx.Client,
+    outcome: dict[str, Any],
+    payload: Mapping[str, Any],
+    *,
+    admission_key: str,
+    retry: str,
+    follow: bool,
+    timeout: float,
+    poll_interval: float,
     read_chars: int | None,
 ) -> None:
     """Retain the exact keyed operation until the API acknowledges a capture."""
     outcome["data"]["idempotency_key"] = admission_key
     outcome["next_actions"] = [retry]
     try:
-        snapshot = _agent_snapshot(_post_job_admission(
-            client, "/jobs", payload=payload, idempotency_key=admission_key,
-        ))
+        snapshot = _agent_snapshot(
+            _post_job_admission(
+                client,
+                "/jobs",
+                payload=payload,
+                idempotency_key=admission_key,
+            )
+        )
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code < 500 and exc.response.status_code not in {408, 429}:
             outcome["next_actions"] = []
         raise
     except (httpx.RequestError, ValueError, TypeError, KeyError, KeyboardInterrupt) as exc:
-        raise _AgentFailure("admission_uncertain", _uncertain_admission_message(admission_key)) from exc
+        raise _AgentFailure(
+            "admission_uncertain", _uncertain_admission_message(admission_key)
+        ) from exc
     _agent_capture_result(
-        client, outcome, snapshot, follow=follow, timeout=timeout,
-        poll_interval=poll_interval, read_chars=read_chars, ocr_policy=payload.get("ocr_policy"),
+        client,
+        outcome,
+        snapshot,
+        follow=follow,
+        timeout=timeout,
+        poll_interval=poll_interval,
+        read_chars=read_chars,
+        ocr_policy=payload.get("ocr_policy"),
     )
     if outcome["data"]["snapshot"].get("cache_hit"):
         outcome["warnings"].append(SAVED_COPY_NOTICE)
@@ -3334,16 +3848,20 @@ def _agent_submit_capture(
 
 @agent_cli.command("doctor")
 def agent_doctor(
-    ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy", help="Check this OCR policy instead of the configured one."),
+    ocr_policy: Optional[str] = typer.Option(
+        None, "--ocr-policy", help="Check this OCR policy instead of the configured one."
+    ),
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
     """Check that this machine can capture, read and export pages, like `mdwb doctor`."""
+
     def operation(outcome: dict[str, Any]) -> None:
         checks = _check_machine(ocr_policy)
         outcome["data"]["checks"] = [asdict(check) for check in checks]
         failed = [f"{check.name}: {check.detail}" for check in checks if check.ok is False]
         if failed:
             raise _AgentFailure("not_ready", " | ".join(failed))
+
     _run_agent("doctor", operation, json_output=json_output)
 
 
@@ -3351,39 +3869,62 @@ def agent_doctor(
 def agent_capture(
     url: str = typer.Argument(..., help="URL to capture"),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
-    capture_mode: CaptureMode = typer.Option("screenshot", "--capture-mode", help=_CAPTURE_MODE_HELP),
+    capture_mode: CaptureMode = typer.Option(
+        "screenshot", "--capture-mode", help=_CAPTURE_MODE_HELP
+    ),
     profile: Optional[str] = typer.Option(None, "--profile"),
     ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy"),
-    priority: CapturePriority = typer.Option("normal", "--priority", help="Redis queue for this capture."),
+    priority: CapturePriority = typer.Option(
+        "normal", "--priority", help="Redis queue for this capture."
+    ),
     idempotency_key: Optional[str] = typer.Option(
-        None, "--idempotency-key", help="Recover a prior admission; generated when omitted.",
+        None,
+        "--idempotency-key",
+        help="Recover a prior admission; generated when omitted.",
     ),
     reuse_cache: bool = typer.Option(True, "--cache/--no-cache"),
     follow: bool = typer.Option(True, "--wait/--no-wait"),
     timeout: float = typer.Option(300.0, min=0.01, help="Seconds to wait for the capture result."),
     poll_interval: float = typer.Option(1.0, "--poll-interval", min=0.01),
     read_chars: Optional[int] = typer.Option(
-        None, "--read-chars", min=1, max=8192, help="Return a bounded first reading page when the capture completes.",
+        None,
+        "--read-chars",
+        min=1,
+        max=8192,
+        help="Return a bounded first reading page when the capture completes.",
     ),
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
     """Capture a page and return Markdown, a source digest, and continuation commands."""
+
     def operation(outcome: dict[str, Any]) -> None:
         from app.schemas import JobCreateRequest
 
         _agent_validate_wait_options(timeout, poll_interval)
         try:
             request = JobCreateRequest(
-                url=url, profile_id=profile, ocr_policy=ocr_policy, reuse_cache=reuse_cache,
-                priority=priority, capture_mode=capture_mode,
+                url=url,
+                profile_id=profile,
+                ocr_policy=ocr_policy,
+                reuse_cache=reuse_cache,
+                priority=priority,
+                capture_mode=capture_mode,
             )
             admission_key = _admission_key(idempotency_key)
         except ValueError as exc:
-            raise _AgentFailure("invalid_request", "Invalid capture URL, profile, OCR policy, or idempotency key.") from exc
+            raise _AgentFailure(
+                "invalid_request", "Invalid capture URL, profile, OCR policy, or idempotency key."
+            ) from exc
         arguments = [
-            "capture", "--idempotency-key", admission_key,
-            "--cache" if reuse_cache else "--no-cache", "--wait" if follow else "--no-wait",
-            "--timeout", str(timeout), "--poll-interval", str(poll_interval),
+            "capture",
+            "--idempotency-key",
+            admission_key,
+            "--cache" if reuse_cache else "--no-cache",
+            "--wait" if follow else "--no-wait",
+            "--timeout",
+            str(timeout),
+            "--poll-interval",
+            str(poll_interval),
         ]
         if capture_mode != "screenshot":
             arguments.extend(["--capture-mode", capture_mode])
@@ -3398,10 +3939,17 @@ def agent_capture(
         arguments.extend(["--", url])
         with _client_ctx(_resolve_settings(api_base), timeout=timeout) as client:
             _agent_submit_capture(
-                client, outcome, request.model_dump(mode="json"), admission_key=admission_key,
-                retry=_agent_command(*arguments), follow=follow, timeout=timeout,
-                poll_interval=poll_interval, read_chars=read_chars,
+                client,
+                outcome,
+                request.model_dump(mode="json"),
+                admission_key=admission_key,
+                retry=_agent_command(*arguments),
+                follow=follow,
+                timeout=timeout,
+                poll_interval=poll_interval,
+                read_chars=read_chars,
             )
+
     _run_agent("capture", operation, json_output=json_output, api_base=api_base)
 
 
@@ -3413,31 +3961,52 @@ def agent_watch(
     timeout: float = typer.Option(300.0, min=0.01),
     poll_interval: float = typer.Option(1.0, "--poll-interval", min=0.01),
     read_chars: Optional[int] = typer.Option(
-        None, "--read-chars", min=1, max=8192, help="Return a bounded first reading page when the capture completes.",
+        None,
+        "--read-chars",
+        min=1,
+        max=8192,
+        help="Return a bounded first reading page when the capture completes.",
     ),
     ocr_policy: Optional[str] = typer.Option(
-        None, "--ocr-policy", help="OCR policy for generated link-follow commands; does not alter this capture.",
+        None,
+        "--ocr-policy",
+        help="OCR policy for generated link-follow commands; does not alter this capture.",
     ),
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
     """Wait for a capture or inspect it once; stdout contains one final envelope."""
+
     def operation(outcome: dict[str, Any]) -> None:
         _agent_validate_wait_options(timeout, poll_interval)
         policy = _agent_navigation_policy(ocr_policy)
         outcome["data"] = {"job_id": job_id}
-        outcome["next_actions"] = [_agent_watch_command(job_id, read_chars=read_chars, ocr_policy=policy)]
+        outcome["next_actions"] = [
+            _agent_watch_command(job_id, read_chars=read_chars, ocr_policy=policy)
+        ]
         with _client_ctx(_resolve_settings(api_base), timeout=timeout) as client:
             snapshot = _agent_snapshot(client.get(f"/jobs/{quote(job_id, safe='')}"), job_id)
             _agent_capture_result(
-                client, outcome, snapshot, follow=follow, timeout=timeout,
-                poll_interval=poll_interval, read_chars=read_chars, ocr_policy=policy,
+                client,
+                outcome,
+                snapshot,
+                follow=follow,
+                timeout=timeout,
+                poll_interval=poll_interval,
+                read_chars=read_chars,
+                ocr_policy=policy,
             )
+
     _run_agent("watch", operation, json_output=json_output, api_base=api_base)
 
 
 def _agent_links_command(
-    job_id: str, *, query: str | None = None, source: str | None = None,
-    offset: int = 0, limit: int = 25, digest: str | None = None,
+    job_id: str,
+    *,
+    query: str | None = None,
+    source: str | None = None,
+    offset: int = 0,
+    limit: int = 25,
+    digest: str | None = None,
     ocr_policy: str | None = None,
 ) -> str:
     arguments = ["links"]
@@ -3457,25 +4026,39 @@ def _agent_links_command(
 
 
 def _agent_link_page(
-    client: httpx.Client, outcome: dict[str, Any], job_id: str, *,
-    offset: int, limit: int, digest: str | None, relist: str,
-    query: str | None = None, source: str | None = None,
+    client: httpx.Client,
+    outcome: dict[str, Any],
+    job_id: str,
+    *,
+    offset: int,
+    limit: int,
+    digest: str | None,
+    relist: str,
+    query: str | None = None,
+    source: str | None = None,
 ) -> dict[str, Any]:
     from app.dom_links import _http_source_url
     from app.egress import validate_network_url
     from app.schemas import LinkPage
 
     if (
-        not job_id.strip() or job_id in {".", ".."} or offset < 0 or not 1 <= limit <= 100
+        not job_id.strip()
+        or job_id in {".", ".."}
+        or offset < 0
+        or not 1 <= limit <= 100
         or (query is not None and (not query.strip() or len(query) > 512))
         or source not in {None, "dom", "ocr", "pdf", "both", "other"}
     ):
         raise _AgentFailure("invalid_request", "Invalid capture ID, link filter or page bounds.")
     if offset and digest is None:
-        raise _AgentFailure("invalid_request", "Use --links-sha256 from the first page to resume listing links.")
+        raise _AgentFailure(
+            "invalid_request", "Use --links-sha256 from the first page to resume listing links."
+        )
     if digest is not None:
         if not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
-            raise _AgentFailure("invalid_request", "Expected a 64-digit hexadecimal link snapshot digest.")
+            raise _AgentFailure(
+                "invalid_request", "Expected a 64-digit hexadecimal link snapshot digest."
+            )
         digest = digest.lower()
     params: dict[str, str | int] = {"offset": offset, "limit": limit}
     if query is not None:
@@ -3490,7 +4073,9 @@ def _agent_link_page(
     response.raise_for_status()
     page = LinkPage.model_validate_json(response.content, strict=True)
     if (
-        page.job_id != job_id or page.offset != offset or page.limit != limit
+        page.job_id != job_id
+        or page.offset != offset
+        or page.limit != limit
         or (digest is not None and page.links_sha256 != digest)
     ):
         raise ValueError("Link page identity changed")
@@ -3513,21 +4098,34 @@ def agent_links(
     source: Optional[str] = typer.Option(None, "--source", help="dom, ocr, pdf, both, or other"),
     limit: int = typer.Option(25, "--limit", help="Page size from 1 to 100"),
     offset: int = typer.Option(0, "--offset", help="Offset within the filtered result"),
-    links_sha256: Optional[str] = typer.Option(None, "--links-sha256", help="Required for continuing a page"),
+    links_sha256: Optional[str] = typer.Option(
+        None, "--links-sha256", help="Required for continuing a page"
+    ),
     ocr_policy: Optional[str] = typer.Option(
-        None, "--ocr-policy", help="Use this policy in generated follow commands without starting a capture.",
+        None,
+        "--ocr-policy",
+        help="Use this policy in generated follow commands without starting a capture.",
     ),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
     """List links with their absolute indices and ready-to-run navigation commands."""
+
     def operation(outcome: dict[str, Any]) -> None:
         policy = _agent_navigation_policy(ocr_policy)
         with _client_ctx(_resolve_settings(api_base)) as client:
             page = _agent_link_page(
-                client, outcome, job_id, query=query, source=source, offset=offset,
-                limit=limit, digest=links_sha256,
-                relist=_agent_links_command(job_id, query=query, source=source, limit=limit, ocr_policy=policy),
+                client,
+                outcome,
+                job_id,
+                query=query,
+                source=source,
+                offset=offset,
+                limit=limit,
+                digest=links_sha256,
+                relist=_agent_links_command(
+                    job_id, query=query, source=source, limit=limit, ocr_policy=policy
+                ),
             )
         outcome["data"] = page
         outcome["warnings"].extend(page["warnings"])
@@ -3535,18 +4133,36 @@ def agent_links(
             outcome["status"] = "partial"
         digest = page["links_sha256"]
         if page["next_offset"] is not None:
-            outcome["next_actions"].append(_agent_links_command(
-                job_id, query=query, source=source, offset=page["next_offset"], limit=limit, digest=digest,
-                ocr_policy=policy,
-            ))
+            outcome["next_actions"].append(
+                _agent_links_command(
+                    job_id,
+                    query=query,
+                    source=source,
+                    offset=page["next_offset"],
+                    limit=limit,
+                    digest=digest,
+                    ocr_policy=policy,
+                )
+            )
         navigable = [link for link in page["links"] if link["target_url"] is not None]
         for link in navigable[:5]:
-            options = ["--capture-mode", "auto"] if uses_pdf_capture(link["target_url"], "auto") else []
+            options = (
+                ["--capture-mode", "auto"] if uses_pdf_capture(link["target_url"], "auto") else []
+            )
             if policy is not None:
                 options.extend(["--ocr-policy", policy])
-            outcome["next_actions"].append(_agent_command(
-                "follow", "--links-sha256", digest, *options, "--", job_id, str(link["index"]),
-            ))
+            outcome["next_actions"].append(
+                _agent_command(
+                    "follow",
+                    "--links-sha256",
+                    digest,
+                    *options,
+                    "--",
+                    job_id,
+                    str(link["index"]),
+                )
+            )
+
     _run_agent("links", operation, json_output=json_output, api_base=api_base)
 
 
@@ -3554,25 +4170,42 @@ def agent_links(
 def agent_follow(
     job_id: str = typer.Argument(..., help="Source capture from agent links"),
     index: int = typer.Argument(..., help="Absolute zero-based index from agent links"),
-    links_sha256: str = typer.Option(..., "--links-sha256", help="Link snapshot digest from agent links"),
-    capture_mode: CaptureMode = typer.Option("screenshot", "--capture-mode", help=_CAPTURE_MODE_HELP),
-    profile: Optional[str] = typer.Option(None, "--profile", help="Explicit saved login for the destination capture."),
-    ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy", help="OCR policy for the destination and subsequent navigation."),
-    priority: CapturePriority = typer.Option("normal", "--priority", help="Redis queue for the destination capture."),
+    links_sha256: str = typer.Option(
+        ..., "--links-sha256", help="Link snapshot digest from agent links"
+    ),
+    capture_mode: CaptureMode = typer.Option(
+        "screenshot", "--capture-mode", help=_CAPTURE_MODE_HELP
+    ),
+    profile: Optional[str] = typer.Option(
+        None, "--profile", help="Explicit saved login for the destination capture."
+    ),
+    ocr_policy: Optional[str] = typer.Option(
+        None, "--ocr-policy", help="OCR policy for the destination and subsequent navigation."
+    ),
+    priority: CapturePriority = typer.Option(
+        "normal", "--priority", help="Redis queue for the destination capture."
+    ),
     reuse_cache: bool = typer.Option(True, "--cache/--no-cache"),
     idempotency_key: Optional[str] = typer.Option(
-        None, "--idempotency-key", help="Recover a prior admission; generated when omitted.",
+        None,
+        "--idempotency-key",
+        help="Recover a prior admission; generated when omitted.",
     ),
     follow: bool = typer.Option(True, "--wait/--no-wait"),
     timeout: float = typer.Option(300.0, min=0.01, help="Seconds to wait for the capture result."),
     poll_interval: float = typer.Option(1.0, "--poll-interval", min=0.01),
     read_chars: Optional[int] = typer.Option(
-        None, "--read-chars", min=1, max=8192, help="Return a bounded first reading page.",
+        None,
+        "--read-chars",
+        min=1,
+        max=8192,
+        help="Return a bounded first reading page.",
     ),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
     """Capture a verified link with explicitly selected login and OCR settings."""
+
     def operation(outcome: dict[str, Any]) -> None:
         from app.schemas import JobCreateRequest, validate_profile_id
 
@@ -3586,31 +4219,53 @@ def agent_follow(
             raise _AgentFailure("invalid_request", "Invalid profile or idempotency key.") from exc
         with _client_ctx(_resolve_settings(api_base), timeout=timeout) as client:
             page = _agent_link_page(
-                client, outcome, job_id, offset=index, limit=1, digest=links_sha256,
+                client,
+                outcome,
+                job_id,
+                offset=index,
+                limit=1,
+                digest=links_sha256,
                 relist=_agent_links_command(job_id, ocr_policy=policy),
             )
             if not page["links"] or page["links"][0]["target_url"] is None:
                 outcome["next_actions"] = [_agent_links_command(job_id, ocr_policy=policy)]
                 if not page["links"]:
                     raise _AgentFailure("link_not_found", "The link index is outside this capture.")
-                raise _AgentFailure("link_not_navigable", "This link has no navigable HTTP or HTTPS target.")
+                raise _AgentFailure(
+                    "link_not_navigable", "This link has no navigable HTTP or HTTPS target."
+                )
             selected = page["links"][0]
             digest = page["links_sha256"]
             # Only caller-selected options cross the navigation boundary. The
             # stored source cannot silently nominate credentials or an engine.
             try:
                 request = JobCreateRequest(
-                    url=selected["target_url"], capture_mode=capture_mode,
-                    profile_id=profile, ocr_policy=policy, priority=priority, reuse_cache=reuse_cache,
+                    url=selected["target_url"],
+                    capture_mode=capture_mode,
+                    profile_id=profile,
+                    ocr_policy=policy,
+                    priority=priority,
+                    reuse_cache=reuse_cache,
                 )
             except ValueError as exc:
-                raise _AgentFailure("invalid_request", "Invalid destination capture settings.") from exc
-            outcome["data"].update(source_job_id=job_id, links_sha256=digest, selected_link=selected)
+                raise _AgentFailure(
+                    "invalid_request", "Invalid destination capture settings."
+                ) from exc
+            outcome["data"].update(
+                source_job_id=job_id, links_sha256=digest, selected_link=selected
+            )
             outcome["warnings"].extend(page["warnings"])
             arguments = [
-                "follow", "--links-sha256", digest, "--idempotency-key", key,
-                "--wait" if follow else "--no-wait", "--timeout", str(timeout),
-                "--poll-interval", str(poll_interval),
+                "follow",
+                "--links-sha256",
+                digest,
+                "--idempotency-key",
+                key,
+                "--wait" if follow else "--no-wait",
+                "--timeout",
+                str(timeout),
+                "--poll-interval",
+                str(poll_interval),
                 "--cache" if reuse_cache else "--no-cache",
             ]
             if capture_mode != "screenshot":
@@ -3624,10 +4279,17 @@ def agent_follow(
             if priority != "normal":
                 arguments.extend(["--priority", priority])
             _agent_submit_capture(
-                client, outcome, request.model_dump(mode="json"), admission_key=key,
+                client,
+                outcome,
+                request.model_dump(mode="json"),
+                admission_key=key,
                 retry=_agent_command(*arguments, "--", job_id, str(index)),
-                follow=follow, timeout=timeout, poll_interval=poll_interval, read_chars=read_chars,
+                follow=follow,
+                timeout=timeout,
+                poll_interval=poll_interval,
+                read_chars=read_chars,
             )
+
     _run_agent("follow", operation, json_output=json_output, api_base=api_base)
 
 
@@ -3643,7 +4305,8 @@ def agent_search(
         None, "--crawl-id", help="Search completed captures belonging to one owned crawl"
     ),
     distinct_revisions: bool = typer.Option(
-        True, "--distinct-revisions/--all-captures",
+        True,
+        "--distinct-revisions/--all-captures",
         help="Group repeated captures of the same URL and exact Markdown revision.",
     ),
     limit: int = typer.Option(25, "--limit", min=1, max=200),
@@ -3659,16 +4322,28 @@ def agent_search(
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
     """Search owned captures and return exact excerpts with revision-bound cite commands."""
+
     def operation(outcome: dict[str, Any]) -> None:
         from app.schemas import JobSearchRequest, JobSearchResponse
 
         try:
-            request = JobSearchRequest.model_validate({
-                "query": query, "mode": mode, "model": model, "job_id": job_id, "crawl_id": crawl_id,
-                "limit": limit, "context_chars": context_chars, "tag": tag,
-                "state": state, "url_contains": url_contains,
-                "distinct_revisions": distinct_revisions, "cursor": cursor, "rank_window": rank_window,
-            })
+            request = JobSearchRequest.model_validate(
+                {
+                    "query": query,
+                    "mode": mode,
+                    "model": model,
+                    "job_id": job_id,
+                    "crawl_id": crawl_id,
+                    "limit": limit,
+                    "context_chars": context_chars,
+                    "tag": tag,
+                    "state": state,
+                    "url_contains": url_contains,
+                    "distinct_revisions": distinct_revisions,
+                    "cursor": cursor,
+                    "rank_window": rank_window,
+                }
+            )
         except ValueError as exc:
             raise _AgentFailure("invalid_request", "Invalid search query or filters.") from exc
         response_model: Any = JobSearchResponse
@@ -3694,7 +4369,9 @@ def agent_search(
         if data.get("partial") or data.get("unreadable", 0):
             outcome["status"] = "partial"
         if data.get("unreadable", 0):
-            outcome["warnings"].append("Some captures have absent or unreadable Markdown; see data.unreadable.")
+            outcome["warnings"].append(
+                "Some captures have absent or unreadable Markdown; see data.unreadable."
+            )
         outcome["warnings"].extend(data.get("warnings") or [])
         from app.citations import shown_pattern
 
@@ -3711,16 +4388,30 @@ def agent_search(
                     raise ValueError("Search match has no valid character offset")
                 outcome["next_actions"].append(
                     _agent_command(
-                        "cite", "--markdown-sha256", digest,
-                        "--start-char", str(position), "--", match["job_id"], span,
+                        "cite",
+                        "--markdown-sha256",
+                        digest,
+                        "--start-char",
+                        str(position),
+                        "--",
+                        match["job_id"],
+                        span,
                     )
                 )
                 if match.get("state") == "DONE":
                     read_actions.append(_agent_read_command(match["job_id"], digest, position))
                 if match.get("state") == "DONE" and shown.search(span):
                     command = _agent_command(
-                        "find", "--markdown-sha256", digest, "--context-chars", str(request.context_chars),
-                        "--limit", str(min(100, request.limit)), "--", match["job_id"], literal,
+                        "find",
+                        "--markdown-sha256",
+                        digest,
+                        "--context-chars",
+                        str(request.context_chars),
+                        "--limit",
+                        str(min(100, request.limit)),
+                        "--",
+                        match["job_id"],
+                        literal,
                     )
                     if command not in find_actions:
                         find_actions.append(command)
@@ -3740,36 +4431,65 @@ def agent_search(
             outcome["warnings"].append(_SEARCH_WINDOW_WARNING)
             current_window = data.get("candidate_limit") or request.rank_window or 2000
             if current_window < 2000:
-                outcome["next_actions"].append(_agent_search_command({
-                    **body, "cursor": None, "rank_window": min(2000, 2 * current_window),
-                }))
+                outcome["next_actions"].append(
+                    _agent_search_command(
+                        {
+                            **body,
+                            "cursor": None,
+                            "rank_window": min(2000, 2 * current_window),
+                        }
+                    )
+                )
+
     _run_agent("search", operation, json_output=json_output, api_base=api_base)
 
 
 @agent_cli.command("reindex")
 def agent_reindex(
-    job_id: Optional[str] = typer.Option(None, "--job-id", help="Rebuild one owned capture's search index"),
-    crawl_id: Optional[str] = typer.Option(None, "--crawl-id", help="Select completed captures from one owned crawl"),
-    all_captures: bool = typer.Option(False, "--all", help="Select all owned completed captures; process one page only"),
-    model: Optional[str] = typer.Option(None, "--model", help="Embedding backend; defaults to the server's capture backend"),
-    lexical: bool = typer.Option(False, "--lexical", help="Rebuild local lexical source indexes without an embedding provider"),
+    job_id: Optional[str] = typer.Option(
+        None, "--job-id", help="Rebuild one owned capture's search index"
+    ),
+    crawl_id: Optional[str] = typer.Option(
+        None, "--crawl-id", help="Select completed captures from one owned crawl"
+    ),
+    all_captures: bool = typer.Option(
+        False, "--all", help="Select all owned completed captures; process one page only"
+    ),
+    model: Optional[str] = typer.Option(
+        None, "--model", help="Embedding backend; defaults to the server's capture backend"
+    ),
+    lexical: bool = typer.Option(
+        False,
+        "--lexical",
+        help="Rebuild local lexical source indexes without an embedding provider",
+    ),
     limit: int = typer.Option(1, "--limit", help="Captures to rebuild in this page (1–5)"),
-    cursor: Optional[str] = typer.Option(None, "--cursor", help="Opaque continuation from a previous rebuild page"),
-    timeout: float = typer.Option(300.0, "--timeout", help="Maximum seconds to wait for the rebuild response"),
+    cursor: Optional[str] = typer.Option(
+        None, "--cursor", help="Opaque continuation from a previous rebuild page"
+    ),
+    timeout: float = typer.Option(
+        300.0, "--timeout", help="Maximum seconds to wait for the rebuild response"
+    ),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
     """Rebuild one bounded page of captured search indexes and return resume commands."""
+
     def operation(outcome: dict[str, Any]) -> None:
         from app.schemas import (
-            EmbeddingRebuildRequest, EmbeddingRebuildResponse,
-            SourceIndexRebuildRequest, SourceIndexRebuildResponse,
+            EmbeddingRebuildRequest,
+            EmbeddingRebuildResponse,
+            SourceIndexRebuildRequest,
+            SourceIndexRebuildResponse,
         )
 
         try:
             scope = {
-                "job_id": job_id, "crawl_id": crawl_id, "all": all_captures,
-                "limit": limit, "cursor": cursor,
+                "job_id": job_id,
+                "crawl_id": crawl_id,
+                "all": all_captures,
+                "limit": limit,
+                "cursor": cursor,
             }
             request: EmbeddingRebuildRequest | SourceIndexRebuildRequest
             response_model: type[EmbeddingRebuildResponse] | type[SourceIndexRebuildResponse]
@@ -3807,41 +4527,62 @@ def agent_reindex(
             raise
         except KeyboardInterrupt as exc:
             outcome["next_actions"] = [retry]
-            raise _AgentFailure("interrupted", "Index rebuild interrupted before a response was received.") from exc
+            raise _AgentFailure(
+                "interrupted", "Index rebuild interrupted before a response was received."
+            ) from exc
 
         items = data["items"]
         if len(items) > request.limit or len({item["job_id"] for item in items}) != len(items):
             raise ValueError("Rebuild result exceeds the page or repeats a capture")
-        if isinstance(request, EmbeddingRebuildRequest) and request.model is not None and data["model"] != request.model:
+        if (
+            isinstance(request, EmbeddingRebuildRequest)
+            and request.model is not None
+            and data["model"] != request.model
+        ):
             raise ValueError("Rebuild result changed the requested embedding backend")
         identity_key = "version" if lexical else "model"
         if any(
-            item[identity_key] != data[identity_key] or (request.job_id is not None and item["job_id"] != request.job_id)
+            item[identity_key] != data[identity_key]
+            or (request.job_id is not None and item["job_id"] != request.job_id)
             for item in items
         ):
             raise ValueError("Rebuild result changed the capture or index identity")
         outcome["data"] = data
         effective_model = {} if lexical else {"model": data["model"]}
         if data.get("next_cursor"):
-            outcome["next_actions"].append(_agent_reindex_command(
-                {**body, **effective_model, "cursor": data["next_cursor"]}, timeout=timeout, lexical=lexical,
-            ))
+            outcome["next_actions"].append(
+                _agent_reindex_command(
+                    {**body, **effective_model, "cursor": data["next_cursor"]},
+                    timeout=timeout,
+                    lexical=lexical,
+                )
+            )
         failed = [item for item in items if item["status"] == "failed"]
         if failed:
             outcome["status"] = "partial"
-            outcome["warnings"].append("Some capture indexes could not be rebuilt; see data.items for each failure.")
+            outcome["warnings"].append(
+                "Some capture indexes could not be rebuilt; see data.items for each failure."
+            )
             outcome["next_actions"].extend(
                 _agent_reindex_command(
-                    {"job_id": item["job_id"], **effective_model, "limit": 1}, timeout=timeout, lexical=lexical,
+                    {"job_id": item["job_id"], **effective_model, "limit": 1},
+                    timeout=timeout,
+                    lexical=lexical,
                 )
                 for item in failed
             )
+
     _run_agent("reindex", operation, json_output=json_output, api_base=api_base)
 
 
 def _agent_article_extraction(
-    client: httpx.Client, outcome: dict[str, Any], job_id: str, *, endpoint: str,
-    params: dict[str, int], model: Any,
+    client: httpx.Client,
+    outcome: dict[str, Any],
+    job_id: str,
+    *,
+    endpoint: str,
+    params: dict[str, int],
+    model: Any,
 ) -> None:
     path = f"/jobs/{quote(job_id, safe='')}"
     snapshot = _agent_snapshot(client.get(path), job_id)
@@ -3864,27 +4605,43 @@ def _agent_article_extraction(
     outcome["warnings"] = list(dict.fromkeys([*outcome["warnings"], *data.get("warnings", [])]))
     outcome["next_actions"] = [
         _agent_command(
-            "cite", "--markdown-sha256", data["markdown_sha256"],
-            "--start-char", str(span["start_char"]), "--", job_id, span["quote"],
+            "cite",
+            "--markdown-sha256",
+            data["markdown_sha256"],
+            "--start-char",
+            str(span["start_char"]),
+            "--",
+            job_id,
+            span["quote"],
         )
-        for source in data["sources"] for span in source["spans"]
+        for source in data["sources"]
+        for span in source["spans"]
     ]
 
 
 @agent_cli.command("read")
 def agent_read(
     job_id: str = typer.Argument(..., help="Completed capture to read"),
-    start_char: int = typer.Option(0, "--start-char", min=0, help="Unicode offset in the stored Markdown"),
+    start_char: int = typer.Option(
+        0, "--start-char", min=0, help="Unicode offset in the stored Markdown"
+    ),
     max_chars: int = typer.Option(4096, "--max-chars", min=1, max=8192),
-    markdown_sha256: Optional[str] = typer.Option(None, "--markdown-sha256", help="Require this Markdown revision"),
+    markdown_sha256: Optional[str] = typer.Option(
+        None, "--markdown-sha256", help="Require this Markdown revision"
+    ),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
     """Read the next page of visible Markdown with exact source spans."""
+
     def operation(outcome: dict[str, Any]) -> None:
         with _client_ctx(_resolve_settings(api_base)) as client:
             page = _agent_read_page(
-                client, job_id, start_char=start_char, max_chars=max_chars, markdown_sha256=markdown_sha256,
+                client,
+                job_id,
+                start_char=start_char,
+                max_chars=max_chars,
+                markdown_sha256=markdown_sha256,
             )
         outcome["data"] = page
         outcome["warnings"].extend(page["warnings"])
@@ -3892,14 +4649,22 @@ def agent_read(
             outcome["status"] = "partial"
         if page["next_start_char"] is not None:
             outcome["next_actions"].append(
-                _agent_read_command(job_id, page["markdown_sha256"], page["next_start_char"], max_chars),
+                _agent_read_command(
+                    job_id, page["markdown_sha256"], page["next_start_char"], max_chars
+                ),
             )
+
     _run_agent("read", operation, json_output=json_output, api_base=api_base)
 
 
 def _heading_lookup(
-    client: httpx.Client, job_id: str, heading: str, occurrence: int,
-    markdown_sha256: str | None, *, require_location: bool,
+    client: httpx.Client,
+    job_id: str,
+    heading: str,
+    occurrence: int,
+    markdown_sha256: str | None,
+    *,
+    require_location: bool,
 ) -> dict[str, Any]:
     from app.schemas import HeadingBodyResponse
 
@@ -3908,27 +4673,46 @@ def _heading_lookup(
     params = {"occurrence": str(occurrence)}
     if markdown_sha256 is not None:
         if not re.fullmatch(r"[a-fA-F0-9]{64}", markdown_sha256):
-            raise _AgentFailure("invalid_request", "Expected a 64-character hexadecimal Markdown digest.")
+            raise _AgentFailure(
+                "invalid_request", "Expected a 64-character hexadecimal Markdown digest."
+            )
         params["markdown_sha256"] = markdown_sha256.lower()
     encoded = quote(heading, safe="")
     if encoded in {".", ".."}:
         encoded = encoded.replace(".", "%2E")
     response = client.get(f"/jobs/{quote(job_id, safe='')}/headings/{encoded}", params=params)
     response.raise_for_status()
-    data = response.json(parse_constant=_agent_reject_json_constant, parse_float=_agent_parse_json_float)
-    if (not isinstance(data, dict) or data.get("job_id") != job_id
-            or not isinstance(data.get("heading"), str) or data["heading"].casefold() != heading.casefold()):
+    data = response.json(
+        parse_constant=_agent_reject_json_constant, parse_float=_agent_parse_json_float
+    )
+    if (
+        not isinstance(data, dict)
+        or data.get("job_id") != job_id
+        or not isinstance(data.get("heading"), str)
+        or data["heading"].casefold() != heading.casefold()
+    ):
         raise ValueError("Heading response identity changed")
     # An unpinned human lookup can still display older, unlocated captures.
-    if not require_location and not occurrence and markdown_sha256 is None and "markdown_sha256" not in data:
+    if (
+        not require_location
+        and not occurrence
+        and markdown_sha256 is None
+        and "markdown_sha256" not in data
+    ):
         return data
     section = HeadingBodyResponse.model_validate(data, strict=True)
     digest = section.markdown_sha256
-    if (not digest or not re.fullmatch(r"[a-f0-9]{64}", digest)
-            or (markdown_sha256 is not None and digest != markdown_sha256.lower())
-            or section.occurrence != occurrence or occurrence >= section.match_count
-            or section.start_char is None or section.body_start_char is None or section.end_char is None
-            or not section.start_char < section.body_start_char <= section.end_char):
+    if (
+        not digest
+        or not re.fullmatch(r"[a-f0-9]{64}", digest)
+        or (markdown_sha256 is not None and digest != markdown_sha256.lower())
+        or section.occurrence != occurrence
+        or occurrence >= section.match_count
+        or section.start_char is None
+        or section.body_start_char is None
+        or section.end_char is None
+        or not section.start_char < section.body_start_char <= section.end_char
+    ):
         raise ValueError("Heading occurrence, revision or source location changed")
     return section.model_dump(mode="json")
 
@@ -3938,22 +4722,36 @@ def agent_heading(
     job_id: str = typer.Argument(..., help="Completed capture to navigate"),
     heading: str = typer.Argument(..., help="Heading text, matched case-insensitively"),
     occurrence: int = typer.Option(0, "--occurrence", help="Zero-based match in article order"),
-    markdown_sha256: Optional[str] = typer.Option(None, "--markdown-sha256", help="Require this Markdown revision"),
+    markdown_sha256: Optional[str] = typer.Option(
+        None, "--markdown-sha256", help="Require this Markdown revision"
+    ),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
     """Read one heading, its direct links and subheadings, then visit the next match."""
+
     def operation(outcome: dict[str, Any]) -> None:
         with _client_ctx(_resolve_settings(api_base)) as client:
-            section = _heading_lookup(client, job_id, heading, occurrence, markdown_sha256, require_location=True)
+            section = _heading_lookup(
+                client, job_id, heading, occurrence, markdown_sha256, require_location=True
+            )
         outcome["data"] = section
         digest = section["markdown_sha256"]
         outcome["next_actions"].append(_agent_read_command(job_id, digest, section["start_char"]))
         if occurrence + 1 < section["match_count"]:
-            outcome["next_actions"].append(_agent_command(
-                "heading", "--markdown-sha256", digest, "--occurrence", str(occurrence + 1),
-                "--", job_id, heading,
-            ))
+            outcome["next_actions"].append(
+                _agent_command(
+                    "heading",
+                    "--markdown-sha256",
+                    digest,
+                    "--occurrence",
+                    str(occurrence + 1),
+                    "--",
+                    job_id,
+                    heading,
+                )
+            )
+
     _run_agent("heading", operation, json_output=json_output, api_base=api_base)
 
 
@@ -3961,7 +4759,9 @@ def agent_heading(
 def agent_diff(
     job_a: str = typer.Argument(..., help="Earlier completed capture"),
     job_b: str = typer.Argument(..., help="Later completed capture"),
-    offset: int = typer.Option(0, "--offset", help="Zero-based section offset. Continuing requires both hashes."),
+    offset: int = typer.Option(
+        0, "--offset", help="Zero-based section offset. Continuing requires both hashes."
+    ),
     limit: int = typer.Option(10, "--limit", help="Sections per page, from 1 to 100"),
     changes_only: bool = typer.Option(True, "--changes-only/--all-sections"),
     a_markdown_sha256: Optional[str] = typer.Option(None, "--a-markdown-sha256"),
@@ -3970,22 +4770,30 @@ def agent_diff(
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
     """Compare saved revisions and read or verify the text on each side of a change."""
+
     def operation(outcome: dict[str, Any]) -> None:
         from app.schemas import JobDiffRequest, JobDiffResponse
 
         try:
             request = JobDiffRequest(
-                other_job_id=job_b, include_links=False, max_chars_per_section=240,
-                changes_only=changes_only, offset=offset, limit=limit,
-                a_markdown_sha256=a_markdown_sha256, b_markdown_sha256=b_markdown_sha256,
+                other_job_id=job_b,
+                include_links=False,
+                max_chars_per_section=240,
+                changes_only=changes_only,
+                offset=offset,
+                limit=limit,
+                a_markdown_sha256=a_markdown_sha256,
+                b_markdown_sha256=b_markdown_sha256,
             )
         except ValueError as exc:
             raise _AgentFailure(
-                "invalid_request", "Use a nonnegative offset and limit 1–100. Supply both SHA-256 hashes to resume.",
+                "invalid_request",
+                "Use a nonnegative offset and limit 1–100. Supply both SHA-256 hashes to resume.",
             ) from exc
         with _client_ctx(_resolve_settings(api_base)) as client:
             response = client.post(
-                f"/jobs/{quote(job_a, safe='')}/diff", json=request.model_dump(exclude_none=True),
+                f"/jobs/{quote(job_a, safe='')}/diff",
+                json=request.model_dump(exclude_none=True),
             )
             response.raise_for_status()
             page = JobDiffResponse.model_validate_json(response.content, strict=True)
@@ -3993,24 +4801,45 @@ def agent_diff(
             (job_a, a_markdown_sha256, page.a_job_id, page.a_markdown_sha256),
             (job_b, b_markdown_sha256, page.b_job_id, page.b_markdown_sha256),
         ):
-            if (job != returned or not re.fullmatch(r"[a-f0-9]{64}", digest)
-                    or (expected is not None and expected.lower() != digest)):
+            if (
+                job != returned
+                or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                or (expected is not None and expected.lower() != digest)
+            ):
                 raise ValueError("Comparison identity changed")
         end = offset + len(page.sections)
-        if (page.changes_only != changes_only or page.offset != offset or page.limit != limit
-                or len(page.sections) != min(limit, max(0, page.total - offset))
-                or page.next_offset != (end if end < page.total else None)
-                or page.links_a_only or page.links_b_only or page.links_common):
+        if (
+            page.changes_only != changes_only
+            or page.offset != offset
+            or page.limit != limit
+            or len(page.sections) != min(limit, max(0, page.total - offset))
+            or page.next_offset != (end if end < page.total else None)
+            or page.links_a_only
+            or page.links_b_only
+            or page.links_common
+        ):
             raise ValueError("Unexpected comparison page")
 
         actions: list[str] = []
         if page.next_offset is not None:
             options = [] if changes_only else ["--all-sections"]
-            actions.append(_agent_command(
-                "diff", "--a-markdown-sha256", page.a_markdown_sha256,
-                "--b-markdown-sha256", page.b_markdown_sha256,
-                "--offset", str(page.next_offset), "--limit", str(limit), *options, "--", job_a, job_b,
-            ))
+            actions.append(
+                _agent_command(
+                    "diff",
+                    "--a-markdown-sha256",
+                    page.a_markdown_sha256,
+                    "--b-markdown-sha256",
+                    page.b_markdown_sha256,
+                    "--offset",
+                    str(page.next_offset),
+                    "--limit",
+                    str(limit),
+                    *options,
+                    "--",
+                    job_a,
+                    job_b,
+                )
+            )
         for section in page.sections:
             if section.state == "unchanged" and not changes_only:
                 continue
@@ -4026,15 +4855,24 @@ def agent_diff(
                     raise ValueError("Unexpected comparison quote length")
                 actions.append(_agent_read_command(job, digest, source.start_char))
                 if source.tile_index is not None and "\x00" not in source.quote:
-                    actions.append(_agent_command(
-                        "cite", "--markdown-sha256", digest, "--start-char", str(source.start_char),
-                        "--", job, source.quote,
-                    ))
+                    actions.append(
+                        _agent_command(
+                            "cite",
+                            "--markdown-sha256",
+                            digest,
+                            "--start-char",
+                            str(source.start_char),
+                            "--",
+                            job,
+                            source.quote,
+                        )
+                    )
         outcome["data"] = page.model_dump(mode="json")
         outcome["next_actions"] = actions
         outcome["warnings"].extend(page.warnings)
         if page.partial:
             outcome["status"] = "partial"
+
     _run_agent("diff", operation, json_output=json_output, api_base=api_base)
 
 
@@ -4051,24 +4889,39 @@ def agent_find(
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
     """Find repeated wording in one revision and cite a specific occurrence."""
+
     def operation(outcome: dict[str, Any]) -> None:
         from app.schemas import FindRequest, FindResponse
 
         try:
             request = FindRequest(
-                query=query, start_char=start_char, case_sensitive=case_sensitive,
-                markdown_sha256=markdown_sha256, context_chars=context_chars, limit=limit,
+                query=query,
+                start_char=start_char,
+                case_sensitive=case_sensitive,
+                markdown_sha256=markdown_sha256,
+                context_chars=context_chars,
+                limit=limit,
             )
         except ValueError as exc:
-            raise _AgentFailure("invalid_request", "Invalid literal query, limits or Markdown revision.") from exc
+            raise _AgentFailure(
+                "invalid_request", "Invalid literal query, limits or Markdown revision."
+            ) from exc
         with _client_ctx(_resolve_settings(api_base)) as client:
-            data = _agent_json(client.post(
-                f"/jobs/{quote(job_id, safe='')}/find", json=request.model_dump(exclude_none=True),
-            ), FindResponse)
+            data = _agent_json(
+                client.post(
+                    f"/jobs/{quote(job_id, safe='')}/find",
+                    json=request.model_dump(exclude_none=True),
+                ),
+                FindResponse,
+            )
         digest = data["markdown_sha256"]
-        if (data["job_id"] != job_id or data["query"] != query or data["start_char"] != start_char
-                or data["case_sensitive"] != case_sensitive
-                or (markdown_sha256 is not None and digest != markdown_sha256.lower())):
+        if (
+            data["job_id"] != job_id
+            or data["query"] != query
+            or data["start_char"] != start_char
+            or data["case_sensitive"] != case_sensitive
+            or (markdown_sha256 is not None and digest != markdown_sha256.lower())
+        ):
             raise ValueError("Find response identity changed")
         outcome["data"] = data
         outcome["warnings"].extend(data.get("warnings", []))
@@ -4076,21 +4929,45 @@ def agent_find(
             outcome["status"] = "partial"
         if data.get("next_start_char") is not None:
             options = ["--case-sensitive"] if case_sensitive else []
-            outcome["next_actions"].append(_agent_command(
-                "find", "--markdown-sha256", digest, "--start-char", str(data["next_start_char"]),
-                "--limit", str(limit), "--context-chars", str(context_chars), *options, "--", job_id, query,
-            ))
+            outcome["next_actions"].append(
+                _agent_command(
+                    "find",
+                    "--markdown-sha256",
+                    digest,
+                    "--start-char",
+                    str(data["next_start_char"]),
+                    "--limit",
+                    str(limit),
+                    "--context-chars",
+                    str(context_chars),
+                    *options,
+                    "--",
+                    job_id,
+                    query,
+                )
+            )
         outcome["next_actions"].extend(
             _agent_read_command(job_id, digest, hit["start_char"]) for hit in data["matches"][:5]
         )
         for hit in data["matches"]:
             if hit.get("tile_index") is not None:
-                outcome["next_actions"].append(_agent_command(
-                    "cite", "--markdown-sha256", digest, "--start-char", str(hit["start_char"]),
-                    "--", job_id, hit["quote"],
-                ))
+                outcome["next_actions"].append(
+                    _agent_command(
+                        "cite",
+                        "--markdown-sha256",
+                        digest,
+                        "--start-char",
+                        str(hit["start_char"]),
+                        "--",
+                        job_id,
+                        hit["quote"],
+                    )
+                )
         if any(hit.get("tile_index") is None for hit in data["matches"]):
-            outcome["warnings"].append("Some occurrences have no unambiguous source tile. Their Markdown offsets are available.")
+            outcome["warnings"].append(
+                "Some occurrences have no unambiguous source tile. Their Markdown offsets are available."
+            )
+
     _run_agent("find", operation, json_output=json_output, api_base=api_base)
 
 
@@ -4102,14 +4979,20 @@ def agent_summarize(
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
     """Return an extractive first-sentences summary of captured article text."""
+
     def operation(outcome: dict[str, Any]) -> None:
         from app.schemas import JobSummaryResponse
 
         with _client_ctx(_resolve_settings(api_base)) as client:
             _agent_article_extraction(
-                client, outcome, job_id, endpoint="summary", params={"sentences": sentences},
+                client,
+                outcome,
+                job_id,
+                endpoint="summary",
+                params={"sentences": sentences},
                 model=JobSummaryResponse,
             )
+
     _run_agent("summarize", operation, json_output=json_output, api_base=api_base)
 
 
@@ -4121,53 +5004,88 @@ def agent_todos(
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
     """Extract unfinished source tasks without inventing additional actions."""
+
     def operation(outcome: dict[str, Any]) -> None:
         from app.schemas import JobTodosResponse
 
         with _client_ctx(_resolve_settings(api_base)) as client:
             _agent_article_extraction(
-                client, outcome, job_id, endpoint="todos", params={"limit": limit},
+                client,
+                outcome,
+                job_id,
+                endpoint="todos",
+                params={"limit": limit},
                 model=JobTodosResponse,
             )
+
     _run_agent("todos", operation, json_output=json_output, api_base=api_base)
 
 
 @agent_cli.command("extract")
 def agent_extract(
     job_id: str = typer.Argument(..., help="Completed capture to inspect"),
-    table: Optional[int] = typer.Option(None, "--table", min=0, help="Read this zero-based table index."),
-    values: bool = typer.Option(False, "--values", help="Page through numeric and date occurrences."),
+    table: Optional[int] = typer.Option(
+        None, "--table", min=0, help="Read this zero-based table index."
+    ),
+    values: bool = typer.Option(
+        False, "--values", help="Page through numeric and date occurrences."
+    ),
     code: bool = typer.Option(False, "--code", help="Page through whole code blocks."),
     kind: Optional[str] = typer.Option(None, "--kind", help="Filter --values to number or date."),
     table_preview_rows: Optional[int] = typer.Option(
-        None, "--table-preview-rows", min=0, max=200, help="Overview rows per table (default 3; 0 for headers).",
+        None,
+        "--table-preview-rows",
+        min=0,
+        max=200,
+        help="Overview rows per table (default 3; 0 for headers).",
     ),
-    full_tables: bool = typer.Option(False, "--full-tables", help="Include all rows of the overview tables."),
-    offset: int = typer.Option(0, "--offset", min=0, help="First table row, code block or filtered value occurrence."),
-    limit: int = typer.Option(25, "--limit", min=1, max=200, help="Table rows, code blocks or value occurrences per page."),
-    markdown_sha256: Optional[str] = typer.Option(None, "--markdown-sha256", help="Require this captured revision."),
+    full_tables: bool = typer.Option(
+        False, "--full-tables", help="Include all rows of the overview tables."
+    ),
+    offset: int = typer.Option(
+        0, "--offset", min=0, help="First table row, code block or filtered value occurrence."
+    ),
+    limit: int = typer.Option(
+        25, "--limit", min=1, max=200, help="Table rows, code blocks or value occurrences per page."
+    ),
+    markdown_sha256: Optional[str] = typer.Option(
+        None, "--markdown-sha256", help="Require this captured revision."
+    ),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
     """Extract tables, links, code and revision-bound numeric or date spans."""
+
     def operation(outcome: dict[str, Any]) -> None:
         from app.schemas import CodePage, ExtractResponse, TablePage, ValuePage
 
         if values and code:
             raise _AgentFailure("invalid_request", "Choose --values or --code.")
-        if (values or code) and (table is not None or table_preview_rows is not None or full_tables):
-            raise _AgentFailure("invalid_request", f"Choose {'--values' if values else '--code'} or table extraction options.")
+        if (values or code) and (
+            table is not None or table_preview_rows is not None or full_tables
+        ):
+            raise _AgentFailure(
+                "invalid_request",
+                f"Choose {'--values' if values else '--code'} or table extraction options.",
+            )
         if kind is not None and (not values or kind not in {"number", "date"}):
-            raise _AgentFailure("invalid_request", "Use --kind number or --kind date with --values.")
+            raise _AgentFailure(
+                "invalid_request", "Use --kind number or --kind date with --values."
+            )
         if table_preview_rows is not None and full_tables:
             raise _AgentFailure("invalid_request", "Choose --table-preview-rows or --full-tables.")
         if table is not None and (table_preview_rows is not None or full_tables):
             raise _AgentFailure("invalid_request", "Preview options apply to the table overview.")
         overview = table is None and not values and not code
         if overview and (markdown_sha256 is not None or offset or limit != 25):
-            raise _AgentFailure("invalid_request", "Select --table, --values or --code before supplying page options.")
+            raise _AgentFailure(
+                "invalid_request",
+                "Select --table, --values or --code before supplying page options.",
+            )
         if markdown_sha256 is not None and not re.fullmatch(r"[a-fA-F0-9]{64}", markdown_sha256):
-            raise _AgentFailure("invalid_request", "Expected a 64-character hexadecimal Markdown digest.")
+            raise _AgentFailure(
+                "invalid_request", "Expected a 64-character hexadecimal Markdown digest."
+            )
 
         path = f"/jobs/{quote(job_id, safe='')}"
         with _client_ctx(_resolve_settings(api_base)) as client:
@@ -4175,16 +5093,26 @@ def agent_extract(
             outcome["data"] = {"job_id": job_id, "snapshot": snapshot}
             outcome["next_actions"] = [_agent_command("watch", job_id)]
             if snapshot["state"] in {"FAILED", "CANCELLED"}:
-                raise _AgentFailure("capture_unavailable", snapshot.get("error") or snapshot["state"])
+                raise _AgentFailure(
+                    "capture_unavailable", snapshot.get("error") or snapshot["state"]
+                )
             if snapshot["state"] != "DONE":
                 outcome["status"] = "partial"
                 outcome["warnings"].append("Capture is still active; extraction is not ready.")
                 return
             if overview:
-                overview_params = {} if full_tables else {
-                    "table_preview_rows": 3 if table_preview_rows is None else table_preview_rows,
-                }
-                data = _agent_json(client.get(f"{path}/extract", params=overview_params), ExtractResponse)
+                overview_params = (
+                    {}
+                    if full_tables
+                    else {
+                        "table_preview_rows": 3
+                        if table_preview_rows is None
+                        else table_preview_rows,
+                    }
+                )
+                data = _agent_json(
+                    client.get(f"{path}/extract", params=overview_params), ExtractResponse
+                )
             else:
                 params: dict[str, str | int] = {"offset": offset, "limit": limit}
                 if markdown_sha256 is not None:
@@ -4200,11 +5128,14 @@ def agent_extract(
                     if data["limit"] != limit:
                         raise ValueError("Code page selection changed")
                 else:
-                    data = _agent_json(client.get(f"{path}/tables/{table}", params=params), TablePage)
+                    data = _agent_json(
+                        client.get(f"{path}/tables/{table}", params=params), TablePage
+                    )
                     if data["table_index"] != table:
                         raise ValueError("Table page selection changed")
                 if data["offset"] != offset or (
-                    markdown_sha256 is not None and data["markdown_sha256"] != markdown_sha256.lower()
+                    markdown_sha256 is not None
+                    and data["markdown_sha256"] != markdown_sha256.lower()
                 ):
                     raise ValueError("Extraction page identity changed")
             if data["job_id"] != job_id:
@@ -4219,7 +5150,9 @@ def agent_extract(
                     outcome["warnings"].append(warning)
             if data.get("values_truncated"):
                 outcome["status"] = "partial"
-                outcome["warnings"].append("The overview contains the first 200 values; use --values to continue.")
+                outcome["warnings"].append(
+                    "The overview contains the first 200 values; use --values to continue."
+                )
             outcome["next_actions"] = []
             digest = data.get("markdown_sha256")
             if overview and data["total_links"] > len(data["links"]):
@@ -4230,89 +5163,176 @@ def agent_extract(
             if overview and digest:
                 if data["code_blocks"]:
                     cut = next(
-                        (index for index, block in enumerate(data["code_blocks"]) if block["content_truncated"]),
+                        (
+                            index
+                            for index, block in enumerate(data["code_blocks"])
+                            if block["content_truncated"]
+                        ),
                         len(data["code_blocks"]),
                     )
                     if cut < data["total_code_blocks"]:
                         outcome["warnings"].append(
                             f"The overview shortens or omits code blocks from number {cut} on; use --code for all of them.",
                         )
-                    outcome["next_actions"].append(_agent_command(
-                        "extract", "--code", "--offset", str(cut if cut < data["total_code_blocks"] else 0),
-                        "--markdown-sha256", digest, "--", job_id,
-                    ))
+                    outcome["next_actions"].append(
+                        _agent_command(
+                            "extract",
+                            "--code",
+                            "--offset",
+                            str(cut if cut < data["total_code_blocks"] else 0),
+                            "--markdown-sha256",
+                            digest,
+                            "--",
+                            job_id,
+                        )
+                    )
                 for index, preview in enumerate(data["tables"]):
                     args = ["extract", "--table", str(index), "--markdown-sha256", digest]
                     outcome["next_actions"].append(_agent_command(*args, "--", job_id))
                     if preview["next_offset"]:
-                        outcome["next_actions"].append(_agent_command(
-                            *args, "--offset", str(preview["next_offset"]), "--", job_id,
-                        ))
+                        outcome["next_actions"].append(
+                            _agent_command(
+                                *args,
+                                "--offset",
+                                str(preview["next_offset"]),
+                                "--",
+                                job_id,
+                            )
+                        )
                 if any(preview["rows_truncated"] for preview in data["tables"]):
-                    outcome["warnings"].append("Some tables have more rows. Use their next_offset to continue.")
+                    outcome["warnings"].append(
+                        "Some tables have more rows. Use their next_offset to continue."
+                    )
                 if data["total_tables"] > len(data["tables"]):
-                    outcome["warnings"].append("Table previews are limited; use --table for each additional index.")
-                    outcome["next_actions"].append(_agent_command(
-                        "extract", "--table", str(len(data["tables"])), "--markdown-sha256", digest, "--", job_id,
-                    ))
+                    outcome["warnings"].append(
+                        "Table previews are limited; use --table for each additional index."
+                    )
+                    outcome["next_actions"].append(
+                        _agent_command(
+                            "extract",
+                            "--table",
+                            str(len(data["tables"])),
+                            "--markdown-sha256",
+                            digest,
+                            "--",
+                            job_id,
+                        )
+                    )
                 if data["values"]:
                     value_offset = len(data["values"]) if data["values_truncated"] else 0
-                    outcome["next_actions"].append(_agent_command(
-                        "extract", "--values", "--offset", str(value_offset),
-                        "--markdown-sha256", digest, "--", job_id,
-                    ))
+                    outcome["next_actions"].append(
+                        _agent_command(
+                            "extract",
+                            "--values",
+                            "--offset",
+                            str(value_offset),
+                            "--markdown-sha256",
+                            digest,
+                            "--",
+                            job_id,
+                        )
+                    )
             elif values:
                 if data["next_offset"] is not None:
                     args = [
-                        "extract", "--values", "--offset", str(data["next_offset"]),
-                        "--limit", str(limit), "--markdown-sha256", data["markdown_sha256"],
+                        "extract",
+                        "--values",
+                        "--offset",
+                        str(data["next_offset"]),
+                        "--limit",
+                        str(limit),
+                        "--markdown-sha256",
+                        data["markdown_sha256"],
                     ]
                     if kind is not None:
                         args.extend(["--kind", kind])
                     outcome["next_actions"].append(_agent_command(*args, "--", job_id))
                 for value in data["values"]:
                     for start in range(0, len(value["text"]), 8192):
-                        outcome["next_actions"].append(_agent_command(
-                            "cite", "--markdown-sha256", data["markdown_sha256"], "--start-char",
-                            str(value["start_char"] + start), "--", job_id, value["text"][start:start + 8192],
-                        ))
+                        outcome["next_actions"].append(
+                            _agent_command(
+                                "cite",
+                                "--markdown-sha256",
+                                data["markdown_sha256"],
+                                "--start-char",
+                                str(value["start_char"] + start),
+                                "--",
+                                job_id,
+                                value["text"][start : start + 8192],
+                            )
+                        )
             elif code:
                 if data["next_offset"] is not None:
-                    outcome["next_actions"].append(_agent_command(
-                        "extract", "--code", "--offset", str(data["next_offset"]), "--limit", str(limit),
-                        "--markdown-sha256", data["markdown_sha256"], "--", job_id,
-                    ))
+                    outcome["next_actions"].append(
+                        _agent_command(
+                            "extract",
+                            "--code",
+                            "--offset",
+                            str(data["next_offset"]),
+                            "--limit",
+                            str(limit),
+                            "--markdown-sha256",
+                            data["markdown_sha256"],
+                            "--",
+                            job_id,
+                        )
+                    )
             elif table is not None:
                 if data.get("next_offset") is not None:
-                    outcome["next_actions"].append(_agent_command(
-                        "extract", "--table", str(table), "--offset", str(data["next_offset"]),
-                        "--limit", str(limit), "--markdown-sha256", data["markdown_sha256"], "--", job_id,
-                    ))
+                    outcome["next_actions"].append(
+                        _agent_command(
+                            "extract",
+                            "--table",
+                            str(table),
+                            "--offset",
+                            str(data["next_offset"]),
+                            "--limit",
+                            str(limit),
+                            "--markdown-sha256",
+                            data["markdown_sha256"],
+                            "--",
+                            job_id,
+                        )
+                    )
                 for row in (data["headers"], *data["rows"]):
                     for cell in row:
                         for span in cell["spans"]:
-                            outcome["next_actions"].append(_agent_command(
-                                "cite", "--markdown-sha256", data["markdown_sha256"], "--start-char",
-                                str(span["start_char"]), "--", job_id, span["quote"],
-                            ))
+                            outcome["next_actions"].append(
+                                _agent_command(
+                                    "cite",
+                                    "--markdown-sha256",
+                                    data["markdown_sha256"],
+                                    "--start-char",
+                                    str(span["start_char"]),
+                                    "--",
+                                    job_id,
+                                    span["quote"],
+                                )
+                            )
+
     _run_agent("extract", operation, json_output=json_output, api_base=api_base)
 
 
 @agent_cli.command("cite")
 def agent_cite(
     job_id: str = typer.Argument(..., help="Job containing the quotation"),
-    span: str = typer.Argument(..., help="Text as the page or its Markdown has it; exact with --start-char"),
+    span: str = typer.Argument(
+        ..., help="Text as the page or its Markdown has it; exact with --start-char"
+    ),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     markdown_sha256: Optional[str] = typer.Option(
         None, "--markdown-sha256", help="Require the captured revision returned by agent search."
     ),
     start_char: Optional[int] = typer.Option(
-        None, "--start-char", min=0,
+        None,
+        "--start-char",
+        min=0,
         help="Select this zero-based Unicode character offset in the original Markdown.",
     ),
     json_output: bool = typer.Option(True, "--json/--text", help="Select JSON or human output."),
 ) -> None:
     """Verify a quotation's source tile and available OCR line or DOM band."""
+
     def operation(outcome: dict[str, Any]) -> None:
         from app.citations import SpanCitation, shown_pattern
         from app.schemas import CitationRequest
@@ -4321,11 +5341,17 @@ def agent_cite(
             len(markdown_sha256) != 64
             or any(char not in "0123456789abcdefABCDEF" for char in markdown_sha256)
         ):
-            raise _AgentFailure("invalid_request", "Expected a 64-character hexadecimal Markdown digest.")
+            raise _AgentFailure(
+                "invalid_request", "Expected a 64-character hexadecimal Markdown digest."
+            )
         if not span or len(span) > 8192:
-            raise _AgentFailure("invalid_request", "Citation span must contain between 1 and 8192 characters.")
+            raise _AgentFailure(
+                "invalid_request", "Citation span must contain between 1 and 8192 characters."
+            )
         request = CitationRequest(
-            span=span, start_char=start_char, markdown_sha256=markdown_sha256,
+            span=span,
+            start_char=start_char,
+            markdown_sha256=markdown_sha256,
         )
         with _client_ctx(_resolve_settings(api_base)) as client:
             data = _agent_json(
@@ -4335,21 +5361,27 @@ def agent_cite(
                 ),
                 SpanCitation,
             )
-        if data["job_id"] != job_id or data["span"] != span and (
-            start_char is not None or not shown_pattern(span).fullmatch(data["span"])
+        if (
+            data["job_id"] != job_id
+            or data["span"] != span
+            and (start_char is not None or not shown_pattern(span).fullmatch(data["span"]))
         ):
             raise ValueError("Citation identity changed")
         if start_char is not None and data["start_char"] != start_char:
             raise ValueError("Citation occurrence changed")
         if markdown_sha256 is not None and data["markdown_sha256"] != markdown_sha256.lower():
             raise _AgentFailure(
-                "stale_capture", "Captured Markdown changed since search; repeat the search before citing.",
+                "stale_capture",
+                "Captured Markdown changed since search; repeat the search before citing.",
                 http_status=409,
             )
         outcome["data"] = data
         if data["support"] == "tile":
             outcome["status"] = "partial"
-            outcome["warnings"].append("Tile verified. A unique OCR line or DOM element band is unavailable.")
+            outcome["warnings"].append(
+                "Tile verified. A unique OCR line or DOM element band is unavailable."
+            )
+
     _run_agent("cite", operation, json_output=json_output, api_base=api_base)
 
 
@@ -4446,7 +5478,9 @@ def links_cmd(
             continue
         console.print(f"  [bold]{src}[/] ({len(items)}):")
         for item in items[:10]:
-            console.print(f"    - {item.get('text') or '<no text>'}  {item.get('href')}", markup=False)
+            console.print(
+                f"    - {item.get('text') or '<no text>'}  {item.get('href')}", markup=False
+            )
         if len(items) > 10:
             console.print(f"    ... ({len(items) - 10} more; --json prints all)")
 
@@ -4875,7 +5909,10 @@ def metrics(
 
 
 def _batch_snapshot(
-    value: Any, *, batch_id: str | None = None, urls: Sequence[str] | None = None,
+    value: Any,
+    *,
+    batch_id: str | None = None,
+    urls: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Refuse an unkeyed, reordered, or contradictory durable parent receipt."""
     from app.schemas import BatchJobResponse
@@ -4893,15 +5930,36 @@ def _batch_snapshot(
         raise ValueError("Batch membership is incomplete")
     if urls is not None and [item["url"] for item in items] != list(urls):
         raise ValueError("Batch URLs or their order changed")
-    for field in ("pending", "admitted", "active", "completed", "cancelled", "unavailable", "failed", "queued", "cache_hits"):
+    for field in (
+        "pending",
+        "admitted",
+        "active",
+        "completed",
+        "cancelled",
+        "unavailable",
+        "failed",
+        "queued",
+        "cache_hits",
+    ):
         if type(result.get(field)) is not int or not 0 <= result[field] <= result["submitted"]:
             raise ValueError("Invalid batch counters")
-    if (type(result.get("cancel_requested")) is not bool or not result.get("created_at")
-            or datetime.fromisoformat(result["created_at"]).tzinfo is None):
+    if (
+        type(result.get("cancel_requested")) is not bool
+        or not result.get("created_at")
+        or datetime.fromisoformat(result["created_at"]).tzinfo is None
+    ):
         raise ValueError("Missing durable batch metadata")
     active = {
-        "QUEUED", "BROWSER_STARTING", "NAVIGATING", "SCROLLING", "CAPTURING",
-        "TILING", "OCR_SUBMITTING", "OCR_WAITING", "STITCHING", "PERSISTING",
+        "QUEUED",
+        "BROWSER_STARTING",
+        "NAVIGATING",
+        "SCROLLING",
+        "CAPTURING",
+        "TILING",
+        "OCR_SUBMITTING",
+        "OCR_WAITING",
+        "STITCHING",
+        "PERSISTING",
     }
     for index, item in enumerate(items):
         if type(item.get("index")) is not int or item["index"] != index:
@@ -4921,19 +5979,31 @@ def _batch_snapshot(
             raise ValueError("Terminal batch still contains pending work")
     counts = {
         "pending": sum(item["admission_status"] == "pending" for item in items),
-        "active": sum(item["admission_status"] == "admitted" and item["state"] in active for item in items),
-        "completed": sum(item["admission_status"] == "admitted" and item["state"] == "DONE" for item in items),
-        "failed": sum(item["admission_status"] in {"failed", "unavailable"}
-                      or (item["admission_status"] == "admitted" and item["state"] == "FAILED") for item in items),
-        "cancelled": sum(item["admission_status"] == "cancelled"
-                         or (item["admission_status"] == "admitted" and item["state"] == "CANCELLED") for item in items),
+        "active": sum(
+            item["admission_status"] == "admitted" and item["state"] in active for item in items
+        ),
+        "completed": sum(
+            item["admission_status"] == "admitted" and item["state"] == "DONE" for item in items
+        ),
+        "failed": sum(
+            item["admission_status"] in {"failed", "unavailable"}
+            or (item["admission_status"] == "admitted" and item["state"] == "FAILED")
+            for item in items
+        ),
+        "cancelled": sum(
+            item["admission_status"] == "cancelled"
+            or (item["admission_status"] == "admitted" and item["state"] == "CANCELLED")
+            for item in items
+        ),
         "unavailable": sum(item["admission_status"] == "unavailable" for item in items),
     }
     if any(result[field] != count for field, count in counts.items()):
         raise ValueError("Batch counters disagree with its slots")
     if result["state"] == "completed" and (
         result["completed"] != len(items)
-        or any(result[field] for field in ("pending", "active", "failed", "cancelled", "unavailable"))
+        or any(
+            result[field] for field in ("pending", "active", "failed", "cancelled", "unavailable")
+        )
         or any(item["admission_status"] != "admitted" or item["state"] != "DONE" for item in items)
     ):
         raise ValueError("Completed batch contains unsuccessful captures")
@@ -4948,15 +6018,23 @@ def _batch_api_root(api_base: str) -> str:
             raise ValueError("Invalid API origin")
         _ = endpoint.port
     except ValueError as exc:
-        raise typer.BadParameter("API base must be an absolute HTTP or HTTPS URL.", param_hint="--api-base") from exc
+        raise typer.BadParameter(
+            "API base must be an absolute HTTP or HTTPS URL.", param_hint="--api-base"
+        ) from exc
     return urlunsplit((endpoint.scheme, endpoint.netloc, endpoint.path.rstrip("/"), "", ""))
 
 
 def _batch_command(
-    arguments: list[str], *, api_root: str, http2: bool, json_output: bool,
+    arguments: list[str],
+    *,
+    api_root: str,
+    http2: bool,
+    json_output: bool,
 ) -> str:
     endpoint = urlsplit(api_root)
-    safe_endpoint = urlunsplit((endpoint.scheme, endpoint.netloc.rsplit("@", 1)[-1], endpoint.path, "", ""))
+    safe_endpoint = urlunsplit(
+        (endpoint.scheme, endpoint.netloc.rsplit("@", 1)[-1], endpoint.path, "", "")
+    )
     arguments = [*arguments, "--api-base", safe_endpoint]
     if not http2:
         arguments.append("--no-http2")
@@ -4966,22 +6044,33 @@ def _batch_command(
 
 
 def _batch_error(
-    exc: Exception | KeyboardInterrupt, *, json_output: bool,
-    next_actions: list[str], idempotency_key: str | None = None,
+    exc: Exception | KeyboardInterrupt,
+    *,
+    json_output: bool,
+    next_actions: list[str],
+    idempotency_key: str | None = None,
     snapshot: dict[str, Any] | None = None,
 ) -> NoReturn:
     interrupted = isinstance(exc, KeyboardInterrupt)
     if interrupted:
-        error = {"code": "interrupted", "message": "Stopped waiting; inspect the persisted batch to continue."}
+        error = {
+            "code": "interrupted",
+            "message": "Stopped waiting; inspect the persisted batch to continue.",
+        }
     elif isinstance(exc, httpx.HTTPStatusError):
         error = _agent_http_error(exc.response)
     elif isinstance(exc, httpx.RequestError):
         error = {"code": "unavailable", "message": "Could not reach the batch API."}
     else:
         error = {"code": "invalid_response", "message": "The API returned an invalid batch result."}
-    if snapshot is None and idempotency_key is not None and not isinstance(exc, httpx.HTTPStatusError):
+    if (
+        snapshot is None
+        and idempotency_key is not None
+        and not isinstance(exc, httpx.HTTPStatusError)
+    ):
         error = {
-            "code": "admission_uncertain", "message": "Could not confirm batch admission. Retry the recovery command with the same key.",
+            "code": "admission_uncertain",
+            "message": "Could not confirm batch admission. Retry the recovery command with the same key.",
         }
     output: dict[str, Any] = {**(snapshot or {}), "error": error, "next_actions": next_actions}
     if idempotency_key is not None:
@@ -5001,7 +6090,11 @@ def _batch_error(
 
 
 def _observe_batch(
-    client: httpx.Client, snapshot: dict[str, Any], *, api_root: str, poll_interval: float,
+    client: httpx.Client,
+    snapshot: dict[str, Any],
+    *,
+    api_root: str,
+    poll_interval: float,
 ) -> Iterable[dict[str, Any]]:
     """Observe the durable parent, including slots admitted after the first response."""
     yield snapshot
@@ -5037,9 +6130,14 @@ def _observe_batch(
 
 def _batch_completion(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     return {
-        "ok": snapshot["state"] == "completed", "total": snapshot["submitted"],
-        "done": snapshot["completed"], "failed": snapshot["failed"], "cancelled": snapshot["cancelled"],
-        "unavailable": snapshot["unavailable"], "pending": snapshot["pending"], "items": snapshot["items"],
+        "ok": snapshot["state"] == "completed",
+        "total": snapshot["submitted"],
+        "done": snapshot["completed"],
+        "failed": snapshot["failed"],
+        "cancelled": snapshot["cancelled"],
+        "unavailable": snapshot["unavailable"],
+        "pending": snapshot["pending"],
+        "items": snapshot["items"],
     }
 
 
@@ -5062,21 +6160,32 @@ def batch(
         None, "--url", help="Inline URL(s) to capture (repeatable)."
     ),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
-    capture_mode: CaptureMode = typer.Option("screenshot", "--capture-mode", help=_CAPTURE_MODE_HELP),
+    capture_mode: CaptureMode = typer.Option(
+        "screenshot", "--capture-mode", help=_CAPTURE_MODE_HELP
+    ),
     profile: Optional[str] = typer.Option(None, "--profile"),
     ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy"),
-    priority: CapturePriority = typer.Option("normal", "--priority", help="Redis queue for every batch item."),
+    priority: CapturePriority = typer.Option(
+        "normal", "--priority", help="Redis queue for every batch item."
+    ),
     tag: Optional[list[str]] = typer.Option(
         None, "--tag", help="Tag applied to every job (repeat for multiple)."
     ),
     reuse_cache: bool = typer.Option(True, "--reuse-cache/--no-cache"),
     idempotency_key: Optional[str] = typer.Option(
-        None, "--idempotency-key", help="Recover the same durable batch; use a fresh key for intentional new work.",
+        None,
+        "--idempotency-key",
+        help="Recover the same durable batch; use a fresh key for intentional new work.",
     ),
     watch: bool = typer.Option(
-        True, "--watch/--no-watch", "--wait/--no-wait", help="Wait for every batch slot; exit nonzero on any failure."
+        True,
+        "--watch/--no-watch",
+        "--wait/--no-wait",
+        help="Wait for every batch slot; exit nonzero on any failure.",
     ),
-    poll_interval: float = typer.Option(1.0, "--poll-interval", min=0.01, help="Seconds between parent status polls."),
+    poll_interval: float = typer.Option(
+        1.0, "--poll-interval", min=0.01, help="Seconds between parent status polls."
+    ),
     http2: bool = typer.Option(True, "--http2/--no-http2"),
     json_output: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -5129,38 +6238,58 @@ def batch(
     recovery_args.extend(f"--url={url}" for url in body["urls"])
     recovery_args.append("--reuse-cache" if reuse_cache else "--no-cache")
     for option, field in (
-        ("--capture-mode", "capture_mode"), ("--profile", "profile_id"),
-        ("--ocr-policy", "ocr_policy"), ("--priority", "priority"),
+        ("--capture-mode", "capture_mode"),
+        ("--profile", "profile_id"),
+        ("--ocr-policy", "ocr_policy"),
+        ("--priority", "priority"),
     ):
         if body.get(field) is not None:
             recovery_args.append(f"{option}={body[field]}")
     for label in body.get("tags", []):
         recovery_args.append(f"--tag={label}")
-    recovery_args.extend(["--watch" if watch else "--no-watch", "--poll-interval", str(poll_interval)])
-    next_actions = [_batch_command(recovery_args, api_root=api_root, http2=http2, json_output=json_output)]
+    recovery_args.extend(
+        ["--watch" if watch else "--no-watch", "--poll-interval", str(poll_interval)]
+    )
+    next_actions = [
+        _batch_command(recovery_args, api_root=api_root, http2=http2, json_output=json_output)
+    ]
     typer.echo(f"Idempotency key: {admission_key}", err=True)
     result: dict[str, Any] | None = None
     try:
         with _client(api_settings, http2=http2, timeout=60.0) as client:
             response = _post_job_admission(
-                client, f"{api_root}/jobs/batch", payload=body, idempotency_key=admission_key,
+                client,
+                f"{api_root}/jobs/batch",
+                payload=body,
+                idempotency_key=admission_key,
             )
             response.raise_for_status()
             result = _batch_snapshot(response.json(), urls=body["urls"])
-            next_actions = [_batch_command(
-                ["mdwb", "batches", "show", result["batch_id"], *(["--wait"] if watch else [])],
-                api_root=api_root, http2=http2, json_output=json_output,
-            )]
+            next_actions = [
+                _batch_command(
+                    ["mdwb", "batches", "show", result["batch_id"], *(["--wait"] if watch else [])],
+                    api_root=api_root,
+                    http2=http2,
+                    json_output=json_output,
+                )
+            ]
             if not json_output:
                 typer.echo(f"Batch submitted: {result['submitted']} URLs")
-            observations = _observe_batch(client, result, api_root=api_root, poll_interval=poll_interval) if watch else [result]
+            observations = (
+                _observe_batch(client, result, api_root=api_root, poll_interval=poll_interval)
+                if watch
+                else [result]
+            )
             for result in observations:
                 if not json_output:
                     _print_batch_summary(result)
     except (httpx.HTTPError, ValueError, TypeError, KeyError, KeyboardInterrupt) as exc:
         _batch_error(
-            exc, json_output=json_output, next_actions=next_actions,
-            idempotency_key=admission_key, snapshot=result,
+            exc,
+            json_output=json_output,
+            next_actions=next_actions,
+            idempotency_key=admission_key,
+            snapshot=result,
         )
     assert result is not None
     result["idempotency_key"] = admission_key
@@ -5171,7 +6300,9 @@ def batch(
             typer.echo(f"Completion: {result['state']}")
     if json_output:
         typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
-    if result["state"] in {"failed", "cancelled"} or any(result[field] for field in ("failed", "cancelled", "unavailable")):
+    if result["state"] in {"failed", "cancelled"} or any(
+        result[field] for field in ("failed", "cancelled", "unavailable")
+    ):
         raise typer.Exit(1)
 
 
@@ -5192,10 +6323,16 @@ def batches_list(
         with _client(settings, http2=http2) as client:
             response = client.get(f"{api_root}/batches", params={"limit": limit, "offset": offset})
             response.raise_for_status()
-            result = BatchListResponse.model_validate(response.json(), strict=True).model_dump(mode="json")
+            result = BatchListResponse.model_validate(response.json(), strict=True).model_dump(
+                mode="json"
+            )
         result["items"] = [_batch_snapshot(item) for item in result["items"]]
-        if (result["filtered"] != len(result["items"]) or result["total"] < result["filtered"]
-                or result["limit"] != limit or result["offset"] != offset):
+        if (
+            result["filtered"] != len(result["items"])
+            or result["total"] < result["filtered"]
+            or result["limit"] != limit
+            or result["offset"] != offset
+        ):
             raise ValueError("Batch catalog counts or page changed")
     except (httpx.HTTPError, ValueError, TypeError, KeyError, KeyboardInterrupt) as exc:
         _batch_error(exc, json_output=json_output, next_actions=[])
@@ -5210,7 +6347,9 @@ def batches_list(
 @batches_cli.command("show")
 def batches_show(
     batch_id: str = typer.Argument(..., help="Identifier from batch submission or batches list"),
-    watch: bool = typer.Option(False, "--watch/--no-watch", "--wait/--no-wait", help="Wait for every persisted batch slot."),
+    watch: bool = typer.Option(
+        False, "--watch/--no-watch", "--wait/--no-wait", help="Wait for every persisted batch slot."
+    ),
     poll_interval: float = typer.Option(1.0, "--poll-interval", min=0.01),
     api_base: Optional[str] = typer.Option(None, "--api-base"),
     json_output: bool = typer.Option(False, "--json"),
@@ -5221,17 +6360,25 @@ def batches_show(
         raise typer.BadParameter("Poll interval must be finite.", param_hint="--poll-interval")
     settings = _resolve_settings(api_base)
     api_root = _batch_api_root(settings.base_url)
-    next_actions = [_batch_command(
-        ["mdwb", "batches", "show", batch_id, *(["--wait"] if watch else [])],
-        api_root=api_root, http2=http2, json_output=json_output,
-    )]
+    next_actions = [
+        _batch_command(
+            ["mdwb", "batches", "show", batch_id, *(["--wait"] if watch else [])],
+            api_root=api_root,
+            http2=http2,
+            json_output=json_output,
+        )
+    ]
     result: dict[str, Any] | None = None
     try:
         with _client(settings, http2=http2) as client:
             response = client.get(f"{api_root}/batches/{quote(batch_id, safe='')}")
             response.raise_for_status()
             result = _batch_snapshot(response.json(), batch_id=batch_id)
-            observations = _observe_batch(client, result, api_root=api_root, poll_interval=poll_interval) if watch else [result]
+            observations = (
+                _observe_batch(client, result, api_root=api_root, poll_interval=poll_interval)
+                if watch
+                else [result]
+            )
             for result in observations:
                 if not json_output:
                     _print_batch_summary(result)
@@ -5244,9 +6391,17 @@ def batches_show(
         typer.echo(json.dumps(result, ensure_ascii=False))
     else:
         for item in result["items"]:
-            state = item["state"] if item["admission_status"] == "admitted" else item["admission_status"]
-            typer.echo(f"  {item['index'] + 1}. [{state}] {item['url']} job_id={item.get('job_id') or '—'}")
-    if result["state"] in {"failed", "cancelled"} or any(result[field] for field in ("failed", "cancelled", "unavailable")):
+            state = (
+                item["state"]
+                if item["admission_status"] == "admitted"
+                else item["admission_status"]
+            )
+            typer.echo(
+                f"  {item['index'] + 1}. [{state}] {item['url']} job_id={item.get('job_id') or '—'}"
+            )
+    if result["state"] in {"failed", "cancelled"} or any(
+        result[field] for field in ("failed", "cancelled", "unavailable")
+    ):
         raise typer.Exit(1)
 
 
@@ -5260,10 +6415,14 @@ def batches_cancel(
     """Cancel pending admissions and request cancellation of admitted captures."""
     settings = _resolve_settings(api_base)
     api_root = _batch_api_root(settings.base_url)
-    next_actions = [_batch_command(
-        ["mdwb", "batches", "show", batch_id, "--wait"],
-        api_root=api_root, http2=http2, json_output=json_output,
-    )]
+    next_actions = [
+        _batch_command(
+            ["mdwb", "batches", "show", batch_id, "--wait"],
+            api_root=api_root,
+            http2=http2,
+            json_output=json_output,
+        )
+    ]
     try:
         with _client(settings, http2=http2) as client:
             response = client.post(f"{api_root}/batches/{quote(batch_id, safe='')}/cancel")
@@ -5365,7 +6524,11 @@ def _command_catalog() -> dict[str, str]:
             subcommands = getattr(command, "commands", None)
             if not subcommands or command.invoke_without_command:
                 pieces = command.collect_usage_pieces(typer.Context(command, info_name=name))
-                usage = [] if subcommands is not None else [piece for piece in pieces if piece != "[OPTIONS]"]
+                usage = (
+                    []
+                    if subcommands is not None
+                    else [piece for piece in pieces if piece != "[OPTIONS]"]
+                )
                 found[" ".join([*words, name, *usage])] = command.get_short_help_str(160)
             if subcommands:
                 walk(command, [*words, name])
@@ -5648,8 +6811,13 @@ def _download_bundle(job_id: str, api_base: Optional[str], out: Optional[str]) -
 
 
 def _import_bundle(
-    bundle: Path, *, idempotency_key: str | None, api_base: str | None,
-    http2: bool, outcome: dict[str, Any], agent: bool = False,
+    bundle: Path,
+    *,
+    idempotency_key: str | None,
+    api_base: str | None,
+    http2: bool,
+    outcome: dict[str, Any],
+    agent: bool = False,
 ) -> dict[str, Any]:
     """Freeze a bounded upload once, then recover only the same archive admission."""
     from app.bundle_replay import MAX_BUNDLE_IMPORT_BYTES
@@ -5670,7 +6838,9 @@ def _import_bundle(
         if not stat.S_ISREG(metadata.st_mode):
             raise _AgentFailure("invalid_bundle", "Choose a regular capture bundle file.")
         if not 0 < metadata.st_size <= MAX_BUNDLE_IMPORT_BYTES:
-            raise _AgentFailure("bundle_too_large", "Choose a nonempty capture bundle of at most 128 MiB.")
+            raise _AgentFailure(
+                "bundle_too_large", "Choose a nonempty capture bundle of at most 128 MiB."
+            )
         digest = hashlib.sha256()
         size = 0
         while block := original.read(64 * 1024):
@@ -5698,9 +6868,12 @@ def _import_bundle(
                 frozen.seek(0)
                 try:
                     response = client.post(
-                        f"{api_root}/jobs/import", content=frozen, follow_redirects=False,
+                        f"{api_root}/jobs/import",
+                        content=frozen,
+                        follow_redirects=False,
                         headers={
-                            "Content-Type": "application/zstd", "Content-Length": str(size),
+                            "Content-Type": "application/zstd",
+                            "Content-Length": str(size),
                             "Idempotency-Key": key,
                         },
                     )
@@ -5712,9 +6885,15 @@ def _import_bundle(
             response.raise_for_status()
             receipt = BundleImportResponse.model_validate_json(response.content, strict=True)
         if receipt.bundle_sha256 != archive_sha256:
-            raise _AgentFailure("invalid_response", "The import receipt belongs to a different archive.")
-        if response.status_code not in {200, 201} or receipt.reused != (response.status_code == 200):
-            raise _AgentFailure("invalid_response", "The import receipt has an inconsistent admission state.")
+            raise _AgentFailure(
+                "invalid_response", "The import receipt belongs to a different archive."
+            )
+        if response.status_code not in {200, 201} or receipt.reused != (
+            response.status_code == 200
+        ):
+            raise _AgentFailure(
+                "invalid_response", "The import receipt has an inconsistent admission state."
+            )
         result = receipt.model_dump(mode="json", by_alias=True)
         result["idempotency_key"] = key
         outcome["data"] = result
@@ -5731,7 +6910,9 @@ def _import_bundle(
 def jobs_import_bundle(
     bundle: Path = typer.Argument(..., help="Full capture .tar.zst archive to restore."),
     idempotency_key: Optional[str] = typer.Option(
-        None, "--idempotency-key", help="Defaults to the archive SHA-256. A new key creates a separate copy.",
+        None,
+        "--idempotency-key",
+        help="Defaults to the archive SHA-256. A new key creates a separate copy.",
     ),
     api_base: Optional[str] = typer.Option(None, "--api-base"),
     json_output: bool = typer.Option(False, "--json"),
@@ -5741,21 +6922,37 @@ def jobs_import_bundle(
     outcome: dict[str, Any] = {"data": {}, "warnings": [], "next_actions": [], "status": "complete"}
     try:
         result = _import_bundle(
-            bundle, idempotency_key=idempotency_key, api_base=api_base, http2=http2, outcome=outcome,
+            bundle,
+            idempotency_key=idempotency_key,
+            api_base=api_base,
+            http2=http2,
+            outcome=outcome,
         )
-    except (_AgentFailure, httpx.HTTPError, OSError, ValueError, TypeError, KeyError, KeyboardInterrupt) as exc:
+    except (
+        _AgentFailure,
+        httpx.HTTPError,
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        KeyboardInterrupt,
+    ) as exc:
         if isinstance(exc, _AgentFailure):
             error = exc.detail
         elif isinstance(exc, httpx.HTTPStatusError):
             error = _agent_http_error(exc.response)
         elif isinstance(exc, (httpx.RequestError, KeyboardInterrupt)):
             error = {
-                "code": "import_uncertain", "message": "Could not confirm the import. Retry the same archive and key.",
+                "code": "import_uncertain",
+                "message": "Could not confirm the import. Retry the same archive and key.",
             }
         elif isinstance(exc, OSError):
             error = {"code": "file_error", "message": "Could not read or stage the capture bundle."}
         else:
-            error = {"code": "invalid_response", "message": "The API returned an invalid import receipt."}
+            error = {
+                "code": "invalid_response",
+                "message": "The API returned an invalid import receipt.",
+            }
         output = {**outcome["data"], "error": error, "next_actions": outcome["next_actions"]}
         if json_output:
             typer.echo(json.dumps(output, ensure_ascii=False))
@@ -5767,8 +6964,12 @@ def jobs_import_bundle(
     if json_output:
         typer.echo(json.dumps(result, ensure_ascii=False, allow_nan=False))
     else:
-        typer.echo(f"{'Recovered' if result['reused'] else 'Imported'} saved capture {result['job_id']}: {result['url']}")
-        typer.echo(f"Verified {result['tiles_verified']} source images; Markdown SHA-256 {result['markdown_sha256']}")
+        typer.echo(
+            f"{'Recovered' if result['reused'] else 'Imported'} saved capture {result['job_id']}: {result['url']}"
+        )
+        typer.echo(
+            f"Verified {result['tiles_verified']} source images; Markdown SHA-256 {result['markdown_sha256']}"
+        )
         typer.echo(f"Idempotency key: {result['idempotency_key']}")
         for warning in result["warnings"]:
             typer.echo(warning, err=True)
@@ -5785,11 +6986,17 @@ def agent_import_bundle(
     json_output: bool = typer.Option(True, "--json/--text"),
 ) -> None:
     """Restore archived evidence and return revision-bound reading and extraction actions."""
+
     def operation(outcome: dict[str, Any]) -> None:
         _import_bundle(
-            bundle, idempotency_key=idempotency_key, api_base=api_base,
-            http2=http2, outcome=outcome, agent=True,
+            bundle,
+            idempotency_key=idempotency_key,
+            api_base=api_base,
+            http2=http2,
+            outcome=outcome,
+            agent=True,
         )
+
     _run_agent("import-bundle", operation, json_output=json_output, api_base=api_base)
 
 
@@ -6814,13 +8021,17 @@ def verify_capture_bundle(
         typer.echo(f"Bundle verification failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     manifest = capture["manifest"]
-    typer.echo(json.dumps({
-        "url": manifest.get("url"),
-        "manifest_sha256": files["manifest.json"]["sha256"],
-        "markdown_sha256": files["out.md"]["sha256"],
-        "capture_file_hashes_verified": bool(manifest.get("artifact_sha256")),
-        "tiles_verified": capture["tiles_verified"],
-    }))
+    typer.echo(
+        json.dumps(
+            {
+                "url": manifest.get("url"),
+                "manifest_sha256": files["manifest.json"]["sha256"],
+                "markdown_sha256": files["out.md"]["sha256"],
+                "capture_file_hashes_verified": bool(manifest.get("artifact_sha256")),
+                "tiles_verified": capture["tiles_verified"],
+            }
+        )
+    )
 
 
 @jobs_artifacts_cli.command("bundle")
@@ -6997,7 +8208,11 @@ def jobs_toc(
     job_id: str = typer.Argument(..., help="Job identifier"),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     max_links: int = typer.Option(
-        50, "--max-links", min=0, max=200, help="Links in the --json output; mdwb links has them all"
+        50,
+        "--max-links",
+        min=0,
+        max=200,
+        help="Links in the --json output; mdwb links has them all",
     ),
     json_output: bool = typer.Option(False, "--json"),
     http2: bool = typer.Option(True, "--http2/--no-http2"),
@@ -7056,8 +8271,12 @@ def jobs_summary(
 def jobs_headings(
     job_id: str = typer.Argument(..., help="Job identifier"),
     heading: str = typer.Argument(..., help="Heading text to fetch"),
-    occurrence: int = typer.Option(0, "--occurrence", min=0, help="Zero-based match in article order"),
-    markdown_sha256: Optional[str] = typer.Option(None, "--markdown-sha256", help="Require this Markdown revision"),
+    occurrence: int = typer.Option(
+        0, "--occurrence", min=0, help="Zero-based match in article order"
+    ),
+    markdown_sha256: Optional[str] = typer.Option(
+        None, "--markdown-sha256", help="Require this Markdown revision"
+    ),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     json_output: bool = typer.Option(False, "--json"),
     http2: bool = typer.Option(True, "--http2/--no-http2"),
@@ -7065,7 +8284,9 @@ def jobs_headings(
     """Get the body + sub-sections for a specific heading (GET /jobs/{id}/headings/{heading})."""
     try:
         with _client(_resolve_settings(api_base), http2=http2, timeout=15.0) as client:
-            data = _heading_lookup(client, job_id, heading, occurrence, markdown_sha256, require_location=False)
+            data = _heading_lookup(
+                client, job_id, heading, occurrence, markdown_sha256, require_location=False
+            )
     except _AgentFailure as exc:
         raise typer.BadParameter(str(exc)) from exc
     except httpx.HTTPStatusError as exc:
@@ -7073,14 +8294,20 @@ def jobs_headings(
         typer.echo(f"{error['code']}: {error['message']}", err=True)
         raise typer.Exit(1) from exc
     except ValueError as exc:
-        typer.echo("The response did not identify the requested heading and Markdown revision.", err=True)
+        typer.echo(
+            "The response did not identify the requested heading and Markdown revision.", err=True
+        )
         raise typer.Exit(1) from exc
     if json_output:
         typer.echo(json.dumps(data, indent=2))
         return
-    console.print(f"{data['heading']}  ({data.get('body_chars', 0)} chars)", style="bold", markup=False)
+    console.print(
+        f"{data['heading']}  ({data.get('body_chars', 0)} chars)", style="bold", markup=False
+    )
     if data.get("match_count", 1) > 1:
-        console.print(f"  Match {occurrence + 1} of {data['match_count']} (--occurrence {occurrence})")
+        console.print(
+            f"  Match {occurrence + 1} of {data['match_count']} (--occurrence {occurrence})"
+        )
     body = (data.get("body") or "").strip()
     if body:
         for line in body.splitlines()[:30]:
@@ -7181,7 +8408,9 @@ def jobs_sections(
 def jobs_extract(
     job_id: str = typer.Argument(..., help="Job identifier"),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
-    only: Optional[str] = typer.Option(None, "--only", help="Restrict to: links|tables|code|values"),
+    only: Optional[str] = typer.Option(
+        None, "--only", help="Restrict to: links|tables|code|values"
+    ),
     json_output: bool = typer.Option(False, "--json"),
     http2: bool = typer.Option(True, "--http2/--no-http2"),
 ) -> None:
@@ -7191,7 +8420,9 @@ def jobs_extract(
         if only == "code" and not json_output:
             offset: int | None = 0
             while offset is not None:
-                response = client.get(f"{api_root}/jobs/{job_id}/code", params={"offset": offset, "limit": 200})
+                response = client.get(
+                    f"{api_root}/jobs/{job_id}/code", params={"offset": offset, "limit": 200}
+                )
                 response.raise_for_status()
                 page = response.json()
                 for number, block in enumerate(page["code_blocks"], offset + 1):
@@ -7211,9 +8442,13 @@ def jobs_extract(
         links = data.get("links", [])
         console.print(f"[bold]{data['total_links']} outbound links[/]")
         for link in links[:20]:
-            console.print(f"  - {link.get('text') or '<no text>'}  {link.get('href')}", markup=False)
+            console.print(
+                f"  - {link.get('text') or '<no text>'}  {link.get('href')}", markup=False
+            )
         if data["total_links"] > 20:
-            console.print(f"  ... ({data['total_links'] - 20} more; mdwb links {job_id} --json prints all)")
+            console.print(
+                f"  ... ({data['total_links'] - 20} more; mdwb links {job_id} --json prints all)"
+            )
     if not only or only == "tables":
         tables = data.get("tables", [])
         if tables:
@@ -7230,7 +8465,6 @@ def jobs_extract(
             console.print(f"[bold]{len(values)} numeric and date spans[/]")
             for value in values[:20]:
                 console.print(f"  Line {value['source_line']}: {value['text']}", markup=False)
-
 
 
 @jobs_cli.command("tree")
@@ -7267,22 +8501,34 @@ def jobs_tree(
 def jobs_reprocess(
     job_id: str = typer.Argument(..., help="Job whose saved pixels and DOM should be reprocessed"),
     idempotency_key: Optional[str] = typer.Option(
-        None, "--idempotency-key", help="Recover the same reprocess job; use a fresh key for intentional new OCR work.",
+        None,
+        "--idempotency-key",
+        help="Recover the same reprocess job; use a fresh key for intentional new OCR work.",
     ),
     ocr_policy: Optional[str] = typer.Option(
-        None, "--ocr-policy", help="Override the source job's OCR policy/model id",
+        None,
+        "--ocr-policy",
+        help="Override the source job's OCR policy/model id",
     ),
-    priority: Optional[CapturePriority] = typer.Option(None, "--priority", help="Override the source job's Redis queue."),
+    priority: Optional[CapturePriority] = typer.Option(
+        None, "--priority", help="Override the source job's Redis queue."
+    ),
     semantic_post: Optional[bool] = typer.Option(
-        None, "--semantic-post/--no-semantic-post",
+        None,
+        "--semantic-post/--no-semantic-post",
         help="Enable or disable semantic post-processing; omitted inherits the source job",
     ),
     semantic_post_max_chars: Optional[int] = typer.Option(
-        None, "--semantic-post-max-chars", min=1, max=200_000,
+        None,
+        "--semantic-post-max-chars",
+        min=1,
+        max=200_000,
         help="Override the semantic post-processing character limit",
     ),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
-    watch: bool = typer.Option(True, "--watch/--no-watch", help="Wait for the new job's final outcome"),
+    watch: bool = typer.Option(
+        True, "--watch/--no-watch", help="Wait for the new job's final outcome"
+    ),
     json_output: bool = typer.Option(False, "--json"),
     http2: bool = typer.Option(True, "--http2/--no-http2"),
 ) -> None:
@@ -7305,8 +8551,10 @@ def jobs_reprocess(
     try:
         with _client(api_settings, http2=http2, timeout=30.0) as client:
             response = _post_job_admission(
-                client, f"{api_root}/jobs/{quote(job_id, safe='')}/reprocess",
-                payload=body, idempotency_key=admission_key,
+                client,
+                f"{api_root}/jobs/{quote(job_id, safe='')}/reprocess",
+                payload=body,
+                idempotency_key=admission_key,
             )
             response.raise_for_status()
             data = response.json()
@@ -7319,10 +8567,16 @@ def jobs_reprocess(
     except httpx.HTTPStatusError as exc:
         detail = _extract_detail(exc.response) or f"HTTP {exc.response.status_code}"
         if json_output:
-            typer.echo(json.dumps({
-                "status": "error", "detail": detail, "http_status": exc.response.status_code,
-                "idempotency_key": admission_key,
-            }))
+            typer.echo(
+                json.dumps(
+                    {
+                        "status": "error",
+                        "detail": detail,
+                        "http_status": exc.response.status_code,
+                        "idempotency_key": admission_key,
+                    }
+                )
+            )
         else:
             console.print(f"Reprocess failed: {detail}", style="red", markup=False)
             typer.echo(f"Idempotency key: {admission_key}", err=True)
@@ -7330,40 +8584,59 @@ def jobs_reprocess(
     except (httpx.RequestError, ValueError, TypeError, KeyError, KeyboardInterrupt) as exc:
         detail = _uncertain_admission_message(admission_key)
         if json_output:
-            typer.echo(json.dumps({
-                "status": "error", "code": "admission_uncertain", "detail": detail,
-                "idempotency_key": admission_key,
-            }))
+            typer.echo(
+                json.dumps(
+                    {
+                        "status": "error",
+                        "code": "admission_uncertain",
+                        "detail": detail,
+                        "idempotency_key": admission_key,
+                    }
+                )
+            )
         else:
             console.print(f"Reprocess failed: {detail}", style="red", markup=False)
         raise typer.Exit(1) from exc
     if not json_output:
         console.print(
             f"Reprocess submitted: original={data['original_job_id']} new={data['new_job_id']}",
-            style="green", markup=False,
+            style="green",
+            markup=False,
         )
         typer.echo(f"Idempotency key: {admission_key}")
     interrupted = False
     if watch:
         try:
             data["completion"] = _complete_job_submissions(
-                [{"job_id": data.get("new_job_id"), "url": data.get("url")}], api_root,
-                quiet=json_output, http2=http2,
+                [{"job_id": data.get("new_job_id"), "url": data.get("url")}],
+                api_root,
+                quiet=json_output,
+                http2=http2,
             )
         except KeyboardInterrupt:
             interrupted = True
             data["completion"] = {
-                "ok": False, "interrupted": True, "total": 1, "done": 0,
-                "failed": 0, "cancelled": 0, "unavailable": 1,
-                "items": [{
-                    "job_id": data["new_job_id"], "url": data["url"], "state": "UNAVAILABLE",
-                    "error": "Observation interrupted; the capture may still be running",
-                }],
+                "ok": False,
+                "interrupted": True,
+                "total": 1,
+                "done": 0,
+                "failed": 0,
+                "cancelled": 0,
+                "unavailable": 1,
+                "items": [
+                    {
+                        "job_id": data["new_job_id"],
+                        "url": data["url"],
+                        "state": "UNAVAILABLE",
+                        "error": "Observation interrupted; the capture may still be running",
+                    }
+                ],
             }
             if not json_output:
                 typer.echo(
                     f"Observation interrupted. Inspect job {data['new_job_id']} or retry with "
-                    f"--idempotency-key {shlex.quote(admission_key)}.", err=True,
+                    f"--idempotency-key {shlex.quote(admission_key)}.",
+                    err=True,
                 )
     if json_output:
         typer.echo(json.dumps(data, indent=2))
@@ -7379,7 +8652,9 @@ def jobs_retry(
     reuse_cache: bool = typer.Option(True, "--reuse-cache/--no-cache"),
     profile: Optional[str] = typer.Option(None, "--profile"),
     ocr_policy: Optional[str] = typer.Option(None, "--ocr-policy"),
-    priority: Optional[CapturePriority] = typer.Option(None, "--priority", help="Override the source job's Redis queue."),
+    priority: Optional[CapturePriority] = typer.Option(
+        None, "--priority", help="Override the source job's Redis queue."
+    ),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
     watch: bool = typer.Option(True, "--watch/--no-watch"),
     json_output: bool = typer.Option(False, "--json"),
@@ -7405,8 +8680,10 @@ def jobs_retry(
         )
     if watch:
         data["completion"] = _complete_job_submissions(
-            [{"job_id": data.get("new_job_id"), "url": data.get("url")}], api_root,
-            quiet=json_output, http2=http2,
+            [{"job_id": data.get("new_job_id"), "url": data.get("url")}],
+            api_root,
+            quiet=json_output,
+            http2=http2,
         )
     if json_output:
         typer.echo(json.dumps(data, indent=2))
@@ -7463,9 +8740,13 @@ def jobs_ocr_metrics(
 def jobs_replay_bundle(
     bundle: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),
     out: Path = typer.Option(..., "--out", help="Destination for the newly recognized Markdown."),
-    model: Optional[str] = typer.Option(None, "--model", help="Installed focr model. Defaults to MDWB_FOCR_MODEL."),
+    model: Optional[str] = typer.Option(
+        None, "--model", help="Installed focr model. Defaults to MDWB_FOCR_MODEL."
+    ),
     ocr_policy: Optional[str] = typer.Option(
-        None, "--ocr-policy", help="Offline engine (focr or tesseract). Defaults to focr unless Tesseract is required.",
+        None,
+        "--ocr-policy",
+        help="Offline engine (focr or tesseract). Defaults to focr unless Tesseract is required.",
     ),
 ) -> None:
     """Run local OCR on the bundle's verified screenshot tiles and print a JSON receipt."""
@@ -7476,7 +8757,14 @@ def jobs_replay_bundle(
 
     try:
         receipt = replay_bundle(bundle, out, model, ocr_policy=ocr_policy)
-    except (OSError, ValueError, FocrError, TesseractError, Image.DecompressionBombError, SyntaxError) as exc:
+    except (
+        OSError,
+        ValueError,
+        FocrError,
+        TesseractError,
+        Image.DecompressionBombError,
+        SyntaxError,
+    ) as exc:
         typer.echo(f"Bundle replay failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     typer.echo(json.dumps(receipt))
@@ -7493,7 +8781,9 @@ def jobs_replay_manifest(
         help="Path to manifest.json",
     ),
     api_base: Optional[str] = typer.Option(None, help="Override API base URL"),
-    priority: Optional[CapturePriority] = typer.Option(None, "--priority", help="Override the manifest's Redis queue."),
+    priority: Optional[CapturePriority] = typer.Option(
+        None, "--priority", help="Override the manifest's Redis queue."
+    ),
     http2: bool = typer.Option(
         True, "--http2/--no-http2", help="Use HTTP/2 for the replay request."
     ),

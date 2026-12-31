@@ -78,7 +78,11 @@ class PublishedArticleSource:
     _read_artifact: Callable[[str, int, str | None], bytes] = field(repr=False)
 
     def read_artifact(
-        self, path: str, *, limit: int = MAX_ARTICLE_METADATA_BYTES, expected_sha256: str | None = None,
+        self,
+        path: str,
+        *,
+        limit: int = MAX_ARTICLE_METADATA_BYTES,
+        expected_sha256: str | None = None,
     ) -> bytes:
         """Read additional citation evidence within this publication's final recheck."""
         return self._read_artifact(path, limit, expected_sha256)
@@ -107,8 +111,12 @@ def _article_file_identity(info: os.stat_result) -> tuple[int, ...]:
 
 
 def _read_article_file(
-    path: Path, root: Path, limit: int, cancelled: Event,
-    *, digest_only: bool = False,
+    path: Path,
+    root: Path,
+    limit: int,
+    cancelled: Event,
+    *,
+    digest_only: bool = False,
 ) -> tuple[bytes | str, _ArticleFile]:
     """Read a confined regular file with a byte cap and stable file identity."""
     _article_cancelled(cancelled)
@@ -121,7 +129,9 @@ def _read_article_file(
         if not stat.S_ISREG(before.st_mode):
             raise ValueError("Artifact is not a regular file")
         if before.st_size > limit:
-            raise CitationError(413, "source_too_large", "A capture artifact exceeds the article reading limit")
+            raise CitationError(
+                413, "source_too_large", "A capture artifact exceeds the article reading limit"
+            )
         output = io.BytesIO()
         digest = hashlib.sha256()
         size = 0
@@ -132,12 +142,16 @@ def _read_article_file(
                 break
             size += len(chunk)
             if size > limit:
-                raise CitationError(413, "source_too_large", "A capture artifact exceeds the article reading limit")
+                raise CitationError(
+                    413, "source_too_large", "A capture artifact exceeds the article reading limit"
+                )
             digest.update(chunk)
             if not digest_only:
                 output.write(chunk)
         identity = _article_file_identity(os.fstat(stream.fileno()))
-        if identity != _article_file_identity(before) or identity != _article_file_identity(resolved.stat()):
+        if identity != _article_file_identity(before) or identity != _article_file_identity(
+            resolved.stat()
+        ):
             raise ValueError("Artifact changed while reading")
         sha256 = digest.hexdigest()
         return (
@@ -158,7 +172,9 @@ def _article_json(data: bytes) -> Any:
     def invalid_constant(value: str) -> None:
         raise ValueError("Non-finite publication metadata")
 
-    return json.loads(data.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_constant)
+    return json.loads(
+        data.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_constant
+    )
 
 
 def _article_record(store: Store, job_id: str, owner: str | None) -> tuple[Any, tuple[Any, ...]]:
@@ -171,11 +187,22 @@ def _article_record(store: Store, job_id: str, owner: str | None) -> tuple[Any, 
             session.connection().exec_driver_sql("BEGIN")
             record = store._owned_index_record(session, job_id=job_id, owner=owner)
             if record.status != "DONE":
-                raise CitationError(409, "capture_incomplete", "Article reading requires a completed capture")
+                raise CitationError(
+                    409, "capture_incomplete", "Article reading requires a completed capture"
+                )
             identity = (
-                record.id, record.url, record.started_at, record.finished_at, record.status,
-                record.owner_key, record.profile_id, record.cache_path, record.manifest_path,
-                getattr(record, "manifest_sha256", None), record.cache_key, record.cache_source_job_id,
+                record.id,
+                record.url,
+                record.started_at,
+                record.finished_at,
+                record.status,
+                record.owner_key,
+                record.profile_id,
+                record.cache_path,
+                record.manifest_path,
+                getattr(record, "manifest_sha256", None),
+                record.cache_key,
+                record.cache_source_job_id,
             )
             return record, identity
     except IndexRebuildError as exc:
@@ -183,7 +210,10 @@ def _article_record(store: Store, job_id: str, owner: str | None) -> tuple[Any, 
 
 
 def _consume_published_article[T](
-    store: Store, job_id: str, owner: str | None, consume: Callable[[PublishedArticleSource], T],
+    store: Store,
+    job_id: str,
+    owner: str | None,
+    consume: Callable[[PublishedArticleSource], T],
     cancelled: Event,
 ) -> T:
     _article_cancelled(cancelled)
@@ -196,10 +226,13 @@ def _consume_published_article[T](
         receipt = getattr(record, "manifest_sha256", None)
         if not isinstance(receipt, str) or not _PUBLISHED_DIGEST.fullmatch(receipt):
             raise CitationError(
-                409, "source_unverified",
+                409,
+                "source_unverified",
                 "This capture has no publication receipt; reprocess or recapture it before article reading. Raw Markdown remains available.",
             )
-        raw_manifest, check = _read_article_file(paths.manifest_path, root, MAX_ARTICLE_METADATA_BYTES, cancelled)
+        raw_manifest, check = _read_article_file(
+            paths.manifest_path, root, MAX_ARTICLE_METADATA_BYTES, cancelled
+        )
         assert isinstance(raw_manifest, bytes)
         checks.append(check)
         if check.sha256 != receipt:
@@ -213,7 +246,8 @@ def _consume_published_article[T](
         for name in ("out.md", "artifact/artifacts.json"):
             if name not in hashes:
                 raise CitationError(
-                    409, "source_unverified",
+                    409,
+                    "source_unverified",
                     "This capture has no complete published source hashes; reprocess or recapture it before article reading. Raw Markdown remains available.",
                 )
         documents: dict[str, bytes] = {}
@@ -224,7 +258,11 @@ def _consume_published_article[T](
         if "links.json" in hashes:
             sources.append(("links.json", paths.links_path, MAX_ARTICLE_METADATA_BYTES))
         elif os.path.lexists(paths.links_path):
-            raise CitationError(409, "source_unverified", "Capture links have no published hash; reprocess or recapture it")
+            raise CitationError(
+                409,
+                "source_unverified",
+                "Capture links have no published hash; reprocess or recapture it",
+            )
         else:
             missing_links = paths.links_path
         for name, path, limit in sources:
@@ -248,9 +286,12 @@ def _consume_published_article[T](
                 raise ValueError("Invalid published tile inventory")
             index, digest = row.get("index"), row.get("sha256")
             if (
-                type(index) is not int or index < 0 or index in indices
+                type(index) is not int
+                or index < 0
+                or index in indices
                 or row.get("path") != f"artifact/tiles/tile_{index:04d}.png"
-                or not isinstance(digest, str) or not _PUBLISHED_DIGEST.fullmatch(digest)
+                or not isinstance(digest, str)
+                or not _PUBLISHED_DIGEST.fullmatch(digest)
                 or (row["path"] in hashes and hashes[row["path"]] != digest)
             ):
                 raise ValueError("Invalid published tile identity")
@@ -265,7 +306,8 @@ def _consume_published_article[T](
                 published = hashes.get(relative)
                 digest = expected if expected is not None else published
                 if (
-                    not isinstance(digest, str) or not _PUBLISHED_DIGEST.fullmatch(digest)
+                    not isinstance(digest, str)
+                    or not _PUBLISHED_DIGEST.fullmatch(digest)
                     or (published is not None and digest != published)
                 ):
                     raise ValueError("Citation evidence has no matching publication digest")
@@ -278,11 +320,20 @@ def _consume_published_article[T](
             except CitationError:
                 raise
             except (OSError, ValueError) as exc:
-                raise CitationError(409, "source_mismatch", "Published citation evidence is missing, changed, or invalid") from exc
+                raise CitationError(
+                    409,
+                    "source_mismatch",
+                    "Published citation evidence is missing, changed, or invalid",
+                ) from exc
 
         source = PublishedArticleSource(
-            job_id=record.id, url=record.url, markdown=markdown, markdown_sha256=hashes["out.md"],
-            manifest=manifest, artifacts=artifacts, links=links,
+            job_id=record.id,
+            url=record.url,
+            markdown=markdown,
+            markdown_sha256=hashes["out.md"],
+            manifest=manifest,
+            artifacts=artifacts,
+            links=links,
             known_sources=artifact_source_identities(artifacts),
             _read_artifact=read_evidence,
         )
@@ -290,7 +341,9 @@ def _consume_published_article[T](
         raise
     except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
         raise CitationError(
-            409, "source_mismatch", "Published capture text or evidence is missing, changed, or invalid",
+            409,
+            "source_mismatch",
+            "Published capture text or evidence is missing, changed, or invalid",
         ) from exc
 
     _article_cancelled(cancelled)
@@ -298,9 +351,12 @@ def _consume_published_article[T](
     _article_cancelled(cancelled)
     try:
         for check in checks:
-            digest, latest = _read_article_file(check.path, root, check.limit, cancelled, digest_only=True)
+            digest, latest = _read_article_file(
+                check.path, root, check.limit, cancelled, digest_only=True
+            )
             if (
-                latest.resolved != check.resolved or latest.identity != check.identity
+                latest.resolved != check.resolved
+                or latest.identity != check.identity
                 or digest != check.sha256
             ):
                 raise ValueError("Capture artifact changed during processing")
@@ -312,13 +368,17 @@ def _consume_published_article[T](
     except (OSError, ValueError, KeyError) as exc:
         if isinstance(exc, CitationError) and exc.status == 404:
             raise
-        raise CitationError(409, "source_changed", "The capture changed during article reading; retry") from exc
+        raise CitationError(
+            409, "source_changed", "The capture changed during article reading; retry"
+        ) from exc
     _article_cancelled(cancelled)
     return result
 
 
 async def consume_published_article[T](
-    store: Store, job_id: str, consume: Callable[[PublishedArticleSource], T],
+    store: Store,
+    job_id: str,
+    consume: Callable[[PublishedArticleSource], T],
 ) -> T:
     """Bound parsing admission and drain cancelled workers before releasing it."""
     from app.auth import current_owner
@@ -328,13 +388,24 @@ async def consume_published_article[T](
     patience = time.monotonic() + _ARTICLE_READ_WAIT_SECONDS
     while not slots.acquire(blocking=False):
         if time.monotonic() >= patience:
-            raise CitationError(429, "article_capacity", "Article readers are busy; retry after another request finishes")
+            raise CitationError(
+                429,
+                "article_capacity",
+                "Article readers are busy; retry after another request finishes",
+            )
         await asyncio.sleep(0.02)
     cancelled = Event()
     try:
-        worker = asyncio.create_task(asyncio.to_thread(
-            _consume_published_article, store, job_id, current_owner(), consume, cancelled,
-        ))
+        worker = asyncio.create_task(
+            asyncio.to_thread(
+                _consume_published_article,
+                store,
+                job_id,
+                current_owner(),
+                consume,
+                cancelled,
+            )
+        )
         try:
             return await asyncio.shield(worker)
         except asyncio.CancelledError:
@@ -380,13 +451,17 @@ def artifact_source_identities(artifacts: list[dict[str, Any]]) -> set[tuple[int
     return {
         (tile["index"], tile["sha256"])
         for tile in artifacts
-        if isinstance(tile, dict) and type(tile.get("index")) is int
+        if isinstance(tile, dict)
+        and type(tile.get("index")) is int
         and isinstance(tile.get("sha256"), str)
     }
 
 
 def _citation_regions(
-    markdown: str, *, code_ranges: list[tuple[int, int]], hidden_ranges: list[tuple[int, int]],
+    markdown: str,
+    *,
+    code_ranges: list[tuple[int, int]],
+    hidden_ranges: list[tuple[int, int]],
     known_sources: set[tuple[int, str]] | None = None,
 ) -> list[tuple[int, int, str, int]]:
     """Keep exact offsets while distinguishing source metadata from visible code.
@@ -453,7 +528,9 @@ class _EvidenceBlockState(BlockState):
             # The same token can become a Setext heading or a tight list item.
             token["_source_block"] = self, self.cursor
 
-    def child_state(self, src: str, lazy_line_starts: set[int] | None = None) -> _EvidenceBlockState:
+    def child_state(
+        self, src: str, lazy_line_starts: set[int] | None = None
+    ) -> _EvidenceBlockState:
         child = _EvidenceBlockState(self)
         child.process(src)
         child.lazy_line_starts = lazy_line_starts or set()
@@ -480,7 +557,7 @@ class _EvidenceBlockState(BlockState):
                 continue
             if left >= end:
                 break
-            if self.src[cursor:max(cursor, left)].strip():
+            if self.src[cursor : max(cursor, left)].strip():
                 break
             parts.append((source + max(start, left) - left, source + min(end, right) - left))
             cursor = min(end, right)
@@ -509,7 +586,9 @@ class _EvidenceBlockParser(BlockParser):
         # A list or quotation parses the code that ends it, but isn't code itself.
         if (
             m.lastgroup in {"fenced_code", "indent_code"}
-            and end is not None and len(state.tokens) > count and state.last_token()["type"] == "block_code"
+            and end is not None
+            and len(state.tokens) > count
+            and state.last_token()["type"] == "block_code"
         ):
             self._record_span(state, "code_blocks", m.start(), end)
             if m.lastgroup == "fenced_code":
@@ -536,7 +615,11 @@ class _EvidenceBlockParser(BlockParser):
         # Mistune's optimized indented-code path bypasses parse_method.
         count = len(state.tokens)
         end = super()._parse_indent_code_fast(state)
-        if end is not None and len(state.tokens) > count and state.last_token()["type"] == "block_code":
+        if (
+            end is not None
+            and len(state.tokens) > count
+            and state.last_token()["type"] == "block_code"
+        ):
             assert isinstance(state, _EvidenceBlockState)
             self._record_span(state, "code_blocks", state.cursor, end)
         return end
@@ -598,7 +681,9 @@ class MarkdownLinkTarget:
         return self.inline_use if self.inline_use is not None else self.start
 
 
-def _destination_span(source: str, start: int, *, block: bool = False) -> tuple[int, int, bool] | None:
+def _destination_span(
+    source: str, start: int, *, block: bool = False
+) -> tuple[int, int, bool] | None:
     raw, stop = parse_link_href(source, start, block=block)
     if not raw or stop is None:
         return None
@@ -609,9 +694,13 @@ def _destination_span(source: str, start: int, *, block: bool = False) -> tuple[
 
 def _link_label(tokens: list[dict[str, Any]]) -> str:
     return "".join(
-        _link_label(token["children"]) if "children" in token
-        else token["raw"] if token["type"] in {"text", "codespan"}
-        else " " if token["type"] in {"linebreak", "softbreak"} else ""
+        _link_label(token["children"])
+        if "children" in token
+        else token["raw"]
+        if token["type"] in {"text", "codespan"}
+        else " "
+        if token["type"] in {"linebreak", "softbreak"}
+        else ""
         for token in tokens
     )
 
@@ -627,9 +716,14 @@ class _EvidenceInlineParser(InlineParser):
         if state.env["collect_links"] and m.lastgroup in {"auto_link", "auto_email"}:
             token = state.tokens[-1]
             # An autolink inside another anchor is rendered as literal text.
-            if "_autolink" in token and (span := self._source_span(state, m.start() + 1, m.end() - 1)):
+            if "_autolink" in token and (
+                span := self._source_span(state, m.start() + 1, m.end() - 1)
+            ):
                 token["_mdwb_target"] = MarkdownLinkTarget(
-                    _link_label(token["children"]), token["attrs"]["url"], *span, angled=True,
+                    _link_label(token["children"]),
+                    token["attrs"]["url"],
+                    *span,
+                    angled=True,
                 )
         return end
 
@@ -657,7 +751,10 @@ class _EvidenceInlineParser(InlineParser):
                     use = self._source_span(state, m.start(), m.end())
                     if dest and use:
                         token["_mdwb_target"] = MarkdownLinkTarget(
-                            _link_label(token["children"]), token["attrs"]["url"], *dest, reference_use=use[0],
+                            _link_label(token["children"]),
+                            token["attrs"]["url"],
+                            *dest,
+                            reference_use=use[0],
                         )
                 elif end > m.end() and state.src.startswith("(", m.end()):
                     if dest := _destination_span(state.src, m.end() + 1):
@@ -665,14 +762,18 @@ class _EvidenceInlineParser(InlineParser):
                         if span := self._source_span(state, left, right):
                             use = self._source_span(state, m.start(), m.end())
                             token["_mdwb_target"] = MarkdownLinkTarget(
-                                _link_label(token["children"]), token["attrs"]["url"], *span, angled,
+                                _link_label(token["children"]),
+                                token["attrs"]["url"],
+                                *span,
+                                angled,
                                 inline_use=use[0] if use else None,
                             )
         return end
 
 
 def _collect_rendered_links(
-    state: _EvidenceBlockState, inline_links: list[MarkdownLinkTarget],
+    state: _EvidenceBlockState,
+    inline_links: list[MarkdownLinkTarget],
     headings: dict[int, MarkdownHeading] | None,
 ) -> None:
     # Match the renderer: parse each paragraph, list item or heading separately
@@ -687,14 +788,18 @@ def _collect_rendered_links(
             raw = token["text"]
             content = raw.strip(" \r\n\t\f")
             if content:
-                state.env["inline_source"] = block, offset + (len(raw) - len(raw.lstrip(" \r\n\t\f")))
+                state.env["inline_source"] = (
+                    block,
+                    offset + (len(raw) - len(raw.lstrip(" \r\n\t\f"))),
+                )
                 children = parser(content, state.env)
                 if headings is not None and block is state and token["type"] == "heading":
                     # Quoted/list examples cannot split the surrounding article.
                     start = state.src.rfind("\n", 0, offset) + 1
                     if title := _link_label(children).strip():
                         headings[start] = MarkdownHeading(
-                            token["attrs"]["level"], title,
+                            token["attrs"]["level"],
+                            title,
                             min(token["_heading_end"], state.env["source_length"]),
                         )
                 pending.extend(reversed(children))
@@ -707,7 +812,9 @@ def _collect_rendered_links(
 
 
 def _parse_link_evidence(
-    markdown: str, *, block_code: list[tuple[int, int]] | None = None,
+    markdown: str,
+    *,
+    block_code: list[tuple[int, int]] | None = None,
     fenced: list[tuple[int, int]] | None = None,
     inline_links: list[MarkdownLinkTarget] | None = None,
     headings: dict[int, MarkdownHeading] | None = None,
@@ -788,15 +895,16 @@ class FencedCode:
         quotes, indent = self.prefix.count(">"), len(self.prefix.rpartition(">")[2].expandtabs(4))
         outer = re.compile(r"(?: {0,3}>){%d}[ ]{0,%d}" % (quotes, indent))
         result = []
-        for line in markdown[self.body:self.body_end].splitlines(keepends=True):
+        for line in markdown[self.body : self.body_end].splitlines(keepends=True):
             match = outer.match(line)
-            line = line[match.end():] if match else line
+            line = line[match.end() :] if match else line
             result.append(prefix + line if line.strip() else line)
         return "".join(result)
 
 
 def fenced_code(markdown: str, spans: list[tuple[int, int]]) -> list[FencedCode]:
     """Find the lines and the surroundings of the fenced blocks that the Markdown parser has recognized."""
+
     def line_start(position: int) -> int:
         return max(markdown.rfind("\n", 0, position), markdown.rfind("\r", 0, position)) + 1
 
@@ -818,10 +926,18 @@ def fenced_code(markdown: str, spans: list[tuple[int, int]]) -> list[FencedCode]
             body_end, end = max(body, line_start(last)), closing.end()
         joint = _CODE_JOINT.search(markdown, max(0, start - 100), start)
         # A list's first line can hold its number and the fence.
-        prefix = re.sub(r"[^>\t]", " ", markdown[start:opening.start(1)])
-        result.append(FencedCode(
-            start, body, body_end, max(body, end), opening[2].strip(), prefix, joint.start(1) if joint else None,
-        ))
+        prefix = re.sub(r"[^>\t]", " ", markdown[start : opening.start(1)])
+        result.append(
+            FencedCode(
+                start,
+                body,
+                body_end,
+                max(body, end),
+                opening[2].strip(),
+                prefix,
+                joint.start(1) if joint else None,
+            )
+        )
     return result
 
 
@@ -839,10 +955,10 @@ def join_continued_code(markdown: str) -> str:
     first: FencedCode | None = None
     for block in fenced_code(markdown, fenced):
         if block.continues is None or first is None:
-            pieces.append(markdown[cursor:block.body_end])
+            pieces.append(markdown[cursor : block.body_end])
             first, place, cursor = block, len(pieces), block.body_end
         else:
-            pieces.append(markdown[cursor:block.continues])
+            pieces.append(markdown[cursor : block.continues])
             pieces.insert(place, block.lines(markdown, first.prefix))
             place, cursor = place + 1, block.end
     pieces.append(markdown[cursor:])
@@ -862,7 +978,8 @@ def write_inline(markdown: str) -> str:
 
     _, code = _parse_link_evidence(markdown)
     comments = [
-        match for match in _INLINE_COMMENT.finditer(markdown)
+        match
+        for match in _INLINE_COMMENT.finditer(markdown)
         if not any(start <= match.start() < end for start, end in code)  # an example of one
     ]
     pieces: list[str] = []
@@ -885,7 +1002,13 @@ def write_inline(markdown: str) -> str:
                 pieces.append(rest)
                 link_end = -1
             text = markdown[start:end]
-            if start < cursor or end > len(markdown) or not text.strip() or "\n" in text or "<!--" in text:
+            if (
+                start < cursor
+                or end > len(markdown)
+                or not text.strip()
+                or "\n" in text
+                or "<!--" in text
+            ):
                 continue
             if target != "code":
                 if link_end < 0:
@@ -896,7 +1019,9 @@ def write_inline(markdown: str) -> str:
                 write(start)
                 text = recognized_text(text)
                 if markdown.startswith("|", markdown.rfind("\n", 0, start) + 1):
-                    text = text.replace("|", r"\|")  # A table divides its cells before anything else.
+                    text = text.replace(
+                        "|", r"\|"
+                    )  # A table divides its cells before anything else.
                 ticks = "`" * (1 + max((len(run) for run in re.findall("`+", text)), default=0))
                 space = " " if text[0] == "`" or text[-1] == "`" else ""
                 pieces.append(ticks + space + text + space + ticks)
@@ -937,7 +1062,9 @@ def strip_markdown_comments(markdown: str) -> str:
         # A standalone marker owns its line ending. Inline comments must
         # leave the next heading, paragraph or code block on its own line.
         line_start = max(
-            start, markdown.rfind("\n", start, opening) + 1, markdown.rfind("\r", start, opening) + 1,
+            start,
+            markdown.rfind("\n", start, opening) + 1,
+            markdown.rfind("\r", start, opening) + 1,
         )
         if not markdown[line_start:opening].strip(" \t"):
             newline = _COMMENT_LINE_END.match(markdown, end)
@@ -951,14 +1078,20 @@ def strip_markdown_comments(markdown: str) -> str:
 
 
 def inline_markdown_links(
-    markdown: str, *, headings: dict[int, MarkdownHeading] | None = None,
+    markdown: str,
+    *,
+    headings: dict[int, MarkdownHeading] | None = None,
 ) -> list[MarkdownLinkTarget]:
     """Read article links and optionally index their enclosing Markdown headings."""
     links: list[MarkdownLinkTarget] = []
     hidden, code = _parse_link_evidence(markdown, inline_links=links, headings=headings)
     regions = _citation_regions(markdown, code_ranges=code, hidden_ranges=hidden)
     end = regions[-1][1]
-    return [link for link in links if link.end <= end and (link.reference_use is None or link.reference_use < end)]
+    return [
+        link
+        for link in links
+        if link.end <= end and (link.reference_use is None or link.reference_use < end)
+    ]
 
 
 @dataclass(frozen=True)
@@ -971,14 +1104,19 @@ class _SourceEvidence:
 
 
 def _source_evidence(
-    markdown: str, *, known_sources: set[tuple[int, str]] | None = None,
+    markdown: str,
+    *,
+    known_sources: set[tuple[int, str]] | None = None,
     fenced: list[tuple[int, int]] | None = None,
 ) -> _SourceEvidence:
     """Parse visibility, literal code and provenance together for indexing/search."""
     block_code: list[tuple[int, int]] = []
     hidden, code = _parse_link_evidence(markdown, block_code=block_code, fenced=fenced)
     regions = _citation_regions(
-        markdown, code_ranges=code, hidden_ranges=hidden, known_sources=known_sources,
+        markdown,
+        code_ranges=code,
+        hidden_ranges=hidden,
+        known_sources=known_sources,
     )
     result: list[tuple[int, int]] = []
     hidden_index = 0
@@ -1007,7 +1145,9 @@ _SIGN = re.compile(r"[!-/:-@\[-`{-~]|\s+")
 _BLANK_LINE = re.compile(r"\n[^\S\n]*\n")
 _ONE_BREAK = r"(?:[^\S\r\n]+|[^\S\r\n]*\r?\n[^\S\r\n]*(?![\r\n]))"
 _SIGN_ENTITIES = {'"': "quot", "&": "amp", "<": "lt", ">": "gt"}
-_QUOTED_LINK = re.compile(r"\[((?:\\.|[^\[\]\\\n])+)\]\((?:<[^<>\n]*>|(?:[^\s<>()]|\([^\s<>()]*\))+)\)")
+_QUOTED_LINK = re.compile(
+    r"\[((?:\\.|[^\[\]\\\n])+)\]\((?:<[^<>\n]*>|(?:[^\s<>()]|\([^\s<>()]*\))+)\)"
+)
 _QUOTED_CODE = re.compile(r"(?<!`)(`+)(?!`)( ?)(.+?)\2(?<!`)\1(?!`)")
 
 
@@ -1017,6 +1157,7 @@ def shown_pattern(text: str, *, ignore_case: bool = False) -> re.Pattern[str]:
     A single line break looks like a space. A quotation from the Markdown for readers can also
     have links and code in it, which ``write_inline`` put there.
     """
+
     def part(match: re.Match[str]) -> str:
         char = match[0]
         if char.isspace():
@@ -1032,12 +1173,19 @@ def shown_pattern(text: str, *, ignore_case: bool = False) -> re.Pattern[str]:
 
 
 def shown_places(
-    markdown: str, text: str, evidence: _SourceEvidence, *, start: int = 0, ignore_case: bool = False,
+    markdown: str,
+    text: str,
+    evidence: _SourceEvidence,
+    *,
+    start: int = 0,
+    ignore_case: bool = False,
 ) -> Iterator[tuple[re.Match[str], int, int]]:
     """Each place that readers see this text at, with the start and end of the visible part around it."""
     pattern = shown_pattern(text, ignore_case=ignore_case)
     wanted = text.casefold() if ignore_case else text
-    for left, right in evidence.visible[bisect.bisect_right(evidence.visible, start, key=lambda part: part[1]):]:
+    for left, right in evidence.visible[
+        bisect.bisect_right(evidence.visible, start, key=lambda part: part[1]) :
+    ]:
         for match in pattern.finditer(markdown, max(left, start), right):
             if (match[0].casefold() if ignore_case else match[0]) != wanted:
                 # Code has no escapes, so there a backslash is one of its signs.
@@ -1057,12 +1205,19 @@ def _locate_span(
     """Resolve an exact occurrence, refusing ambiguity when no offset is supplied."""
     if start_char is not None:
         if type(start_char) is not int or start_char < 0:
-            raise CitationError(422, "invalid_offset", "Character offset must be a nonnegative integer")
+            raise CitationError(
+                422, "invalid_offset", "Character offset must be a nonnegative integer"
+            )
         if markdown[start_char : start_char + len(span)] != span:
-            raise CitationError(409, "span_mismatch", "Span does not match the requested character offset")
+            raise CitationError(
+                409, "span_mismatch", "Span does not match the requested character offset"
+            )
     hidden, code = _parse_link_evidence(markdown)
     regions = _citation_regions(
-        markdown, code_ranges=code, hidden_ranges=hidden, known_sources=known_sources,
+        markdown,
+        code_ranges=code,
+        hidden_ranges=hidden,
+        known_sources=known_sources,
     )
 
     def nonvisual(position: int) -> bool:
@@ -1093,7 +1248,9 @@ def _locate_span(
         if hidden_match:
             raise CitationError(409, "source_unavailable", "Link metadata is not visual evidence")
         if start_char is not None:
-            raise CitationError(409, "source_unavailable", "Selected span crosses or contains generated metadata")
+            raise CitationError(
+                409, "source_unavailable", "Selected span crosses or contains generated metadata"
+            )
         raise CitationError(404, "span_not_found", "Span absent from captured Markdown")
     identity = _source_identity(source)
     if identity is None:
@@ -1123,7 +1280,9 @@ def _check_source_geometry(marker: str, tile: dict[str, Any]) -> None:
     }
     coordinates = [
         (tile.get(fields[key]), value)
-        for key, value in re.findall(r", (y|height|scale_x|scale_y|dpr|viewport_y)=([^, ]+)", marker)
+        for key, value in re.findall(
+            r", (y|height|scale_x|scale_y|dpr|viewport_y)=([^, ]+)", marker
+        )
     ]
     crop = re.search(r", crop=([^, ]+),([^, ]+),([^, ]+),([^, ]+)", marker)
     if ", crop=" in marker and crop is None:
@@ -1148,13 +1307,22 @@ def _check_source_geometry(marker: str, tile: dict[str, Any]) -> None:
             )
 
 
-def _code_band(span: str, tile: dict[str, Any], overlays: list[dict[str, Any]]) -> tuple[int, int] | None:
+def _code_band(
+    span: str, tile: dict[str, Any], overlays: list[dict[str, Any]]
+) -> tuple[int, int] | None:
     """Find the lines of the page's code that hold a quotation, if only one place in the tile has it."""
     from app.dom_links import code_lines
 
-    top, height, scale, dpr, viewport = (_coordinate(tile.get(key)) for key in (
-        "source_y_offset", "height", "scale_y", "device_scale_factor", "viewport_y_offset",
-    ))
+    top, height, scale, dpr, viewport = (
+        _coordinate(tile.get(key))
+        for key in (
+            "source_y_offset",
+            "height",
+            "scale_y",
+            "device_scale_factor",
+            "viewport_y_offset",
+        )
+    )
     quoted = "".join(span.split())
     bands: set[tuple[int, int]] = set()
     for overlay in overlays:
@@ -1167,9 +1335,12 @@ def _code_band(span: str, tile: dict[str, Any], overlays: list[dict[str, Any]]) 
         whole, ends = "".join(parts), list(accumulate(map(len, parts)))
         start = whole.find(quoted)
         while start >= 0:
-            found = lines[bisect.bisect_right(ends, start):bisect.bisect_left(ends, start + len(quoted)) + 1]
+            found = lines[
+                bisect.bisect_right(ends, start) : bisect.bisect_left(ends, start + len(quoted)) + 1
+            ]
             y0, y1 = (
-                (_coordinate(box.get("y")) + y - top) * dpr * scale for y in (found[0][1], found[-1][1] + found[-1][3])
+                (_coordinate(box.get("y")) + y - top) * dpr * scale
+                for y in (found[0][1], found[-1][1] + found[-1][3])
             )
             if 0 <= y0 < y1 <= height:
                 bands.add((math.floor(y0), math.ceil(y1)))
@@ -1197,7 +1368,9 @@ def _element_band(
     if crop is not None and (not isinstance(crop, (list, tuple)) or len(crop) != 4):
         return None
     crop_x = _coordinate(crop[0]) if crop is not None else 0
-    if not all(math.isfinite(v) for v in (top, height, scale, dpr, viewport, width, scale_x, crop_x)):
+    if not all(
+        math.isfinite(v) for v in (top, height, scale, dpr, viewport, width, scale_x, crop_x)
+    ):
         return None
     if min(height, scale, dpr, width, scale_x) <= 0 or crop_x < 0:
         return None
@@ -1232,29 +1405,42 @@ def _element_band(
 
 
 def _published_rows(
-    store: Store, job_id: str, path: str, hashes: dict[str, str],
-    *, publication: PublishedArticleSource | None = None,
+    store: Store,
+    job_id: str,
+    path: str,
+    hashes: dict[str, str],
+    *,
+    publication: PublishedArticleSource | None = None,
 ) -> list[dict[str, Any]]:
     """Decode the exact bytes authenticated by the published capture manifest."""
     try:
         data = (
             publication.read_artifact(path, limit=MAX_ARTICLE_METADATA_BYTES)
-            if publication is not None else store.resolve_artifact(job_id, path).read_bytes()
+            if publication is not None
+            else store.resolve_artifact(job_id, path).read_bytes()
         )
     except OSError as exc:
-        raise CitationError(409, "source_mismatch", f"Published citation evidence is missing: {path}") from exc
+        raise CitationError(
+            409, "source_mismatch", f"Published citation evidence is missing: {path}"
+        ) from exc
     if hashlib.sha256(data).hexdigest() != hashes.get(path):
-        raise CitationError(409, "source_mismatch", f"Stored citation evidence disagrees with the capture: {path}")
+        raise CitationError(
+            409, "source_mismatch", f"Stored citation evidence disagrees with the capture: {path}"
+        )
     try:
         rows = _article_json(data) if publication is not None else json.loads(data)
     except ValueError as exc:
-        raise CitationError(409, "source_mismatch", f"Published citation evidence is unreadable: {path}") from exc
+        raise CitationError(
+            409, "source_mismatch", f"Published citation evidence is unreadable: {path}"
+        ) from exc
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise CitationError(409, "source_mismatch", f"Invalid published citation evidence: {path}")
     return rows
 
 
-_ENCODED_CHARACTER = re.compile(r"\\[!\"#$%&'()*+,\-./:;<=>?@\[\]\\^_`{|}~]|&(?:#[0-9]+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);")
+_ENCODED_CHARACTER = re.compile(
+    r"\\[!\"#$%&'()*+,\-./:;<=>?@\[\]\\^_`{|}~]|&(?:#[0-9]+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);"
+)
 
 
 def _literal_span_bounds(text: str, start: int, end: int) -> bool:
@@ -1268,7 +1454,11 @@ def _literal_span_bounds(text: str, start: int, end: int) -> bool:
 
 
 def _ocr_line_band(
-    span: str, tile: dict[str, Any], layouts: list[dict[str, Any]], *, code: bool = False,
+    span: str,
+    tile: dict[str, Any],
+    layouts: list[dict[str, Any]],
+    *,
+    code: bool = False,
 ) -> tuple[int, int] | None:
     """Highlight only exact, unambiguous recognized lines on this verified PNG.
 
@@ -1278,12 +1468,15 @@ def _ocr_line_band(
     rows = [row for row in layouts if row.get("tile_index") == tile["index"]]
     if not rows:
         return None
-    invalid = CitationError(409, "source_mismatch", "OCR line evidence disagrees with the source tile")
+    invalid = CitationError(
+        409, "source_mismatch", "OCR line evidence disagrees with the source tile"
+    )
     if len(rows) != 1:
         raise invalid
     row = rows[0]
     if (
-        type(row.get("tile_index")) is not int or row.get("tile_sha256") != tile["sha256"]
+        type(row.get("tile_index")) is not int
+        or row.get("tile_sha256") != tile["sha256"]
         or (row.get("width"), row.get("height")) != (tile["width"], tile["height"])
         or set(row) != {"tile_index", "tile_sha256", "schema", "width", "height", "lines"}
     ):
@@ -1302,7 +1495,10 @@ def _ocr_line_band(
     # can remove the hyphen of a divided word.
     quoted, *parts = (
         re.sub(r"[\s-]+", "", text)
-        for text in (span, *(recognized_text(line["text"]) if code else line["text"] for line in lines))
+        for text in (
+            span,
+            *(recognized_text(line["text"]) if code else line["text"] for line in lines),
+        )
     )
     whole = "".join(parts)
     ends = list(accumulate(map(len, parts)))
@@ -1318,7 +1514,7 @@ def _ocr_line_band(
     if len(places) != 1:
         return None
     first, last = places.pop()
-    found = lines[first:last + 1]
+    found = lines[first : last + 1]
     return min(line["top"] for line in found), max(line["top"] + line["height"] for line in found)
 
 
@@ -1339,7 +1535,9 @@ def cite_span(
     if record.status != "DONE":
         raise CitationError(409, "capture_incomplete", "Citations require a completed capture")
     if publication is not None and publication.job_id != job_id:
-        raise CitationError(409, "source_mismatch", "Citation publication belongs to another capture")
+        raise CitationError(
+            409, "source_mismatch", "Citation publication belongs to another capture"
+        )
     try:
         manifest = publication.manifest if publication is not None else store.read_manifest(job_id)
     except (OSError, ValueError) as exc:
@@ -1351,7 +1549,8 @@ def cite_span(
         raise CitationError(409, "source_mismatch", "Invalid published artifact hashes")
     try:
         markdown_bytes = (
-            publication.markdown.encode("utf-8") if publication is not None
+            publication.markdown.encode("utf-8")
+            if publication is not None
             else store.resolve_artifact(job_id, "out.md").read_bytes()
         )
     except FileNotFoundError as exc:
@@ -1360,29 +1559,50 @@ def cite_span(
         raise CitationError(404, "markdown_unavailable", "Markdown not available") from exc
     document_digest = hashlib.sha256(markdown_bytes).hexdigest()
     if markdown_sha256 is not None:
-        if not isinstance(markdown_sha256, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", markdown_sha256):
-            raise CitationError(422, "invalid_revision", "Expected a 64-character hexadecimal Markdown digest")
+        if not isinstance(markdown_sha256, str) or not re.fullmatch(
+            r"[a-fA-F0-9]{64}", markdown_sha256
+        ):
+            raise CitationError(
+                422, "invalid_revision", "Expected a 64-character hexadecimal Markdown digest"
+            )
         if document_digest != markdown_sha256.lower():
-            raise CitationError(409, "stale_capture", "Captured Markdown changed; repeat the search or extraction before citing")
+            raise CitationError(
+                409,
+                "stale_capture",
+                "Captured Markdown changed; repeat the search or extraction before citing",
+            )
     if hashes and document_digest != hashes.get("out.md"):
-        raise CitationError(409, "source_mismatch", "Stored Markdown disagrees with the published capture")
+        raise CitationError(
+            409, "source_mismatch", "Stored Markdown disagrees with the published capture"
+        )
     artifacts = (
-        publication.artifacts if publication is not None else
-        _published_rows(store, job_id, "artifact/artifacts.json", hashes)
-        if hashes else store.read_artifacts(job_id)
+        publication.artifacts
+        if publication is not None
+        else _published_rows(store, job_id, "artifact/artifacts.json", hashes)
+        if hashes
+        else store.read_artifacts(job_id)
     )
     known_sources = artifact_source_identities(artifacts)
     markdown = markdown_bytes.decode("utf-8")
     if start_char is None and span not in markdown:
-        shown = [match for match, _, _ in islice(
-            shown_places(markdown, span, _source_evidence(markdown, known_sources=known_sources)), 2,
-        )]
+        shown = [
+            match
+            for match, _, _ in islice(
+                shown_places(
+                    markdown, span, _source_evidence(markdown, known_sources=known_sources)
+                ),
+                2,
+            )
+        ]
         if len(shown) == 2:
             raise CitationError(409, "ambiguous_span", "Span appears more than once")
         if shown:
             span, start_char = shown[0][0], shown[0].start()
     position, index, digest, marker = _locate_span(
-        markdown, span, start_char=start_char, known_sources=known_sources,
+        markdown,
+        span,
+        start_char=start_char,
+        known_sources=known_sources,
     )
     path = f"artifact/tiles/tile_{index:04d}.png"
     tiles = [t for t in artifacts if isinstance(t, dict) and t.get("index") == index]
@@ -1392,17 +1612,27 @@ def cite_span(
     _check_source_geometry(marker, tile)
     try:
         image_source = (
-            io.BytesIO(publication.read_artifact(
-                path, limit=MAX_CITATION_TILE_BYTES, expected_sha256=digest,
-            )) if publication is not None else store.resolve_artifact(job_id, path).open("rb")
+            io.BytesIO(
+                publication.read_artifact(
+                    path,
+                    limit=MAX_CITATION_TILE_BYTES,
+                    expected_sha256=digest,
+                )
+            )
+            if publication is not None
+            else store.resolve_artifact(job_id, path).open("rb")
         )
         with image_source as image:
             if hashlib.file_digest(image, "sha256").hexdigest() != digest:
-                raise CitationError(409, "source_mismatch", "Stored tile does not match source marker")
+                raise CitationError(
+                    409, "source_mismatch", "Stored tile does not match source marker"
+                )
             image.seek(0)
             with Image.open(image, formats=["PNG"]) as png:
                 if png.size != (tile.get("width"), tile.get("height")):
-                    raise CitationError(409, "source_mismatch", "PNG dimensions disagree with the tile manifest")
+                    raise CitationError(
+                        409, "source_mismatch", "PNG dimensions disagree with the tile manifest"
+                    )
     except FileNotFoundError as exc:
         raise CitationError(409, "tile_unavailable", "Source tile is missing") from exc
     except (OSError, Image.DecompressionBombError) as exc:
@@ -1412,14 +1642,16 @@ def cite_span(
         overlay_path = "artifact/dom_overlay.json"
         overlays = (
             _published_rows(store, job_id, overlay_path, hashes, publication=publication)
-            if overlay_path in hashes else []
+            if overlay_path in hashes
+            else []
         )
     else:
         overlays = store.read_dom_overlay(job_id)
     layout_path = "artifact/ocr_layout.json"
     layouts = (
         _published_rows(store, job_id, layout_path, hashes, publication=publication)
-        if hashes and layout_path in hashes else []
+        if hashes and layout_path in hashes
+        else []
     )
     blocks: list[tuple[int, int]] = []
     if layouts:
@@ -1429,7 +1661,9 @@ def cite_span(
     band = _ocr_line_band(span, tile, layouts, code=code) if literal else None
     support: Literal["tile", "dom_element", "ocr_line"] = "ocr_line" if band else "tile"
     if band is None and literal:
-        band = (_code_band(span, tile, overlays) if code else None) or _element_band(span, tile, overlays)
+        band = (_code_band(span, tile, overlays) if code else None) or _element_band(
+            span, tile, overlays
+        )
         if band:
             support = "dom_element"
     if band is None:

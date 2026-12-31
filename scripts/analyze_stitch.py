@@ -66,7 +66,7 @@ def analyze(
             }
         )
 
-    results.sort(key=lambda row: (row.get("seam_marker_count") or 0), reverse=True)
+    results.sort(key=lambda row: row.get("seam_marker_count") or 0, reverse=True)
     trimmed = results[:limit] if limit > 0 else results
 
     if json_output:

@@ -18,7 +18,12 @@ from app.tiler import TileSlice
 
 
 PATH = "/jobs/a/diff"
-REQUEST = {"other_job_id": "b", "include_links": False, "changes_only": True, "max_chars_per_section": 24}
+REQUEST = {
+    "other_job_id": "b",
+    "include_links": False,
+    "changes_only": True,
+    "max_chars_per_section": 24,
+}
 PIN_NAMES = ("a_markdown_sha256", "b_markdown_sha256")
 
 
@@ -28,9 +33,15 @@ def captures(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "store", store)
     monkeypatch.setattr(main.JOB_MANAGER, "store", store)
     monkeypatch.setattr(main.JOB_MANAGER, "_snapshots", {})
-    monkeypatch.setattr(main, "settings", replace(
-        main.settings, REQUIRE_API_KEY=True, API_KEY_HEADER="X-API-Key",
-    ))
+    monkeypatch.setattr(
+        main,
+        "settings",
+        replace(
+            main.settings,
+            REQUIRE_API_KEY=True,
+            API_KEY_HEADER="X-API-Key",
+        ),
+    )
     with store.session() as session:
         alice, _ = create_api_key(session, "author", owner="alice", rate_limit=1000)
         bob, _ = create_api_key(session, "reader", owner="bob", rate_limit=1000)
@@ -44,18 +55,33 @@ def captures(tmp_path, monkeypatch):
             png = io.BytesIO()
             Image.new("RGB", (80, 100), "white" if job_id == "a" else "blue").save(png, "PNG")
             tile = TileSlice(
-                index=0, png_bytes=png.getvalue(), sha256=hashlib.sha256(png.getvalue()).hexdigest(),
-                width=80, height=100, scale=1, viewport_y_offset=0, source_y_offset=0, overlap_px=0,
-                top_overlap_sha256=None, bottom_overlap_sha256=None,
+                index=0,
+                png_bytes=png.getvalue(),
+                sha256=hashlib.sha256(png.getvalue()).hexdigest(),
+                width=80,
+                height=100,
+                scale=1,
+                viewport_y_offset=0,
+                source_y_offset=0,
+                overlap_px=0,
+                top_overlap_sha256=None,
+                bottom_overlap_sha256=None,
             )
             store.write_tiles(job_id=job_id, tiles=[tile])
             text = stitch_markdown([text], [tile], job_id=job_id).markdown
         text = text.replace("\n", "\r\n")
         store.write_markdown(job_id=job_id, content=text, index_sections=False)
-        store.write_links(job_id=job_id, links={"anchors": [{"href": f"https://example.org/{job_id}"}]})
-        store.write_manifest(job_id=job_id, manifest={
-            "url": url, "artifact_sha256": store.capture_file_hashes(job_id), **manifest,
-        })
+        store.write_links(
+            job_id=job_id, links={"anchors": [{"href": f"https://example.org/{job_id}"}]}
+        )
+        store.write_manifest(
+            job_id=job_id,
+            manifest={
+                "url": url,
+                "artifact_sha256": store.capture_file_hashes(job_id),
+                **manifest,
+            },
+        )
         store.update_status(job_id=job_id, status="DONE")
         return text
 
@@ -71,7 +97,9 @@ def test_compare_late_change_on_repeated_heading_and_cite_each_revision(captures
     _, client, save, _ = captures
     common = "🎵 Guide\n# Fee\nBasic plan\n# Fee\n" + "long line " * 2000 + "é" * 300
     a = save("a", common + "€20 monthly\n# Gone\nOld plan")
-    b = save("b", common + "€70 monthly\n# New\nNew plan", sweep_stats={"truncated_by_max_steps": True})
+    b = save(
+        "b", common + "€70 monthly\n# New\nNew plan", sweep_stats={"truncated_by_max_steps": True}
+    )
     response = client.post(PATH, json={**REQUEST, "limit": 1})
     assert response.status_code == 200, response.text
     first = response.json()
@@ -87,7 +115,7 @@ def test_compare_late_change_on_repeated_heading_and_cite_each_revision(captures
         quote = source["quote"]
         assert price in quote and len(quote) <= 24 and change[f"{job}_excerpt"] == quote
         start = source["start_char"]
-        assert text[start:source["end_char"]] == quote
+        assert text[start : source["end_char"]] == quote
         assert source["source_line"] == 1 + text.count("\n", 0, start)
         pin = {"start_char": start, "markdown_sha256": digest}
         read = client.post(f"/jobs/{job}/read", json={**pin, "max_chars": len(quote)})
@@ -125,7 +153,9 @@ def test_diff_validates_both_revisions_ownership_and_published_hashes(captures):
     assert client.post(PATH, json={"other_job_id": "b"}).status_code == 409
     assert client.post(PATH, json=REQUEST).status_code == 200
     store.write_markdown(job_id="a", content="tampered", index_sections=False)
-    response = client.post(PATH, json={**REQUEST, **{key: first[key] for key in PIN_NAMES}, "offset": 1})
+    response = client.post(
+        PATH, json={**REQUEST, **{key: first[key] for key in PIN_NAMES}, "offset": 1}
+    )
     assert response.status_code == 409 and response.json()["detail"]["code"] == "stale_capture"
     response = client.post(PATH, json=REQUEST)
     assert response.status_code == 409 and response.json()["detail"]["code"] == "source_mismatch"
@@ -147,12 +177,20 @@ def test_diff_ignores_provenance_and_generated_appendix_but_keeps_code(captures)
 def test_diff_does_not_present_hidden_destinations_or_unknown_tiles_as_evidence(captures):
     _, client, save, _ = captures
     for job in ("a", "b"):
-        save(job, f"<!-- source: tile_0009, y=0 -->\n# URL\n[label](https://example.org/{job})\n"
-             f"# Visible\nRevision {job}", tiled=False)
+        save(
+            job,
+            f"<!-- source: tile_0009, y=0 -->\n# URL\n[label](https://example.org/{job})\n"
+            f"# Visible\nRevision {job}",
+            tiled=False,
+        )
     result = client.post(PATH, json=REQUEST)
     assert result.status_code == 200 and "https://example.org/b" not in result.text
     hidden, visible = result.json()["sections"]
-    assert hidden["state"] == "changed" and hidden["a_source"] is None and hidden["b_source"] is None
-    assert visible["a_source"]["tile_index"] is None and visible["b_source"]["quote"] == "Revision b"
+    assert (
+        hidden["state"] == "changed" and hidden["a_source"] is None and hidden["b_source"] is None
+    )
+    assert (
+        visible["a_source"]["tile_index"] is None and visible["b_source"]["quote"] == "Revision b"
+    )
     no_quotes = client.post(PATH, json={**REQUEST, "max_chars_per_section": 0}).json()
     assert all(s["a_source"] is None and not s["b_excerpt"] for s in no_quotes["sections"])

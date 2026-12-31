@@ -86,9 +86,7 @@ class TileSlice:
         if self.css_y_offset == 0 and (self.viewport_y_offset != 0 or self.source_crop_y != 0):
             self.css_y_offset = int(round(self.source_y_offset))
         if self.css_height <= 0:
-            self.css_height = max(
-                1, int(round(self.source_crop_height / self.device_scale_factor))
-            )
+            self.css_height = max(1, int(round(self.source_crop_height / self.device_scale_factor)))
         if self.top_overlap_px == 0 and self.overlap_px > 0:
             self.top_overlap_px = min(self.overlap_px, self.height)
         if self.bottom_overlap_px == 0 and self.overlap_px > 0:
@@ -412,12 +410,18 @@ def validate_tiles(tiles: Iterable[TileSlice]) -> None:
                 f"Tile {tile.index} dimension mismatch: expected {tile.width}x{tile.height},"
                 f" got {image.width}x{image.height}"
             )
-        if tile.source_crop_y < 0 or (tile.source_crop_y + tile.source_crop_height) > tile.source_height:
+        if (
+            tile.source_crop_y < 0
+            or (tile.source_crop_y + tile.source_crop_height) > tile.source_height
+        ):
             raise ValueError(
                 f"Tile {tile.index} source crop out of bounds: "
                 f"y={tile.source_crop_y}..{tile.source_crop_y + tile.source_crop_height} > {tile.source_height}"
             )
-        if tile.source_crop_x < 0 or (tile.source_crop_x + tile.source_crop_width) > tile.source_width:
+        if (
+            tile.source_crop_x < 0
+            or (tile.source_crop_x + tile.source_crop_width) > tile.source_width
+        ):
             raise ValueError(
                 f"Tile {tile.index} source crop out of bounds: "
                 f"x={tile.source_crop_x}..{tile.source_crop_x + tile.source_crop_width} > {tile.source_width}"

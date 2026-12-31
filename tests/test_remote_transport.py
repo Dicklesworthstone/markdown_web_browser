@@ -214,7 +214,8 @@ async def test_http_helper_retains_ocr_capacity_after_python_worker_is_killed(he
         """
     )
     parent = await asyncio.create_subprocess_exec(
-        sys.executable, "-c",
+        sys.executable,
+        "-c",
         "import asyncio, base64, sys\n"
         "from dataclasses import replace\n"
         "from pathlib import Path\n"
@@ -231,8 +232,10 @@ async def test_http_helper_retains_ocr_capacity_after_python_worker_is_killed(he
         "            settings=settings, backend_mode='openai-responses',\n"
         "            client=client, capacity=capacity)\n"
         "asyncio.run(run())\n",
-        str(database), executable,
-        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        str(database),
+        executable,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
         cwd=Path(__file__).resolve().parents[1],
     )
     native_pid = None

@@ -23,9 +23,15 @@ ENDPOINT = "/jobs/article/navigation"
 def navigation(tmp_path, monkeypatch):
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     monkeypatch.setattr(main, "store", store)
-    monkeypatch.setattr(main, "settings", replace(
-        main.settings, REQUIRE_API_KEY=True, API_KEY_HEADER="X-API-Key",
-    ))
+    monkeypatch.setattr(
+        main,
+        "settings",
+        replace(
+            main.settings,
+            REQUIRE_API_KEY=True,
+            API_KEY_HEADER="X-API-Key",
+        ),
+    )
     with store.session() as session:
         alice, _ = create_api_key(session, "author", owner="alice", rate_limit=1000)
         bob, _ = create_api_key(session, "other", owner="bob", rate_limit=1000)
@@ -41,12 +47,19 @@ def _capture(store, links, *, job_id="article", done=True, manifest=None):
     with queued_owner("owner:alice"):
         claim_resource(store, f"job:{job_id}")
         paths = store.allocate_run(
-            job_id=job_id, url=REQUESTED, started_at=datetime.now(timezone.utc),
+            job_id=job_id,
+            url=REQUESTED,
+            started_at=datetime.now(timezone.utc),
         )
         store.write_links(job_id=job_id, links=links)
-        store.write_manifest(job_id=job_id, manifest=manifest or {
-            "url": REQUESTED, "navigation": {"document_url": DOCUMENT},
-        })
+        store.write_manifest(
+            job_id=job_id,
+            manifest=manifest
+            or {
+                "url": REQUESTED,
+                "navigation": {"document_url": DOCUMENT},
+            },
+        )
         if done:
             store.update_status(job_id=job_id, status="DONE")
     return paths
@@ -59,7 +72,8 @@ def _page(client, **params):
 
 
 def test_completed_owned_links_keep_absolute_ordinals_across_filters_and_pages(
-    navigation, monkeypatch,
+    navigation,
+    monkeypatch,
 ):
     store, client, alice, bob = navigation
     rows = [
@@ -74,7 +88,10 @@ def test_completed_owned_links_keep_absolute_ordinals_across_filters_and_pages(
     assert client.get(ENDPOINT, headers={"X-API-Key": bob}).status_code == 404
     client.headers["X-API-Key"] = alice
     unfinished = client.get(ENDPOINT)
-    assert unfinished.status_code == 409 and unfinished.json()["detail"]["code"] == "capture_incomplete"
+    assert (
+        unfinished.status_code == 409
+        and unfinished.json()["detail"]["code"] == "capture_incomplete"
+    )
     store.update_status(job_id="article", status="DONE")
 
     def no_network(*args, **kwargs):
@@ -110,7 +127,8 @@ def test_completed_owned_links_keep_absolute_ordinals_across_filters_and_pages(
 
 @pytest.mark.parametrize("shape", ["list", "anchors", "links"])
 def test_link_navigation_preserves_nonnavigable_positions_and_refuses_unsafe_targets(
-    navigation, shape,
+    navigation,
+    shape,
 ):
     store, client, alice, _ = navigation
     client.headers["X-API-Key"] = alice
@@ -142,8 +160,10 @@ def test_link_navigation_preserves_nonnavigable_positions_and_refuses_unsafe_tar
     assert page.total == len(rows) and [link.index for link in page.links] == list(range(len(rows)))
     assert [link.source for link in page.links[:4]] == ["ocr", "other", "dom", "both"]
     assert [link.target_url for link in page.links[:4]] == [
-        "https://docs.example.org/guide/new?q=1#intro", "https://other.example.org/help",
-        DOCUMENT + "#/settings", DOCUMENT + "#!search",
+        "https://docs.example.org/guide/new?q=1#intro",
+        "https://other.example.org/help",
+        DOCUMENT + "#/settings",
+        DOCUMENT + "#!search",
     ]
     assert all(link.target_url is None for link in page.links[4:])
     assert _page(client, q="secret").total == 0
@@ -163,9 +183,13 @@ def test_link_digest_covers_other_rows_job_identity_and_redirect_base(navigation
     stale = client.get(ENDPOINT, params=params)
     assert stale.status_code == 409 and stale.json()["detail"]["code"] == "stale_links"
     store.write_links(job_id="article", links=rows)
-    store.write_manifest(job_id="article", manifest={
-        "url": REQUESTED, "navigation": {"document_url": "https://new.example.org/"},
-    })
+    store.write_manifest(
+        job_id="article",
+        manifest={
+            "url": REQUESTED,
+            "navigation": {"document_url": "https://new.example.org/"},
+        },
+    )
     stale = client.get(ENDPOINT, params=params)
     assert stale.status_code == 409 and stale.json()["detail"]["code"] == "stale_links"
     assert _page(client).links[0].target_url == "https://new.example.org/first"
@@ -177,15 +201,26 @@ def test_link_digest_covers_other_rows_job_identity_and_redirect_base(navigation
 def test_link_pages_validate_limits_pins_partial_captures_and_bad_artifacts(navigation):
     store, client, alice, _ = navigation
     client.headers["X-API-Key"] = alice
-    paths = _capture(store, [], manifest={
-        "sweep_stats": {"truncated_by_max_steps": True}, "validation_failures": ["missing tile"],
-    })
+    paths = _capture(
+        store,
+        [],
+        manifest={
+            "sweep_stats": {"truncated_by_max_steps": True},
+            "validation_failures": ["missing tile"],
+        },
+    )
     page = _page(client)
     assert page.total == 0 and page.links == [] and page.next_offset is None
     assert page.partial and len(page.warnings) == 2
     for params in (
-        {"offset": -1}, {"limit": 0}, {"limit": 101}, {"q": "  "}, {"q": "x" * 513},
-        {"source": "invalid"}, {"links_sha256": "invalid"}, {"offset": 1},
+        {"offset": -1},
+        {"limit": 0},
+        {"limit": 101},
+        {"q": "  "},
+        {"q": "x" * 513},
+        {"source": "invalid"},
+        {"links_sha256": "invalid"},
+        {"offset": 1},
     ):
         assert client.get(ENDPOINT, params=params).status_code == 422
     paths.links_path.write_text('{"anchors":[null]}', encoding="utf-8")
@@ -196,4 +231,6 @@ def test_link_pages_validate_limits_pins_partial_captures_and_bad_artifacts(navi
     assert "GET /jobs/{id}/navigation" in discovery["endpoints"]["artifacts"]
     verbs = AgentEnvelope.model_json_schema()["properties"]["verb"]["enum"]
     for verb in ("links", "follow"):
-        assert verb in verbs and any(key.startswith(f"mdwb agent {verb} ") for key in discovery["cli"])
+        assert verb in verbs and any(
+            key.startswith(f"mdwb agent {verb} ") for key in discovery["cli"]
+        )

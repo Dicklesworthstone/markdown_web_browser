@@ -223,9 +223,9 @@ def _configure_integration_fixture(monkeypatch, handler):
         monkeypatch.setattr(
             module,
             "load_config",
-            lambda env_path: lambda key, default=None: "fixture-secret"
-            if key == "MDWB_API_KEY"
-            else default,
+            lambda env_path: (
+                lambda key, default=None: "fixture-secret" if key == "MDWB_API_KEY" else default
+            ),
         )
     real_client = httpx.AsyncClient
     transport = httpx.MockTransport(handler)
@@ -256,7 +256,10 @@ async def test_full_integration_artifact_gate(
     def handle(request: httpx.Request) -> httpx.Response:
         requested.append(request.url.path)
         assert request.headers["X-Research-Key"] == "fixture-secret"
-        assert request.headers["User-Agent"] == "mdwb (+https://github.com/Dicklesworthstone/markdown_web_browser)"
+        assert (
+            request.headers["User-Agent"]
+            == "mdwb (+https://github.com/Dicklesworthstone/markdown_web_browser)"
+        )
         name = request.url.path.rsplit("/", 1)[-1]
         if name == missing:
             return httpx.Response(404)

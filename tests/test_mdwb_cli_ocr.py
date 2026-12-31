@@ -36,11 +36,22 @@ def doctor(monkeypatch, tmp_path):
         return mdwb_cli._Check("Browser", True, "skipped")
 
     monkeypatch.setattr(mdwb_cli, "_check_browser", browser)
-    monkeypatch.setattr(mdwb_cli, "_load_env_settings", lambda: mdwb_cli.APISettings(
-        "http://user:secret@127.0.0.1:9", None, tmp_path / "warnings",
-    ))
+    monkeypatch.setattr(
+        mdwb_cli,
+        "_load_env_settings",
+        lambda: mdwb_cli.APISettings(
+            "http://user:secret@127.0.0.1:9",
+            None,
+            tmp_path / "warnings",
+        ),
+    )
 
-    def run(*arguments: str, rendering: dict[str, Any] | None = None, group: tuple[str, ...] = (), **ocr: Any):
+    def run(
+        *arguments: str,
+        rendering: dict[str, Any] | None = None,
+        group: tuple[str, ...] = (),
+        **ocr: Any,
+    ):
         cfg = replace(
             original,
             ocr=replace(original.ocr, **ocr),
@@ -63,18 +74,25 @@ def _program(path: Path, script: str) -> str:
 
 def test_doctor_fails_when_the_engine_is_installed_but_cannot_read(doctor, tmp_path):
     focr = _program(tmp_path / "focr", "[ \"$1\" = --version ] && echo 'focr 0.10.0' || exit 5")
-    result = doctor("--ocr-policy", "focr", "--json", focr_executable=focr, focr_model="unlimited-ocr")
+    result = doctor(
+        "--ocr-policy", "focr", "--json", focr_executable=focr, focr_model="unlimited-ocr"
+    )
     assert result.exit_code == 1, result.output
     report = json.loads(result.stdout)
     assert report["ok"] is False
     assert [(check["name"], check["ok"]) for check in report["checks"]] == [
-        ("Browser", True), ("OCR", False), ("Exports", None), ("Server", None),
+        ("Browser", True),
+        ("OCR", False),
+        ("Exports", None),
+        ("Server", None),
     ]
 
 
 def test_agents_get_the_checks_in_their_usual_envelope(doctor, tmp_path):
     focr = _program(tmp_path / "focr", "[ \"$1\" = --version ] && echo 'focr 0.10.0' || exit 5")
-    result = doctor("--ocr-policy", "focr", group=("agent",), focr_executable=focr, focr_model="unlimited-ocr")
+    result = doctor(
+        "--ocr-policy", "focr", group=("agent",), focr_executable=focr, focr_model="unlimited-ocr"
+    )
     envelope = AgentEnvelope.model_validate_json(result.stdout)
     assert (result.exit_code, envelope.verb, envelope.status) == (1, "doctor", "error")
     assert envelope.diagnostics.error and envelope.diagnostics.error.code == "not_ready"
@@ -87,15 +105,21 @@ def test_agents_get_the_checks_in_their_usual_envelope(doctor, tmp_path):
     envelope = AgentEnvelope.model_validate_json(result.stdout)
     assert (result.exit_code, envelope.status) == (0, "complete"), result.output
     assert {check["name"]: check["ok"] for check in envelope.data["checks"]} == {
-        "Browser": True, "OCR": True, "Exports": None, "Server": None,
+        "Browser": True,
+        "OCR": True,
+        "Exports": None,
+        "Server": None,
     }
 
 
 def test_doctor_names_a_wrong_setting_instead_of_crashing():
     result = subprocess.run(
-        [sys.executable, "-m", "scripts.mdwb_cli", "doctor", "--json"], cwd=REPO,
+        [sys.executable, "-m", "scripts.mdwb_cli", "doctor", "--json"],
+        cwd=REPO,
         env=os.environ | {"MDWB_OCR_BACKEND": "nonsense", "API_BASE_URL": "http://127.0.0.1:9"},
-        capture_output=True, text=True, timeout=60,
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
     assert result.returncode == 1 and "Traceback" not in result.stderr, result.stderr
     [problem, _server] = json.loads(result.stdout)["checks"]
@@ -125,8 +149,11 @@ def test_doctor_sends_a_hosted_engine_a_real_request(doctor):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         result = doctor(
-            server_url=f"http://127.0.0.1:{server.server_port}", api_key="sk-refused",
-            local_url=None, backend="auto", remote_provider=None,
+            server_url=f"http://127.0.0.1:{server.server_port}",
+            api_key="sk-refused",
+            local_url=None,
+            backend="auto",
+            remote_provider=None,
         )
     finally:
         server.shutdown()
@@ -139,9 +166,13 @@ def test_doctor_sends_a_hosted_engine_a_real_request(doctor):
 
 @pytest.mark.parametrize(("version", "mark"), [("0.0.1", "✗"), (None, "-")])
 def test_doctor_reports_an_unusable_exporter_but_not_a_missing_one(doctor, tmp_path, version, mark):
-    executable = "no-such-fmd" if version is None else _program(tmp_path / "fmd", f"echo 'fmd {version}'")
+    executable = (
+        "no-such-fmd" if version is None else _program(tmp_path / "fmd", f"echo 'fmd {version}'")
+    )
     result = doctor(
-        "--ocr-policy", "tesseract", tesseract_executable="no-such-tesseract",
+        "--ocr-policy",
+        "tesseract",
+        tesseract_executable="no-such-tesseract",
         rendering={"executable": executable},
     )
     [line] = [line for line in result.stdout.splitlines() if " Exports " in line]
@@ -158,7 +189,9 @@ def test_settings_and_data_stay_with_the_checkout_when_run_from_elsewhere(monkey
     checkout, elsewhere = tmp_path / "checkout", tmp_path / "elsewhere"
     checkout.mkdir()
     elsewhere.mkdir()
-    (checkout / ".env").write_text("API_BASE_URL=http://from-checkout:1\nRUNS_DB_PATH=data/runs.db\n")
+    (checkout / ".env").write_text(
+        "API_BASE_URL=http://from-checkout:1\nRUNS_DB_PATH=data/runs.db\n"
+    )
     (elsewhere / ".env").write_text("API_BASE_URL=http://another-project:2\n")
     for name in ("API_BASE_URL", "RUNS_DB_PATH", "CACHE_ROOT"):
         monkeypatch.delenv(name, raising=False)

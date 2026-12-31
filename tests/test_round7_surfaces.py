@@ -69,11 +69,18 @@ def test_extract_picks_up_tables_and_code(
 ) -> None:
     store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     monkeypatch.setattr(main_mod, "store", store)
-    store.allocate_run(job_id="abc", url="https://example.com", started_at=datetime.now(timezone.utc))
+    store.allocate_run(
+        job_id="abc", url="https://example.com", started_at=datetime.now(timezone.utc)
+    )
     store.write_manifest(job_id="abc", manifest={"url": "https://example.com"})
-    store.write_links(job_id="abc", links={"anchors": [
-        {"href": "https://a.com", "text": "A", "source": "dom"},
-    ]})
+    store.write_links(
+        job_id="abc",
+        links={
+            "anchors": [
+                {"href": "https://a.com", "text": "A", "source": "dom"},
+            ]
+        },
+    )
     md = (
         "# Title\n\n"
         "| col1 | col2 |\n| --- | --- |\n| a | b |\n| c | d |\n\n"
@@ -525,7 +532,10 @@ def test_cli_credentials_not_sent_outside_api_origin_or_mount(tmp_path: pathlib.
             assert client.timeout.read == 3.0
             inside = client.get("/inside")
             assert inside.json()["authorization"] == "Bearer fixture-key"
-            assert inside.json()["user_agent"] == "mdwb (+https://github.com/Dicklesworthstone/markdown_web_browser)"
+            assert (
+                inside.json()["user_agent"]
+                == "mdwb (+https://github.com/Dicklesworthstone/markdown_web_browser)"
+            )
             assert client.get(first + "/elsewhere").json()["authorization"] is None
             assert client.get(outside).json()["authorization"] is None
             assert client.get("/redirect", follow_redirects=True).json()["authorization"] is None
@@ -556,6 +566,7 @@ def test_cli_shell_hook_keeps_remote_payload_literal(
     assert attack in stdout
     assert not marker.exists(), "Remote event data executed as shell code"
 
+
 def test_agent_table_pages_cite_repeated_cells_through_real_api(secured_cli_api):
     import hashlib
     import io
@@ -569,9 +580,19 @@ def test_agent_table_pages_cite_repeated_cells_through_real_api(secured_cli_api)
     job_id = "cli-fixture"
     png = io.BytesIO()
     Image.new("RGB", (96, 32), "white").save(png, "PNG")
-    tile = TileSlice(index=0, png_bytes=png.getvalue(), sha256=hashlib.sha256(png.getvalue()).hexdigest(),
-                     width=96, height=32, scale=1.0, source_y_offset=0, viewport_y_offset=0,
-                     overlap_px=0, top_overlap_sha256=None, bottom_overlap_sha256=None)
+    tile = TileSlice(
+        index=0,
+        png_bytes=png.getvalue(),
+        sha256=hashlib.sha256(png.getvalue()).hexdigest(),
+        width=96,
+        height=32,
+        scale=1.0,
+        source_y_offset=0,
+        viewport_y_offset=0,
+        overlap_px=0,
+        top_overlap_sha256=None,
+        bottom_overlap_sha256=None,
+    )
     body = "# Receipts\n\n| Region | Paid |\n|---|---|\n| 東京 | €20 |\n| Oslo | €20 |"
     markdown = stitch_markdown([body], [tile], job_id=job_id).markdown
     store.write_tiles(job_id=job_id, tiles=[tile])
@@ -618,9 +639,11 @@ def test_agent_overview_bounds_large_tables_and_continues_at_first_omitted_row(s
         "Region " + "".join(chr(97 + (i // scale) % 26) for scale in (676, 26, 1))
         for i in range(table_rows)
     ]
-    markdown = "| Region | Status |\n|---|---|\n" + "".join(
-        f"| {label} | Reviewed |\n" for label in labels
-    ) + "\n| Single |\n|---|\n| End |\n"
+    markdown = (
+        "| Region | Status |\n|---|---|\n"
+        + "".join(f"| {label} | Reviewed |\n" for label in labels)
+        + "\n| Single |\n|---|\n| End |\n"
+    )
     store.write_markdown(job_id=job, content=markdown, index_sections=False)
     _publish_source_fixture(store, job)
     runner = CliRunner()
@@ -638,7 +661,7 @@ def test_agent_overview_bounds_large_tables_and_continues_at_first_omitted_row(s
     assert (large["total_rows"], large["rows_truncated"], large["next_offset"]) == (4000, True, 3)
     assert (small["total_rows"], small["rows_truncated"], small["next_offset"]) == (1, False, None)
     actions = [shlex.split(command) for command in overview["next_actions"]]
-    resume, = [args for args in actions if "--offset" in args]
+    (resume,) = [args for args in actions if "--offset" in args]
     more = runner.invoke(mdwb_cli.cli, resume[1:])
     assert more.exit_code == 0, more.output
     page = json.loads(more.stdout)
@@ -663,6 +686,7 @@ def test_agent_overview_bounds_large_tables_and_continues_at_first_omitted_row(s
         assert trimmed.json()["tables"][0]["rows"] == [[labels[0], "Reviewed"]]
         assert client.get(endpoint, params={"table_preview_rows": -1}).status_code == 422
 
+
 def test_find_pages_distinguish_captured_occurrences_and_verify_their_tiles(secured_cli_api):
     import hashlib
     import io
@@ -676,19 +700,33 @@ def test_find_pages_distinguish_captured_occurrences_and_verify_their_tiles(secu
     job = "cli-fixture"
     tiles = []
     bodies = []
-    for i, (region, label, amount) in enumerate([("North", "Rate", "$20"), ("South", "RATE", "$45")]):
+    for i, (region, label, amount) in enumerate(
+        [("North", "Rate", "$20"), ("South", "RATE", "$45")]
+    ):
         line = f"{region} {label}: {amount} per month."
         image = Image.new("RGB", (240, 72), "white")
         ImageDraw.Draw(image).text((5, 5), line, fill="black")
         buffer = io.BytesIO()
         image.save(buffer, format="PNG")
         png = buffer.getvalue()
-        tiles.append(TileSlice(
-            index=i, png_bytes=png, sha256=hashlib.sha256(png).hexdigest(), width=240, height=72,
-            scale=1.0, source_y_offset=72*i, viewport_y_offset=72*i, overlap_px=0,
-            top_overlap_sha256=None, bottom_overlap_sha256=None,
-        ))
-        bodies.append(f"# {region}\n\n東京 😀. {line}\n\n[Details](https://example.com/Rate)\n<!-- Rate -->")
+        tiles.append(
+            TileSlice(
+                index=i,
+                png_bytes=png,
+                sha256=hashlib.sha256(png).hexdigest(),
+                width=240,
+                height=72,
+                scale=1.0,
+                source_y_offset=72 * i,
+                viewport_y_offset=72 * i,
+                overlap_px=0,
+                top_overlap_sha256=None,
+                bottom_overlap_sha256=None,
+            )
+        )
+        bodies.append(
+            f"# {region}\n\n東京 😀. {line}\n\n[Details](https://example.com/Rate)\n<!-- Rate -->"
+        )
     markdown = stitch_markdown(bodies, tiles, job_id=job).markdown
     store.write_tiles(job_id=job, tiles=tiles)
     store.write_markdown(job_id=job, content=markdown, index_sections=False)
@@ -701,28 +739,43 @@ def test_find_pages_distinguish_captured_occurrences_and_verify_their_tiles(secu
         assert result.exit_code == code, result.output
         return json.loads(result.stdout)
 
-    search = invoke(["agent", "search", '"rate"', "--job-id", job, "--limit", "1",
-                     "--context-chars", "20", "--api-base", base])
-    single, = search["data"]["matches"]
+    search = invoke(
+        [
+            "agent",
+            "search",
+            '"rate"',
+            "--job-id",
+            job,
+            "--limit",
+            "1",
+            "--context-chars",
+            "20",
+            "--api-base",
+            base,
+        ]
+    )
+    (single,) = search["data"]["matches"]
     digest = single["markdown_sha256"]
-    read, = [args for cmd in search["next_actions"] if (args := shlex.split(cmd))[2] == "read"]
+    (read,) = [args for cmd in search["next_actions"] if (args := shlex.split(cmd))[2] == "read"]
     article = invoke(read[1:])["data"]
     assert article["markdown_sha256"] == digest and article["start_char"] == single["match_start"]
     assert "South" in "".join(span["quote"] for span in article["spans"])
-    action, = [args for cmd in search["next_actions"] if (args := shlex.split(cmd))[2] == "find"]
+    (action,) = [args for cmd in search["next_actions"] if (args := shlex.split(cmd))[2] == "find"]
     assert action[-1] == "rate" and digest in action and base in action
     first = invoke(action[1:])
     more = shlex.split(first["next_actions"][0])[1:]
     second = invoke(more)
     for i, (payload, amount) in enumerate([(first, "$20"), (second, "$45")]):
-        hit, = payload["data"]["matches"]
+        (hit,) = payload["data"]["matches"]
         assert hit["tile_index"] == i and payload["data"]["markdown_sha256"] == digest
-        assert markdown[hit["start_char"]:hit["end_char"]] == hit["quote"]
+        assert markdown[hit["start_char"] : hit["end_char"]] == hit["quote"]
         begin = hit["context_start"]
-        assert markdown[begin:begin + len(hit["context"])] == hit["context"]
+        assert markdown[begin : begin + len(hit["context"])] == hit["context"]
         assert amount in hit["context"] and "https://" not in hit["context"]
-        assert hit["source_line"] == markdown[:hit["start_char"]].count("\n") + 1
-        reading, = [args for cmd in payload["next_actions"] if (args := shlex.split(cmd))[2] == "read"]
+        assert hit["source_line"] == markdown[: hit["start_char"]].count("\n") + 1
+        (reading,) = [
+            args for cmd in payload["next_actions"] if (args := shlex.split(cmd))[2] == "read"
+        ]
         page = invoke(reading[1:])["data"]
         assert page["start_char"] == hit["start_char"] and page["markdown_sha256"] == digest
         first_span = page["spans"][0]
@@ -739,7 +792,9 @@ def test_find_pages_distinguish_captured_occurrences_and_verify_their_tiles(secu
         other, _ = create_api_key(session, "other", owner="peer")
     with httpx.Client(base_url=base, headers={"X-CLI-Test-Key": key}) as client:
         assert client.post(f"/jobs/{job}/find", json={"query": "  "}).status_code == 422
-        denied = client.post(f"/jobs/{job}/find", json={"query": "rate"}, headers={"X-CLI-Test-Key": other})
+        denied = client.post(
+            f"/jobs/{job}/find", json={"query": "rate"}, headers={"X-CLI-Test-Key": other}
+        )
         assert denied.status_code == 404
     store.write_markdown(job_id=job, content=markdown + "\nNew revision.", index_sections=False)
     _publish_source_fixture(store, job)
@@ -752,13 +807,17 @@ def test_find_preserves_unmarked_literal_offsets_and_excludes_hidden_ranges():
 
     markdown = "😀 a.b\r\n[visible](https://example.org/a.b) <!-- a.b --> a.b axb a.b\r\n"
     markdown += "## Links Appendix\r\n<!-- links-appendix: 1 -->\r\na.b"
+
     def find(query, **kwargs):
-        return find_occurrences(markdown, job_id="j", url="u", request=FindRequest(query=query, **kwargs))
+        return find_occurrences(
+            markdown, job_id="j", url="u", request=FindRequest(query=query, **kwargs)
+        )
 
     page = find("a.b", context_chars=0, limit=2)
     assert all(hit.quote == hit.context == "a.b" and hit.tile_index is None for hit in page.matches)
     assert [(hit.start_char, hit.source_line) for hit in page.matches] == [
-        (markdown.index("a.b"), 1), (markdown.index("a.b axb"), 2),
+        (markdown.index("a.b"), 1),
+        (markdown.index("a.b axb"), 2),
     ]
     assert page.next_start_char == markdown.index("a.b\r\n##")
     assert find("a.b", start_char=page.next_start_char).next_start_char is None
@@ -772,29 +831,38 @@ def test_find_takes_text_as_readers_see_it_and_code_as_it_is():
     from app.schemas import FindRequest
 
     markdown = (
-        r"Call open\_gate() \[1\] &#60;now&gt; at https&#58;//a.example/x." "\n\n"
+        r"Call open\_gate() \[1\] &#60;now&gt; at https&#58;//a.example/x."
+        "\n\n"
         "```\nopen_gate()  # [1]\nopen\\_gate()\n```\n\nIn `a\\_b` the sign stays.\r\n"
         "Then the harbor \nopens.\n\nThe pilot leaves."
     )
 
     def find(query, **kwargs):
-        page = find_occurrences(markdown, job_id="j", url="u", request=FindRequest(query=query, **kwargs))
-        assert all(markdown[hit.start_char:hit.end_char] == hit.quote for hit in page.matches)
+        page = find_occurrences(
+            markdown, job_id="j", url="u", request=FindRequest(query=query, **kwargs)
+        )
+        assert all(markdown[hit.start_char : hit.end_char] == hit.quote for hit in page.matches)
         return [hit.quote for hit in page.matches]
 
     # In code, a backslash belongs to the text.
     assert find("open_gate()") == [r"open\_gate()", "open_gate()"]
     assert find(r"open\_gate()") == [r"open\_gate()", r"open\_gate()"]
     assert find("[1]") == [r"\[1\]", "[1]"]
-    assert find("<now>") == ["&#60;now&gt;"] and find("https://a.example") == ["https&#58;//a.example"]
+    assert find("<now>") == ["&#60;now&gt;"] and find("https://a.example") == [
+        "https&#58;//a.example"
+    ]
     assert find("a_b") == [] and find(r"a\_b") == [r"a\_b"]
     # A line break looks like a space, except in code. A new paragraph doesn't.
     assert find("sign stays. Then the harbor opens.") == ["sign stays.\r\nThen the harbor \nopens."]
     assert find("harbor\nopens") == ["harbor \nopens"] and find("[1] open") == []
     assert find("opens. The pilot") == [] and find("opens.\n\nThe pilot") == ["opens.\n\nThe pilot"]
     # From the Markdown for readers, with the links and the code that are written there.
-    assert find(r"Call `open_gate()` [\[1\]](https://a.example/(n)#1)") == [r"Call open\_gate() \[1\]"]
-    assert find("CALL OPEN_GATE()", case_sensitive=True) == [] and len(find("CALL OPEN_GATE()")) == 1
+    assert find(r"Call `open_gate()` [\[1\]](https://a.example/(n)#1)") == [
+        r"Call open\_gate() \[1\]"
+    ]
+    assert (
+        find("CALL OPEN_GATE()", case_sensitive=True) == [] and len(find("CALL OPEN_GATE()")) == 1
+    )
 
 
 def test_find_distinguishes_literal_markers_from_retained_tiles_in_code():
@@ -803,23 +871,45 @@ def test_find_distinguishes_literal_markers_from_retained_tiles_in_code():
     from app.schemas import FindRequest
 
     sources = {(i, str(i) * 64) for i in range(3)}
+
     def marker(index, digit):
         return f"<!-- source: tile_{index}, sha256={digit * 64} -->"
 
-    markdown = "\r\n".join([
-        marker(0, "0"), "```html", marker(1, "f"), "literal example",
-        marker(1, "1"), "unconfirmed quote", "```", "still uncertain",
-        marker(2, "2"), "resumed attribution",
-    ])
-    for query, tile in [(marker(1, "f"), 0), ("literal example", 0),
-                        ("unconfirmed quote", None), ("still uncertain", None), ("resumed attribution", 2)]:
+    markdown = "\r\n".join(
+        [
+            marker(0, "0"),
+            "```html",
+            marker(1, "f"),
+            "literal example",
+            marker(1, "1"),
+            "unconfirmed quote",
+            "```",
+            "still uncertain",
+            marker(2, "2"),
+            "resumed attribution",
+        ]
+    )
+    for query, tile in [
+        (marker(1, "f"), 0),
+        ("literal example", 0),
+        ("unconfirmed quote", None),
+        ("still uncertain", None),
+        ("resumed attribution", 2),
+    ]:
         result = find_occurrences(
-            markdown, job_id="j", url="u", known_sources=sources, request=FindRequest(query=query),
+            markdown,
+            job_id="j",
+            url="u",
+            known_sources=sources,
+            request=FindRequest(query=query),
         )
-        hit, = result.matches
+        (hit,) = result.matches
         assert hit.tile_index == tile and hit.start_char == markdown.index(query)
         if tile is not None:
-            assert _locate_span(markdown, query, start_char=hit.start_char, known_sources=sources)[1] == tile
+            assert (
+                _locate_span(markdown, query, start_char=hit.start_char, known_sources=sources)[1]
+                == tile
+            )
 
 
 def test_agent_reads_complete_revision_in_bounded_pages_over_http(secured_cli_api):
@@ -830,7 +920,9 @@ def test_agent_reads_complete_revision_in_bounded_pages_over_http(secured_cli_ap
     prefix = "# Pricing report\r\n東京 😀\r\n"
     labels = [f"[item {index}]" for index in range(90)]
     links = "".join(f"{label}(https://example.org/private/{i}) " for i, label in enumerate(labels))
-    paragraphs = "".join(f"\r\nLine {i} describes prices, units, and availability." for i in range(160))
+    paragraphs = "".join(
+        f"\r\nLine {i} describes prices, units, and availability." for i in range(160)
+    )
     literal = "\r\n```html\r\n<!-- visible example -->\r\n```\r\n"
     markdown = prefix + links + "<!-- internal -->" + paragraphs + literal
     markdown += "## Links Appendix\r\n<!-- links-appendix: 1 -->\r\nGenerated-only content."
@@ -840,6 +932,7 @@ def test_agent_reads_complete_revision_in_bounded_pages_over_http(secured_cli_ap
     _publish_source_fixture(store, job)
 
     runner = CliRunner()
+
     def invoke(args, exit_code=0):
         result = runner.invoke(mdwb_cli.cli, args)
         assert result.exit_code == exit_code, result.output
@@ -850,7 +943,7 @@ def test_agent_reads_complete_revision_in_bounded_pages_over_http(secured_cli_ap
     page = watched["data"]["reading_page"]
     assert len(page["spans"]) == 64
     pages = [page]
-    read, = [args for cmd in watched["next_actions"] if (args := shlex.split(cmd))[2] == "read"]
+    (read,) = [args for cmd in watched["next_actions"] if (args := shlex.split(cmd))[2] == "read"]
     while read:
         assert base in read and digest in read
         result = invoke(read[1:])
@@ -864,7 +957,7 @@ def test_agent_reads_complete_revision_in_bounded_pages_over_http(secured_cli_ap
         assert page["markdown_sha256"] == digest and page["source_chars"] == len(markdown)
         assert sum(len(span["quote"]) for span in page["spans"]) <= 4000
         for span in page["spans"]:
-            assert markdown[span["start_char"]:span["end_char"]] == span["quote"]
+            assert markdown[span["start_char"] : span["end_char"]] == span["quote"]
             assert span["source_line"] == 1 + markdown.count("\n", 0, span["start_char"])
             assert span["tile_index"] is None
     assert "".join(span["quote"] for page in pages for span in page["spans"]) == visible
@@ -877,23 +970,39 @@ def test_agent_reads_complete_revision_in_bounded_pages_over_http(secured_cli_ap
         page = client.post(endpoint, json={"start_char": mid, "max_chars": 2}).json()
         assert page["spans"][0]["start_char"] == markdown.index(") ", mid) + 1
         assert client.post(endpoint, json={"start_char": len(markdown)}).json()["spans"] == []
-        assert client.post(endpoint, json={"start_char": markdown.index("Generated-only")}).json()["spans"] == []
+        assert (
+            client.post(endpoint, json={"start_char": markdown.index("Generated-only")}).json()[
+                "spans"
+            ]
+            == []
+        )
         assert client.post(endpoint, json={"max_chars": 8193}).status_code == 422
-        assert client.post(endpoint, json={}, headers={"X-CLI-Test-Key": peer_key}).status_code == 404
+        assert (
+            client.post(endpoint, json={}, headers={"X-CLI-Test-Key": peer_key}).status_code == 404
+        )
         store.write_manifest(job_id=job, manifest={"sweep_stats": {"truncated_by_max_steps": True}})
         _publish_source_fixture(store, job)
         incomplete = invoke(["agent", "read", job, "--api-base", base], exit_code=2)
         assert incomplete["data"]["partial"] and incomplete["warnings"]
         store.write_markdown(job_id=job, content=markdown + "\nRevision two.", index_sections=False)
         _publish_source_fixture(store, job)
-        stale = invoke(["agent", "read", job, "--markdown-sha256", digest, "--api-base", base], exit_code=1)
+        stale = invoke(
+            ["agent", "read", job, "--markdown-sha256", digest, "--api-base", base], exit_code=1
+        )
         assert stale["diagnostics"]["error"]["code"] == "stale_capture"
         pending = "reader-pending"
         token = AUTH_CONTEXT.set(authenticate(key, store, main_mod.settings))
         try:
             claim_resource(store, f"job:{pending}")
-            store.allocate_run(job_id=pending, url="https://example.org/pending", started_at=datetime.now(timezone.utc))
+            store.allocate_run(
+                job_id=pending,
+                url="https://example.org/pending",
+                started_at=datetime.now(timezone.utc),
+            )
         finally:
             AUTH_CONTEXT.reset(token)
         response = client.post(f"/jobs/{pending}/read", json={})
-        assert response.status_code == 409 and response.json()["detail"]["code"] == "capture_incomplete"
+        assert (
+            response.status_code == 409
+            and response.json()["detail"]["code"] == "capture_incomplete"
+        )

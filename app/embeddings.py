@@ -82,7 +82,8 @@ def _validate_source(source: EmbeddingSource | None) -> None:
         if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
             raise ValueError("Embedding source requires lowercase SHA256 digests")
     if (
-        type(source.start_char) is not int or type(source.end_char) is not int
+        type(source.start_char) is not int
+        or type(source.end_char) is not int
         or not 0 <= source.start_char < source.end_char
     ):
         raise ValueError("Embedding source offsets must delimit a nonempty Markdown section")
@@ -149,7 +150,9 @@ def _validate_top_k(top_k: int) -> None:
         raise ValueError(f"top_k must be a positive integer; got {top_k!r}")
 
 
-def _validate_finite_nonzero(vector: Sequence[float], *, expected_dim: int | None = None) -> list[float]:
+def _validate_finite_nonzero(
+    vector: Sequence[float], *, expected_dim: int | None = None
+) -> list[float]:
     length = len(vector)
     if expected_dim is not None and length != expected_dim:
         raise ValueError(f"Expected embedding length {expected_dim}, received {length}")
@@ -257,7 +260,9 @@ def upsert_embeddings(
 
     bound_sources = [section.source for section in ordered_sections if section.source is not None]
     if len({(source.markdown_sha256, source.embedding_space) for source in bound_sources}) > 1:
-        raise ValueError("A bound embedding batch must use one Markdown revision and embedding space")
+        raise ValueError(
+            "A bound embedding batch must use one Markdown revision and embedding space"
+        )
 
     connection = session.connection()
     if commit:
@@ -269,12 +274,12 @@ def upsert_embeddings(
         if bound_sources:
             stored_spaces = connection.exec_driver_sql(
                 "SELECT DISTINCT embedding_space FROM section_embedding_sources "
-                "WHERE run_id = :run_id", {"run_id": run_id},
+                "WHERE run_id = :run_id",
+                {"run_id": run_id},
             ).fetchall()
             if any(row[0] != bound_sources[0].embedding_space for row in stored_spaces):
                 raise ValueError(
-                    f"Incompatible embedding space for run {run_id!r}; "
-                    "use replace=True to rebuild"
+                    f"Incompatible embedding space for run {run_id!r}; use replace=True to rebuild"
                 )
         existing_spaces = connection.exec_driver_sql(
             "SELECT DISTINCT model, dim FROM section_embedding_meta WHERE run_id = :run_id",
@@ -346,9 +351,11 @@ def upsert_embeddings(
                 "(:run_id, :section_id, :markdown_sha256, :start_char, :end_char, "
                 ":text_sha256, :embedding_space)",
                 {
-                    "run_id": run_id, "section_id": section.section_id,
+                    "run_id": run_id,
+                    "section_id": section.section_id,
                     "markdown_sha256": source.markdown_sha256,
-                    "start_char": source.start_char, "end_char": source.end_char,
+                    "start_char": source.start_char,
+                    "end_char": source.end_char,
                     "text_sha256": source.text_sha256,
                     "embedding_space": source.embedding_space,
                 },
@@ -453,15 +460,21 @@ def search_embeddings(
             for row in rows.mappings():
                 source = source_bindings.get(str(row["section_id"]))
                 if row["markdown_sha256"] is None:
-                    raise EmbeddingIndexConflict("Saved embeddings lack a source binding." + remediation)
+                    raise EmbeddingIndexConflict(
+                        "Saved embeddings lack a source binding." + remediation
+                    )
                 if source is None:
-                    raise EmbeddingIndexConflict("Saved embedding sections are stale." + remediation)
+                    raise EmbeddingIndexConflict(
+                        "Saved embedding sections are stale." + remediation
+                    )
                 if (
-                    row["model"] != model or row["dim"] != len(query_vector)
+                    row["model"] != model
+                    or row["dim"] != len(query_vector)
                     or row["embedding_space"] != source.embedding_space
                 ):
                     raise EmbeddingIndexConflict(
-                        "Saved embeddings use a different model, dimension or embedding space." + remediation
+                        "Saved embeddings use a different model, dimension or embedding space."
+                        + remediation
                     )
                 if (
                     row["markdown_sha256"] != source.markdown_sha256
@@ -718,7 +731,10 @@ def search_embeddings_across_runs(
 
 
 def iter_retrieval_embeddings(
-    *, session: Session, run_id: str, query_vector: Sequence[float],
+    *,
+    session: Session,
+    run_id: str,
+    query_vector: Sequence[float],
 ) -> Iterator[dict[str, Any]]:
     """Stream one authorized run's scores and source bindings, without truncation.
 

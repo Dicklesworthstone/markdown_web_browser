@@ -295,7 +295,9 @@ def test_store_embeddings_empty_sections(
     try:
         assert client.post("/jobs/abc/embeddings/store", json={}).status_code == 404
         paths = store.allocate_run(
-            job_id="abc", url="https://example.com", started_at=datetime.now(timezone.utc),
+            job_id="abc",
+            url="https://example.com",
+            started_at=datetime.now(timezone.utc),
         )
         paths.markdown_path.write_text("", encoding="utf-8")
         r = client.post("/jobs/abc/embeddings/store", json={"model": "hash-bucket-v1"})

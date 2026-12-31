@@ -79,14 +79,20 @@ def _base_url(settings: OCRSettings, backend_mode: str) -> str:
     try:
         parsed = urlsplit(base)
         valid = (
-            parsed.scheme in {"http", "https"} and parsed.hostname
-            and parsed.username is None and parsed.password is None and not parsed.query and not parsed.fragment
+            parsed.scheme in {"http", "https"}
+            and parsed.hostname
+            and parsed.username is None
+            and parsed.password is None
+            and not parsed.query
+            and not parsed.fragment
         )
         _ = parsed.port
     except (TypeError, ValueError):
         valid = False
     if not valid:
-        raise RemoteOCRError("Native OCR base URL must be HTTP(S), without credentials, query, or fragment")
+        raise RemoteOCRError(
+            "Native OCR base URL must be HTTP(S), without credentials, query, or fragment"
+        )
     return base.rstrip("/")
 
 
@@ -110,17 +116,22 @@ def _protocol_headers(backend_mode: str) -> dict[str, str]:
 def remote_headers(*, settings: OCRSettings, backend_mode: str) -> dict[str, str]:
     _, key, _ = _provider(settings, backend_mode)
     if (
-        not isinstance(key, str) or not key.strip()
+        not isinstance(key, str)
+        or not key.strip()
         or any(ord(character) < 32 or ord(character) > 126 for character in key)
     ):
         variable = {
-            "openai-responses": "OPENAI_API_KEY", "anthropic-messages": "ANTHROPIC_API_KEY",
+            "openai-responses": "OPENAI_API_KEY",
+            "anthropic-messages": "ANTHROPIC_API_KEY",
             "gemini-interactions": "GEMINI_API_KEY",
         }[backend_mode]
         raise RemoteOCRError(f"Missing or invalid API key for {backend_mode}; configure {variable}")
     headers = {
-        "User-Agent": USER_AGENT, "Accept": "application/json", "Content-Type": "application/json",
-        "Accept-Encoding": "identity", **_protocol_headers(backend_mode),
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Accept-Encoding": "identity",
+        **_protocol_headers(backend_mode),
     }
     if backend_mode == "openai-responses":
         headers["Authorization"] = f"Bearer {key.strip()}"
@@ -185,10 +196,15 @@ def _payload(tile_bytes: bytes, model: str, settings: OCRSettings, backend_mode:
     if backend_mode == "openai-responses":
         body = {
             "model": model,
-            "input": [{"role": "user", "content": [
-                {"type": "input_text", "text": OCR_PROMPT},
-                {"type": "input_image", "image_url": f"data:image/png;base64,{encoded}"},
-            ]}],
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": OCR_PROMPT},
+                        {"type": "input_image", "image_url": f"data:image/png;base64,{encoded}"},
+                    ],
+                }
+            ],
             "store": False,
             "reasoning": {"effort": remote.reasoning_effort},
             "max_output_tokens": remote.max_output_tokens,
@@ -196,10 +212,22 @@ def _payload(tile_bytes: bytes, model: str, settings: OCRSettings, backend_mode:
     elif backend_mode == "anthropic-messages":
         body = {
             "model": model,
-            "messages": [{"role": "user", "content": [
-                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": encoded}},
-                {"type": "text", "text": OCR_PROMPT},
-            ]}],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": encoded,
+                            },
+                        },
+                        {"type": "text", "text": OCR_PROMPT},
+                    ],
+                }
+            ],
             "max_tokens": remote.max_output_tokens,
             "output_config": {"effort": remote.reasoning_effort},
         }
@@ -216,13 +244,17 @@ def _payload(tile_bytes: bytes, model: str, settings: OCRSettings, backend_mode:
                 "max_output_tokens": remote.max_output_tokens,
             },
         }
-    payload = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    payload = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode(
+        "utf-8"
+    )
     if len(payload) > limit:
         raise RemoteOCRError("Native OCR request exceeds the configured byte limit")
     return payload
 
 
-def remote_request_identity(*, model: str, settings: OCRSettings, backend_mode: str) -> dict[str, Any]:
+def remote_request_identity(
+    *, model: str, settings: OCRSettings, backend_mode: str
+) -> dict[str, Any]:
     """Describe effective request semantics for hashing, without provider credentials.
 
     The caller binds the actual PNG digest separately. Using the same payload
@@ -233,7 +265,9 @@ def remote_request_identity(*, model: str, settings: OCRSettings, backend_mode: 
         "payload": json.loads(_payload(b"\x89PNG\r\n\x1a\n", model, settings, backend_mode)),
         "protocol_headers": _protocol_headers(backend_mode),
         "transport": settings.remote.transport,
-        "runtime_binary": settings.remote.runtime_binary if settings.remote.transport == "asupersync" else None,
+        "runtime_binary": settings.remote.runtime_binary
+        if settings.remote.transport == "asupersync"
+        else None,
     }
 
 
@@ -255,7 +289,8 @@ def _extract_markdown(payload: dict[str, Any], backend_mode: str) -> str:
             if item.get("type") == "reasoning":
                 continue
             if (
-                item.get("type") != "message" or item.get("role") != "assistant"
+                item.get("type") != "message"
+                or item.get("role") != "assistant"
                 or item.get("status", "completed") != "completed"
             ):
                 raise RemoteOCRError("OpenAI OCR response contains unexpected or incomplete output")
@@ -303,13 +338,17 @@ def _usage(payload: dict[str, Any], backend_mode: str) -> dict[str, int]:
     values: dict[str, object] = {}
     if backend_mode == "gemini-interactions":
         for source, target in (
-            ("total_input_tokens", "input_tokens"), ("total_output_tokens", "output_tokens"),
-            ("total_thought_tokens", "reasoning_tokens"), ("total_cached_tokens", "cached_input_tokens"),
+            ("total_input_tokens", "input_tokens"),
+            ("total_output_tokens", "output_tokens"),
+            ("total_thought_tokens", "reasoning_tokens"),
+            ("total_cached_tokens", "cached_input_tokens"),
             ("total_tokens", "total_tokens"),
         ):
             values[target] = raw.get(source)
     else:
-        values.update({name: raw.get(name) for name in ("input_tokens", "output_tokens", "total_tokens")})
+        values.update(
+            {name: raw.get(name) for name in ("input_tokens", "output_tokens", "total_tokens")}
+        )
         if backend_mode == "openai-responses":
             inputs, outputs = raw.get("input_tokens_details"), raw.get("output_tokens_details")
             if isinstance(inputs, dict):
@@ -360,8 +399,11 @@ def _invalid_json_constant(value: str) -> None:
 
 
 async def send_with_cleanup(
-    client: httpx.AsyncClient, request: httpx.Request, *,
-    capacity_lease: CapacityLease | None = None, **options: Any,
+    client: httpx.AsyncClient,
+    request: httpx.Request,
+    *,
+    capacity_lease: CapacityLease | None = None,
+    **options: Any,
 ) -> httpx.Response:
     """Cancel a request once and drain its cleanup before releasing admission.
 
@@ -416,18 +458,27 @@ async def submit_remote_tile(
             # Construct the request directly so injected client defaults cannot
             # attach another provider's auth, cookies, or generic olmOCR key.
             request = httpx.Request(
-                "POST", endpoint, headers=headers, content=payload,
+                "POST",
+                endpoint,
+                headers=headers,
+                content=payload,
                 extensions={"timeout": timeout.as_dict()},
             )
             waiting = time.perf_counter()
-            async with async_capacity_slot(capacity) if capacity is not None else nullcontext() as lease:
+            async with (
+                async_capacity_slot(capacity) if capacity is not None else nullcontext() as lease
+            ):
                 waiting_s += time.perf_counter() - waiting
                 # Capacity wait is not a provider timeout or a latency signal
                 # for the per-capture concurrency controller.
                 async with asyncio.timeout(settings.remote.timeout_s):
                     response = await send_with_cleanup(
-                        client, request, capacity_lease=lease,
-                        stream=True, follow_redirects=False, auth=None,
+                        client,
+                        request,
+                        capacity_lease=lease,
+                        stream=True,
+                        follow_redirects=False,
+                        auth=None,
                     )
                     try:
                         status = response.status_code
@@ -436,20 +487,26 @@ async def submit_remote_tile(
                             try:
                                 document = json.loads(raw, parse_constant=_invalid_json_constant)
                             except (ValueError, UnicodeDecodeError):
-                                raise RemoteOCRError("Native OCR provider returned invalid JSON") from None
+                                raise RemoteOCRError(
+                                    "Native OCR provider returned invalid JSON"
+                                ) from None
                             if not isinstance(document, dict):
                                 raise RemoteOCRError("Native OCR response must be a JSON object")
                             markdown = _extract_markdown(document, backend_mode)
                             served = document.get("model")
                             request_id = (
-                                response.headers.get("x-request-id") or response.headers.get("request-id")
-                                or response.headers.get("x-goog-request-id") or document.get("id")
+                                response.headers.get("x-request-id")
+                                or response.headers.get("request-id")
+                                or response.headers.get("x-goog-request-id")
+                                or document.get("id")
                             )
                             return RemoteOCRResponse(
                                 markdown=markdown,
                                 requested_model=model,
                                 served_model=served if isinstance(served, str) and served else None,
-                                request_id=request_id if isinstance(request_id, str) and request_id else None,
+                                request_id=request_id
+                                if isinstance(request_id, str) and request_id
+                                else None,
                                 status_code=status,
                                 payload_bytes=len(payload),
                                 latency_ms=int((time.perf_counter() - started - waiting_s) * 1000),
@@ -465,9 +522,15 @@ async def submit_remote_tile(
             raise
         except (httpx.TransportError, TimeoutError):
             if attempt == MAX_ATTEMPTS:
-                raise RemoteOCRError("Native OCR transport failed after bounded retries", attempts=attempt) from None
+                raise RemoteOCRError(
+                    "Native OCR transport failed after bounded retries", attempts=attempt
+                ) from None
         else:
-            if status is None or (status not in {408, 429} and not 500 <= status < 600) or attempt == MAX_ATTEMPTS:
+            if (
+                status is None
+                or (status not in {408, 429} and not 500 <= status < 600)
+                or attempt == MAX_ATTEMPTS
+            ):
                 raise RemoteOCRError(
                     f"{backend_mode} returned HTTP {status}", status_code=status, attempts=attempt
                 )

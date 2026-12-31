@@ -98,7 +98,9 @@ def _json_bounds(value: Any) -> None:
         item, depth = pending.pop()
         count += 1
         if depth > _MAX_JSON_DEPTH or count > _MAX_JSON_NODES:
-            raise ProfileError("too_large", "Storage state exceeds the supported nesting or entry limit")
+            raise ProfileError(
+                "too_large", "Storage state exceeds the supported nesting or entry limit"
+            )
         if isinstance(item, dict):
             if not all(isinstance(key, str) for key in item):
                 _invalid()
@@ -133,7 +135,8 @@ def _indexed_db(databases: Any) -> None:
             _invalid()
         for store in _array(database["stores"], 256):
             store = _object(
-                store, {"name", "autoIncrement", "records", "indexes"},
+                store,
+                {"name", "autoIncrement", "records", "indexes"},
                 {"keyPath", "keyPathArray"},
             )
             _string(store["name"])
@@ -146,7 +149,9 @@ def _indexed_db(databases: Any) -> None:
                 if "key" in record and "keyEncoded" in record:
                     _invalid()
             for index in _array(store["indexes"], 256):
-                index = _object(index, {"name", "multiEntry", "unique"}, {"keyPath", "keyPathArray"})
+                index = _object(
+                    index, {"name", "multiEntry", "unique"}, {"keyPath", "keyPathArray"}
+                )
                 _string(index["name"])
                 _boolean(index["multiEntry"])
                 _boolean(index["unique"])
@@ -157,7 +162,9 @@ def _state_bytes(state: Any) -> bytes:
     _json_bounds(state)
     try:
         encoded = bytearray()
-        for part in json.JSONEncoder(sort_keys=True, separators=(",", ":"), allow_nan=False).iterencode(state):
+        for part in json.JSONEncoder(
+            sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).iterencode(state):
             encoded.extend(part.encode("utf-8"))
             if len(encoded) > MAX_PROFILE_STATE_BYTES:
                 raise ProfileError("too_large", "Storage state exceeds the 2 MiB limit")
@@ -170,12 +177,15 @@ def _state_bytes(state: Any) -> bytes:
         _invalid("Passkey state is not supported; use cookies, local storage, and IndexedDB")
     for cookie in _array(state.get("cookies", []), 4096):
         cookie = _object(
-            cookie, {"name", "value", "domain", "path", "expires", "httpOnly", "secure", "sameSite"},
+            cookie,
+            {"name", "value", "domain", "path", "expires", "httpOnly", "secure", "sameSite"},
             {"partitionKey", "_crHasCrossSiteAncestor"},
         )
         for key in ("name", "value", "domain", "path"):
             _string(cookie[key])
-        if not cookie["domain"] or any(char.isspace() or char in "/\\@?#\x00" for char in cookie["domain"]):
+        if not cookie["domain"] or any(
+            char.isspace() or char in "/\\@?#\x00" for char in cookie["domain"]
+        ):
             _invalid("Cookie domains must be hostnames")
         if not cookie["path"].startswith("/") or "\x00" in cookie["path"]:
             _invalid("Cookie paths must start with a slash")
@@ -197,12 +207,18 @@ def _state_bytes(state: Any) -> bytes:
         try:
             url = urlsplit(origin["origin"])
             if (
-                url.scheme not in ("http", "https") or not url.hostname
-                or url.username is not None or url.password is not None
-                or url.path or url.query or url.fragment
+                url.scheme not in ("http", "https")
+                or not url.hostname
+                or url.username is not None
+                or url.password is not None
+                or url.path
+                or url.query
+                or url.fragment
                 or any(char.isspace() or ord(char) < 32 for char in origin["origin"])
             ):
-                _invalid("Storage origins must be HTTP or HTTPS origins without paths or credentials")
+                _invalid(
+                    "Storage origins must be HTTP or HTTPS origins without paths or credentials"
+                )
             _ = url.port
         except ValueError:
             _invalid("Storage origins must be HTTP or HTTPS origins without paths or credentials")
@@ -224,10 +240,14 @@ def profile_state_path(base: Path, profile_id: str, *, owner: str | None = None)
         raise ProfileError("invalid_profile", "Invalid profile identifier") from None
     root = Path(base).resolve()
     resolved_owner = owner if owner is not None else current_owner()
-    namespace = hashlib.sha256(resolved_owner.encode()).hexdigest() if resolved_owner else "anonymous"
+    namespace = (
+        hashlib.sha256(resolved_owner.encode()).hexdigest() if resolved_owner else "anonymous"
+    )
     target = root / namespace / safe / "storage_state.json"
     if target.resolve() != target:
-        raise ProfileError("invalid_profile", "Profile storage path escapes its assigned owner or profile")
+        raise ProfileError(
+            "invalid_profile", "Profile storage path escapes its assigned owner or profile"
+        )
     return target
 
 
@@ -250,9 +270,11 @@ def _read(path: Path, profile_id: str, owner: str | None) -> ProfileSnapshot:
         encoded = _state_bytes(state)
         revision = hashlib.sha256(encoded).hexdigest()
         metadata = ProfileMetadata(
-            id=profile_id, revision=revision,
+            id=profile_id,
+            revision=revision,
             updated_at=datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat(),
-            cookie_count=len(state.get("cookies", [])), origin_count=len(state.get("origins", [])),
+            cookie_count=len(state.get("cookies", [])),
+            origin_count=len(state.get("origins", [])),
         )
         return ProfileSnapshot(profile_id, owner, revision, metadata, encoded)
     except FileNotFoundError:
@@ -264,7 +286,9 @@ def _read(path: Path, profile_id: str, owner: str | None) -> ProfileSnapshot:
 def read_profile(base: Path, profile_id: str, *, owner: str | None = None) -> ProfileSnapshot:
     """Read one complete atomic revision; an absent profile is an empty snapshot."""
     resolved_owner = owner if owner is not None else current_owner()
-    return _read(profile_state_path(base, profile_id, owner=resolved_owner), profile_id, resolved_owner)
+    return _read(
+        profile_state_path(base, profile_id, owner=resolved_owner), profile_id, resolved_owner
+    )
 
 
 def profile_metadata(base: Path, profile_id: str, *, owner: str | None = None) -> ProfileMetadata:
@@ -303,7 +327,9 @@ def _profile_lock(path: Path) -> Generator[None]:
         path.parent.mkdir(exist_ok=True, mode=0o700)
         lock_path = path.parent / ".profile.lock"
         if lock_path.resolve() != lock_path or path.resolve() != path:
-            raise ProfileError("invalid_profile", "Profile storage path escapes its assigned owner or profile")
+            raise ProfileError(
+                "invalid_profile", "Profile storage path escapes its assigned owner or profile"
+            )
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
         with os.fdopen(os.open(lock_path, flags, 0o600), "a+b") as handle:
             info = os.fstat(handle.fileno())
@@ -328,12 +354,17 @@ def _profile_lock(path: Path) -> Generator[None]:
 
 
 def import_profile(
-    base: Path, profile_id: str, storage_state: Any, *, expected_revision: str | None,
+    base: Path,
+    profile_id: str,
+    storage_state: Any,
+    *,
+    expected_revision: str | None,
     owner: str | None = None,
 ) -> ProfileMetadata:
     """Create with a null revision or replace precisely the revision reviewed."""
     if expected_revision is not None and (
-        not isinstance(expected_revision, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_revision)
+        not isinstance(expected_revision, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", expected_revision)
     ):
         raise ProfileError("invalid_state", "Expected revision must be a SHA-256 revision or null")
     encoded = _state_bytes(storage_state)
@@ -344,8 +375,12 @@ def import_profile(
         path = profile_state_path(base, profile_id, owner=resolved_owner)
         previous = _read(path, profile_id, resolved_owner)
         if previous.revision != expected_revision:
-            raise ProfileError("conflict", "Profile changed; reload its metadata before replacing it")
-        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".storage-state-", delete=False) as handle:
+            raise ProfileError(
+                "conflict", "Profile changed; reload its metadata before replacing it"
+            )
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=".storage-state-", delete=False
+        ) as handle:
             os.fchmod(handle.fileno(), 0o600)
             handle.write(encoded)
             handle.flush()
@@ -367,8 +402,11 @@ def publish_profile(base: Path, snapshot: ProfileSnapshot, storage_state: Any) -
     """Refresh a capture's input revision without clobbering a newer session."""
     try:
         import_profile(
-            base, snapshot.profile_id, storage_state,
-            expected_revision=snapshot.revision, owner=snapshot.owner,
+            base,
+            snapshot.profile_id,
+            storage_state,
+            expected_revision=snapshot.revision,
+            owner=snapshot.owner,
         )
     except ProfileError as exc:
         if exc.code == "conflict":

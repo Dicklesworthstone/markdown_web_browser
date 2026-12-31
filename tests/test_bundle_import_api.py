@@ -28,7 +28,9 @@ def api(tmp_path, monkeypatch, portable_capture):
     store = Store(StorageConfig(tmp_path / "api-cache", tmp_path / "api.db"))
     monkeypatch.setattr(main, "store", store)
     monkeypatch.setattr(main, "JOB_MANAGER", JobManager(store=store))
-    monkeypatch.setattr(main, "settings", replace(main.settings, REQUIRE_API_KEY=True, API_KEY_HEADER="X-API-Key"))
+    monkeypatch.setattr(
+        main, "settings", replace(main.settings, REQUIRE_API_KEY=True, API_KEY_HEADER="X-API-Key")
+    )
     monkeypatch.setattr(main, "_BUNDLE_IMPORT_SLOTS", BoundedSemaphore(2))
     with store.session() as session:
         alice, _ = create_api_key(session, "importer", owner="alice", rate_limit=1000)
@@ -39,8 +41,15 @@ def api(tmp_path, monkeypatch, portable_capture):
     opened = [store]
     try:
         yield SimpleNamespace(
-            main=main, store=store, opened=opened, client=client, source=portable_capture,
-            payload=portable_capture.archive.read_bytes(), alice=alice, bob=bob, owner=owner,
+            main=main,
+            store=store,
+            opened=opened,
+            client=client,
+            source=portable_capture,
+            payload=portable_capture.archive.read_bytes(),
+            alice=alice,
+            bob=bob,
+            owner=owner,
         )
     finally:
         client.close()
@@ -51,7 +60,12 @@ def api(tmp_path, monkeypatch, portable_capture):
 def _upload(api, *, key="archive-copy", payload=None, **options):
     headers = {"Content-Type": "application/zstd", "Idempotency-Key": key}
     headers.update(options.pop("headers", {}))
-    return api.client.post("/jobs/import", content=api.payload if payload is None else payload, headers=headers, **options)
+    return api.client.post(
+        "/jobs/import",
+        content=api.payload if payload is None else payload,
+        headers=headers,
+        **options,
+    )
 
 
 def test_imported_capture_is_readable_citable_searchable_and_durable_through_api(api, monkeypatch):
@@ -60,7 +74,10 @@ def test_imported_capture_is_readable_citable_searchable_and_durable_through_api
     receipt = BundleImportResponse.model_validate_json(imported.content)
     assert receipt.bundle_sha256 == hashlib.sha256(api.payload).hexdigest()
     assert receipt.markdown_sha256 == hashlib.sha256(api.source.markdown).hexdigest()
-    assert receipt.source_manifest_sha256 == hashlib.sha256(api.source.paths.manifest_path.read_bytes()).hexdigest()
+    assert (
+        receipt.source_manifest_sha256
+        == hashlib.sha256(api.source.paths.manifest_path.read_bytes()).hexdigest()
+    )
     assert receipt.source_job_id == "archive-source" and receipt.job_id != receipt.source_job_id
     assert imported.headers["cache-control"] == "private, no-store"
     assert not receipt.reused and not receipt.partial and receipt.tiles_verified == 2
@@ -80,10 +97,14 @@ def test_imported_capture_is_readable_citable_searchable_and_durable_through_api
     assert read.json()["markdown_sha256"] == receipt.markdown_sha256
     text = api.source.markdown.decode("utf-8")
     for span in read.json()["spans"]:
-        assert text[span["start_char"]:span["end_char"]] == span["quote"]
-    citation = api.client.post(prefix + "/cite", json={
-        "span": "Revenue is €42.50.", "markdown_sha256": receipt.markdown_sha256,
-    })
+        assert text[span["start_char"] : span["end_char"]] == span["quote"]
+    citation = api.client.post(
+        prefix + "/cite",
+        json={
+            "span": "Revenue is €42.50.",
+            "markdown_sha256": receipt.markdown_sha256,
+        },
+    )
     assert citation.status_code == 200, citation.text
     assert citation.json()["tile_sha256"] == api.source.tiles[0].sha256
     assert citation.json()["support"] == "dom_element"
@@ -119,10 +140,14 @@ def test_import_authorization_and_idempotency_are_scoped_to_current_owner(api):
     assert len(_run_ids(api.store)) == 2
 
 
-@pytest.mark.parametrize("headers", [
-    {"Content-Type": "application/json"}, {"Content-Type": "text/plain"},
-    {"Content-Encoding": "gzip"},
-])
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Content-Type": "application/json"},
+        {"Content-Type": "text/plain"},
+        {"Content-Encoding": "gzip"},
+    ],
+)
 def test_import_refuses_non_archive_transport_before_publication(api, headers):
     response = _upload(api, headers=headers)
     assert response.status_code == 415
@@ -139,7 +164,9 @@ def test_invalid_or_empty_archives_never_publish_a_capture(api, payload):
     assert str(api.store.config.cache_root) not in response.text
 
 
-@pytest.mark.parametrize("length,status", [(str(128 * 1024 * 1024 + 1), 413), ("-1", 400), ("1", 400)])
+@pytest.mark.parametrize(
+    "length,status", [(str(128 * 1024 * 1024 + 1), 413), ("-1", 400), ("1", 400)]
+)
 def test_declared_upload_limits_and_actual_length_are_enforced(api, length, status):
     response = _upload(api, headers={"Content-Length": length})
     assert response.status_code == status, response.text
@@ -153,10 +180,17 @@ async def test_chunked_upload_cannot_bypass_the_compressed_limit(api, monkeypatc
         yield b"abc"
         yield b"def"
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.main.app), base_url="http://test") as client:
-        response = await client.post("/jobs/import", content=chunks(), headers={
-            "X-API-Key": api.alice, "Content-Type": "application/zstd",
-        })
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.main.app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/jobs/import",
+            content=chunks(),
+            headers={
+                "X-API-Key": api.alice,
+                "Content-Type": "application/zstd",
+            },
+        )
     assert response.status_code == 413, response.text
     assert response.json()["detail"]["code"] == "bundle_too_large"
     assert _run_ids(api.store) == set()
@@ -173,15 +207,27 @@ async def test_import_processing_is_off_loop_and_admission_covers_the_worker(api
         return original(*args, **kwargs)
 
     monkeypatch.setattr(bundle_replay, "import_bundle", held)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.main.app), base_url="http://test") as client:
-        headers = {"X-API-Key": api.alice, "Content-Type": "application/zstd", "Idempotency-Key": "first"}
-        first = asyncio.create_task(client.post("/jobs/import", content=api.payload, headers=headers))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.main.app), base_url="http://test"
+    ) as client:
+        headers = {
+            "X-API-Key": api.alice,
+            "Content-Type": "application/zstd",
+            "Idempotency-Key": "first",
+        }
+        first = asyncio.create_task(
+            client.post("/jobs/import", content=api.payload, headers=headers)
+        )
         try:
             assert await asyncio.to_thread(entered.wait, 2)
             assert _run_ids(api.store) == set()
             health = await asyncio.wait_for(client.get("/health/live"), 0.5)
             assert health.status_code == 200
-            second = await client.post("/jobs/import", content=api.payload, headers={**headers, "Idempotency-Key": "second"})
+            second = await client.post(
+                "/jobs/import",
+                content=api.payload,
+                headers={**headers, "Idempotency-Key": "second"},
+            )
             assert second.status_code == 429, second.text
             assert second.json()["detail"]["code"] == "import_capacity"
             release.set()
@@ -197,9 +243,18 @@ def _body_request(payload):
     async def receive():
         return {"type": "http.request", "body": payload, "more_body": False}
 
-    return Request({"type": "http", "method": "POST", "path": "/jobs/import", "headers": [
-        (b"content-type", b"application/zstd"), (b"idempotency-key", b"cancelled-import"),
-    ]}, receive=receive)
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/jobs/import",
+            "headers": [
+                (b"content-type", b"application/zstd"),
+                (b"idempotency-key", b"cancelled-import"),
+            ],
+        },
+        receive=receive,
+    )
 
 
 @pytest.mark.parametrize("values", [[b"oops"], [b"1", b"1"]])
@@ -231,7 +286,9 @@ async def test_repeated_import_cancellation_drains_before_releasing_capacity(api
 
     monkeypatch.setattr(bundle_replay, "import_bundle", held)
     with queued_owner(api.owner):
-        pending = asyncio.create_task(api.main.import_capture_bundle(_body_request(api.payload), Response()))
+        pending = asyncio.create_task(
+            api.main.import_capture_bundle(_body_request(api.payload), Response())
+        )
         try:
             assert await asyncio.to_thread(entered.wait, 2)
             pending.cancel()

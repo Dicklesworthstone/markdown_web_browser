@@ -52,13 +52,22 @@ def _space(*, dim: int = EMBEDDING_DIM) -> str:
 
 
 def _capture(
-    store: Store, job_id: str, markdown: str, *, owner: str | None = None,
-    tags: list[str] | None = None, state: str = "DONE", index: bool = False,
+    store: Store,
+    job_id: str,
+    markdown: str,
+    *,
+    owner: str | None = None,
+    tags: list[str] | None = None,
+    state: str = "DONE",
+    index: bool = False,
     url: str | None = None,
 ) -> None:
     paths = store.allocate_run(
-        job_id=job_id, url=url or f"https://example.com/{job_id}",
-        started_at=datetime.now(timezone.utc), owner=owner, tags=tags,
+        job_id=job_id,
+        url=url or f"https://example.com/{job_id}",
+        started_at=datetime.now(timezone.utc),
+        owner=owner,
+        tags=tags,
     )
     paths.markdown_path.write_text(markdown, encoding="utf-8", newline="")
     with store.session() as session:
@@ -78,11 +87,16 @@ def _bind(store: Store, job_id: str, vector: list[float]) -> list[SectionEmbeddi
     digest = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
     sections = [
         SectionEmbedding(
-            section_id=section["section_id"], tile_start=section["tile_start"],
-            tile_end=section["tile_end"], vector=vector, model="hash-bucket-v1",
+            section_id=section["section_id"],
+            tile_start=section["tile_start"],
+            tile_end=section["tile_end"],
+            vector=vector,
+            model="hash-bucket-v1",
             dim=len(vector),
             source=EmbeddingSource(
-                digest, section["start_char"], section["end_char"],
+                digest,
+                section["start_char"],
+                section["end_char"],
                 hashlib.sha256(section["text"].encode("utf-8")).hexdigest(),
                 _space(dim=len(vector)),
             ),
@@ -94,7 +108,10 @@ def _bind(store: Store, job_id: str, vector: list[float]) -> list[SectionEmbeddi
 
 
 def _ready_for_rebuild(
-    store: Store, job_ids: list[str], *, started_at: datetime | None = None,
+    store: Store,
+    job_ids: list[str],
+    *,
+    started_at: datetime | None = None,
     finished_at: datetime | None = None,
 ) -> None:
     """Complete fixture timestamps and the same grants admitted jobs receive."""
@@ -121,10 +138,20 @@ def _ready_for_rebuild(
 def _saved_index(store: Store, job_id: str) -> tuple:
     with store.session() as session:
         tables = tuple(
-            tuple(tuple(row) for row in session.connection().exec_driver_sql(
-                f"SELECT * FROM {table} WHERE run_id = ? ORDER BY section_id", (job_id,),
-            ).all())
-            for table in ("section_embeddings", "section_embedding_meta", "section_embedding_sources")
+            tuple(
+                tuple(row)
+                for row in session.connection()
+                .exec_driver_sql(
+                    f"SELECT * FROM {table} WHERE run_id = ? ORDER BY section_id",
+                    (job_id,),
+                )
+                .all()
+            )
+            for table in (
+                "section_embeddings",
+                "section_embedding_meta",
+                "section_embedding_sources",
+            )
         )
         run = session.get(RunRecord, job_id)
         assert run is not None
@@ -132,15 +159,24 @@ def _saved_index(store: Store, job_id: str) -> tuple:
 
 
 async def _search(
-    store: Store, query: str, *, mode: str = "hybrid", owner: str | None = None,
-    vector: list[float] | None = None, space: str | None = None, **filters,
+    store: Store,
+    query: str,
+    *,
+    mode: str = "hybrid",
+    owner: str | None = None,
+    vector: list[float] | None = None,
+    space: str | None = None,
+    **filters,
 ):
     request = RetrievalRequest.model_validate({"query": query, "mode": mode, **filters})
     if mode == "lexical":
         return await retrieve(store, request, owner=owner)
     actual = vector if vector is not None else get_embedder().embed(query)
     return await retrieve(
-        store, request, owner=owner, query_vector=actual,
+        store,
+        request,
+        owner=owner,
+        query_vector=actual,
         embedding_space=space if space is not None else _space(dim=len(actual)),
     )
 
@@ -153,7 +189,8 @@ async def test_real_local_backend_finds_paraphrase_and_returns_exact_revision(st
     )
     _capture(store, "pricing", pricing, index=True)
     _capture(
-        store, "browser",
+        store,
+        "browser",
         "# Browser rendering\nPlaywright screenshots freeze CSS animations and lazy images.\n",
         index=True,
     )
@@ -167,7 +204,7 @@ async def test_real_local_backend_finds_paraphrase_and_returns_exact_revision(st
         hit = result.matches[0]
         assert hit.job_id == "pricing"
         assert hit.vector_rank == 1 and hit.lexical_rank is None
-        assert hit.quote == pricing[hit.match_start:hit.match_end]
+        assert hit.quote == pricing[hit.match_start : hit.match_end]
         assert hit.markdown_sha256 == hashlib.sha256(pricing.encode()).hexdigest()
         assert "subscription" in hit.quote
 
@@ -195,8 +232,10 @@ async def test_rrf_combines_independently_known_lexical_and_vector_ranks(store: 
 async def test_lexical_rank_prefers_terms_that_stand_in_one_line(store: Store) -> None:
     _capture(store, "a-spread", "# Moon\ntide\n\nmoon tide\n\nheight\n")
     _capture(
-        store, "b-together",
-        "# Coast\nA tide table lists every day. " + "On many other things we agree. " * 60
+        store,
+        "b-together",
+        "# Coast\nA tide table lists every day. "
+        + "On many other things we agree. " * 60
         + "The height of the tide depends on the moon.\n",
     )
     result = await _search(store, "height tide moon", mode="lexical")
@@ -207,7 +246,8 @@ async def test_lexical_rank_prefers_terms_that_stand_in_one_line(store: Store) -
 
 @pytest.mark.asyncio
 async def test_owner_and_filters_apply_before_ranking_and_file_reads(
-    store: Store, monkeypatch: pytest.MonkeyPatch,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for job, owner, tags, state in (
         ("a-foreign", "bob", ["docs"], "DONE"),
@@ -228,11 +268,21 @@ async def test_owner_and_filters_apply_before_ranking_and_file_reads(
     monkeypatch.setattr(retrieval, "_read_markdown", observe)
     with queued_owner("alice"):
         result = await _search(
-            store, "needle", owner="bob", vector=_vector(1),
-            tag="docs", state="DONE", url_contains="/alice", limit=1,
+            store,
+            "needle",
+            owner="bob",
+            vector=_vector(1),
+            tag="docs",
+            state="DONE",
+            url_contains="/alice",
+            limit=1,
         )
         hidden = await _search(
-            store, "needle", owner="bob", vector=_vector(1), job_id="a-foreign",
+            store,
+            "needle",
+            owner="bob",
+            vector=_vector(1),
+            job_id="a-foreign",
         )
     assert [hit.job_id for hit in result.matches] == ["alice"]
     assert result.total_scanned == 1
@@ -257,7 +307,9 @@ async def test_scan_has_no_500_capture_cutoff_and_ties_are_stable(store: Store) 
 
 
 @pytest.mark.asyncio
-async def test_stale_vectors_never_attach_to_new_source_and_reindex_restores_them(store: Store) -> None:
+async def test_stale_vectors_never_attach_to_new_source_and_reindex_restores_them(
+    store: Store,
+) -> None:
     _capture(store, "edited", "# Topic\nold fact\n", index=True)
     current = "# Topic\nnew fact\n"
     store._paths_for_job("edited").markdown_path.write_text(current, encoding="utf-8")
@@ -291,15 +343,21 @@ async def test_changed_section_binding_is_rejected(store: Store, field: str) -> 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("difference", ["model", "dimension", "provider_model"])
-async def test_incompatible_spaces_are_reported_and_never_ranked(store: Store, difference: str) -> None:
+async def test_incompatible_spaces_are_reported_and_never_ranked(
+    store: Store, difference: str
+) -> None:
     _capture(store, "bound", "# Topic\nneedle\n")
     _bind(store, "bound", _vector(1))
     model = "sentence-transformers" if difference == "model" else "hash-bucket-v1"
     vector = _vector(1, dim=384) if difference == "dimension" else None
     space = (
         embedding_space_id(
-            "hash-bucket-v1", SimpleNamespace(model="replacement-model"), dim=EMBEDDING_DIM,
-        ) if difference == "provider_model" else None
+            "hash-bucket-v1",
+            SimpleNamespace(model="replacement-model"),
+            dim=EMBEDDING_DIM,
+        )
+        if difference == "provider_model"
+        else None
     )
     result = await _search(store, "needle", mode="vector", model=model, vector=vector, space=space)
     assert result.matches == [] and result.incompatible == 1 and result.partial
@@ -309,7 +367,8 @@ async def test_incompatible_spaces_are_reported_and_never_ranked(store: Store, d
 async def test_legacy_unbound_vectors_are_explicit_and_lexical_needs_no_model(store: Store) -> None:
     _capture(store, "legacy", "# Topic\nneedle\n")
     store.upsert_embeddings(
-        run_id="legacy", sections=[SectionEmbedding("topic", 0, 0, _vector(1))],
+        run_id="legacy",
+        sections=[SectionEmbedding("topic", 0, 0, _vector(1))],
     )
     result = await _search(store, "needle", vector=_vector(1))
     assert result.unindexed == 1 and result.partial
@@ -319,7 +378,9 @@ async def test_legacy_unbound_vectors_are_explicit_and_lexical_needs_no_model(st
 
 
 @pytest.mark.asyncio
-async def test_excerpts_preserve_unicode_crlf_offsets_and_skip_generated_metadata(store: Store) -> None:
+async def test_excerpts_preserve_unicode_crlf_offsets_and_skip_generated_metadata(
+    store: Store,
+) -> None:
     markdown = (
         "<!-- source: tile_0000, sha256=" + "a" * 64 + " -->\r\n"
         "# Café\r\nThe café serves tea.\r\n"
@@ -332,7 +393,7 @@ async def test_excerpts_preserve_unicode_crlf_offsets_and_skip_generated_metadat
     _capture(store, "unicode", markdown)
     result = await _search(store, "café", mode="lexical", context_chars=0)
     hit = result.matches[0]
-    assert hit.quote == markdown[hit.match_start:hit.match_end]
+    assert hit.quote == markdown[hit.match_start : hit.match_end]
     assert hit.markdown_sha256 == hashlib.sha256(markdown.encode("utf-8")).hexdigest()
     assert hit.line_number == markdown.count("\n", 0, hit.match_start) + 1
     for query in ("secretmetadata", "secrettarget", "secretappendix"):
@@ -359,11 +420,13 @@ async def test_search_excludes_parsed_link_metadata_but_keeps_labels_and_code(st
         result = await _search(store, f'"{query}"', mode="lexical", context_chars=0)
         hit = result.matches[0]
         assert hit.quote == query
-        assert markdown[hit.match_start:hit.match_end] == query
+        assert markdown[hit.match_start : hit.match_end] == query
 
 
 @pytest.mark.asyncio
-async def test_input_bounds_and_invalid_utf8_are_explicit(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_input_bounds_and_invalid_utf8_are_explicit(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _capture(store, "large", "x" * 129)
     _capture(store, "invalid", "# Placeholder\n")
     store._paths_for_job("invalid").markdown_path.write_bytes(b"\xff")
@@ -378,7 +441,8 @@ def test_source_binding_rolls_back_with_failed_vector_write(store: Store) -> Non
     original = _bind(store, "atomic", _vector(1))
     assert original[0].source is not None
     altered = replace(
-        original[0], vector=_vector(0, 1),
+        original[0],
+        vector=_vector(0, 1),
         source=replace(original[0].source, text_sha256="0" * 64),
     )
 
@@ -393,9 +457,14 @@ def test_source_binding_rolls_back_with_failed_vector_write(store: Store) -> Non
     finally:
         event.remove(store.engine, "before_cursor_execute", fail_insert)
     with store.session() as session:
-        row = session.connection().exec_driver_sql(
-            "SELECT text_sha256 FROM section_embedding_sources WHERE run_id = ?", ("atomic",),
-        ).one()
+        row = (
+            session.connection()
+            .exec_driver_sql(
+                "SELECT text_sha256 FROM section_embedding_sources WHERE run_id = ?",
+                ("atomic",),
+            )
+            .one()
+        )
     assert row[0] == original[0].source.text_sha256
     _, matches = store.search_section_embeddings(job_id="atomic", vector=_vector(1), top_k=1)
     assert matches[0].similarity == 1
@@ -409,7 +478,9 @@ def test_invalid_source_and_changed_append_space_preserve_existing_index(store: 
     with pytest.raises(ValueError, match="offsets"):
         store.upsert_embeddings(run_id="atomic", sections=[invalid])
     changed = replace(
-        original, section_id="other", source=replace(original.source, embedding_space="f" * 64),
+        original,
+        section_id="other",
+        source=replace(original.source, embedding_space="f" * 64),
     )
     with pytest.raises(ValueError, match="Incompatible embedding space"):
         store.upsert_embeddings(run_id="atomic", sections=[changed], replace_run=False)
@@ -429,12 +500,18 @@ async def test_cached_alias_keeps_binding_and_delete_cleans_it(store: Store) -> 
     assert not result.partial
     assert store.delete_run("alias")
     with store.session() as session:
-        count = session.connection().exec_driver_sql(
-            "SELECT COUNT(*) FROM section_embedding_sources WHERE run_id = ?", ("alias",),
-        ).scalar_one()
+        count = (
+            session.connection()
+            .exec_driver_sql(
+                "SELECT COUNT(*) FROM section_embedding_sources WHERE run_id = ?",
+                ("alias",),
+            )
+            .scalar_one()
+        )
     assert count == 0
     store.upsert_embeddings(
-        run_id="original", sections=[SectionEmbedding("topic", 0, 0, _vector(1))],
+        run_id="original",
+        sections=[SectionEmbedding("topic", 0, 0, _vector(1))],
         replace_run=False,
     )
     unbound = await _search(store, "needle", vector=_vector(1), mode="vector")
@@ -443,7 +520,8 @@ async def test_cached_alias_keeps_binding_and_delete_cleans_it(store: Store) -> 
 
 @pytest.mark.asyncio
 async def test_cancelled_scan_retains_io_slot_and_drains_worker(
-    store: Store, monkeypatch: pytest.MonkeyPatch,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _capture(store, "capture", "# Topic\nneedle\n")
     started, release, second_started = threading.Event(), threading.Event(), threading.Event()
@@ -486,7 +564,9 @@ async def test_cancelled_scan_retains_io_slot_and_drains_worker(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("target", ["ranked", "literal"])
 async def test_a_capture_opens_while_many_searches_run(
-    store: Store, monkeypatch: pytest.MonkeyPatch, target: str,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
 ) -> None:
     _capture(store, "capture", "# Topic\nneedle\n")
     release, running, most = threading.Event(), 0, 0
@@ -507,7 +587,8 @@ async def test_a_capture_opens_while_many_searches_run(
     monkeypatch.setattr(module, name, slow)
     searches = [
         asyncio.create_task(
-            _search(store, "needle", mode="lexical") if target == "ranked"
+            _search(store, "needle", mode="lexical")
+            if target == "ranked"
             else store.asearch_markdown(query="needle", owner=None)
         )
         for _ in range(40)
@@ -521,13 +602,16 @@ async def test_a_capture_opens_while_many_searches_run(
     finally:
         release.set()
     results = await asyncio.gather(*searches, return_exceptions=True)
-    assert [isinstance(result, asyncio.CancelledError) for result in results] == [2 <= n < 20 for n in range(40)]
+    assert [isinstance(result, asyncio.CancelledError) for result in results] == [
+        2 <= n < 20 for n in range(40)
+    ]
     assert most == 4 and not store._search_slots.locked()
 
 
 def test_fingerprint_distinguishes_model_dimension_endpoint_but_never_credentials() -> None:
     first = SimpleNamespace(
-        model="model-a", base_url="https://user:secret@example.com/v1?api_key=secret",
+        model="model-a",
+        base_url="https://user:secret@example.com/v1?api_key=secret",
         api_key="secret",
     )
     same = SimpleNamespace(model="model-a", base_url="https://example.com/v1", api_key="changed")
@@ -536,15 +620,20 @@ def test_fingerprint_distinguishes_model_dimension_endpoint_but_never_credential
     assert len(original) == 64
     assert original != embedding_space_id("openai-compatible", same, dim=768)
     assert original != embedding_space_id(
-        "openai-compatible", SimpleNamespace(model="model-b", base_url=same.base_url), dim=384,
+        "openai-compatible",
+        SimpleNamespace(model="model-b", base_url=same.base_url),
+        dim=384,
     )
     assert original != embedding_space_id(
-        "openai-compatible", SimpleNamespace(model="model-a", base_url="https://other/v1"), dim=384,
+        "openai-compatible",
+        SimpleNamespace(model="model-a", base_url="https://other/v1"),
+        dim=384,
     )
 
 
 def test_default_http_reindex_binds_canonical_markdown_and_custom_sections_do_not(
-    store: Store, monkeypatch: pytest.MonkeyPatch,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import app.main as main
 
@@ -555,24 +644,38 @@ def test_default_http_reindex_binds_canonical_markdown_and_custom_sections_do_no
     response = client.post("/jobs/reindex/embeddings/store", json={"replace": True})
     assert response.status_code == 200, response.text
     with store.session() as session:
-        row = session.connection().exec_driver_sql(
-            "SELECT markdown_sha256, start_char, end_char FROM section_embedding_sources "
-            "WHERE run_id = ?", ("reindex",),
-        ).one()
+        row = (
+            session.connection()
+            .exec_driver_sql(
+                "SELECT markdown_sha256, start_char, end_char FROM section_embedding_sources "
+                "WHERE run_id = ?",
+                ("reindex",),
+            )
+            .one()
+        )
     assert tuple(row) == (hashlib.sha256(markdown.encode()).hexdigest(), 0, len(markdown))
     custom = client.post(
-        "/jobs/reindex/embeddings/store", json={"replace": True, "sections": ["Invented text"]},
+        "/jobs/reindex/embeddings/store",
+        json={"replace": True, "sections": ["Invented text"]},
     )
     assert custom.status_code == 200, custom.text
     with store.session() as session:
-        assert session.connection().exec_driver_sql(
-            "SELECT COUNT(*) FROM section_embedding_sources WHERE run_id = ?", ("reindex",),
-        ).scalar_one() == 0
+        assert (
+            session.connection()
+            .exec_driver_sql(
+                "SELECT COUNT(*) FROM section_embedding_sources WHERE run_id = ?",
+                ("reindex",),
+            )
+            .scalar_one()
+            == 0
+        )
 
 
 @pytest.mark.parametrize("rebuild", [False, True], ids=["capture", "http-rebuild"])
 def test_indexing_uses_visible_article_and_literal_code_with_real_tile_provenance(
-    store: Store, monkeypatch: pytest.MonkeyPatch, rebuild: bool,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+    rebuild: bool,
 ) -> None:
     import app.embedders as embedders
     import app.main as main
@@ -580,7 +683,7 @@ def test_indexing_uses_visible_article_and_literal_code_with_real_tile_provenanc
     markdown = (
         "<!-- source: tile_0002, sha256=" + "a" * 64 + " -->\r\n"
         "# Guide\r\n"
-        "Read [manual](https://example.com/(group)/HIDDEN_URL \"HIDDEN_TITLE\") for instructions.\r\n"
+        'Read [manual](https://example.com/(group)/HIDDEN_URL "HIDDEN_TITLE") for instructions.\r\n'
         "\r\n[reference]: https://example.com/HIDDEN_REFERENCE\r\n\r\n"
         "<!-- source: tile_0003, sha256=" + "b" * 64 + " -->\r\n"
         "## Examples\r\n"
@@ -609,7 +712,8 @@ def test_indexing_uses_visible_article_and_literal_code_with_real_tile_provenanc
     if rebuild:
         monkeypatch.setattr(main, "store", store)
         response = TestClient(main.app).post(
-            "/jobs/article/embeddings/store", json={"replace": True},
+            "/jobs/article/embeddings/store",
+            json={"replace": True},
         )
         assert response.status_code == 200, response.text
         assert response.json()["stored"] == 2
@@ -624,17 +728,27 @@ def test_indexing_uses_visible_article_and_literal_code_with_real_tile_provenanc
     assert "## Links Appendix\n<!-- links-appendix: literal example -->" in inputs[1]
     assert not any("HIDDEN_" in text for text in inputs)
     with store.session() as session:
-        rows = session.connection().exec_driver_sql(
-            "SELECT section_id, tile_start, tile_end FROM section_embeddings "
-            "WHERE run_id = ? ORDER BY section_id", ("article",),
-        ).all()
+        rows = (
+            session.connection()
+            .exec_driver_sql(
+                "SELECT section_id, tile_start, tile_end FROM section_embeddings "
+                "WHERE run_id = ? ORDER BY section_id",
+                ("article",),
+            )
+            .all()
+        )
     assert [tuple(row) for row in rows] == [("examples", 3, 3), ("guide", 2, 2)]
 
 
-@pytest.mark.parametrize("heading", ["# Long article\n\n", ""], ids=["single-heading", "no-headings"])
+@pytest.mark.parametrize(
+    "heading", ["# Long article\n\n", ""], ids=["single-heading", "no-headings"]
+)
 @pytest.mark.parametrize("rebuild", [False, True], ids=["capture", "http-rebuild"])
 def test_large_article_tail_remains_searchable_and_citable(
-    store: Store, monkeypatch: pytest.MonkeyPatch, heading: str, rebuild: bool,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+    heading: str,
+    rebuild: bool,
 ) -> None:
     import io
 
@@ -648,21 +762,35 @@ def test_large_article_tail_remains_searchable_and_citable(
     image_bytes = png.getvalue()
     image_digest = hashlib.sha256(image_bytes).hexdigest()
     tile = TileSlice(
-        index=1, png_bytes=image_bytes, sha256=image_digest,
-        width=160, height=200, scale=1, scale_y=1, device_scale_factor=1,
-        viewport_y_offset=200, source_y_offset=200, overlap_px=0,
-        top_overlap_sha256=None, bottom_overlap_sha256=None,
+        index=1,
+        png_bytes=image_bytes,
+        sha256=image_digest,
+        width=160,
+        height=200,
+        scale=1,
+        scale_y=1,
+        device_scale_factor=1,
+        viewport_y_offset=200,
+        source_y_offset=200,
+        overlap_px=0,
+        top_overlap_sha256=None,
+        bottom_overlap_sha256=None,
     )
     tail = "Orbital telescope calibration uses the final quasar measurement."
     markdown = (
-        "<!-- source: tile_0000, sha256=" + "a" * 64 + " -->\n"
-        + heading + "Browser screenshot rendering and page capture operations.\n\n" * 3000
+        "<!-- source: tile_0000, sha256="
+        + "a" * 64
+        + " -->\n"
+        + heading
+        + "Browser screenshot rendering and page capture operations.\n\n" * 3000
         + f"<!-- source: tile_0001, sha256={image_digest} -->\n{tail}\n"
     )
     assert len(markdown.encode()) > EMBEDDING_BATCH_MAX_BYTES
     _capture(store, "long-article", markdown)
     store.write_tiles(job_id="long-article", tiles=[tile])
-    store.write_manifest(job_id="long-article", manifest={"url": "https://example.com/long-article"})
+    store.write_manifest(
+        job_id="long-article", manifest={"url": "https://example.com/long-article"}
+    )
     client = _search_client(store, monkeypatch)
     if rebuild:
         response = client.post("/jobs/long-article/embeddings/store", json={"replace": True})
@@ -671,35 +799,52 @@ def test_large_article_tail_remains_searchable_and_citable(
     else:
         store.write_markdown(job_id="long-article", content=markdown)
         with store.session() as session:
-            count = session.connection().exec_driver_sql(
-                "SELECT COUNT(*) FROM section_embedding_sources WHERE run_id = ?", ("long-article",),
-            ).scalar_one()
+            count = (
+                session.connection()
+                .exec_driver_sql(
+                    "SELECT COUNT(*) FROM section_embedding_sources WHERE run_id = ?",
+                    ("long-article",),
+                )
+                .scalar_one()
+            )
     assert count > 1
     _publish_source_fixture(store, "long-article")
 
     for mode in ("vector", "hybrid"):
-        response = client.post("/jobs/search", json={
-            "query": "quasar calibration", "mode": mode, "job_id": "long-article", "limit": 1,
-        })
+        response = client.post(
+            "/jobs/search",
+            json={
+                "query": "quasar calibration",
+                "mode": mode,
+                "job_id": "long-article",
+                "limit": 1,
+            },
+        )
         assert response.status_code == 200, response.text
         result = response.json()
         assert not result["partial"] and result["unindexed"] == result["stale"] == 0
         hit = result["matches"][0]
         assert "::p" in hit["section_id"] and hit["vector_rank"] == 1
-        assert hit["quote"] == tail == markdown[hit["match_start"]:hit["match_end"]]
+        assert hit["quote"] == tail == markdown[hit["match_start"] : hit["match_end"]]
         assert hit["match_start"] > EMBEDDING_BATCH_MAX_BYTES
         assert hit["tile_start"] <= 1 <= hit["tile_end"]
-        citation = client.post("/jobs/long-article/cite", json={
-            "span": hit["quote"], "start_char": hit["match_start"],
-            "markdown_sha256": hit["markdown_sha256"],
-        })
+        citation = client.post(
+            "/jobs/long-article/cite",
+            json={
+                "span": hit["quote"],
+                "start_char": hit["match_start"],
+                "markdown_sha256": hit["markdown_sha256"],
+            },
+        )
         assert citation.status_code == 200, citation.text
         assert citation.json()["tile_index"] == 1
         assert citation.json()["tile_sha256"] == image_digest
         assert citation.json()["start_char"] == markdown.index(tail)
 
 
-@pytest.mark.parametrize("code", ["", "```markdown\r\n", "    "], ids=["prose", "fenced-code", "indented-code"])
+@pytest.mark.parametrize(
+    "code", ["", "```markdown\r\n", "    "], ids=["prose", "fenced-code", "indented-code"]
+)
 def test_passages_preserve_unicode_and_unbroken_source_lines(code: str) -> None:
     # Neither character count nor a line-based splitter is a byte bound. The
     # final multibyte characters must survive every boundary unchanged.
@@ -720,7 +865,7 @@ def test_passages_preserve_unicode_and_unbroken_source_lines(code: str) -> None:
     for section in sections:
         assert 0 < len(section["text"].encode("utf-8")) <= EMBEDDING_PASSAGE_MAX_BYTES
         assert section["start_char"] == previous
-        assert section["text"] == markdown[section["start_char"]:section["end_char"]]
+        assert section["text"] == markdown[section["start_char"] : section["end_char"]]
         previous = section["end_char"]
     assert previous == len(markdown)
 
@@ -741,22 +886,29 @@ def test_passages_handle_exact_utf8_budget_without_splitting_a_character() -> No
     assert sections[0]["end_char"] == sections[1]["start_char"] == len(markdown) - 2
 
 
-def test_passages_skip_only_whitespace_windows_and_keep_evidence_after_large_gaps(store: Store) -> None:
+def test_passages_skip_only_whitespace_windows_and_keep_evidence_after_large_gaps(
+    store: Store,
+) -> None:
     gap = "\r\n" * (EMBEDDING_PASSAGE_MAX_BYTES * 2)
     visible = (
-        "# Topic\n" + "A detailed article paragraph with useful source evidence.\n\n" * 500
-        + gap + "TAIL_EVIDENCE after the blank region.\n" + gap
+        "# Topic\n"
+        + "A detailed article paragraph with useful source evidence.\n\n" * 500
+        + gap
+        + "TAIL_EVIDENCE after the blank region.\n"
+        + gap
     )
     markdown = visible + "<!-- HIDDEN_" + "x" * (EMBEDDING_PASSAGE_MAX_BYTES * 3) + " -->\n"
     _capture(store, "blank-regions", markdown)
     sections = _extract_sections_for_embedding(markdown, job_id="blank-regions")
     assert all(section["text"].strip() for section in sections)
     assert all(len(section["text"].encode()) <= EMBEDDING_PASSAGE_MAX_BYTES for section in sections)
-    assert "".join("".join(section["text"] for section in sections).split()) == "".join(visible.split())
+    assert "".join("".join(section["text"] for section in sections).split()) == "".join(
+        visible.split()
+    )
     assert all(section["end_char"] <= len(visible) for section in sections)
     assert any("TAIL_EVIDENCE" in section["text"] for section in sections)
     for section in sections:
-        assert section["text"] == markdown[section["start_char"]:section["end_char"]]
+        assert section["text"] == markdown[section["start_char"] : section["end_char"]]
     assert store.index_markdown(job_id="blank-regions", markdown=markdown) == len(sections)
 
 
@@ -770,9 +922,14 @@ def test_passages_exclude_hidden_metadata_and_keep_local_tile_provenance() -> No
     last = "Final article paragraph with distinct visible evidence.\r\n\r\n" * 500
     marker = "<!-- source: tile_0008, sha256=" + "b" * 64 + " -->"
     markdown = (
-        "<!-- source: tile_0007, sha256=" + "a" * 64 + " -->\r\n"
+        "<!-- source: tile_0007, sha256="
+        + "a" * 64
+        + " -->\r\n"
         + first.replace("[manual]", '[manual](https://example.com/HIDDEN_URL "HIDDEN_TITLE")')
-        + code + marker + "\r\n" + last
+        + code
+        + marker
+        + "\r\n"
+        + last
         + "<!-- HIDDEN_COMMENT -->\r\n"
         + "\r\n## Links Appendix\r\n<!-- links-appendix: generated -->\r\nHIDDEN_APPENDIX\r\n"
     )
@@ -784,7 +941,7 @@ def test_passages_exclude_hidden_metadata_and_keep_local_tile_provenance() -> No
     boundary = markdown.index(marker)
     for section in sections:
         assert len(section["text"].encode()) <= EMBEDDING_PASSAGE_MAX_BYTES
-        source = markdown[section["start_char"]:section["end_char"]]
+        source = markdown[section["start_char"] : section["end_char"]]
         source = source.replace('(https://example.com/HIDDEN_URL "HIDDEN_TITLE")', "")
         source = source.replace(marker, "").replace("<!-- HIDDEN_COMMENT -->", "")
         assert section["text"] == source
@@ -798,7 +955,8 @@ def test_passages_exclude_hidden_metadata_and_keep_local_tile_provenance() -> No
 
 def test_passage_ids_cannot_collide_with_numbered_duplicate_or_literal_passage_headings() -> None:
     markdown = (
-        "# Topic\n" + "Substantive article paragraph.\n\n" * 800
+        "# Topic\n"
+        + "Substantive article paragraph.\n\n" * 800
         + "# Topic\nA duplicate heading.\n"
         + "# Topic-2\nA numbered heading.\n"
         + "# Topic::p1\nA literal passage-like heading.\n"
@@ -812,20 +970,34 @@ def test_passage_ids_cannot_collide_with_numbered_duplicate_or_literal_passage_h
 
 @pytest.mark.parametrize("bounded", [False, True], ids=["legacy-endpoint", "bounded-rebuild"])
 def test_old_oversized_section_binding_is_stale_until_public_passage_rebuild(
-    store: Store, monkeypatch: pytest.MonkeyPatch, bounded: bool,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+    bounded: bool,
 ) -> None:
     markdown = "# Topic\n" + "Read this complete source paragraph.\n\n" * 1000
     _capture(store, "legacy-large", markdown)
     _ready_for_rebuild(store, ["legacy-large"])
     old_text = "Topic\n" + markdown.removeprefix("# Topic\n").strip()
-    store.upsert_embeddings(run_id="legacy-large", sections=[SectionEmbedding(
-        section_id="topic", tile_start=0, tile_end=0, vector=_vector(1),
-        model="hash-bucket-v1", dim=EMBEDDING_DIM,
-        source=EmbeddingSource(
-            hashlib.sha256(markdown.encode()).hexdigest(), 0, len(markdown),
-            hashlib.sha256(old_text.encode()).hexdigest(), _space(),
-        ),
-    )])
+    store.upsert_embeddings(
+        run_id="legacy-large",
+        sections=[
+            SectionEmbedding(
+                section_id="topic",
+                tile_start=0,
+                tile_end=0,
+                vector=_vector(1),
+                model="hash-bucket-v1",
+                dim=EMBEDDING_DIM,
+                source=EmbeddingSource(
+                    hashlib.sha256(markdown.encode()).hexdigest(),
+                    0,
+                    len(markdown),
+                    hashlib.sha256(old_text.encode()).hexdigest(),
+                    _space(),
+                ),
+            )
+        ],
+    )
     client = _search_client(store, monkeypatch)
     query = {"query": "complete source", "mode": "vector", "job_id": "legacy-large"}
     before = client.post("/jobs/search", json=query).json()
@@ -846,7 +1018,7 @@ def test_old_oversized_section_binding_is_stale_until_public_passage_rebuild(
     assert not after["partial"] and after["matches"]
     assert all(hit["section_id"].startswith("topic::p") for hit in after["matches"])
     for hit in after["matches"]:
-        assert hit["quote"] == markdown[hit["match_start"]:hit["match_end"]]
+        assert hit["quote"] == markdown[hit["match_start"] : hit["match_end"]]
         assert hit["markdown_sha256"] == hashlib.sha256(markdown.encode()).hexdigest()
 
 
@@ -870,27 +1042,37 @@ async def test_hidden_link_metadata_cannot_change_vector_ranking(store: Store) -
     assert hits["clean"].vector_similarity == hits["metadata"].vector_similarity
     for job_id, markdown in (("clean", clean), ("metadata", hidden)):
         hit = hits[job_id]
-        assert hit.quote == markdown[hit.match_start:hit.match_end]
+        assert hit.quote == markdown[hit.match_start : hit.match_end]
         assert "galaxy" not in hit.quote
 
 
 def test_legacy_metadata_vectors_refuse_until_public_reindex(
-    store: Store, monkeypatch: pytest.MonkeyPatch,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import app.main as main
 
     markdown = "# Guide\nRead [manual](https://example.com/HIDDEN) for instructions.\n"
     legacy_input = "Guide\nRead [manual](https://example.com/HIDDEN) for instructions."
     _capture(store, "legacy", markdown)
-    store.upsert_embeddings(run_id="legacy", sections=[
-        SectionEmbedding(
-            "guide", 0, 0, get_embedder().embed(legacy_input),
-            source=EmbeddingSource(
-                hashlib.sha256(markdown.encode()).hexdigest(), 0, len(markdown),
-                hashlib.sha256(legacy_input.encode()).hexdigest(), _space(),
+    store.upsert_embeddings(
+        run_id="legacy",
+        sections=[
+            SectionEmbedding(
+                "guide",
+                0,
+                0,
+                get_embedder().embed(legacy_input),
+                source=EmbeddingSource(
+                    hashlib.sha256(markdown.encode()).hexdigest(),
+                    0,
+                    len(markdown),
+                    hashlib.sha256(legacy_input.encode()).hexdigest(),
+                    _space(),
+                ),
             ),
-        ),
-    ])
+        ],
+    )
     monkeypatch.setattr(main, "store", store)
     client = TestClient(main.app)
     search = {"query": "instructions", "mode": "vector", "job_id": "legacy"}
@@ -905,17 +1087,23 @@ def test_legacy_metadata_vectors_refuse_until_public_reindex(
     assert after.status_code == 200, after.text
     assert after.json()["returned"] == 1 and not after.json()["partial"]
     hit = after.json()["matches"][0]
-    assert hit["quote"] == markdown[hit["match_start"]:hit["match_end"]]
+    assert hit["quote"] == markdown[hit["match_start"] : hit["match_end"]]
     assert hit["markdown_sha256"] == hashlib.sha256(markdown.encode()).hexdigest()
 
 
-@pytest.mark.parametrize("empty_source", [
-    "",
-    "<!-- metadata only -->\n\n[ref]: https://example.com/hidden\n",
-    "## Links Appendix\n<!-- links-appendix: generated -->\n- hidden metadata\n",
-], ids=["empty", "hidden-only", "appendix-only"])
+@pytest.mark.parametrize(
+    "empty_source",
+    [
+        "",
+        "<!-- metadata only -->\n\n[ref]: https://example.com/hidden\n",
+        "## Links Appendix\n<!-- links-appendix: generated -->\n- hidden metadata\n",
+    ],
+    ids=["empty", "hidden-only", "appendix-only"],
+)
 def test_public_empty_reindex_replaces_prior_vectors_but_append_preserves_them(
-    store: Store, monkeypatch: pytest.MonkeyPatch, empty_source: str,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+    empty_source: str,
 ) -> None:
     import app.main as main
 
@@ -937,9 +1125,15 @@ def test_public_empty_reindex_replaces_prior_vectors_but_append_preserves_them(
     assert replaced.json()["stored"] == 0 and replaced.json()["replaced"] == 1
     with store.session() as session:
         for table in ("section_embeddings", "section_embedding_meta", "section_embedding_sources"):
-            assert session.connection().exec_driver_sql(
-                f"SELECT COUNT(*) FROM {table} WHERE run_id = ?", ("empty",),
-            ).scalar_one() == 0
+            assert (
+                session.connection()
+                .exec_driver_sql(
+                    f"SELECT COUNT(*) FROM {table} WHERE run_id = ?",
+                    ("empty",),
+                )
+                .scalar_one()
+                == 0
+            )
     record = store.fetch_run("empty")
     assert record is not None and record.embedding_model is None and record.embedding_dim is None
     after = client.post("/jobs/search", json=query).json()
@@ -947,11 +1141,17 @@ def test_public_empty_reindex_replaces_prior_vectors_but_append_preserves_them(
     assert not after["partial"] and after["stale"] == after["unindexed"] == 0
 
 
-@pytest.mark.parametrize("empty_source", [
-    "", "<!-- metadata only -->", "## Links Appendix\n<!-- links-appendix: generated -->\nhidden",
-])
+@pytest.mark.parametrize(
+    "empty_source",
+    [
+        "",
+        "<!-- metadata only -->",
+        "## Links Appendix\n<!-- links-appendix: generated -->\nhidden",
+    ],
+)
 def test_autoindex_clears_vectors_when_replacement_has_no_visible_sections(
-    store: Store, empty_source: str,
+    store: Store,
+    empty_source: str,
 ) -> None:
     _capture(store, "empty", "# Guide\nOriginal instructions.\n", index=True)
     store.write_markdown(job_id="empty", content=empty_source)
@@ -961,12 +1161,16 @@ def test_autoindex_clears_vectors_when_replacement_has_no_visible_sections(
     assert record is not None and record.embedding_model is None and record.embedding_dim is None
 
 
-@pytest.mark.parametrize("example", [
-    "    # Literal heading\n    <!-- source: tile_9999, example -->\n    [literal](https://example.com/KEPT)\n",
-    "> ```markdown\n> # Literal heading\n> <!-- source: tile_9999, example -->\n> [literal](https://example.com/KEPT)\n> ```\n",
-    "- Example:\n\n  ```markdown\n  # Literal heading\n  <!-- source: tile_9999, example -->\n  [literal](https://example.com/KEPT)\n  ```\n",
-    "`# Literal heading\n<!-- source: tile_9999, example -->\n[literal](https://example.com/KEPT)`\n",
-], ids=["indented", "blockquote", "list", "multiline-inline"])
+@pytest.mark.parametrize(
+    "example",
+    [
+        "    # Literal heading\n    <!-- source: tile_9999, example -->\n    [literal](https://example.com/KEPT)\n",
+        "> ```markdown\n> # Literal heading\n> <!-- source: tile_9999, example -->\n> [literal](https://example.com/KEPT)\n> ```\n",
+        "- Example:\n\n  ```markdown\n  # Literal heading\n  <!-- source: tile_9999, example -->\n  [literal](https://example.com/KEPT)\n  ```\n",
+        "`# Literal heading\n<!-- source: tile_9999, example -->\n[literal](https://example.com/KEPT)`\n",
+    ],
+    ids=["indented", "blockquote", "list", "multiline-inline"],
+)
 def test_index_sections_keep_code_syntax_and_original_source_spans(example: str) -> None:
     markdown = (
         "<!-- source: tile_0001, example -->\n# Guide\n\n" + example + "\n"
@@ -974,7 +1178,10 @@ def test_index_sections_keep_code_syntax_and_original_source_spans(example: str)
     )
     sections = _extract_sections_for_embedding(markdown, job_id="code")
     assert [section["section_id"] for section in sections] == ["guide", "next"]
-    assert [(section["tile_start"], section["tile_end"]) for section in sections] == [(1, 1), (2, 2)]
+    assert [(section["tile_start"], section["tile_end"]) for section in sections] == [
+        (1, 1),
+        (2, 2),
+    ]
     assert "<!-- source: tile_9999, example -->" in sections[0]["text"]
     assert "[literal](https://example.com/KEPT)" in sections[0]["text"]
     assert sections[0]["start_char"] == markdown.index("# Guide")
@@ -984,7 +1191,8 @@ def test_index_sections_keep_code_syntax_and_original_source_spans(example: str)
 
 @pytest.mark.asyncio
 async def test_retrieval_uses_one_database_connection_per_scan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Artifact lookup must not deadlock behind the scan's own read snapshot."""
     import app.store as storage
@@ -1014,7 +1222,8 @@ def _search_client(store: Store, monkeypatch: pytest.MonkeyPatch, *, require_key
 
 
 def test_public_advanced_search_enforces_owners_and_default_done_state(
-    store: Store, monkeypatch: pytest.MonkeyPatch,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import app.main as main
     from app.auth import create_api_key
@@ -1030,15 +1239,29 @@ def test_public_advanced_search_enforces_owners_and_default_done_state(
         ("anonymous", None, "DONE"),
     ):
         _capture(
-            store, job_id, "# Topic\nneedle source fact\n", owner=owner,
-            state=state, tags=["docs"], index=True,
+            store,
+            job_id,
+            "# Topic\nneedle source fact\n",
+            owner=owner,
+            state=state,
+            tags=["docs"],
+            index=True,
         )
-    assert client.post("/jobs/search", json={"query": "needle", "mode": "hybrid"}).status_code == 401
+    assert (
+        client.post("/jobs/search", json={"query": "needle", "mode": "hybrid"}).status_code == 401
+    )
     headers = {main.settings.API_KEY_HEADER: alice}
     for mode in ("vector", "hybrid"):
-        response = client.post("/jobs/search", json={
-            "query": "needle", "mode": mode, "tag": "docs", "limit": 1,
-        }, headers=headers)
+        response = client.post(
+            "/jobs/search",
+            json={
+                "query": "needle",
+                "mode": mode,
+                "tag": "docs",
+                "limit": 1,
+            },
+            headers=headers,
+        )
         assert response.status_code == 200, response.text
         payload = response.json()
         assert payload["mode"] == mode and payload["backend"] == "sqlite-vec"
@@ -1049,28 +1272,47 @@ def test_public_advanced_search_enforces_owners_and_default_done_state(
         assert hit["vector_rank"] == 1 and hit["section_id"] == "topic"
         assert hit["lexical_rank"] == (1 if mode == "hybrid" else None)
         source = store.read_markdown("a-done")
-        assert hit["quote"] == source[hit["match_start"]:hit["match_end"]]
+        assert hit["quote"] == source[hit["match_start"] : hit["match_end"]]
         assert hit["markdown_sha256"] == hashlib.sha256(source.encode()).hexdigest()
 
-        failed = client.post("/jobs/search", json={
-            "query": "needle", "mode": mode, "state": "FAILED", "url_contains": "/a-failed",
-        }, headers=headers)
+        failed = client.post(
+            "/jobs/search",
+            json={
+                "query": "needle",
+                "mode": mode,
+                "state": "FAILED",
+                "url_contains": "/a-failed",
+            },
+            headers=headers,
+        )
         assert failed.status_code == 200, failed.text
         assert [item["job_id"] for item in failed.json()["matches"]] == ["a-failed"]
-    foreign = client.post("/jobs/search", json={
-        "query": "needle", "mode": "hybrid", "job_id": "b-done",
-    }, headers=headers)
+    foreign = client.post(
+        "/jobs/search",
+        json={
+            "query": "needle",
+            "mode": "hybrid",
+            "job_id": "b-done",
+        },
+        headers=headers,
+    )
     assert foreign.status_code == 200, foreign.text
     assert foreign.json()["matches"] == [] and foreign.json()["total_scanned"] == 0
-    bob_response = client.post("/jobs/search", json={
-        "query": "needle", "mode": "vector",
-    }, headers={main.settings.API_KEY_HEADER: bob})
+    bob_response = client.post(
+        "/jobs/search",
+        json={
+            "query": "needle",
+            "mode": "vector",
+        },
+        headers={main.settings.API_KEY_HEADER: bob},
+    )
     assert bob_response.status_code == 200, bob_response.text
     assert [item["job_id"] for item in bob_response.json()["matches"]] == ["b-done"]
 
 
 def test_public_lexical_search_preserves_legacy_shape_without_loading_a_model(
-    store: Store, monkeypatch: pytest.MonkeyPatch,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import app.embedders as embedders
     import app.main as main
@@ -1086,9 +1328,14 @@ def test_public_lexical_search_preserves_legacy_shape_without_loading_a_model(
 
     monkeypatch.setattr(embedders, "get_embedder", unexpected_model)
     monkeypatch.setattr(main, "_embed_texts", unexpected_embedding)
-    response = client.post("/jobs/search", json={
-        "query": "needle", "mode": "lexical", "model": "intentionally-unavailable",
-    })
+    response = client.post(
+        "/jobs/search",
+        json={
+            "query": "needle",
+            "mode": "lexical",
+            "model": "intentionally-unavailable",
+        },
+    )
     assert response.status_code == 200, response.text
     payload = response.json()
     assert payload["returned"] == 1 and "mode" not in payload
@@ -1097,7 +1344,8 @@ def test_public_lexical_search_preserves_legacy_shape_without_loading_a_model(
 
 
 def test_public_search_rejects_invalid_mode_and_model_before_embedding(
-    store: Store, monkeypatch: pytest.MonkeyPatch,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import app.main as main
 
@@ -1111,15 +1359,21 @@ def test_public_search_rejects_invalid_mode_and_model_before_embedding(
     monkeypatch.setattr(main, "_embed_texts", unexpected_embedding)
     invalid_mode = client.post("/jobs/search", json={"query": "needle", "mode": "unknown"})
     assert invalid_mode.status_code == 422
-    invalid_model = client.post("/jobs/search", json={
-        "query": "needle", "mode": "hybrid", "model": "unknown",
-    })
+    invalid_model = client.post(
+        "/jobs/search",
+        json={
+            "query": "needle",
+            "mode": "hybrid",
+            "model": "unknown",
+        },
+    )
     assert invalid_model.status_code == 400
     assert calls == []
 
 
 def test_public_search_backend_failure_is_503_without_lexical_fallback(
-    store: Store, monkeypatch: pytest.MonkeyPatch,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import app.main as main
 
@@ -1137,9 +1391,14 @@ def test_public_search_backend_failure_is_503_without_lexical_fallback(
     monkeypatch.setattr(main, "_embed_texts", failed_embedding)
     monkeypatch.setattr(store, "asearch_markdown", forbidden_fallback)
     for mode in ("vector", "hybrid"):
-        response = client.post("/jobs/search", json={
-            "query": "needle", "mode": mode, "model": "openai-compatible",
-        })
+        response = client.post(
+            "/jobs/search",
+            json={
+                "query": "needle",
+                "mode": mode,
+                "model": "openai-compatible",
+            },
+        )
         assert response.status_code == 503, response.text
         assert response.json() == {
             "detail": {"code": "embedding-unavailable", "model": "openai-compatible"},
@@ -1149,7 +1408,8 @@ def test_public_search_backend_failure_is_503_without_lexical_fallback(
 
 
 def test_public_search_preserves_partial_diagnostics_and_empty_vector_response(
-    store: Store, monkeypatch: pytest.MonkeyPatch,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _capture(store, "legacy", "# Topic\nneedle\n")
     client = _search_client(store, monkeypatch)
@@ -1192,7 +1452,7 @@ def test_distinct_search_keeps_concrete_owned_sources_and_revisions(store, monke
         assert {hit["job_id"] for hit in data["matches"]} == {representative, "updated", "mirror"}
         for hit in data["matches"]:
             markdown = store.read_markdown(hit["job_id"])
-            assert hit["quote"] == markdown[hit["match_start"]:hit["match_end"]]
+            assert hit["quote"] == markdown[hit["match_start"] : hit["match_end"]]
             assert hit["markdown_sha256"] == hashlib.sha256(markdown.encode()).hexdigest()
             if mode != "lexical":
                 assert hit["vector_similarity"] is not None and hit["vector_rank"]
@@ -1215,9 +1475,15 @@ def test_distinct_search_groups_before_both_rank_windows(store, monkeypatch):
         store.register_cached_run(job_id=f"b-copy-{index:03d}", source=source)
     _capture(store, "z-independent", article, index=True)
     for mode in ("lexical", "vector", "hybrid"):
-        response = client.post("/jobs/search", json={
-            "query": "needle", "mode": mode, "distinct_revisions": True, "limit": 2,
-        })
+        response = client.post(
+            "/jobs/search",
+            json={
+                "query": "needle",
+                "mode": mode,
+                "distinct_revisions": True,
+                "limit": 2,
+            },
+        )
         assert response.status_code == 200, response.text
         data = response.json()
         assert data["total_scanned"] == data["total_matched"] == 103
@@ -1232,7 +1498,9 @@ def test_distinct_search_groups_before_both_rank_windows(store, monkeypatch):
 
 @pytest.mark.parametrize("mode", ["lexical", "vector", "hybrid"])
 def test_public_search_pages_keep_scoped_ranks_and_reject_changed_sources(
-    store, monkeypatch, mode,
+    store,
+    monkeypatch,
+    mode,
 ):
     client = _search_client(store, monkeypatch)
     article = "# Topic\nneedle source\n"
@@ -1241,8 +1509,13 @@ def test_public_search_pages_keep_scoped_ranks_and_reject_changed_sources(
     _capture(store, "z-copy", article, url="https://example.com/a", tags=["docs"], index=True)
     _capture(store, "unrelated", article, tags=["other"], index=True)
     request = {
-        "query": "needle", "mode": mode, "limit": 2, "tag": "docs",
-        "url_contains": "example.com", "distinct_revisions": True, "context_chars": 5,
+        "query": "needle",
+        "mode": mode,
+        "limit": 2,
+        "tag": "docs",
+        "url_contains": "example.com",
+        "distinct_revisions": True,
+        "context_chars": 5,
     }
     first = client.post("/jobs/search", json=request).json()
     assert [hit["job_id"] for hit in first["matches"]] == ["a", "b"]
@@ -1262,11 +1535,17 @@ def test_public_search_pages_keep_scoped_ranks_and_reject_changed_sources(
     whole = client.post("/jobs/search", json={**request, "limit": 25}).json()
     assert combined == whole["matches"]
     for hit in combined:
-        assert article[hit["match_start"]:hit["match_end"]] == hit["quote"]
+        assert article[hit["match_start"] : hit["match_end"]] == hit["quote"]
     for changes in (
-        {"tag": "other"}, {"query": "source"}, {"limit": 3}, {"context_chars": 0},
-        {"distinct_revisions": False}, {"cursor": "invalid"},
-        {"rank_window": 200}, {"state": "FAILED"}, {"job_id": "a"},
+        {"tag": "other"},
+        {"query": "source"},
+        {"limit": 3},
+        {"context_chars": 0},
+        {"distinct_revisions": False},
+        {"cursor": "invalid"},
+        {"rank_window": 200},
+        {"state": "FAILED"},
+        {"job_id": "a"},
     ):
         refused = client.post("/jobs/search", json={**second_request, **changes})
         assert refused.status_code == 400 and refused.json()["detail"]["code"] == "invalid_cursor"
@@ -1278,7 +1557,9 @@ def test_public_search_pages_keep_scoped_ranks_and_reject_changed_sources(
 
 @pytest.mark.parametrize("mode", ["vector", "hybrid"])
 def test_fixed_rank_window_ends_honestly_and_can_expand_on_a_fresh_search(
-    store, monkeypatch, mode,
+    store,
+    monkeypatch,
+    mode,
 ):
     client = _search_client(store, monkeypatch)
     _capture(store, "long", "# Topic\nneedle\n\n" * 203, index=True)
@@ -1304,7 +1585,9 @@ def test_fixed_rank_window_ends_honestly_and_can_expand_on_a_fresh_search(
 
 @pytest.mark.parametrize("mode", ["vector", "hybrid"])
 def test_search_cursor_detects_changed_vector_ranking_with_unchanged_markdown(
-    store, monkeypatch, mode,
+    store,
+    monkeypatch,
+    mode,
 ):
     client = _search_client(store, monkeypatch)
     article = "# Topic\nneedle source\n"
@@ -1319,7 +1602,8 @@ def test_search_cursor_detects_changed_vector_ranking_with_unchanged_markdown(
 
 
 def test_search_cursor_owner_scope_and_position_rejected_before_query_embedding(
-    store, monkeypatch,
+    store,
+    monkeypatch,
 ):
     import app.main as main
     from app.auth import create_api_key
@@ -1349,9 +1633,13 @@ def test_search_cursor_owner_scope_and_position_rejected_before_query_embedding(
         (alice, {"cursor": token, "model": "sentence-transformers"}),
         (alice, {"cursor": token.replace("s1.1.", "s1.2.")}),
     ):
-        refused = client.post("/jobs/search", json={**request, **options}, headers={
-            main.settings.API_KEY_HEADER: key,
-        })
+        refused = client.post(
+            "/jobs/search",
+            json={**request, **options},
+            headers={
+                main.settings.API_KEY_HEADER: key,
+            },
+        )
         assert refused.status_code == 400 and refused.json()["detail"]["code"] == "invalid_cursor"
     for options in ({"cursor": "x" * 161}, {"rank_window": 199}, {"rank_window": 2001}):
         refused = client.post("/jobs/search", json={**request, **options}, headers=headers)
@@ -1370,7 +1658,9 @@ async def test_group_keeps_the_vector_evidence_of_the_best_concrete_copy(store):
     ):
         _capture(store, job, article, url=url)
         _bind(store, job, vector)
-    result = await _search(store, "needle", mode="hybrid", vector=_vector(1), distinct_revisions=True)
+    result = await _search(
+        store, "needle", mode="hybrid", vector=_vector(1), distinct_revisions=True
+    )
     assert [hit.job_id for hit in result.matches] == ["c-strong", "b-other"]
     first = result.matches[0]
     assert first.vector_similarity == pytest.approx(1)
@@ -1388,7 +1678,12 @@ def test_reindex_restores_numbered_and_duplicate_headings_as_separate_sources(st
     job = "numbered"
     _capture(store, job, markdown)
     sections = _bind(store, job, _vector(1))
-    assert [section.section_id for section in sections] == ["topic", "topic-3", "topic-2", "topic-4"]
+    assert [section.section_id for section in sections] == [
+        "topic",
+        "topic-3",
+        "topic-2",
+        "topic-4",
+    ]
     # The legacy index had only three IDs. Its last 'topic-2' row points
     # at the literal numbered heading, while 'topic-3' points at Third article.
     legacy = [sections[0], sections[2], replace(sections[3], section_id="topic-3")]
@@ -1409,9 +1704,14 @@ def test_reindex_restores_numbered_and_duplicate_headings_as_separate_sources(st
     assert rebuilt.json()["stored"] == 4
     result = client.post("/jobs/search", json={**query, "mode": "hybrid"}).json()
     assert not result["partial"]
-    assert {hit["section_id"] for hit in result["matches"]} == {"topic", "topic-2", "topic-3", "topic-4"}
+    assert {hit["section_id"] for hit in result["matches"]} == {
+        "topic",
+        "topic-2",
+        "topic-3",
+        "topic-4",
+    }
     for hit in result["matches"]:
-        assert markdown[hit["match_start"]:hit["match_end"]] == hit["quote"]
+        assert markdown[hit["match_start"] : hit["match_end"]] == hit["quote"]
         if hit["section_id"] == "topic-3":
             assert hit["lexical_rank"] == 1 and "invoice" in hit["quote"]
         else:
@@ -1419,37 +1719,67 @@ def test_reindex_restores_numbered_and_duplicate_headings_as_separate_sources(st
 
 
 def _crawl_collection(
-    store: Store, *, crawl_id: str = "crawl-docs", owner: str | None = None,
+    store: Store,
+    *,
+    crawl_id: str = "crawl-docs",
+    owner: str | None = None,
 ) -> tuple[CrawlStore, dict[str, PersistedPage]]:
     """Real reservations, captured artifacts, and a finished child awaiting its parent."""
     journal = CrawlStore(store)
     seed_url = "https://example.com/docs/"
     journal.create(
-        crawl_id=crawl_id, owner=owner, options={}, limit=32,
+        crawl_id=crawl_id,
+        owner=owner,
+        options={},
+        limit=32,
         config={
-            "seed_url": seed_url, "max_pages": 8, "max_depth": 1,
-            "max_concurrency": 2, "crawl_delay_ms": 0,
+            "seed_url": seed_url,
+            "max_pages": 8,
+            "max_depth": 1,
+            "max_concurrency": 2,
+            "crawl_delay_ms": 0,
         },
     )
     seed = journal.activate_page(crawl_id, seed_url, owner=owner)
     assert seed is not None and seed.job_id is not None
     _capture(
-        store, seed.job_id, "# Guide\nneedle with broad introductory background material\n",
-        owner=owner, tags=["docs"], url=seed_url,
+        store,
+        seed.job_id,
+        "# Guide\nneedle with broad introductory background material\n",
+        owner=owner,
+        tags=["docs"],
+        url=seed_url,
     )
     _bind(store, seed.job_id, _vector(0.4, math.sqrt(0.84)))
     names = ("article", "other-tag", "failed", "cancelled", "paused", "queued")
     journal.complete_page(
-        crawl_id, seed, owner=owner, status="success",
+        crawl_id,
+        seed,
+        owner=owner,
+        status="success",
         frontier=[seed_url + name for name in names],
     )
     pages = {"seed": seed}
     for name, state, page_state, tags, article, vector in (
         ("article", "DONE", "success", ["docs"], "# Answer\nneedle needle needle\n", _vector(1)),
-        ("other-tag", "DONE", "success", ["other"], "# Other\nneedle other collection\n", _vector(1)),
+        (
+            "other-tag",
+            "DONE",
+            "success",
+            ["other"],
+            "# Other\nneedle other collection\n",
+            _vector(1),
+        ),
         ("failed", "FAILED", "failed", ["docs"], "# Failed\nneedle\n", _vector(1)),
         ("cancelled", "CANCELLED", "cancelled", ["docs"], "# Cancelled\nneedle\n", _vector(1)),
-        ("paused", "DONE", None, ["docs"], "# Paused\nneedle completed before parent checkpoint\n", _vector(0.8, 0.6)),
+        (
+            "paused",
+            "DONE",
+            None,
+            ["docs"],
+            "# Paused\nneedle completed before parent checkpoint\n",
+            _vector(0.8, 0.6),
+        ),
     ):
         page = journal.activate_page(crawl_id, seed_url + name, owner=owner)
         assert page is not None and page.job_id is not None
@@ -1464,7 +1794,9 @@ def _crawl_collection(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["lexical", "vector", "hybrid"])
 async def test_crawl_scope_intersects_filters_before_reading_grouping_and_ranking(
-    store: Store, monkeypatch: pytest.MonkeyPatch, mode: str,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
 ) -> None:
     _, pages = _crawl_collection(store, owner="alice")
     article_id = pages["article"].job_id
@@ -1472,8 +1804,12 @@ async def test_crawl_scope_intersects_filters_before_reading_grouping_and_rankin
     # A same-owner, same-domain, same-revision capture would win the ID tie
     # outside this scope. Grouping must never substitute it for a crawl member.
     _capture(
-        store, "000-outside", store.read_markdown(article_id), owner="alice",
-        tags=["docs"], url=pages["article"].url,
+        store,
+        "000-outside",
+        store.read_markdown(article_id),
+        owner="alice",
+        tags=["docs"],
+        url=pages["article"].url,
     )
     _bind(store, "000-outside", _vector(1))
     seen: list[str] = []
@@ -1486,30 +1822,54 @@ async def test_crawl_scope_intersects_filters_before_reading_grouping_and_rankin
     monkeypatch.setattr(retrieval, "_read_markdown", observe)
     with queued_owner("alice"):
         result = await _search(
-            store, "needle", mode=mode, owner="bob", vector=_vector(1),
-            crawl_id="crawl-docs", tag="docs", limit=1, distinct_revisions=True,
+            store,
+            "needle",
+            mode=mode,
+            owner="bob",
+            vector=_vector(1),
+            crawl_id="crawl-docs",
+            tag="docs",
+            limit=1,
+            distinct_revisions=True,
         )
         assert result.total_scanned == 3
         assert set(seen) == {pages[name].job_id for name in ("seed", "article", "paused")}
         assert [hit.job_id for hit in result.matches] == [article_id]
         hit = result.matches[0]
         markdown = store.read_markdown(article_id)
-        assert hit.quote == markdown[hit.match_start:hit.match_end]
+        assert hit.quote == markdown[hit.match_start : hit.match_end]
         assert hit.markdown_sha256 == hashlib.sha256(markdown.encode()).hexdigest()
 
         seen.clear()
         outside = await _search(
-            store, "needle", mode=mode, owner="bob", vector=_vector(1),
-            crawl_id="crawl-docs", job_id="000-outside",
+            store,
+            "needle",
+            mode=mode,
+            owner="bob",
+            vector=_vector(1),
+            crawl_id="crawl-docs",
+            job_id="000-outside",
         )
         assert outside.total_scanned == outside.returned == 0 and seen == []
         failed = await _search(
-            store, "needle", mode=mode, vector=_vector(1), crawl_id="crawl-docs", state="FAILED",
+            store,
+            "needle",
+            mode=mode,
+            vector=_vector(1),
+            crawl_id="crawl-docs",
+            state="FAILED",
         )
         assert failed.total_scanned == failed.returned == 0 and seen == []
         filtered = await _search(
-            store, "needle", mode=mode, vector=_vector(1), crawl_id="crawl-docs",
-            tag="docs", state="DONE", url_contains="/article", job_id=article_id,
+            store,
+            "needle",
+            mode=mode,
+            vector=_vector(1),
+            crawl_id="crawl-docs",
+            tag="docs",
+            state="DONE",
+            url_contains="/article",
+            job_id=article_id,
         )
         assert [item.job_id for item in filtered.matches] == [article_id]
         assert filtered.total_scanned == 1 and seen == [article_id]
@@ -1518,7 +1878,8 @@ async def test_crawl_scope_intersects_filters_before_reading_grouping_and_rankin
 @pytest.mark.asyncio
 @pytest.mark.parametrize("parent_state", ["running", "cancelled", "failed", "completed"])
 async def test_crawl_scope_keeps_completed_captures_after_parent_pause_and_reopen(
-    store: Store, parent_state: str,
+    store: Store,
+    parent_state: str,
 ) -> None:
     journal, pages = _crawl_collection(store)
     paused = pages["paused"]
@@ -1542,7 +1903,9 @@ async def test_crawl_scope_keeps_completed_captures_after_parent_pause_and_reope
 
     def authoritative_state() -> dict[str, tuple]:
         tables = {
-            "crawl_runs": "crawl_id", "crawl_pages": "crawl_id,url", "runs": "id",
+            "crawl_runs": "crawl_id",
+            "crawl_pages": "crawl_id,url",
+            "runs": "id",
             "section_embeddings": "run_id,section_id",
             "section_embedding_meta": "run_id,section_id",
             "section_embedding_sources": "run_id,section_id",
@@ -1551,14 +1914,20 @@ async def test_crawl_scope_keeps_completed_captures_after_parent_pause_and_reope
             connection = session.connection()
             connection.exec_driver_sql("BEGIN")
             snapshot = {
-                table: tuple(tuple(row) for row in connection.exec_driver_sql(
-                    f"SELECT * FROM {table} ORDER BY {ordering}",
-                ).all())
+                table: tuple(
+                    tuple(row)
+                    for row in connection.exec_driver_sql(
+                        f"SELECT * FROM {table} ORDER BY {ordering}",
+                    ).all()
+                )
                 for table, ordering in tables.items()
             }
-            snapshot["ownership"] = tuple(sorted(
-                (grant.resource, grant.owner_key) for grant in session.exec(select(ResourceOwner))
-            ))
+            snapshot["ownership"] = tuple(
+                sorted(
+                    (grant.resource, grant.owner_key)
+                    for grant in session.exec(select(ResourceOwner))
+                )
+            )
             return snapshot
 
     before = authoritative_state()
@@ -1571,14 +1940,21 @@ async def test_crawl_scope_keeps_completed_captures_after_parent_pause_and_reope
         reopened.validate_crawl_scope("crawl-docs", owner=None)
         expected = {pages[name].job_id for name in ("seed", "article", "paused")}
         lexical = reopened.search_markdown(
-            query="needle", owner=None, crawl_id="crawl-docs", tag="docs",
+            query="needle",
+            owner=None,
+            crawl_id="crawl-docs",
+            tag="docs",
         )
         assert {hit["job_id"] for hit in lexical["matches"]} == expected
         assert lexical["total_scanned"] == 3
         for mode in ("lexical", "vector", "hybrid"):
             result = await _search(
-                reopened, "needle", mode=mode, vector=_vector(1),
-                crawl_id="crawl-docs", tag="docs",
+                reopened,
+                "needle",
+                mode=mode,
+                vector=_vector(1),
+                crawl_id="crawl-docs",
+                tag="docs",
             )
             assert {hit.job_id for hit in result.matches} == expected
             assert result.total_scanned == 3
@@ -1591,7 +1967,8 @@ async def test_crawl_scope_keeps_completed_captures_after_parent_pause_and_reope
                 # unchanged. Restrict publication to these exact tables.
                 assert re.match(
                     r"^(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+"
-                    r"(?:SOURCE_INDEX_DOCUMENTS|SOURCE_INDEX_TERMS|SOURCE_INDEX_GARBAGE)(?:\s|\()", sql,
+                    r"(?:SOURCE_INDEX_DOCUMENTS|SOURCE_INDEX_TERMS|SOURCE_INDEX_GARBAGE)(?:\s|\()",
+                    sql,
                 ), sql
     finally:
         event.remove(reopened.engine, "before_cursor_execute", record_statement)
@@ -1599,7 +1976,9 @@ async def test_crawl_scope_keeps_completed_captures_after_parent_pause_and_reope
 
 
 @pytest.mark.asyncio
-async def test_absent_crawl_scope_never_creates_schema_or_falls_back_to_global_search(store: Store) -> None:
+async def test_absent_crawl_scope_never_creates_schema_or_falls_back_to_global_search(
+    store: Store,
+) -> None:
     _capture(store, "outside", "# Outside\nneedle\n", index=True)
     statements: list[str] = []
 
@@ -1616,17 +1995,24 @@ async def test_absent_crawl_scope_never_creates_schema_or_falls_back_to_global_s
             with pytest.raises(CrawlNotFoundError, match="^Crawl not found$"):
                 await _search(store, "needle", mode=mode, vector=_vector(1), crawl_id="missing")
         with store.engine.connect() as connection:
-            assert connection.exec_driver_sql(
-                "SELECT count(*) FROM sqlite_master WHERE name IN ('crawl_runs','crawl_pages')"
-            ).scalar_one() == 0
-        assert not any(sql.startswith(("CREATE", "ALTER", "DROP", "INSERT", "UPDATE", "DELETE")) for sql in statements)
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM sqlite_master WHERE name IN ('crawl_runs','crawl_pages')"
+                ).scalar_one()
+                == 0
+            )
+        assert not any(
+            sql.startswith(("CREATE", "ALTER", "DROP", "INSERT", "UPDATE", "DELETE"))
+            for sql in statements
+        )
     finally:
         event.remove(store.engine, "before_cursor_execute", record_statement)
 
 
 @pytest.mark.asyncio
 async def test_crawl_scope_uses_the_scan_connection_with_a_single_connection_pool(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import app.store as storage
 
@@ -1641,12 +2027,20 @@ async def test_crawl_scope_uses_the_scan_connection_with_a_single_connection_poo
         _crawl_collection(instance)
         instance.validate_crawl_scope("crawl-docs", owner=None)
         lexical = await instance.asearch_markdown(
-            query="needle", owner=None, crawl_id="crawl-docs", tag="docs",
+            query="needle",
+            owner=None,
+            crawl_id="crawl-docs",
+            tag="docs",
         )
         assert lexical["total_scanned"] == lexical["returned"] == 3
         for mode in ("lexical", "vector", "hybrid"):
             result = await _search(
-                instance, "needle", mode=mode, vector=_vector(1), crawl_id="crawl-docs", tag="docs",
+                instance,
+                "needle",
+                mode=mode,
+                vector=_vector(1),
+                crawl_id="crawl-docs",
+                tag="docs",
             )
             assert result.total_scanned == result.returned == 3
     finally:
@@ -1655,7 +2049,9 @@ async def test_crawl_scope_uses_the_scan_connection_with_a_single_connection_poo
 
 @pytest.mark.parametrize("mode", ["lexical", "vector", "hybrid"])
 def test_real_agent_search_continues_a_crawl_and_restarts_on_source_change(
-    store, monkeypatch, mode,
+    store,
+    monkeypatch,
+    mode,
 ):
     from contextlib import nullcontext
     import json
@@ -1673,14 +2069,28 @@ def test_real_agent_search_continues_a_crawl_and_restarts_on_source_change(
     monkeypatch.setattr(mdwb_cli, "_client", lambda *a, **kw: nullcontext(client))
     runner = CliRunner()
     args = [
-        "search", "needle", "--mode", mode, "--crawl-id", "crawl-docs",
-        "--tag", "docs", "--limit", "2", "--rank-window", "200", "--all-captures",
+        "search",
+        "needle",
+        "--mode",
+        mode,
+        "--crawl-id",
+        "crawl-docs",
+        "--tag",
+        "docs",
+        "--limit",
+        "2",
+        "--rank-window",
+        "200",
+        "--all-captures",
     ]
     first = runner.invoke(mdwb_cli.cli, ["agent", *args])
     assert first.exit_code == 0, first.output
     envelope = AgentEnvelope.model_validate_json(first.stdout)
-    continuation, = [shlex.split(action) for action in envelope.next_actions
-                     if shlex.split(action)[2] == "search"]
+    (continuation,) = [
+        shlex.split(action)
+        for action in envelope.next_actions
+        if shlex.split(action)[2] == "search"
+    ]
     assert "--cursor" in continuation and continuation[-2:] == ["--", "needle"]
     second = runner.invoke(mdwb_cli.cli, continuation[1:])
     assert second.exit_code == 0, second.output
@@ -1696,57 +2106,84 @@ def test_real_agent_search_continues_a_crawl_and_restarts_on_source_change(
     plain = runner.invoke(mdwb_cli.cli, [*args, "--cursor", envelope.data["next_cursor"], "--json"])
     assert plain.exit_code == 0, plain.output
     assert json.loads(plain.stdout) == final_page.data
-    store._paths_for_job(combined[0]["job_id"]).markdown_path.write_text("changed", encoding="utf-8")
+    store._paths_for_job(combined[0]["job_id"]).markdown_path.write_text(
+        "changed", encoding="utf-8"
+    )
     stale = runner.invoke(mdwb_cli.cli, continuation[1:])
     assert stale.exit_code == 1, stale.output
     failure = AgentEnvelope.model_validate_json(stale.stdout)
-    assert failure.diagnostics.error is not None and failure.diagnostics.error.code == "stale_search"
-    restart, = failure.next_actions
+    assert (
+        failure.diagnostics.error is not None and failure.diagnostics.error.code == "stale_search"
+    )
+    (restart,) = failure.next_actions
     assert "--cursor" not in shlex.split(restart)
     assert "--crawl-id crawl-docs" in restart and "--tag docs" in restart
 
 
 def test_public_crawl_search_only_returns_member_captures_and_keeps_empty_scope_empty(
-    store: Store, monkeypatch: pytest.MonkeyPatch,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _, pages = _crawl_collection(store)
     _capture(store, "outside", "# Outside\nneedle needle needle needle\n", index=True)
     journal = CrawlStore(store)
     journal.create(
-        crawl_id="empty", owner=None, options={}, limit=32,
+        crawl_id="empty",
+        owner=None,
+        options={},
+        limit=32,
         config={"seed_url": "https://example.com/empty", "max_pages": 1, "max_depth": 0},
     )
     client = _search_client(store, monkeypatch)
     expected = {pages[name].job_id for name in ("seed", "article", "paused")}
     for mode in ("lexical", "vector", "hybrid"):
-        response = client.post("/jobs/search", json={
-            "query": "needle", "mode": mode, "crawl_id": "crawl-docs", "tag": "docs",
-        })
+        response = client.post(
+            "/jobs/search",
+            json={
+                "query": "needle",
+                "mode": mode,
+                "crawl_id": "crawl-docs",
+                "tag": "docs",
+            },
+        )
         assert response.status_code == 200, response.text
         data = response.json()
         assert data["total_scanned"] == 3 and {hit["job_id"] for hit in data["matches"]} == expected
         for hit in data["matches"]:
             source = store.read_markdown(hit["job_id"])
-            assert source[hit["match_start"]:hit["match_end"]] == hit["quote"]
+            assert source[hit["match_start"] : hit["match_end"]] == hit["quote"]
             assert hashlib.sha256(source.encode()).hexdigest() == hit["markdown_sha256"]
-        empty = client.post("/jobs/search", json={"query": "needle", "mode": mode, "crawl_id": "empty"})
+        empty = client.post(
+            "/jobs/search", json={"query": "needle", "mode": mode, "crawl_id": "empty"}
+        )
         assert empty.status_code == 200, empty.text
         assert empty.json()["total_scanned"] == 0 and empty.json()["matches"] == []
-    alias = client.post("/jobs/search/text", json={
-        "query": "needle", "crawl_id": "crawl-docs", "job_id": pages["paused"].job_id,
-    })
+    alias = client.post(
+        "/jobs/search/text",
+        json={
+            "query": "needle",
+            "crawl_id": "crawl-docs",
+            "job_id": pages["paused"].job_id,
+        },
+    )
     assert alias.status_code == 200, alias.text
     assert alias.json()["total_scanned"] == 1
     assert [hit["job_id"] for hit in alias.json()["matches"]] == [pages["paused"].job_id]
-    outside_alias = client.post("/jobs/search/text", json={
-        "query": "needle", "crawl_id": "crawl-docs", "job_id": "outside",
-    })
+    outside_alias = client.post(
+        "/jobs/search/text",
+        json={
+            "query": "needle",
+            "crawl_id": "crawl-docs",
+            "job_id": "outside",
+        },
+    )
     assert outside_alias.status_code == 200, outside_alias.text
     assert outside_alias.json()["total_scanned"] == 0 and outside_alias.json()["matches"] == []
 
 
 def test_public_crawl_search_hides_missing_and_foreign_scopes_before_embedding(
-    store: Store, monkeypatch: pytest.MonkeyPatch,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import app.main as main
     from app.auth import create_api_key
@@ -1766,27 +2203,47 @@ def test_public_crawl_search_hides_missing_and_foreign_scopes_before_embedding(
     errors = []
     for mode in ("lexical", "vector", "hybrid"):
         for key, crawl_id in ((bob, "crawl-docs"), (alice, "missing"), (bob, "' OR 1=1 --")):
-            response = client.post("/jobs/search", json={
-                "query": "needle", "mode": mode, "crawl_id": crawl_id,
-            }, headers={main.settings.API_KEY_HEADER: key})
+            response = client.post(
+                "/jobs/search",
+                json={
+                    "query": "needle",
+                    "mode": mode,
+                    "crawl_id": crawl_id,
+                },
+                headers={main.settings.API_KEY_HEADER: key},
+            )
             assert response.status_code == 404, response.text
             errors.append(response.json())
     assert errors and all(error == errors[0] for error in errors)
     assert embedding_calls == []
     for crawl_id in ("", "x" * 129):
-        response = client.post("/jobs/search", json={
-            "query": "needle", "crawl_id": crawl_id,
-        }, headers={main.settings.API_KEY_HEADER: alice})
+        response = client.post(
+            "/jobs/search",
+            json={
+                "query": "needle",
+                "crawl_id": crawl_id,
+            },
+            headers={main.settings.API_KEY_HEADER: alice},
+        )
         assert response.status_code == 422, response.text
 
 
-@pytest.mark.parametrize("payload", [
-    {}, {"all": False}, {"job_id": "one", "all": True},
-    {"job_id": "one", "crawl_id": "crawl"}, {"all": True, "limit": 0},
-    {"all": True, "limit": 6}, {"job_id": ""},
-])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"all": False},
+        {"job_id": "one", "all": True},
+        {"job_id": "one", "crawl_id": "crawl"},
+        {"all": True, "limit": 0},
+        {"all": True, "limit": 6},
+        {"job_id": ""},
+    ],
+)
 def test_bounded_rebuild_rejects_invalid_scope_and_batch_size_before_provider(
-    store: Store, monkeypatch: pytest.MonkeyPatch, payload: dict,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+    payload: dict,
 ) -> None:
     import app.main as main
 
@@ -1804,7 +2261,8 @@ def test_bounded_rebuild_rejects_invalid_scope_and_batch_size_before_provider(
 
 
 def test_bounded_rebuild_authorizes_capture_crawl_and_grant_before_provider(
-    store: Store, monkeypatch: pytest.MonkeyPatch,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import app.main as main
     from app.auth import ResourceOwner, create_api_key
@@ -1812,7 +2270,11 @@ def test_bounded_rebuild_authorizes_capture_crawl_and_grant_before_provider(
     _, pages = _crawl_collection(store, owner="owner:alice")
     member_ids = [page.job_id for page in pages.values() if page.job_id is not None]
     _ready_for_rebuild(store, member_ids)
-    for job_id, owner in (("outside", "owner:alice"), ("foreign", "owner:bob"), ("anonymous", None)):
+    for job_id, owner in (
+        ("outside", "owner:alice"),
+        ("foreign", "owner:bob"),
+        ("anonymous", None),
+    ):
         _capture(store, job_id, f"# {job_id}\nSource belonging to {job_id}.\n", owner=owner)
         _ready_for_rebuild(store, [job_id])
     revoked_id = pages["other-tag"].job_id
@@ -1844,13 +2306,16 @@ def test_bounded_rebuild_authorizes_capture_crawl_and_grant_before_provider(
         (alice, {"job_id": pages["failed"].job_id}, 409),
     ):
         response = client.post(
-            "/embeddings/rebuild", json=payload,
+            "/embeddings/rebuild",
+            json=payload,
             headers={main.settings.API_KEY_HEADER: key},
         )
         assert response.status_code == expected, response.text
     assert calls == []
 
-    response = client.post("/embeddings/rebuild", json={"crawl_id": "crawl-docs", "limit": 5}, headers=headers)
+    response = client.post(
+        "/embeddings/rebuild", json={"crawl_id": "crawl-docs", "limit": 5}, headers=headers
+    )
     assert response.status_code == 200, response.text
     expected = {pages[name].job_id for name in ("seed", "article", "paused")}
     assert {item["job_id"] for item in response.json()["items"]} == expected
@@ -1862,7 +2327,8 @@ def test_bounded_rebuild_authorizes_capture_crawl_and_grant_before_provider(
     assert corpus.status_code == 200, corpus.text
     assert {item["job_id"] for item in corpus.json()["items"]} == expected | {"outside"}
     foreign = client.post(
-        "/embeddings/rebuild", json={"all": True, "limit": 5},
+        "/embeddings/rebuild",
+        json={"all": True, "limit": 5},
         headers={main.settings.API_KEY_HEADER: bob},
     )
     assert foreign.status_code == 200, foreign.text
@@ -1874,20 +2340,28 @@ def test_bounded_rebuild_authorizes_capture_crawl_and_grant_before_provider(
 
 
 def test_bounded_rebuild_cursor_pins_completion_cutoff_keyset_and_default_model(
-    store: Store, monkeypatch: pytest.MonkeyPatch,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import app.main as main
 
     base = datetime.now(timezone.utc) - timedelta(minutes=1)
     for job_id in ("first", "second", "third"):
         _capture(store, job_id, f"# {job_id}\nCanonical source {job_id}.\n")
-        _ready_for_rebuild(store, [job_id], started_at=base, finished_at=base + timedelta(seconds=1))
+        _ready_for_rebuild(
+            store, [job_id], started_at=base, finished_at=base + timedelta(seconds=1)
+        )
     _capture(store, "late", "# Late\nStill capturing when enumeration starts.\n", state="CAPTURING")
     _ready_for_rebuild(store, ["late"], started_at=base)
     client = _search_client(store, monkeypatch)
-    monkeypatch.setattr(main, "settings", replace(
-        main.settings, embedders=replace(main.settings.embedders, default_model="hash-bucket-v1"),
-    ))
+    monkeypatch.setattr(
+        main,
+        "settings",
+        replace(
+            main.settings,
+            embedders=replace(main.settings.embedders, default_model="hash-bucket-v1"),
+        ),
+    )
     calls = []
 
     async def provider(model, texts):
@@ -1913,12 +2387,22 @@ def test_bounded_rebuild_cursor_pins_completion_cutoff_keyset_and_default_model(
         session.commit()
     _capture(store, "new", "# New\nCaptured after the first rebuild batch.\n")
     _ready_for_rebuild(store, ["new"])
-    monkeypatch.setattr(main, "settings", replace(
-        main.settings, embedders=replace(main.settings.embedders, default_model="openai-compatible"),
-    ))
-    changed_model = client.post("/embeddings/rebuild", json={
-        "all": True, "cursor": cursor, "model": "openai-compatible",
-    })
+    monkeypatch.setattr(
+        main,
+        "settings",
+        replace(
+            main.settings,
+            embedders=replace(main.settings.embedders, default_model="openai-compatible"),
+        ),
+    )
+    changed_model = client.post(
+        "/embeddings/rebuild",
+        json={
+            "all": True,
+            "cursor": cursor,
+            "model": "openai-compatible",
+        },
+    )
     assert changed_model.status_code == 400, changed_model.text
     assert len(calls) == 1
     selected = ["first"]
@@ -1927,19 +2411,30 @@ def test_bounded_rebuild_cursor_pins_completion_cutoff_keyset_and_default_model(
         assert response.status_code == 200, response.text
         batch = response.json()
         assert batch["model"] == "hash-bucket-v1" and len(batch["items"]) == 1
-        assert all(item["model"] == "hash-bucket-v1" and item["status"] == "rebuilt" for item in batch["items"])
+        assert all(
+            item["model"] == "hash-bucket-v1" and item["status"] == "rebuilt"
+            for item in batch["items"]
+        )
         selected.extend(item["job_id"] for item in batch["items"])
         cursor = batch["next_cursor"]
     assert selected == ["first", "second", "third"]
     assert len(calls) == 3 and all(model == "hash-bucket-v1" for model, _ in calls)
 
 
-@pytest.mark.parametrize(("failure", "error_code"), [
-    ("provider", "embedding_failed"), ("cardinality", "embedding_failed"),
-    ("source-change", "source_changed"), ("publication", "persistence_failed"),
-])
+@pytest.mark.parametrize(
+    ("failure", "error_code"),
+    [
+        ("provider", "embedding_failed"),
+        ("cardinality", "embedding_failed"),
+        ("source-change", "source_changed"),
+        ("publication", "persistence_failed"),
+    ],
+)
 def test_bounded_rebuild_failure_keeps_prior_vectors_bindings_and_metadata(
-    store: Store, monkeypatch: pytest.MonkeyPatch, failure: str, error_code: str,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    error_code: str,
 ) -> None:
     import app.main as main
     from uuid import uuid4
@@ -1956,7 +2451,8 @@ def test_bounded_rebuild_failure_keeps_prior_vectors_bindings_and_metadata(
             raise RuntimeError(private_detail)
         if failure == "source-change":
             store._paths_for_job("atomic-rebuild").markdown_path.write_text(
-                "# Guide\nA newer source revision published during embedding.\n", encoding="utf-8",
+                "# Guide\nA newer source revision published during embedding.\n",
+                encoding="utf-8",
             )
         vectors = [] if failure == "cardinality" else [_vector(0, 1) for _ in texts]
         return EMBEDDING_DIM, vectors, _space()
@@ -1985,14 +2481,17 @@ def test_bounded_rebuild_failure_keeps_prior_vectors_bindings_and_metadata(
 
 
 def test_bounded_rebuild_empty_canonical_source_clears_without_loading_provider(
-    store: Store, monkeypatch: pytest.MonkeyPatch,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import app.main as main
 
     _capture(store, "empty-rebuild", "# Guide\nPreviously searchable instructions.\n")
     _ready_for_rebuild(store, ["empty-rebuild"])
     _bind(store, "empty-rebuild", _vector(1))
-    empty = "<!-- metadata only -->\n## Links Appendix\n<!-- links-appendix: generated -->\nhidden\n"
+    empty = (
+        "<!-- metadata only -->\n## Links Appendix\n<!-- links-appendix: generated -->\nhidden\n"
+    )
     store._paths_for_job("empty-rebuild").markdown_path.write_text(empty, encoding="utf-8")
     client = _search_client(store, monkeypatch)
     calls = []
@@ -2011,12 +2510,19 @@ def test_bounded_rebuild_empty_canonical_source_clears_without_loading_provider(
     assert _saved_index(store, "empty-rebuild") == ((), (), (), (None, None))
 
 
-@pytest.mark.parametrize(("source", "error_code"), [
-    ("passage-limit", "source_too_large"), ("byte-limit", "source_too_large"),
-    ("invalid-utf8", "source_unavailable"),
-])
+@pytest.mark.parametrize(
+    ("source", "error_code"),
+    [
+        ("passage-limit", "source_too_large"),
+        ("byte-limit", "source_too_large"),
+        ("invalid-utf8", "source_unavailable"),
+    ],
+)
 def test_bounded_rebuild_refuses_unsafe_source_before_provider_without_losing_index(
-    store: Store, monkeypatch: pytest.MonkeyPatch, source: str, error_code: str,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    error_code: str,
 ) -> None:
     import app.main as main
 
@@ -2026,8 +2532,10 @@ def test_bounded_rebuild_refuses_unsafe_source_before_provider_without_losing_in
     before = _saved_index(store, "source-limit")
     data = (
         "".join(f"# Section {index}\nVisible fact.\n" for index in range(1025)).encode()
-        if source == "passage-limit" else b"x" * (4 * 1024 * 1024 + 1)
-        if source == "byte-limit" else b"\xff"
+        if source == "passage-limit"
+        else b"x" * (4 * 1024 * 1024 + 1)
+        if source == "byte-limit"
+        else b"\xff"
     )
     store._paths_for_job("source-limit").markdown_path.write_bytes(data)
     client = _search_client(store, monkeypatch)
@@ -2048,7 +2556,8 @@ def test_bounded_rebuild_refuses_unsafe_source_before_provider_without_losing_in
 
 @pytest.mark.asyncio
 async def test_bounded_rebuild_cancelled_request_drains_atomic_write_and_retains_io_slot(
-    store: Store, monkeypatch: pytest.MonkeyPatch,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import httpx
     import app.main as main
@@ -2075,8 +2584,12 @@ async def test_bounded_rebuild_cancelled_request_drains_atomic_write_and_retains
     monkeypatch.setattr(main, "settings", replace(main.settings, REQUIRE_API_KEY=False))
     monkeypatch.setattr(main, "_embed_texts", provider)
     monkeypatch.setattr(store, "replace_rebuilt_embeddings", blocked_write)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
-        request = asyncio.create_task(client.post("/embeddings/rebuild", json={"job_id": "cancel-rebuild"}))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+    ) as client:
+        request = asyncio.create_task(
+            client.post("/embeddings/rebuild", json={"job_id": "cancel-rebuild"})
+        )
         second = None
         try:
             assert await asyncio.to_thread(entered.wait, 2)
@@ -2098,14 +2611,18 @@ async def test_bounded_rebuild_cancelled_request_drains_atomic_write_and_retains
     assert finished.is_set() and second_started.is_set()
     assert not store._io_semaphore.locked()
     assert _saved_index(store, "cancel-rebuild") != before
-    total, matches = store.search_section_embeddings(job_id="cancel-rebuild", vector=_vector(1), top_k=1)
+    total, matches = store.search_section_embeddings(
+        job_id="cancel-rebuild", vector=_vector(1), top_k=1
+    )
     assert total == 1 and matches[0].similarity == 1
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["vector", "hybrid"])
 async def test_persisted_source_index_keeps_semantic_hits_without_literal_terms(
-    store: Store, monkeypatch: pytest.MonkeyPatch, mode: str,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
 ) -> None:
     import app.source_index as source_index
     import app.store as store_module
@@ -2121,8 +2638,12 @@ async def test_persisted_source_index_keeps_semantic_hits_without_literal_terms(
     # A prior literal search indexes both documents, including its nonmatch.
     lexical = store.search_markdown(query="needle", owner=None)
     assert [hit["job_id"] for hit in lexical["matches"]] == ["literal"]
-    request = RetrievalRequest.model_validate({"query": "needle", "mode": mode, "model": "hash-bucket-v1"})
-    expected = await retrieve(store, request, owner=None, query_vector=_vector(1), embedding_space=_space())
+    request = RetrievalRequest.model_validate(
+        {"query": "needle", "mode": mode, "model": "hash-bucket-v1"}
+    )
+    expected = await retrieve(
+        store, request, owner=None, query_vector=_vector(1), embedding_space=_space()
+    )
     reads = []
     original = retrieval._read_markdown
 
@@ -2137,7 +2658,9 @@ async def test_persisted_source_index_keeps_semantic_hits_without_literal_terms(
     monkeypatch.setattr(source_index, "_source_evidence", no_reparse)
     monkeypatch.setattr(store_module, "_extract_sections_for_embedding", no_reparse)
     monkeypatch.setattr(retrieval, "_extract_sections_for_embedding", no_reparse)
-    result = await retrieve(store, request, owner=None, query_vector=_vector(1), embedding_space=_space())
+    result = await retrieve(
+        store, request, owner=None, query_vector=_vector(1), embedding_space=_space()
+    )
     assert result.model_dump() == expected.model_dump()
     assert set(reads) == set(documents), "Vector candidates cannot be excluded by literal FTS terms"
     assert result.total_scanned == 2 and result.unreadable == result.stale == result.unindexed == 0
@@ -2146,5 +2669,5 @@ async def test_persisted_source_index_keeps_semantic_hits_without_literal_terms(
     assert semantic.lexical_rank is None and "needle" not in documents[semantic.job_id].lower()
     for hit in result.matches:
         markdown = documents[hit.job_id]
-        assert hit.quote == markdown[hit.match_start:hit.match_end]
+        assert hit.quote == markdown[hit.match_start : hit.match_end]
         assert hit.markdown_sha256 == hashlib.sha256(markdown.encode()).hexdigest()

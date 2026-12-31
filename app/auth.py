@@ -32,7 +32,9 @@ class APIKey(SQLModel, table=True):
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     last_used_at: datetime | None = None
     is_active: bool = Field(default=True)
-    rate_limit: int | None = Field(default=None)  # Requests per minute; None = RATE_LIMIT_PER_MINUTE
+    rate_limit: int | None = Field(
+        default=None
+    )  # Requests per minute; None = RATE_LIMIT_PER_MINUTE
     owner: str | None = None  # Optional owner identifier
     is_admin: bool = Field(default=False)
 

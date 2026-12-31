@@ -34,8 +34,12 @@ def store(tmp_path):
 def _source(store, *, owner=None, max_pages=3, terminal="cancelled", frontier=(), links=()):
     journal = CrawlStore(store)
     config = CrawlConfig(
-        seed_url="https://example.com/", max_pages=max_pages, max_depth=1,
-        domain_allowlist=["example.com"], respect_robots_txt=False, crawl_delay_ms=0,
+        seed_url="https://example.com/",
+        max_pages=max_pages,
+        max_depth=1,
+        domain_allowlist=["example.com"],
+        respect_robots_txt=False,
+        crawl_delay_ms=0,
     )
     with queued_owner(owner):
         journal.create(crawl_id="source", owner=owner, config=asdict(config), options={}, limit=5)
@@ -47,8 +51,12 @@ def _source(store, *, owner=None, max_pages=3, terminal="cancelled", frontier=()
         manifest["artifact_sha256"] = store.capture_file_hashes(page.job_id)
         store.write_manifest(job_id=page.job_id, manifest=manifest)
         journal.complete_page(
-            "source", page, owner=owner, status="success",
-            frontier=list(frontier), discovered_links=len(frontier),
+            "source",
+            page,
+            owner=owner,
+            status="success",
+            frontier=list(frontier),
+            discovered_links=len(frontier),
         )
         if terminal == "cancelled":
             journal.request_cancel("source", owner=owner)
@@ -61,15 +69,23 @@ def _source(store, *, owner=None, max_pages=3, terminal="cancelled", frontier=()
 
 def _resume(journal, *, owner=None, max_pages=None, crawl_id="continued", key=None, limit=5):
     request = CrawlResumeRequest(max_pages=max_pages)
-    admission = _capture_admission(key, "crawl_resume", request, source_job_id="source") if key else None
+    admission = (
+        _capture_admission(key, "crawl_resume", request, source_job_id="source") if key else None
+    )
     return journal.resume(
-        source_crawl_id="source", crawl_id=crawl_id, owner=owner,
-        max_pages=max_pages, limit=limit, admission=admission,
+        source_crawl_id="source",
+        crawl_id=crawl_id,
+        owner=owner,
+        max_pages=max_pages,
+        limit=limit,
+        admission=admission,
     )
 
 
 async def test_fork_preserves_original_export_and_real_capture_identity(store):
-    pending, failed, skipped = (f"https://example.com/{name}" for name in ("pending", "failed", "skip"))
+    pending, failed, skipped = (
+        f"https://example.com/{name}" for name in ("pending", "failed", "skip")
+    )
     journal, seed, _ = _source(store, terminal=None, frontier=[pending, failed, skipped])
     journal.skip_page("source", skipped, owner=None)
     failed_page = journal.activate_page("source", failed, owner=None)
@@ -85,7 +101,11 @@ async def test_fork_preserves_original_export_and_real_capture_identity(store):
     assert (result.source_crawl_id, result.reused_pages) == ("source", 1)
     assert result.options == {} and result.config == journal.get("source", owner=None).config
     after = journal.snapshot("continued", owner=None)
-    assert after is not None and (after["completed"], after["pending"], after["failed"]) == (1, 2, 0)
+    assert after is not None and (after["completed"], after["pending"], after["failed"]) == (
+        1,
+        2,
+        0,
+    )
     assert after["results"][0]["job_id"] == seed.job_id
     with store.engine.connect() as connection:
         rows = connection.exec_driver_sql(
@@ -107,9 +127,17 @@ async def test_fork_preserves_original_export_and_real_capture_identity(store):
 
 
 def test_recovers_suppressed_verified_links_with_domain_fragment_and_depth_rules(store):
-    journal, _, _ = _source(store, links=[
-        "/next#section", "/next", "https://other.example/ignored", "#section", "#/route", "mailto:no@example.com",
-    ])
+    journal, _, _ = _source(
+        store,
+        links=[
+            "/next#section",
+            "/next",
+            "https://other.example/ignored",
+            "#section",
+            "#/route",
+            "mailto:no@example.com",
+        ],
+    )
     result = _resume(journal)
     assert result.reused_pages == 1
     status = journal.snapshot("continued", owner=None)
@@ -119,7 +147,9 @@ def test_recovers_suppressed_verified_links_with_domain_fragment_and_depth_rules
 
 
 @pytest.mark.parametrize("recorded_url", [None, [], {}, 42, True])
-def test_invalid_optional_document_url_keeps_verified_links_bound_to_requested_url(store, recorded_url):
+def test_invalid_optional_document_url_keeps_verified_links_bound_to_requested_url(
+    store, recorded_url
+):
     journal, page, paths = _source(store, links=["/next"])
     manifest = json.loads(paths.manifest_path.read_bytes())
     manifest["source_metadata"] = {"document_url": recorded_url}
@@ -132,7 +162,9 @@ def test_invalid_optional_document_url_keeps_verified_links_bound_to_requested_u
 
 @pytest.mark.parametrize("terminal", ["completed", "failed", "cancelled"])
 def test_all_terminal_sources_continue_with_a_larger_total_budget(store, terminal):
-    journal, _, _ = _source(store, max_pages=1, terminal=terminal, frontier=["https://example.com/next"])
+    journal, _, _ = _source(
+        store, max_pages=1, terminal=terminal, frontier=["https://example.com/next"]
+    )
     with pytest.raises(CrawlResumeError) as caught:
         _resume(journal)
     assert caught.value.code == "crawl_budget_exhausted"
@@ -167,7 +199,12 @@ def test_changed_success_evidence_cannot_be_reused(store, artifact):
     assert str(paths.root) not in str(caught.value)
     assert journal.get("continued", owner=None) is None
     with store.engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT count(*) FROM capture_admission_receipts").scalar_one() == 0
+        assert (
+            connection.exec_driver_sql(
+                "SELECT count(*) FROM capture_admission_receipts"
+            ).scalar_one()
+            == 0
+        )
 
 
 @pytest.mark.parametrize("resource", ["parent", "child"])
@@ -194,7 +231,9 @@ def test_keyed_replay_survives_restart_source_revocation_and_source_file_changes
     reopened = Store(store.config)
     try:
         with queued_owner("alice"):
-            replay = _resume(CrawlStore(reopened), owner="alice", key="resume-once", crawl_id="unused")
+            replay = _resume(
+                CrawlStore(reopened), owner="alice", key="resume-once", crawl_id="unused"
+            )
             assert replay.crawl_id == original.crawl_id
             with pytest.raises(CaptureAdmissionConflict):
                 _resume(CrawlStore(reopened), owner="alice", key="resume-once", max_pages=4)
@@ -209,12 +248,20 @@ def test_keyed_replay_survives_restart_source_revocation_and_source_file_changes
 def test_concurrent_keyed_continuation_commits_one_parent_and_receipt(store):
     journal, _, _ = _source(store, frontier=["https://example.com/next"])
     with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(_resume, CrawlStore(store), key="shared", crawl_id=f"continued-{index}") for index in range(2)]
+        futures = [
+            pool.submit(_resume, CrawlStore(store), key="shared", crawl_id=f"continued-{index}")
+            for index in range(2)
+        ]
         results = [future.result(timeout=10) for future in futures]
     assert results[0].crawl_id == results[1].crawl_id
     with store.engine.connect() as connection:
         assert connection.exec_driver_sql("SELECT count(*) FROM crawl_runs").scalar_one() == 2
-        assert connection.exec_driver_sql("SELECT count(*) FROM capture_admission_receipts").scalar_one() == 1
+        assert (
+            connection.exec_driver_sql(
+                "SELECT count(*) FROM capture_admission_receipts"
+            ).scalar_one()
+            == 1
+        )
     assert journal.get(results[0].crawl_id, owner=None).reused_pages == 1
 
 
@@ -234,7 +281,9 @@ def test_final_source_verification_refuses_revocation_during_preparation(store, 
     def revoke_after_read(*args, **kwargs):
         result = read(*args, **kwargs)
         with store.engine.begin() as connection:
-            connection.exec_driver_sql("DELETE FROM resourceowner WHERE resource=?", (f"job:{page.job_id}",))
+            connection.exec_driver_sql(
+                "DELETE FROM resourceowner WHERE resource=?", (f"job:{page.job_id}",)
+            )
         return result
 
     monkeypatch.setattr(crawl_export, "_capture_row", revoke_after_read)
@@ -247,7 +296,9 @@ def test_final_source_verification_refuses_revocation_during_preparation(store, 
 @pytest.mark.parametrize("bound", ["bytes", "frontier"])
 def test_recovered_work_and_verification_have_total_limits(store, monkeypatch, bound):
     journal, _, _ = _source(store, links=["/a", "/b"])
-    monkeypatch.setattr(crawl_export, "MAX_EXPORT_BYTES" if bound == "bytes" else "MAX_EXPORT_PAGES", 1)
+    monkeypatch.setattr(
+        crawl_export, "MAX_EXPORT_BYTES" if bound == "bytes" else "MAX_EXPORT_PAGES", 1
+    )
     with pytest.raises(CrawlResumeError) as caught:
         _resume(journal)
     assert caught.value.status == 413
@@ -270,12 +321,20 @@ async def test_real_coordinator_runs_only_unfinished_pages_and_exports_reused_ca
     manager = JobManager(store=store, runner=runner)
     crawler = CrawlOrchestrator(job_manager=manager)
     try:
-        continued = await crawler.resume_crawl_request("source", CrawlResumeRequest(), idempotency_key="live")
+        continued = await crawler.resume_crawl_request(
+            "source", CrawlResumeRequest(), idempotency_key="live"
+        )
         result = await wait_status(crawler, continued, timeout=15)
         assert calls == ["https://example.com/next"]
-        assert (result["completed"], result["reused_pages"], result["source_crawl_id"]) == (2, 1, "source")
+        assert (result["completed"], result["reused_pages"], result["source_crawl_id"]) == (
+            2,
+            1,
+            "source",
+        )
         assert result["results"][0]["job_id"] == seed.job_id
-        replay = await crawler.resume_crawl_request("source", CrawlResumeRequest(), idempotency_key="live")
+        replay = await crawler.resume_crawl_request(
+            "source", CrawlResumeRequest(), idempotency_key="live"
+        )
         assert replay == continued and len(calls) == 1
         download = await export_crawl(store, continued)
         try:
@@ -289,7 +348,9 @@ async def test_real_coordinator_runs_only_unfinished_pages_and_exports_reused_ca
         await manager.shutdown()
 
 
-async def test_cancellation_drains_continuation_admission_and_keeps_recoverable_parent(store, monkeypatch):
+async def test_cancellation_drains_continuation_admission_and_keeps_recoverable_parent(
+    store, monkeypatch
+):
     journal, _, _ = _source(store, frontier=["https://example.com/next"])
     entered, release = Event(), Event()
     real_resume = CrawlStore.resume
@@ -304,7 +365,9 @@ async def test_cancellation_drains_continuation_admission_and_keeps_recoverable_
     crawler = CrawlOrchestrator(job_manager=manager)
     monkeypatch.setattr(crawler, "_start_recovery", lambda: None)
     monkeypatch.setattr(crawler, "_schedule_durable", lambda record: None)
-    task = asyncio.create_task(crawler.resume_crawl_request("source", CrawlResumeRequest(), idempotency_key="disconnect"))
+    task = asyncio.create_task(
+        crawler.resume_crawl_request("source", CrawlResumeRequest(), idempotency_key="disconnect")
+    )
     try:
         assert await asyncio.to_thread(entered.wait, 5)
         task.cancel()
@@ -313,11 +376,18 @@ async def test_cancellation_drains_continuation_admission_and_keeps_recoverable_
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-        admission = _capture_admission("disconnect", "crawl_resume", CrawlResumeRequest(), source_job_id="source")
+        admission = _capture_admission(
+            "disconnect", "crawl_resume", CrawlResumeRequest(), source_job_id="source"
+        )
         receipt = store.fetch_capture_admission(owner=None, admission=admission)
         assert receipt is not None
         assert journal.get(receipt.job_id, owner=None).status == "running"
-        assert await crawler.resume_crawl_request("source", CrawlResumeRequest(), idempotency_key="disconnect") == receipt.job_id
+        assert (
+            await crawler.resume_crawl_request(
+                "source", CrawlResumeRequest(), idempotency_key="disconnect"
+            )
+            == receipt.job_id
+        )
     finally:
         release.set()
         await crawler.shutdown()
@@ -325,10 +395,15 @@ async def test_cancellation_drains_continuation_admission_and_keeps_recoverable_
 
 
 def test_existing_global_child_uniqueness_migrates_without_losing_any_journal_row(store):
-    config = asdict(CrawlConfig(
-        seed_url="https://example.com/", max_pages=3, max_depth=1,
-        respect_robots_txt=False, crawl_delay_ms=0,
-    ))
+    config = asdict(
+        CrawlConfig(
+            seed_url="https://example.com/",
+            max_pages=3,
+            max_depth=1,
+            respect_robots_txt=False,
+            crawl_delay_ms=0,
+        )
+    )
     started = datetime.now(timezone.utc).isoformat()
     _capture(store, "legacy-capture", config["seed_url"])
     with store.engine.begin() as connection:
@@ -342,7 +417,9 @@ def test_existing_global_child_uniqueness_migrates_without_losing_any_journal_ro
             "url TEXT NOT NULL,depth INTEGER NOT NULL,status TEXT NOT NULL,job_id TEXT UNIQUE,"
             "started_at TEXT,error TEXT,discovered_links INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(crawl_id,url))"
         )
-        connection.exec_driver_sql("CREATE INDEX crawl_pages_frontier ON crawl_pages(crawl_id,status,depth,url)")
+        connection.exec_driver_sql(
+            "CREATE INDEX crawl_pages_frontier ON crawl_pages(crawl_id,status,depth,url)"
+        )
         connection.exec_driver_sql(
             "CREATE UNIQUE INDEX crawl_one_active_page ON crawl_pages(crawl_id) WHERE status='active'"
         )
@@ -363,11 +440,24 @@ def test_existing_global_child_uniqueness_migrates_without_losing_any_journal_ro
     resumed = _resume(journal)
     assert resumed.reused_pages == 1
     with store.engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT * FROM crawl_pages WHERE crawl_id='source' ORDER BY url").all() == original
-        assert connection.exec_driver_sql(
-            "SELECT count(*) FROM crawl_pages WHERE job_id='legacy-capture'"
-        ).scalar_one() == 2
-        assert connection.exec_driver_sql("SELECT 1 FROM sqlite_master WHERE name='crawl_pages_before_resume'").first() is None
+        assert (
+            connection.exec_driver_sql(
+                "SELECT * FROM crawl_pages WHERE crawl_id='source' ORDER BY url"
+            ).all()
+            == original
+        )
+        assert (
+            connection.exec_driver_sql(
+                "SELECT count(*) FROM crawl_pages WHERE job_id='legacy-capture'"
+            ).scalar_one()
+            == 2
+        )
+        assert (
+            connection.exec_driver_sql(
+                "SELECT 1 FROM sqlite_master WHERE name='crawl_pages_before_resume'"
+            ).first()
+            is None
+        )
         indexes = {row[1] for row in connection.exec_driver_sql("PRAGMA index_list(crawl_pages)")}
         assert "crawl_pages_frontier" in indexes and "crawl_one_active_page" not in indexes
     again = CrawlStore(store)

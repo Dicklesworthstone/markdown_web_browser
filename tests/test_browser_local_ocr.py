@@ -20,17 +20,25 @@ from tests.test_browser_ui import search_browser as search_browser
     reason="Needs Tesseract with English data and a configured Chrome executable",
 )
 async def test_browser_recognizes_two_pdf_pages_then_reruns_offline(
-    search_browser, operator_network_settings, monkeypatch, tmp_path,
+    search_browser,
+    operator_network_settings,
+    monkeypatch,
+    tmp_path,
 ):
     page, store = search_browser.page, search_browser.store
     settings = replace(
         main.settings,
         NETWORK_PRIVATE_CIDRS=operator_network_settings.NETWORK_PRIVATE_CIDRS,
         NETWORK_TRUSTED_OWNERS=("owner:alice",),
-        storage=replace(main.settings.storage, db_path=store.db_path, cache_root=tmp_path / "cache"),
+        storage=replace(
+            main.settings.storage, db_path=store.db_path, cache_root=tmp_path / "cache"
+        ),
         browser=replace(main.settings.browser, long_side_px=960),
         ocr=replace(
-            main.settings.ocr, backend="auto", tesseract_executable="tesseract", tesseract_language="eng",
+            main.settings.ocr,
+            backend="auto",
+            tesseract_executable="tesseract",
+            tesseract_language="eng",
         ),
     )
     monkeypatch.setattr(main, "settings", settings)
@@ -40,7 +48,9 @@ async def test_browser_recognizes_two_pdf_pages_then_reruns_offline(
     scans = []
     for label in ("INVOICE 7319", "INVOICE 4826"):
         scan = Image.new("RGB", (960, 640), "white")
-        ImageDraw.Draw(scan).text((85, 85), label, font=ImageFont.load_default(size=64), fill="black")
+        ImageDraw.Draw(scan).text(
+            (85, 85), label, font=ImageFont.load_default(size=64), fill="black"
+        )
         scans.append(scan)
     pdf = BytesIO()
     scans[0].save(pdf, "PDF", save_all=True, append_images=scans[1:])
@@ -49,7 +59,9 @@ async def test_browser_recognizes_two_pdf_pages_then_reruns_offline(
     async def serve(reader, writer):
         try:
             downloads.append(await reader.readuntil(b"\r\n\r\n"))
-            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\n\r\n" + pdf.getvalue())
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\n\r\n" + pdf.getvalue()
+            )
             await writer.drain()
         finally:
             writer.close()
@@ -75,7 +87,10 @@ async def test_browser_recognizes_two_pdf_pages_then_reruns_offline(
 
     # Leave the origin offline from this point, including the history traversal.
     assert len(downloads) == 1 and downloads[0].startswith(b"GET /scans.pdf ")
-    await content.locator("p").filter(has_text="4826").evaluate("""node => {
+    await (
+        content.locator("p")
+        .filter(has_text="4826")
+        .evaluate("""node => {
         const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
         let line;
         while ((line = walker.nextNode())) {
@@ -85,6 +100,7 @@ async def test_browser_recognizes_two_pdf_pages_then_reruns_offline(
             return;
         }
     }""")
+    )
     await page.get_by_role("button", name="Verify selection").click()
     await expect(page.locator("#source-status")).to_contain_text("Page 2")
     await expect(page.locator("#source-content img")).to_be_visible()

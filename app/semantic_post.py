@@ -21,9 +21,16 @@ _PRODUCER_COMMENT = re.compile(
     r"<!--[ \t]*(?:(?:source|seam-marker|dom-assist|normalized-heading|overlap-dedup|dedup|inline):"
     r"|(?:table-header-trimmed|code-continued)\b)[\s\S]*?(?:-->|\Z)"
 )
-_TOKEN_COUNTERS = frozenset({
-    "prompt_tokens", "completion_tokens", "total_tokens", "input_tokens", "output_tokens", "cached_tokens",
-})
+_TOKEN_COUNTERS = frozenset(
+    {
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "input_tokens",
+        "output_tokens",
+        "cached_tokens",
+    }
+)
 
 
 @dataclass(slots=True)
@@ -104,7 +111,7 @@ def _bounded_utf8(text: str) -> int:
     size = 0
     try:
         for offset in range(0, len(text), 8192):
-            size += len(text[offset:offset + 8192].encode("utf-8"))
+            size += len(text[offset : offset + 8192].encode("utf-8"))
             if size > MAX_SEMANTIC_RESPONSE_BYTES:
                 raise _SemanticPostRejected("response_too_large")
     except UnicodeError:
@@ -129,7 +136,9 @@ def _bounded_response(response: Mapping[str, Any]) -> None:
     try:
         size = 0
         for part in json.JSONEncoder(
-            ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
         ).iterencode(dict(response)):
             if len(part) > MAX_SEMANTIC_RESPONSE_BYTES - size:
                 raise _SemanticPostRejected("response_too_large")
@@ -143,7 +152,8 @@ def _bounded_response(response: Mapping[str, Any]) -> None:
 
 
 def _validate_semantic_response(
-    response: Any, source: _SourceContract,
+    response: Any,
+    source: _SourceContract,
 ) -> tuple[str, dict[str, int]]:
     if not isinstance(response, Mapping):
         raise _SemanticPostRejected("invalid_response")
@@ -159,25 +169,42 @@ def _validate_semantic_response(
     if source.code != candidate.code:
         raise _SemanticPostRejected("literal_code_changed")
     raw_usage = response.get("token_usage") or response.get("usage")
-    usage = {
-        key: value for key, value in raw_usage.items()
-        if key in _TOKEN_COUNTERS and type(value) is int and value >= 0
-    } if isinstance(raw_usage, Mapping) else {}
+    usage = (
+        {
+            key: value
+            for key, value in raw_usage.items()
+            if key in _TOKEN_COUNTERS and type(value) is int and value >= 0
+        }
+        if isinstance(raw_usage, Mapping)
+        else {}
+    )
     return markdown, usage
 
 
 def _preserved_result(
-    markdown: str, *, settings: SemanticPostSettings, provider: str, reason: str,
-    start: float, skipped: bool = False,
+    markdown: str,
+    *,
+    settings: SemanticPostSettings,
+    provider: str,
+    reason: str,
+    start: float,
+    skipped: bool = False,
 ) -> SemanticPostResult:
     if not skipped:
         LOGGER.warning("Semantic post-processing retained original Markdown: %s", reason)
-    return SemanticPostResult(markdown, _build_summary(
-        status="skipped" if skipped else "error", settings=settings, provider=provider,
-        reason=reason, error=None if skipped else reason,
-        latency_ms=int((time.perf_counter() - start) * 1000), applied=False,
-        extra={"preserved_original": True, "input_chars": len(markdown)},
-    ))
+    return SemanticPostResult(
+        markdown,
+        _build_summary(
+            status="skipped" if skipped else "error",
+            settings=settings,
+            provider=provider,
+            reason=reason,
+            error=None if skipped else reason,
+            latency_ms=int((time.perf_counter() - start) * 1000),
+            applied=False,
+            extra={"preserved_original": True, "input_chars": len(markdown)},
+        ),
+    )
 
 
 async def apply_semantic_post(
@@ -232,17 +259,29 @@ async def apply_semantic_post(
     except _SemanticPostRejected as exc:
         oversize = exc.code == "response_too_large"
         return _preserved_result(
-            markdown, settings=settings, provider=provider, start=start,
-            reason="exceeds_validation_limit" if oversize else exc.code, skipped=oversize,
+            markdown,
+            settings=settings,
+            provider=provider,
+            start=start,
+            reason="exceeds_validation_limit" if oversize else exc.code,
+            skipped=oversize,
         )
     except Exception:
         return _preserved_result(
-            markdown, settings=settings, provider=provider, start=start, reason="invalid_response",
+            markdown,
+            settings=settings,
+            provider=provider,
+            start=start,
+            reason="invalid_response",
         )
     if not source.has_content:
         return _preserved_result(
-            markdown, settings=settings, provider=provider, start=start,
-            reason="empty_markdown", skipped=True,
+            markdown,
+            settings=settings,
+            provider=provider,
+            start=start,
+            reason="empty_markdown",
+            skipped=True,
         )
 
     endpoint_url = _normalize_semantic_endpoint(settings.endpoint)
@@ -290,26 +329,48 @@ async def apply_semantic_post(
             response = await requester(endpoint_url, payload, headers, timeout)
     except _SemanticPostRejected as exc:
         return _preserved_result(
-            markdown, settings=settings, provider=provider, start=start, reason=exc.code,
+            markdown,
+            settings=settings,
+            provider=provider,
+            start=start,
+            reason=exc.code,
         )
     except TimeoutError:
         return _preserved_result(
-            markdown, settings=settings, provider=provider, start=start, reason="request_timeout",
+            markdown,
+            settings=settings,
+            provider=provider,
+            start=start,
+            reason="request_timeout",
         )
     except Exception:
         return _preserved_result(
-            markdown, settings=settings, provider=provider, start=start, reason="request_failed",
+            markdown,
+            settings=settings,
+            provider=provider,
+            start=start,
+            reason="request_failed",
         )
 
     try:
-        new_markdown, usage = await _semantic_work(lambda: _validate_semantic_response(response, source))
+        new_markdown, usage = await _semantic_work(
+            lambda: _validate_semantic_response(response, source)
+        )
     except _SemanticPostRejected as exc:
         return _preserved_result(
-            markdown, settings=settings, provider=provider, start=start, reason=exc.code,
+            markdown,
+            settings=settings,
+            provider=provider,
+            start=start,
+            reason=exc.code,
         )
     except Exception:
         return _preserved_result(
-            markdown, settings=settings, provider=provider, start=start, reason="invalid_response",
+            markdown,
+            settings=settings,
+            provider=provider,
+            start=start,
+            reason="invalid_response",
         )
 
     applied = new_markdown != sent
@@ -324,7 +385,8 @@ async def apply_semantic_post(
         delta_chars=len(new_markdown) - len(markdown),
         extra={
             "token_usage": usage or None,
-            "input_chars": len(markdown), "output_chars": len(new_markdown),
+            "input_chars": len(markdown),
+            "output_chars": len(new_markdown),
         },
     )
     return SemanticPostResult(new_markdown, summary)
@@ -351,7 +413,8 @@ def _check_completion(*layers: Mapping[str, Any]) -> None:
         if (
             layer.get("status") in ("incomplete", "in_progress", "queued", "truncated")
             or layer.get("incomplete_details") is not None
-            or layer.get("truncated") is True or layer.get("incomplete") is True
+            or layer.get("truncated") is True
+            or layer.get("incomplete") is True
         ):
             raise _SemanticPostRejected("incomplete_response")
         if layer.get("status") in ("failed", "error", "cancelled"):

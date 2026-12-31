@@ -34,24 +34,49 @@ from app.store import StorageConfig, Store
 
 def _state(token: str = "private-session-token") -> dict:
     return {
-        "cookies": [{
-            "name": "session", "value": token, "domain": ".example.com", "path": "/",
-            "expires": -1, "httpOnly": True, "secure": True, "sameSite": "Lax",
-            "partitionKey": "https://example.com", "_crHasCrossSiteAncestor": False,
-        }],
-        "origins": [{
-            "origin": "https://example.com",
-            "localStorage": [{"name": "session", "value": token}],
-            "indexedDB": [{
-                "name": "firebaseLocalStorageDb", "version": 1,
-                "stores": [{
-                    "name": "firebaseLocalStorage", "autoIncrement": False, "keyPath": "id",
-                    "records": [{"value": {"id": "login", "token": token}}],
-                    "indexes": [{"name": "id", "keyPath": "id", "unique": True, "multiEntry": False}],
-                }],
-            }],
-            "opfs": [],
-        }],
+        "cookies": [
+            {
+                "name": "session",
+                "value": token,
+                "domain": ".example.com",
+                "path": "/",
+                "expires": -1,
+                "httpOnly": True,
+                "secure": True,
+                "sameSite": "Lax",
+                "partitionKey": "https://example.com",
+                "_crHasCrossSiteAncestor": False,
+            }
+        ],
+        "origins": [
+            {
+                "origin": "https://example.com",
+                "localStorage": [{"name": "session", "value": token}],
+                "indexedDB": [
+                    {
+                        "name": "firebaseLocalStorageDb",
+                        "version": 1,
+                        "stores": [
+                            {
+                                "name": "firebaseLocalStorage",
+                                "autoIncrement": False,
+                                "keyPath": "id",
+                                "records": [{"value": {"id": "login", "token": token}}],
+                                "indexes": [
+                                    {
+                                        "name": "id",
+                                        "keyPath": "id",
+                                        "unique": True,
+                                        "multiEntry": False,
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ],
+                "opfs": [],
+            }
+        ],
         "credentials": [],
     }
 
@@ -64,7 +89,13 @@ def test_profile_import_lists_only_metadata_and_isolates_owners(tmp_path):
         assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
         assert list_profiles(tmp_path) == [first]
         assert profile_metadata(tmp_path, "work") == first
-        assert set(asdict(first)) == {"id", "revision", "updated_at", "cookie_count", "origin_count"}
+        assert set(asdict(first)) == {
+            "id",
+            "revision",
+            "updated_at",
+            "cookie_count",
+            "origin_count",
+        }
         assert (first.cookie_count, first.origin_count) == (1, 1)
         snapshot = read_profile(tmp_path, "work")
         assert snapshot.storage_state == _state()
@@ -129,10 +160,23 @@ def test_profile_replacement_is_atomic_and_compare_and_swap(tmp_path, monkeypatc
     assert list_profiles(tmp_path) == [second]
 
 
-@pytest.mark.parametrize("kind", [
-    "unknown", "cookie", "origin", "nonfinite", "indexeddb", "passkey", "opfs", "large", "deep",
-])
-def test_profile_validation_rejects_invalid_or_excessive_state_without_echoing_values(tmp_path, kind):
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "unknown",
+        "cookie",
+        "origin",
+        "nonfinite",
+        "indexeddb",
+        "passkey",
+        "opfs",
+        "large",
+        "deep",
+    ],
+)
+def test_profile_validation_rejects_invalid_or_excessive_state_without_echoing_values(
+    tmp_path, kind
+):
     state = _state("private-invalid-token")
     if kind == "unknown":
         state["private-invalid-token"] = "not a Playwright field"
@@ -170,9 +214,13 @@ def test_profile_reads_are_bounded_and_do_not_ignore_corrupt_state(tmp_path):
         read_profile(tmp_path, "work")
     assert excessive.value.code == "too_large"
     path.write_text('{"cookies": "private-broken-token"}')
-    settings = replace(jobs.global_settings, storage=replace(jobs.global_settings.storage, profiles_root=tmp_path))
+    settings = replace(
+        jobs.global_settings, storage=replace(jobs.global_settings.storage, profiles_root=tmp_path)
+    )
     with pytest.raises(ProfileError) as corrupt:
-        jobs._build_cache_seed(config=CaptureConfig(url="https://example.com", profile_id="work"), settings=settings)
+        jobs._build_cache_seed(
+            config=CaptureConfig(url="https://example.com", profile_id="work"), settings=settings
+        )
     assert corrupt.value.code == "invalid_state"
     assert "private-broken-token" not in str(corrupt.value)
 
@@ -206,9 +254,15 @@ async def test_two_processes_cannot_replace_the_same_profile_revision(tmp_path):
     try:
         for _ in range(2):
             child = await asyncio.create_subprocess_exec(
-                sys.executable, "-c", child_code, str(tmp_path), first.revision,
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, cwd=Path(__file__).resolve().parents[1],
+                sys.executable,
+                "-c",
+                child_code,
+                str(tmp_path),
+                first.revision,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=Path(__file__).resolve().parents[1],
             )
             children.append(child)
             assert child.stdout is not None
@@ -250,7 +304,9 @@ async def test_context_uses_admitted_snapshot_and_late_save_preserves_new_import
     first = import_profile(tmp_path, "work", _state("admitted-token"), expected_revision=None)
     config = CaptureConfig(url="https://example.com", profile_id="work")
     bind_profile_snapshot(config, tmp_path)
-    imported = import_profile(tmp_path, "work", _state("new-import-token"), expected_revision=first.revision)
+    imported = import_profile(
+        tmp_path, "work", _state("new-import-token"), expected_revision=first.revision
+    )
     seen = {}
 
     class Context:
@@ -265,7 +321,9 @@ async def test_context_uses_admitted_snapshot_and_late_save_preserves_new_import
             seen["context_options"] = kwargs
             return Context()
 
-    context, path = await capture._build_context(cast(Any, Browser()), config, profiles_root=tmp_path)
+    context, path = await capture._build_context(
+        cast(Any, Browser()), config, profiles_root=tmp_path
+    )
     assert seen["context_options"]["storage_state"] == _state("admitted-token")
     assert path == profile_state_path(tmp_path, "work")
     assert await capture._save_profile_context(context, config, tmp_path) == "conflict"
@@ -292,7 +350,9 @@ async def test_profile_context_failures_are_redacted(tmp_path, caplog):
         async def storage_state(self, **kwargs):
             raise RuntimeError("browser exported private-session-token")
 
-    assert await capture._save_profile_context(cast(Any, Context()), config, tmp_path) == "unavailable"
+    assert (
+        await capture._save_profile_context(cast(Any, Context()), config, tmp_path) == "unavailable"
+    )
     assert "private-session-token" not in caplog.text
 
 
@@ -313,7 +373,9 @@ async def test_cancelled_profile_publication_drains_before_returning(tmp_path, m
             return _state("refreshed")
 
     monkeypatch.setattr(capture, "publish_profile", paused_publish)
-    task = asyncio.create_task(capture._save_profile_context(cast(Any, Context()), config, tmp_path))
+    task = asyncio.create_task(
+        capture._save_profile_context(cast(Any, Context()), config, tmp_path)
+    )
     try:
         assert await asyncio.to_thread(started.wait, 5)
         task.cancel()
@@ -328,11 +390,15 @@ async def test_cancelled_profile_publication_drains_before_returning(tmp_path, m
     assert read_profile(tmp_path, "work").storage_state == _state("refreshed")
 
 
-async def test_job_admission_keeps_private_revision_and_durable_request_has_no_credentials(tmp_path, monkeypatch):
+async def test_job_admission_keeps_private_revision_and_durable_request_has_no_credentials(
+    tmp_path, monkeypatch
+):
     from tests.test_job_manager import _fake_runner
 
     root = tmp_path / "profiles"
-    settings = replace(jobs.global_settings, storage=replace(jobs.global_settings.storage, profiles_root=root))
+    settings = replace(
+        jobs.global_settings, storage=replace(jobs.global_settings.storage, profiles_root=root)
+    )
     monkeypatch.setattr(jobs, "global_settings", settings)
     storage = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     admitted, proceed = asyncio.Event(), asyncio.Event()
@@ -350,20 +416,27 @@ async def test_job_admission_keeps_private_revision_and_durable_request_has_no_c
     with queued_owner("owner:alice"):
         try:
             first = import_profile(root, "work", _state("admitted-secret"), expected_revision=None)
-            request = JobCreateRequest(url="https://example.com/private", profile_id="work", reuse_cache=False)
+            request = JobCreateRequest(
+                url="https://example.com/private", profile_id="work", reuse_cache=False
+            )
             created = await manager.create_job(request)
             await asyncio.wait_for(admitted.wait(), 5)
             config = observed["config"]
             assert config.profile_snapshot.revision == first.revision
-            imported = import_profile(root, "work", _state("newer-secret"), expected_revision=first.revision)
+            imported = import_profile(
+                root, "work", _state("newer-secret"), expected_revision=first.revision
+            )
             saved = storage.fetch_dispatch(job_id=created["id"], owner="owner:alice")
             assert saved is not None
             assert saved[0]["profile_id"] == "work"
             assert "admitted-secret" not in json.dumps(saved[0]) + json.dumps(created)
             assert jobs._build_cache_seed(config=config, settings=settings) == config.cache_seed
-            assert jobs._build_cache_seed(
-                config=CaptureConfig(url=request.url, profile_id="work"), settings=settings
-            ) != config.cache_seed
+            assert (
+                jobs._build_cache_seed(
+                    config=CaptureConfig(url=request.url, profile_id="work"), settings=settings
+                )
+                != config.cache_seed
+            )
             proceed.set()
             await manager._tasks[created["id"]]
             assert profile_metadata(root, "work") == imported
@@ -375,15 +448,21 @@ async def test_job_admission_keeps_private_revision_and_durable_request_has_no_c
             await storage.aclose()
 
 
-async def test_final_cache_seed_keeps_input_revision_and_observed_browser_build(tmp_path, monkeypatch):
+async def test_final_cache_seed_keeps_input_revision_and_observed_browser_build(
+    tmp_path, monkeypatch
+):
     from tests.test_job_manager import _fake_runner
 
     root = tmp_path / "profiles"
-    settings = replace(jobs.global_settings, storage=replace(jobs.global_settings.storage, profiles_root=root))
+    settings = replace(
+        jobs.global_settings, storage=replace(jobs.global_settings.storage, profiles_root=root)
+    )
     monkeypatch.setattr(jobs, "global_settings", settings)
     storage = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
     storage.allocate_run(
-        job_id="capture", url="https://example.com", profile_id="work",
+        job_id="capture",
+        url="https://example.com",
+        profile_id="work",
         started_at=jobs.datetime.now(jobs.timezone.utc),
     )
     first = import_profile(root, "work", _state("input-secret"), expected_revision=None)
@@ -406,10 +485,16 @@ async def test_final_cache_seed_keeps_input_revision_and_observed_browser_build(
     monkeypatch.setattr(jobs, "_run_ocr_pipeline", ocr)
     monkeypatch.setattr(jobs, "_persist_capture_artifacts", lambda **kwargs: [])
     try:
-        result, _ = await jobs.execute_capture_job(job_id="capture", url=config.url, store=storage, config=config)
-        observed_settings = replace(settings, browser=replace(settings.browser, cft_version=result.manifest.cft_version))
+        result, _ = await jobs.execute_capture_job(
+            job_id="capture", url=config.url, store=storage, config=config
+        )
+        observed_settings = replace(
+            settings, browser=replace(settings.browser, cft_version=result.manifest.cft_version)
+        )
         assert result.manifest.cache_seed != input_seed
-        assert result.manifest.cache_seed == jobs._build_cache_seed(config=config, settings=observed_settings)
+        assert result.manifest.cache_seed == jobs._build_cache_seed(
+            config=config, settings=observed_settings
+        )
         assert result.manifest.cache_seed != jobs._build_cache_seed(
             config=CaptureConfig(url=config.url, profile_id="work"), settings=observed_settings
         )
@@ -421,13 +506,17 @@ async def test_final_cache_seed_keeps_input_revision_and_observed_browser_build(
 
 
 @pytest.mark.parametrize("changed", ["self_refresh", "replacement", "missing", "settings"])
-async def test_saved_authenticated_capture_recovers_without_current_credentials(tmp_path, monkeypatch, changed):
+async def test_saved_authenticated_capture_recovers_without_current_credentials(
+    tmp_path, monkeypatch, changed
+):
     from tests.test_job_manager import _checkpoint_fixture
 
     url = "https://example.com/private-capture"
     source = await _checkpoint_fixture(tmp_path, url)
     root = tmp_path / "profiles"
-    settings = replace(jobs.global_settings, storage=replace(jobs.global_settings.storage, profiles_root=root))
+    settings = replace(
+        jobs.global_settings, storage=replace(jobs.global_settings.storage, profiles_root=root)
+    )
     monkeypatch.setattr(jobs, "global_settings", settings)
     storage_config = StorageConfig(tmp_path / "cache", tmp_path / "runs.db")
     storage = Store(storage_config)
@@ -472,28 +561,42 @@ async def test_saved_authenticated_capture_recovers_without_current_credentials(
             original_root = Path(original.cache_path)
             digest = storage.capture_source_digest(job_id=job_id, owner="owner:alice")
             saved_identity = storage.capture_source_identity(job_id=job_id, owner="owner:alice")
-            assert saved_identity is not None and saved_identity["profile_state_sha256"] == first.revision
+            assert (
+                saved_identity is not None
+                and saved_identity["profile_state_sha256"] == first.revision
+            )
             await manager.shutdown()
             interrupted = storage.fetch_run(job_id)
             assert interrupted is not None and interrupted.status == "CAPTURING"
             await storage.aclose()
 
             if changed == "replacement":
-                newer = import_profile(root, "work", _state("replacement-secret"), expected_revision=first.revision)
+                newer = import_profile(
+                    root, "work", _state("replacement-secret"), expected_revision=first.revision
+                )
                 assert newer.revision != first.revision
             elif changed == "missing":
                 path = profile_state_path(root, "work")
                 path.rename(path.with_name("retained-original-state.json"))
                 assert not path.exists()
             elif changed == "settings":
-                monkeypatch.setattr(jobs, "global_settings", replace(
-                    settings, browser=replace(settings.browser, tile_overlap_px=settings.browser.tile_overlap_px + 1),
-                ))
+                monkeypatch.setattr(
+                    jobs,
+                    "global_settings",
+                    replace(
+                        settings,
+                        browser=replace(
+                            settings.browser, tile_overlap_px=settings.browser.tile_overlap_px + 1
+                        ),
+                    ),
+                )
             else:
                 assert profile_metadata(root, "work").revision != first.revision
 
             def refuse_new_capture_or_credentials(*args, **kwargs):
-                raise AssertionError("Saved evidence must not reopen the browser or current credentials")
+                raise AssertionError(
+                    "Saved evidence must not reopen the browser or current credentials"
+                )
 
             monkeypatch.setattr(jobs, "capture_tiles", refuse_new_capture_or_credentials)
             monkeypatch.setattr(jobs, "bind_profile_snapshot", refuse_new_capture_or_credentials)
@@ -502,8 +605,12 @@ async def test_saved_authenticated_capture_recovers_without_current_credentials(
             resumed = jobs.JobManager(store=resumed_store)
             monkeypatch.setattr(resumed, "_find_reusable_cache", refuse_new_capture_or_credentials)
             recovery = resumed.run_queued_capture(
-                job_id, request, retry=True, cache_key=original.cache_key,
-                recover_interrupted=True, expected_backend="local",
+                job_id,
+                request,
+                retry=True,
+                cache_key=original.cache_key,
+                recover_interrupted=True,
+                expected_backend="local",
             )
             if changed == "settings":
                 with pytest.raises(ValueError, match="checkpoint request identity changed"):
@@ -526,13 +633,20 @@ async def test_saved_authenticated_capture_recovers_without_current_credentials(
             assert manifest["source_capture_job_id"] == job_id
             assert manifest["profile_state_sha256"] == first.revision
             assert manifest["source_metadata"]["document_url"] == source.document_url
-            assert resumed_store.dom_snapshot_path(job_id=job_id).read_bytes() == source.dom_snapshot
+            assert (
+                resumed_store.dom_snapshot_path(job_id=job_id).read_bytes() == source.dom_snapshot
+            )
             assert resumed_store.read_dom_overlay(job_id) == source.dom_overlay
             assert captures == [first.revision]
             serialized = json.dumps(manifest) + json.dumps(saved_identity)
-            assert all(secret not in serialized for secret in (
-                "original-secret", "replacement-secret", "browser-refresh-secret",
-            ))
+            assert all(
+                secret not in serialized
+                for secret in (
+                    "original-secret",
+                    "replacement-secret",
+                    "browser-refresh-secret",
+                )
+            )
         finally:
             await manager.shutdown()
             if resumed is not None:

@@ -45,9 +45,22 @@ class AgentEnvelope(BaseModel):
 
     schema_name: Literal["mdwb.agent.v1"] = Field(default="mdwb.agent.v1", alias="schema")
     verb: Literal[
-        "capture", "watch", "search", "reindex", "find", "read", "links", "follow",
-        "summarize", "todos", "extract", "cite", "heading", "diff",
-        "import-bundle", "doctor",
+        "capture",
+        "watch",
+        "search",
+        "reindex",
+        "find",
+        "read",
+        "links",
+        "follow",
+        "summarize",
+        "todos",
+        "extract",
+        "cite",
+        "heading",
+        "diff",
+        "import-bundle",
+        "doctor",
     ]
     ok: bool
     status: Literal["complete", "partial", "error"]
@@ -120,7 +133,8 @@ class JobCreateRequest(_PriorityRequest):
     url: str = Field(description="Target URL to capture")
     # Omit the original default to preserve durable request and retry identities.
     capture_mode: CaptureMode = Field(
-        default="screenshot", exclude_if=lambda value: value == "screenshot",
+        default="screenshot",
+        exclude_if=lambda value: value == "screenshot",
         description=(
             "Use Chromium, render a PDF with optional saved login cookies, or detect PDFs "
             "from URL paths and anonymous HTTP responses in auto mode; opaque URLs with "
@@ -197,7 +211,8 @@ class ReplayRequest(_PriorityRequest):
     model_config = ConfigDict(extra="forbid")
     manifest: dict[str, Any] = Field(description="Manifest JSON to replay")
     priority: CapturePriority | None = Field(
-        default=None, description="Queue override; omitted or null inherits the manifest request",
+        default=None,
+        description="Queue override; omitted or null inherits the manifest request",
     )
 
     @field_validator("manifest")
@@ -242,7 +257,8 @@ class JobSnapshotResponse(BaseModel):
         default=None, description="True when the job reused cached artifacts"
     )
     cache_source_job_id: str | None = Field(
-        default=None, exclude_if=lambda value: value is None,
+        default=None,
+        exclude_if=lambda value: value is None,
         description="Owned source job for a cache alias or a capture shared in flight",
     )
     tags: list[str] = Field(default_factory=list, description="Job tags")
@@ -349,14 +365,16 @@ class ManifestScrollPolicy(BaseModel):
     viewport_overlap_px: int = Field(ge=0)
     viewport_step_px: int = Field(ge=1)
     inner_scrollport: tuple[int, int] | None = Field(
-        default=None, description="Visible top and bottom of an inner reader, in CSS viewport pixels",
+        default=None,
+        description="Visible top and bottom of an inner reader, in CSS viewport pixels",
     )
     inner_scrollport_rect: tuple[int, int, int, int] | None = Field(
         default=None,
         description="Captured reader's left, top, right, bottom in CSS viewport pixels; excludes sidebars outside this rectangle",
     )
     capture_scope: Literal["document", "reading_pane"] = Field(
-        default="document", description="Whether screenshots cover the document width or an independently scrolling reading pane",
+        default="document",
+        description="Whether screenshots cover the document width or an independently scrolling reading pane",
     )
 
 
@@ -405,10 +423,12 @@ class ManifestOCRBatch(BaseModel):
     requested_model: str | None = None
     served_model: str | None = None
     reused: bool = Field(
-        default=False, description="True when this original provider receipt was recovered from a tile checkpoint",
+        default=False,
+        description="True when this original provider receipt was recovered from a tile checkpoint",
     )
     usage: dict[str, int] = Field(
-        default_factory=dict, description="Provider-reported token counts; absent counters stay absent"
+        default_factory=dict,
+        description="Provider-reported token counts; absent counters stay absent",
     )
 
 
@@ -430,7 +450,9 @@ class ManifestDeduplicationStats(BaseModel):
     sequence_matches: int = Field(ge=0, description="Deduplication via sequence matching")
     fuzzy_matches: int = Field(ge=0, description="Deduplication via fuzzy matching")
     position_matches: int = Field(
-        default=0, ge=0, description="Deduplication by where Tesseract read the lines",
+        default=0,
+        ge=0,
+        description="Deduplication by where Tesseract read the lines",
     )
     no_matches: int = Field(ge=0, description="Tiles with overlap but no confident match")
     avg_similarity: float | None = Field(
@@ -550,7 +572,8 @@ class ManifestMetadata(BaseModel):
         description="Longest side (px) enforced during tiling",
     )
     scroll_policy: ManifestScrollPolicy | None = Field(
-        default=None, description="Captured coordinate scope, reader bounds, and viewport sweep policy",
+        default=None,
+        description="Captured coordinate scope, reader bounds, and viewport sweep policy",
     )
     sweep_stats: ManifestSweepStats | None = Field(
         default=None,
@@ -583,7 +606,9 @@ class ManifestMetadata(BaseModel):
         description="Per-request OCR telemetry (request IDs, latency, payload sizes)",
     )
     ocr_reused_tiles: int = Field(
-        default=0, ge=0, description="Completed source tiles recovered without another OCR request",
+        default=0,
+        ge=0,
+        description="Completed source tiles recovered without another OCR request",
     )
     ocr_quota: ManifestOCRQuota | None = Field(
         default=None,
@@ -602,23 +627,28 @@ class ManifestMetadata(BaseModel):
         description="Browser profile identifier used for the capture, when specified",
     )
     profile_state_sha256: str | None = Field(
-        default=None, description="Saved login revision supplied to this capture, without credentials",
+        default=None,
+        description="Saved login revision supplied to this capture, without credentials",
     )
     profile_state_status: str | None = Field(
-        default=None, description="Login state outcome: read_only for direct PDF cookies; saved, conflict, invalid_state, invalid_profile, too_large, or unavailable for browser publication",
+        default=None,
+        description="Login state outcome: read_only for direct PDF cookies; saved, conflict, invalid_state, invalid_profile, too_large, or unavailable for browser publication",
     )
     cache_hit: bool | None = Field(
         default=None,
         description="True when artifacts were reused from cache instead of running a new capture",
     )
     source_checkpoint_sha256: str | None = Field(
-        default=None, description="Digest of immutable screenshots and DOM saved before OCR",
+        default=None,
+        description="Digest of immutable screenshots and DOM saved before OCR",
     )
     source_capture_job_id: str | None = Field(
-        default=None, description="Job that originally captured the saved browser source",
+        default=None,
+        description="Job that originally captured the saved browser source",
     )
     capture_reused: bool = Field(
-        default=False, description="True when OCR resumed from saved screenshots without navigation",
+        default=False,
+        description="True when OCR resumed from saved screenshots without navigation",
     )
     cache_seed: str | None = Field(
         default=None,
@@ -777,7 +807,8 @@ class JobSubmissionRequest(JobCreateRequest):
     """Subscriptions belong to this admission, never to replayable capture options."""
 
     webhooks: list[WebhookRegistrationRequest] = Field(
-        default_factory=list, max_length=32,
+        default_factory=list,
+        max_length=32,
         description="Register these callbacks atomically before the first QUEUED snapshot",
     )
 
@@ -860,12 +891,15 @@ class BatchJobRequest(_PriorityRequest):
         ..., min_length=1, max_length=200, description="URLs to capture in parallel"
     )
     capture_mode: CaptureMode = Field(
-        default="screenshot", exclude_if=lambda value: value == "screenshot",
+        default="screenshot",
+        exclude_if=lambda value: value == "screenshot",
     )
     profile_id: ProfileId | None = Field(default=None)
     reuse_cache: bool = True
     ocr_policy: OCRPolicyId | None = None
-    priority: CapturePriority = Field(default="normal", description="Redis queue for every child capture")
+    priority: CapturePriority = Field(
+        default="normal", description="Redis queue for every child capture"
+    )
     tags: list[str] = Field(
         default_factory=list,
         description="Free-form labels (e.g. 'dataset:2026-q1', 'team:research') for later /jobs filtering",
@@ -894,7 +928,9 @@ class BatchJobItem(BaseModel):
     cache_hit: bool = False
     error: str | None = None
     index: int | None = Field(default=None, ge=0)
-    admission_status: Literal["pending", "admitted", "failed", "cancelled", "unavailable"] | None = None
+    admission_status: (
+        Literal["pending", "admitted", "failed", "cancelled", "unavailable"] | None
+    ) = None
 
 
 class BatchJobResponse(BaseModel):
@@ -960,10 +996,18 @@ class SectionLocation(BaseModel):
     heading: str
     anchor: str | None = Field(default=None, description="Unique section slug within this revision")
     tile_indices: list[int] = Field(default_factory=list)
-    occurrence: int = Field(default=0, ge=0, description="Zero-based match for this case-folded heading")
-    start_char: int | None = Field(default=None, ge=0, description="Heading start in result.md, in Unicode characters")
-    body_start_char: int | None = Field(default=None, ge=0, description="First position after the heading lines")
-    end_char: int | None = Field(default=None, ge=0, description="Exclusive section end in result.md")
+    occurrence: int = Field(
+        default=0, ge=0, description="Zero-based match for this case-folded heading"
+    )
+    start_char: int | None = Field(
+        default=None, ge=0, description="Heading start in result.md, in Unicode characters"
+    )
+    body_start_char: int | None = Field(
+        default=None, ge=0, description="First position after the heading lines"
+    )
+    end_char: int | None = Field(
+        default=None, ge=0, description="Exclusive section end in result.md"
+    )
 
 
 class StructuredSection(SectionLocation):
@@ -1018,7 +1062,8 @@ class CrawlRequest(_PriorityRequest):
     model_config = ConfigDict(extra="forbid")
     url: HttpUrl = Field(..., description="Seed URL to crawl (becomes depth 0)")
     capture_mode: CaptureMode = Field(
-        default="screenshot", exclude_if=lambda value: value == "screenshot",
+        default="screenshot",
+        exclude_if=lambda value: value == "screenshot",
         description="Mode for each URL. Auto renders .pdf paths directly and browses other pages.",
     )
     max_pages: int = Field(default=10, ge=1, le=200, description="Hard cap on captured pages")
@@ -1026,7 +1071,10 @@ class CrawlRequest(_PriorityRequest):
         default=1, ge=0, le=2, description="0=seed only, 1=seed+discovered, 2=two hops"
     )
     max_concurrency: int = Field(
-        default=1, strict=True, ge=1, le=16,
+        default=1,
+        strict=True,
+        ge=1,
+        le=16,
         description="Maximum active page captures; shared browser/OCR limits still apply",
     )
     domain_allowlist: list[str] = Field(
@@ -1041,7 +1089,9 @@ class CrawlRequest(_PriorityRequest):
         default=500, ge=0, le=60_000, description="Minimum spacing between page admissions (ms)"
     )
     reuse_cache: bool = Field(default=True, description="Reuse content-addressed captures")
-    priority: CapturePriority = Field(default="normal", description="Redis queue for every child capture")
+    priority: CapturePriority = Field(
+        default="normal", description="Redis queue for every child capture"
+    )
     profile_id: ProfileId | None = Field(
         default=None, description="Auth profile id (passed to each child job)"
     )
@@ -1064,7 +1114,10 @@ class CrawlResumeRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     max_pages: int | None = Field(
-        default=None, strict=True, ge=1, le=200,
+        default=None,
+        strict=True,
+        ge=1,
+        le=200,
         description="Total page budget including reused successes; may increase the source limit",
     )
 
@@ -1150,7 +1203,9 @@ class JobDiffRequest(BaseModel):
     other_job_id: str = Field(..., min_length=1, max_length=128)
     include_links: bool = Field(default=True, description="Also diff link sets")
     max_chars_per_section: int = Field(default=2000, ge=0, le=50_000)
-    changes_only: bool = Field(default=False, strict=True, description="Show only changes with source-context excerpts")
+    changes_only: bool = Field(
+        default=False, strict=True, description="Show only changes with source-context excerpts"
+    )
     offset: int = Field(default=0, ge=0, strict=True)
     limit: int | None = Field(default=None, ge=1, le=100, strict=True)
     a_markdown_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
@@ -1184,7 +1239,9 @@ class JobDiffSection(BaseModel):
     b_chars: int = 0
     a_excerpt: str = ""
     b_excerpt: str = ""
-    occurrence: int = Field(default=0, ge=0, description="Zero-based occurrence of the case-folded heading")
+    occurrence: int = Field(
+        default=0, ge=0, description="Zero-based occurrence of the case-folded heading"
+    )
     a_source: ArticleReadSpan | None = None
     b_source: ArticleReadSpan | None = None
 
@@ -1226,11 +1283,16 @@ class CitationRequest(BaseModel):
 
     span: str = Field(min_length=1, max_length=8192, strict=True)
     start_char: int | None = Field(
-        default=None, ge=0, strict=True,
+        default=None,
+        ge=0,
+        strict=True,
         description="Zero-based Unicode character offset in the original Markdown, not a byte offset",
     )
     markdown_sha256: str | None = Field(
-        default=None, strict=True, min_length=64, max_length=64,
+        default=None,
+        strict=True,
+        min_length=64,
+        max_length=64,
         pattern=r"^[a-fA-F0-9]{64}$",
         description="Expected SHA-256 of the original UTF-8 Markdown; a mismatch returns 409",
     )
@@ -1247,12 +1309,16 @@ class JobSearchRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=512)
     mode: Literal["lexical", "vector", "hybrid"] = "lexical"
     model: str | None = Field(
-        default=None, min_length=1, max_length=128,
+        default=None,
+        min_length=1,
+        max_length=128,
         description="Embedding backend; defaults to the configured capture backend for semantic search",
     )
     job_id: str | None = Field(default=None, description="Search one owned capture only")
     crawl_id: str | None = Field(
-        default=None, min_length=1, max_length=128,
+        default=None,
+        min_length=1,
+        max_length=128,
         description="Search completed captures belonging to this owned crawl; intersects other filters",
     )
     distinct_revisions: bool = Field(
@@ -1261,12 +1327,15 @@ class JobSearchRequest(BaseModel):
         "Total matched still counts all eligible hits before grouping.",
     )
     state: str | None = Field(
-        default=None, description="State filter; defaults to DONE for vector/hybrid, any for lexical"
+        default=None,
+        description="State filter; defaults to DONE for vector/hybrid, any for lexical",
     )
     limit: int = Field(default=25, ge=1, le=200)
     cursor: str | None = Field(default=None, min_length=1, max_length=160)
     rank_window: int | None = Field(
-        default=None, ge=200, le=2000,
+        default=None,
+        ge=200,
+        le=2000,
         description="Optional fixed rank budget per tier across all pages, from 200 to 2000.",
     )
     url_contains: str | None = None
@@ -1306,7 +1375,9 @@ class JobSearchResponse(BaseModel):
     returned: int
     total_matched: int = Field(default=0, ge=0)
     unreadable: int = Field(default=0, ge=0, description="Runs with absent or unreadable Markdown")
-    oversized: int = Field(default=0, ge=0, description="Unreadable runs exceeding the 4 MiB source limit")
+    oversized: int = Field(
+        default=0, ge=0, description="Unreadable runs exceeding the 4 MiB source limit"
+    )
     next_cursor: str | None = None
     rank_window_exhausted: bool = False
 
@@ -1404,7 +1475,9 @@ class BundleImportResponse(BaseModel):
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
-    schema_name: Literal["mdwb.bundle-import.v1"] = Field(default="mdwb.bundle-import.v1", alias="schema")
+    schema_name: Literal["mdwb.bundle-import.v1"] = Field(
+        default="mdwb.bundle-import.v1", alias="schema"
+    )
     job_id: str = Field(min_length=1, max_length=128)
     url: str = Field(min_length=1, max_length=8192)
     state: Literal["DONE"] = "DONE"
@@ -1543,7 +1616,9 @@ class EmbeddingStoreRequest(BaseModel):
     """Request for POST /jobs/{id}/embeddings/store."""
 
     model: str | None = Field(
-        default=None, min_length=1, max_length=128,
+        default=None,
+        min_length=1,
+        max_length=128,
         description="Embedding backend; omitted uses the configured capture/search backend",
     )
     sections: list[str] | None = Field(
@@ -1576,7 +1651,9 @@ class EmbeddingRebuildRequest(BaseModel):
 
     job_id: str | None = Field(default=None, min_length=1, max_length=128)
     crawl_id: str | None = Field(default=None, min_length=1, max_length=128)
-    all: bool = Field(default=False, strict=True, description="Select this owner's completed captures")
+    all: bool = Field(
+        default=False, strict=True, description="Select this owner's completed captures"
+    )
     model: str | None = Field(default=None, min_length=1, max_length=128)
     limit: int = Field(default=1, ge=1, le=5, strict=True)
     cursor: str | None = Field(default=None, min_length=1, max_length=4096)
@@ -1632,7 +1709,9 @@ class SourceIndexRebuildRequest(BaseModel):
 
     job_id: str | None = Field(default=None, min_length=1, max_length=128)
     crawl_id: str | None = Field(default=None, min_length=1, max_length=128)
-    all: bool = Field(default=False, strict=True, description="Select this owner's completed captures")
+    all: bool = Field(
+        default=False, strict=True, description="Select this owner's completed captures"
+    )
     limit: int = Field(default=1, ge=1, le=5, strict=True)
     cursor: str | None = Field(default=None, min_length=1, max_length=4096)
 
@@ -1688,7 +1767,9 @@ class JobTocResponse(BaseModel):
     sections: list["TocEntry"] = Field(default_factory=list)
     outbound_links: list[str] = Field(default_factory=list, max_length=200)
     total_outbound_links: int = Field(
-        default=0, ge=0, description="All outbound links; `outbound_links` has the first `max_links`"
+        default=0,
+        ge=0,
+        description="All outbound links; `outbound_links` has the first `max_links`",
     )
 
 
@@ -1723,7 +1804,9 @@ class ArticleReadRequest(BaseModel):
 
 
 class ArticleReadSpan(ExtractedSourceSpan):
-    tile_index: int | None = Field(default=None, ge=0, description="Source marker hint; /cite verifies the PNG")
+    tile_index: int | None = Field(
+        default=None, ge=0, description="Source marker hint; /cite verifies the PNG"
+    )
 
 
 ARTICLE_READ_MAX_SPANS = 64
@@ -1733,7 +1816,9 @@ class ArticleReadPage(BaseModel):
     job_id: str
     url: str
     markdown_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
-    source_chars: int = Field(ge=0, description="Length of the complete stored Markdown in Unicode characters")
+    source_chars: int = Field(
+        ge=0, description="Length of the complete stored Markdown in Unicode characters"
+    )
     start_char: int = Field(ge=0, strict=True)
     max_chars: int = Field(ge=1, le=8192, strict=True)
     spans: list[ArticleReadSpan] = Field(default_factory=list, max_length=ARTICLE_READ_MAX_SPANS)
@@ -1783,13 +1868,17 @@ class FindMatch(ExtractedSourceSpan):
 
     context: str
     context_start: int = Field(ge=0)
-    tile_index: int | None = Field(default=None, ge=0, description="Tile marker hint; /cite verifies the PNG")
+    tile_index: int | None = Field(
+        default=None, ge=0, description="Tile marker hint; /cite verifies the PNG"
+    )
 
     @model_validator(mode="after")
     def quote_within_context(self) -> FindMatch:
         relative = self.start_char - self.context_start
-        if relative < 0 or self.context[relative:relative + len(self.quote)] != self.quote:
-            raise ValueError("Find context must contain this exact quotation at its reported offset")
+        if relative < 0 or self.context[relative : relative + len(self.quote)] != self.quote:
+            raise ValueError(
+                "Find context must contain this exact quotation at its reported offset"
+            )
         return self
 
 
@@ -1923,18 +2012,22 @@ class JobReprocessRequest(_PriorityRequest):
 
     model_config = ConfigDict(extra="forbid", strict=True)
     priority: CapturePriority | None = Field(
-        default=None, description="Queue override; omitted or null inherits the source request",
+        default=None,
+        description="Queue override; omitted or null inherits the source request",
     )
 
     ocr_policy: OCRPolicyId | None = Field(
-        default=None, description="OCR policy override; omitted or null inherits the source request.",
+        default=None,
+        description="OCR policy override; omitted or null inherits the source request.",
     )
     semantic_post_enabled: bool | None = Field(
         default=None,
         description="Override semantic post-processing; false disables it, omitted or null inherits.",
     )
     semantic_post_max_chars: int | None = Field(
-        default=None, ge=1, le=200_000,
+        default=None,
+        ge=1,
+        le=200_000,
         description="Semantic post-processing character limit; omitted or null inherits.",
     )
 
@@ -1957,7 +2050,8 @@ class JobReplayRequest(_PriorityRequest):
     profile_id: ProfileId | None = None
     ocr_policy: OCRPolicyId | None = None
     priority: CapturePriority | None = Field(
-        default=None, description="Queue override; omitted or null inherits the source request",
+        default=None,
+        description="Queue override; omitted or null inherits the source request",
     )
 
 
@@ -2119,7 +2213,8 @@ class ValuePage(BaseModel):
             if self.kind is not None and value.kind != self.kind:
                 raise ValueError("Value page contains an occurrence outside its kind filter")
             if (
-                not value.text or value.source_line < 1
+                not value.text
+                or value.source_line < 1
                 or value.end_char != value.start_char + len(value.text)
                 or value.start_char < previous_end
             ):
@@ -2140,7 +2235,9 @@ class ExtractResponse(BaseModel):
     job_id: str
     url: str
     links: list[ExtractedLink] = Field(default_factory=list)
-    total_links: int = Field(default=0, ge=0, description="All links of the page; `links` has the first 200")
+    total_links: int = Field(
+        default=0, ge=0, description="All links of the page; `links` has the first 200"
+    )
     tables: list[ExtractedTable] = Field(default_factory=list)
     total_tables: int = 0
     table_preview_rows: int | None = Field(default=None, ge=0, le=200)
@@ -2149,7 +2246,6 @@ class ExtractResponse(BaseModel):
     markdown_sha256: str | None = Field(default=None, description="Revision of result.md")
     values: list[ExtractedValue] = Field(default_factory=list)
     values_truncated: bool = False
-
 
 
 class LinkLookupResponse(BaseModel):

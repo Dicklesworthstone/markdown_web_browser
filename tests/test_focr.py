@@ -14,7 +14,13 @@ import sys
 
 import pytest
 
-from app.focr import FocrError, FocrPartialError, probe_focr_identity, probe_focr_version, run_focr_batch
+from app.focr import (
+    FocrError,
+    FocrPartialError,
+    probe_focr_identity,
+    probe_focr_version,
+    run_focr_batch,
+)
 from app.ocr_client import OCRRequest, submit_tiles
 from app.settings import get_settings
 
@@ -134,15 +140,27 @@ def checkpoint_settings(executable, tmp_path):
     return replace(
         settings,
         storage=replace(settings.storage, db_path=tmp_path / "capacity.db"),
-        ocr=replace(settings.ocr, focr_model="unlimited-ocr", focr_executable=str(executable)).for_focr(),
+        ocr=replace(
+            settings.ocr, focr_model="unlimited-ocr", focr_executable=str(executable)
+        ).for_focr(),
     )
 
 
-@pytest.mark.parametrize(("mode", "saved_index"), [
-    ("row-failure", 0), ("mixed-nonzero", 0), ("finish-reason", 0), ("short", 1),
-])
+@pytest.mark.parametrize(
+    ("mode", "saved_index"),
+    [
+        ("row-failure", 0),
+        ("mixed-nonzero", 0),
+        ("finish-reason", 0),
+        ("short", 1),
+    ],
+)
 async def test_checkpoints_preserve_complete_rows_and_retry_only_missing(
-    executable, tmp_path, monkeypatch, mode, saved_index,
+    executable,
+    tmp_path,
+    monkeypatch,
+    mode,
+    saved_index,
 ):
     settings = checkpoint_settings(executable, tmp_path)
     checkpoints = Checkpoints()
@@ -156,7 +174,10 @@ async def test_checkpoints_preserve_complete_rows_and_retry_only_missing(
 
     with pytest.raises(FocrPartialError):
         await submit_tiles(
-            requests=inputs(), settings=settings, checkpoint_store=checkpoints, on_progress=published,
+            requests=inputs(),
+            settings=settings,
+            checkpoint_store=checkpoints,
+            on_progress=published,
         )
     assert progress == [(1, 2)]
     saved = list(checkpoints.rows.values())
@@ -171,9 +192,12 @@ async def test_checkpoints_preserve_complete_rows_and_retry_only_missing(
     assert resumed.served_model is None
     calls = (tmp_path / "observed.calls").read_text().splitlines()
     assert [json.loads(line) for line in calls] == [
-        ["tile-000000.png", "tile-000001.png"], ["tile-000000.png"],
+        ["tile-000000.png", "tile-000001.png"],
+        ["tile-000000.png"],
     ]
-    complete = await submit_tiles(requests=inputs(), settings=settings, checkpoint_store=checkpoints)
+    complete = await submit_tiles(
+        requests=inputs(), settings=settings, checkpoint_store=checkpoints
+    )
     assert complete.markdown_chunks == resumed.markdown_chunks and complete.reused_tiles == 2
     assert complete.local_service["decode_mode"] == "conservative_recipe"
     assert complete.local_service["tiles"] == [
@@ -191,13 +215,17 @@ async def test_checkpoint_refuses_ambiguous_reports_or_changed_installation(
     monkeypatch.setenv("MDWB_FOCR_TEST_MODE", mode)
     with pytest.raises(FocrError):
         await submit_tiles(
-            requests=inputs(), settings=checkpoint_settings(executable, tmp_path), checkpoint_store=checkpoints,
+            requests=inputs(),
+            settings=checkpoint_settings(executable, tmp_path),
+            checkpoint_store=checkpoints,
         )
     assert checkpoints.rows == {}
 
 
 @pytest.mark.parametrize("changed", ["model", "tokenizer", "binary", "runtime"])
-async def test_checkpoint_is_bound_to_recognizer_contents(executable, tmp_path, monkeypatch, changed):
+async def test_checkpoint_is_bound_to_recognizer_contents(
+    executable, tmp_path, monkeypatch, changed
+):
     checkpoints = Checkpoints()
     settings = checkpoint_settings(executable, tmp_path)
     first = await submit_tiles(requests=inputs(), settings=settings, checkpoint_store=checkpoints)
@@ -218,7 +246,9 @@ async def test_checkpoint_is_bound_to_recognizer_contents(executable, tmp_path, 
     assert len((tmp_path / "observed.calls").read_text().splitlines()) == 2
 
 
-async def test_empty_success_is_reused_and_all_rows_precede_preview(executable, tmp_path, monkeypatch):
+async def test_empty_success_is_reused_and_all_rows_precede_preview(
+    executable, tmp_path, monkeypatch
+):
     from app.ocr_client import OCRPreviewError
 
     checkpoints = Checkpoints()
@@ -232,9 +262,14 @@ async def test_empty_success_is_reused_and_all_rows_precede_preview(executable, 
 
     with pytest.raises(OCRPreviewError):
         await submit_tiles(
-            requests=inputs(), settings=settings, checkpoint_store=checkpoints, on_preview=broken_preview,
+            requests=inputs(),
+            settings=settings,
+            checkpoint_store=checkpoints,
+            on_preview=broken_preview,
         )
-    recovered = await submit_tiles(requests=inputs(), settings=settings, checkpoint_store=checkpoints)
+    recovered = await submit_tiles(
+        requests=inputs(), settings=settings, checkpoint_store=checkpoints
+    )
     assert recovered.reused_tiles == 2 and recovered.markdown_chunks[1] == ""
     assert len((tmp_path / "observed.calls").read_text().splitlines()) == 1
 
@@ -249,7 +284,10 @@ async def test_identity_hashes_every_model_shard(executable, tmp_path, monkeypat
 
     async def identity():
         return await probe_focr_identity(
-            executable=executable, model="unlimited-ocr", input_bytes=b"fixture", timeout_seconds=10,
+            executable=executable,
+            model="unlimited-ocr",
+            input_bytes=b"fixture",
+            timeout_seconds=10,
         )
 
     first = await identity()
@@ -290,10 +328,14 @@ async def test_cancelled_identity_hash_drains_before_return(executable, monkeypa
         raise FocrError("identity cancelled")
 
     monkeypatch.setattr(focr, "_installation_identity", slow_identity)
-    task = asyncio.create_task(probe_focr_identity(
-        executable=executable, model="unlimited-ocr", input_bytes=b"fixture",
-        timeout_seconds=1 if stop == "timeout" else 20,
-    ))
+    task = asyncio.create_task(
+        probe_focr_identity(
+            executable=executable,
+            model="unlimited-ocr",
+            input_bytes=b"fixture",
+            timeout_seconds=1 if stop == "timeout" else 20,
+        )
+    )
     async with asyncio.timeout(10):
         while not started.is_set():
             await asyncio.sleep(0.01)
@@ -324,23 +366,46 @@ async def test_batch_correlates_all_images_by_identity(executable, tmp_path):
     assert not Path(directory).exists()
 
 
-@pytest.mark.parametrize(("mode", "message"), [
-    ("wrong-version", "0.9.0"), ("missing-model", "model artifact is missing"),
-    ("all-failed", r"code 5: focr failed 2 of 2 tiles: .*decode stopped"),
-    ("row-failure", "hello world: position limit"), ("duplicate", "duplicate"),
-    ("other", "unexpected image"), ("short", "incomplete"), ("stopped", "stopped"),
-    ("wrong-schema", "Unrecognized"), ("broken", "malformed"),
-])
+@pytest.mark.parametrize(
+    ("mode", "message"),
+    [
+        ("wrong-version", "0.9.0"),
+        ("missing-model", "model artifact is missing"),
+        ("all-failed", r"code 5: focr failed 2 of 2 tiles: .*decode stopped"),
+        ("row-failure", "hello world: position limit"),
+        ("duplicate", "duplicate"),
+        ("other", "unexpected image"),
+        ("short", "incomplete"),
+        ("stopped", "stopped"),
+        ("wrong-schema", "Unrecognized"),
+        ("broken", "malformed"),
+    ],
+)
 async def test_refuses_unusable_batch(executable, monkeypatch, mode, message):
     monkeypatch.setenv("MDWB_FOCR_TEST_MODE", mode)
     with pytest.raises(FocrError, match=message):
         await invoke(executable)
 
 
-@pytest.mark.parametrize("finish_reason", [
-    "length", "budget", "cancelled", "runaway", "eos", "unknown", None, False, 0, [], {},
-])
-async def test_refuses_partial_or_malformed_successful_decode(executable, monkeypatch, finish_reason):
+@pytest.mark.parametrize(
+    "finish_reason",
+    [
+        "length",
+        "budget",
+        "cancelled",
+        "runaway",
+        "eos",
+        "unknown",
+        None,
+        False,
+        0,
+        [],
+        {},
+    ],
+)
+async def test_refuses_partial_or_malformed_successful_decode(
+    executable, monkeypatch, finish_reason
+):
     """Upstream can exit zero with ok=true and partial text alongside complete rows."""
     monkeypatch.setenv("MDWB_FOCR_TEST_MODE", "finish-reason")
     monkeypatch.setenv("MDWB_FOCR_TEST_FINISH_REASON", json.dumps(finish_reason))
@@ -374,7 +439,9 @@ async def test_missing_binary_and_duplicate_ids(tmp_path, executable):
 
 
 @pytest.mark.parametrize("stop", ["cancel", "timeout"])
-async def test_stopping_batch_reaps_child_before_removing_inputs(executable, tmp_path, monkeypatch, stop):
+async def test_stopping_batch_reaps_child_before_removing_inputs(
+    executable, tmp_path, monkeypatch, stop
+):
     monkeypatch.setenv("MDWB_FOCR_TEST_MODE", "hang")
     task = asyncio.create_task(invoke(executable, timeout=3 if stop == "timeout" else 30))
     marker = tmp_path / "observed.json"
@@ -408,7 +475,8 @@ async def test_native_child_retains_capacity_after_python_worker_is_killed(
     database = tmp_path / "runs.db"
     marker = tmp_path / "observed.json"
     parent = await asyncio.create_subprocess_exec(
-        sys.executable, "-c",
+        sys.executable,
+        "-c",
         "import asyncio, sys\n"
         "from dataclasses import replace\n"
         "from pathlib import Path\n"
@@ -423,8 +491,10 @@ async def test_native_child_retains_capacity_after_python_worker_is_killed(
         "            global_max_concurrency=1))\n"
         "    await submit_tiles(requests=[OCRRequest('tile', b'pixels')], settings=settings)\n"
         "asyncio.run(run())\n",
-        str(database), str(executable),
-        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        str(database),
+        str(executable),
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
         cwd=Path(__file__).resolve().parents[1],
     )
     native_pid = None

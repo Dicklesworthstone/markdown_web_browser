@@ -21,7 +21,12 @@ from pydantic import BaseModel, Field, field_validator
 from sqlmodel import col
 
 from app.citations import (
-    CitationError, _SourceEvidence, _source_evidence, _source_identity, shown_pattern, shown_places,
+    CitationError,
+    _SourceEvidence,
+    _source_evidence,
+    _source_identity,
+    shown_pattern,
+    shown_places,
 )
 from app.embeddings import (
     DEFAULT_EMBEDDING_MODEL,
@@ -31,11 +36,23 @@ from app.embeddings import (
     iter_retrieval_embeddings,
 )
 from app.schemas import (
-    ARTICLE_READ_MAX_SPANS, ArticleReadPage, ArticleReadRequest, ArticleReadSpan, FindMatch, FindRequest, FindResponse,
+    ARTICLE_READ_MAX_SPANS,
+    ArticleReadPage,
+    ArticleReadRequest,
+    ArticleReadSpan,
+    FindMatch,
+    FindRequest,
+    FindResponse,
 )
 from app.store import (
-    EmbeddingSectionLimitError, RunRecord, SearchPage, Store, _HitGroup, _SearchWindow,
-    _closest_terms, _extract_sections_for_embedding,
+    EmbeddingSectionLimitError,
+    RunRecord,
+    SearchPage,
+    Store,
+    _HitGroup,
+    _SearchWindow,
+    _closest_terms,
+    _extract_sections_for_embedding,
 )
 
 MAX_MARKDOWN_BYTES = 4 * 1024 * 1024
@@ -157,18 +174,25 @@ class _Candidate:
 def _read_markdown(store: Store, job_id: str, *, record: RunRecord | None = None) -> str:
     """Read at most one bounded source, using Store's artifact confinement."""
     path = (
-        store._markdown_path_for_record(record) if record is not None
+        store._markdown_path_for_record(record)
+        if record is not None
         else store._paths_for_job(job_id).markdown_path
     )
     with path.open("rb") as source:
         content = source.read(MAX_MARKDOWN_BYTES + 1)
     if len(content) > MAX_MARKDOWN_BYTES:
-        raise _MarkdownTooLargeError(f"Markdown exceeds the {MAX_MARKDOWN_BYTES}-byte retrieval limit")
+        raise _MarkdownTooLargeError(
+            f"Markdown exceeds the {MAX_MARKDOWN_BYTES}-byte retrieval limit"
+        )
     return content.decode("utf-8")
 
 
 def read_index_source(
-    store: Store, job_id: str, *, owner: str | None, sections: Sequence[str] | None,
+    store: Store,
+    job_id: str,
+    *,
+    owner: str | None,
+    sections: Sequence[str] | None,
 ) -> IndexWriteSource:
     """Authorize and bound the input before starting potentially remote work."""
     with store.session() as session:
@@ -179,20 +203,29 @@ def read_index_source(
         if sections:
             if len(sections) > MAX_INDEX_REBUILD_SECTIONS:
                 raise IndexRebuildError(
-                    "source_too_large", f"At most {MAX_INDEX_REBUILD_SECTIONS} sections may be indexed", 413,
+                    "source_too_large",
+                    f"At most {MAX_INDEX_REBUILD_SECTIONS} sections may be indexed",
+                    413,
                 )
             specs = []
             remaining = MAX_MARKDOWN_BYTES
             for i, value in enumerate(sections):
                 if len(value) > remaining or (size := len(value.encode("utf-8"))) > remaining:
                     raise IndexRebuildError(
-                        "source_too_large", f"Section input exceeds {MAX_MARKDOWN_BYTES} bytes", 413,
+                        "source_too_large",
+                        f"Section input exceeds {MAX_MARKDOWN_BYTES} bytes",
+                        413,
                     )
                 remaining -= size
                 if text := value.strip():
-                    specs.append({
-                        "section_id": f"{job_id}-{i}", "tile_start": i, "tile_end": i + 1, "text": text,
-                    })
+                    specs.append(
+                        {
+                            "section_id": f"{job_id}-{i}",
+                            "tile_start": i,
+                            "tile_end": i + 1,
+                            "text": text,
+                        }
+                    )
         else:
             markdown = _read_markdown(store, job_id, record=record)
             encoded = markdown.encode("utf-8")
@@ -200,8 +233,13 @@ def read_index_source(
             digest = hashlib.sha256(encoded).hexdigest()
             specs = _rebuild_sections(markdown, job_id=job_id)
         return IndexWriteSource(
-            job_id=record.id, started_at=record.started_at, cache_path=record.cache_path,
-            manifest_path=record.manifest_path, markdown_sha256=digest, markdown_bytes=markdown_bytes, sections=specs,
+            job_id=record.id,
+            started_at=record.started_at,
+            cache_path=record.cache_path,
+            manifest_path=record.manifest_path,
+            markdown_sha256=digest,
+            markdown_bytes=markdown_bytes,
+            sections=specs,
         )
 
 
@@ -221,22 +259,33 @@ def _read_rebuild_markdown(store: Store, record: RunRecord) -> str:
 def _rebuild_sections(markdown: str, *, job_id: str) -> list[dict[str, Any]]:
     try:
         return _extract_sections_for_embedding(
-            markdown, job_id=job_id, max_sections=MAX_INDEX_REBUILD_SECTIONS,
+            markdown,
+            job_id=job_id,
+            max_sections=MAX_INDEX_REBUILD_SECTIONS,
         )
     except EmbeddingSectionLimitError as exc:
         raise IndexRebuildError(
-            "source_too_large", f"Canonical Markdown exceeds the {MAX_INDEX_REBUILD_SECTIONS}-passage rebuild limit", 413,
+            "source_too_large",
+            f"Canonical Markdown exceeds the {MAX_INDEX_REBUILD_SECTIONS}-passage rebuild limit",
+            413,
         ) from exc
 
 
 def read_rebuild_source(
-    store: Store, *, job_id: str, owner: str | None, crawl_id: str | None = None,
+    store: Store,
+    *,
+    job_id: str,
+    owner: str | None,
+    crawl_id: str | None = None,
 ) -> IndexRebuildSource:
     """Authorize a completed capture before exposing bounded canonical provider input."""
     with store.session() as session:
         session.connection().exec_driver_sql("BEGIN")
         record = store._index_rebuild_record(
-            session, job_id=job_id, owner=owner, crawl_id=crawl_id,
+            session,
+            job_id=job_id,
+            owner=owner,
+            crawl_id=crawl_id,
         )
         markdown = _read_rebuild_markdown(store, record)
         return IndexRebuildSource(
@@ -259,20 +308,29 @@ def build_rebuild_embeddings(
         raise ValueError("Embedding provider returned an unexpected number of vectors")
     return [
         SectionEmbedding(
-            section_id=spec["section_id"], tile_start=spec["tile_start"], tile_end=spec["tile_end"],
-            vector=vector, model=model, dim=len(vector),
+            section_id=spec["section_id"],
+            tile_start=spec["tile_start"],
+            tile_end=spec["tile_end"],
+            vector=vector,
+            model=model,
+            dim=len(vector),
             source=EmbeddingSource(
                 markdown_sha256=source.markdown_sha256,
-                start_char=spec["start_char"], end_char=spec["end_char"],
+                start_char=spec["start_char"],
+                end_char=spec["end_char"],
                 text_sha256=hashlib.sha256(spec["text"].encode("utf-8")).hexdigest(),
                 embedding_space=embedding_space,
-            ) if source.markdown_sha256 is not None else None,
+            )
+            if source.markdown_sha256 is not None
+            else None,
         )
         for spec, vector in zip(source.sections, vectors, strict=True)
     ]
 
 
-def _tile_hint(evidence: _SourceEvidence, position: int, known_sources: set[tuple[int, str]] | None) -> int | None:
+def _tile_hint(
+    evidence: _SourceEvidence, position: int, known_sources: set[tuple[int, str]] | None
+) -> int | None:
     if not known_sources:
         return None
     index = bisect.bisect_right(evidence.regions, position, key=lambda region: region[0]) - 1
@@ -281,20 +339,32 @@ def _tile_hint(evidence: _SourceEvidence, position: int, known_sources: set[tupl
 
 
 def read_article_page(
-    markdown: str, *, job_id: str, url: str, request: ArticleReadRequest,
+    markdown: str,
+    *,
+    job_id: str,
+    url: str,
+    request: ArticleReadRequest,
     known_sources: set[tuple[int, str]],
 ) -> ArticleReadPage:
     digest = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
     if request.markdown_sha256 is not None and request.markdown_sha256.lower() != digest:
-        raise CitationError(409, "stale_capture", "Captured Markdown changed; restart the reading operation")
+        raise CitationError(
+            409, "stale_capture", "Captured Markdown changed; restart the reading operation"
+        )
     page = ArticleReadPage(
-        job_id=job_id, url=url, start_char=request.start_char, max_chars=request.max_chars,
-        source_chars=len(markdown), markdown_sha256=digest,
+        job_id=job_id,
+        url=url,
+        start_char=request.start_char,
+        max_chars=request.max_chars,
+        source_chars=len(markdown),
+        markdown_sha256=digest,
     )
     if request.start_char >= len(markdown):
         return page
     evidence = _source_evidence(markdown, known_sources=known_sources)
-    first = bisect.bisect_right(evidence.visible, request.start_char, key=lambda interval: interval[1])
+    first = bisect.bisect_right(
+        evidence.visible, request.start_char, key=lambda interval: interval[1]
+    )
     remaining = request.max_chars
     counted_until = request.start_char
     line_number = markdown.count("\n", 0, counted_until) + 1
@@ -306,10 +376,15 @@ def read_article_page(
             break
         end = min(right, start + remaining)
         line_number += markdown.count("\n", counted_until, start)
-        page.spans.append(ArticleReadSpan(
-            quote=markdown[start:end], start_char=start, end_char=end, source_line=line_number,
-            tile_index=_tile_hint(evidence, start, known_sources),
-        ))
+        page.spans.append(
+            ArticleReadSpan(
+                quote=markdown[start:end],
+                start_char=start,
+                end_char=end,
+                source_line=line_number,
+                tile_index=_tile_hint(evidence, start, known_sources),
+            )
+        )
         counted_until = start
         remaining -= end - start
         if end < right:
@@ -319,16 +394,26 @@ def read_article_page(
 
 
 def find_occurrences(
-    markdown: str, *, job_id: str, url: str, request: FindRequest,
+    markdown: str,
+    *,
+    job_id: str,
+    url: str,
+    request: FindRequest,
     known_sources: set[tuple[int, str]] | None = None,
 ) -> FindResponse:
     """Page through visible literal occurrences without retaining earlier or later matches."""
     digest = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
     if request.markdown_sha256 is not None and request.markdown_sha256.lower() != digest:
-        raise CitationError(409, "stale_capture", "Captured Markdown changed; restart the find operation")
+        raise CitationError(
+            409, "stale_capture", "Captured Markdown changed; restart the find operation"
+        )
     result = FindResponse(
-        job_id=job_id, url=url, query=request.query, case_sensitive=request.case_sensitive,
-        start_char=request.start_char, markdown_sha256=digest,
+        job_id=job_id,
+        url=url,
+        query=request.query,
+        case_sensitive=request.case_sensitive,
+        start_char=request.start_char,
+        markdown_sha256=digest,
     )
     if request.start_char >= len(markdown):
         return result
@@ -336,7 +421,11 @@ def find_occurrences(
     line_number = markdown.count("\n", 0, request.start_char) + 1
     counted_until = request.start_char
     for match, left, right in shown_places(
-        markdown, request.query, evidence, start=request.start_char, ignore_case=not request.case_sensitive,
+        markdown,
+        request.query,
+        evidence,
+        start=request.start_char,
+        ignore_case=not request.case_sensitive,
     ):
         start, end = match.span()
         if len(result.matches) == request.limit:
@@ -345,11 +434,17 @@ def find_occurrences(
         context_start = max(left, start - request.context_chars)
         line_number += markdown.count("\n", counted_until, start)
         counted_until = start
-        result.matches.append(FindMatch(
-            quote=match[0], start_char=start, end_char=end, source_line=line_number,
-            context=markdown[context_start:min(right, end + request.context_chars)],
-            context_start=context_start, tile_index=_tile_hint(evidence, start, known_sources),
-        ))
+        result.matches.append(
+            FindMatch(
+                quote=match[0],
+                start_char=start,
+                end_char=end,
+                source_line=line_number,
+                context=markdown[context_start : min(right, end + request.context_chars)],
+                context_start=context_start,
+                tile_index=_tile_hint(evidence, start, known_sources),
+            )
+        )
     return result
 
 
@@ -390,7 +485,7 @@ def _section_excerpt(
                 continue
             candidate = (left + line.start(), left + line.end())
             if fallback is None or (
-                markdown[fallback[0]:fallback[1]].lstrip().startswith("#")
+                markdown[fallback[0] : fallback[1]].lstrip().startswith("#")
                 and not content.lstrip().startswith("#")
             ):
                 fallback = candidate
@@ -444,10 +539,14 @@ def _retrieve(
 
     vector_mode = request.mode != "lexical"
     if vector_mode:
-        if query_vector is None or not embedding_space or not re.fullmatch(
-            r"[a-f0-9]{64}", embedding_space
+        if (
+            query_vector is None
+            or not embedding_space
+            or not re.fullmatch(r"[a-f0-9]{64}", embedding_space)
         ):
-            raise ValueError("Vector retrieval requires a query vector and embedding-space fingerprint")
+            raise ValueError(
+                "Vector retrieval requires a query vector and embedding-space fingerprint"
+            )
         query_vector = _validate_finite_nonzero(query_vector)
     patterns = _patterns(request.query)
     # RRF operates on explicitly bounded ranked windows. This bounds retained
@@ -456,7 +555,9 @@ def _retrieve(
     # with the offset could promote later hits ahead of already emitted ones.
     window = request.rank_window or max(100, request.limit * 4)
     response = RetrievalResponse(
-        query=request.query, mode=request.mode, candidate_limit=window,
+        query=request.query,
+        mode=request.mode,
+        candidate_limit=window,
         model=request.model if vector_mode else None,
         dimension=len(query_vector) if vector_mode and query_vector is not None else None,
         embedding_space=embedding_space if vector_mode else None,
@@ -468,10 +569,19 @@ def _retrieve(
         page.observe(embedding_space, response.dimension, window)
     with store.session() as session:
         session.connection().exec_driver_sql("BEGIN")
-        statement = store._search_run_statement(
-            session, owner=owner, job_id=request.job_id, crawl_id=request.crawl_id,
-            state=request.state, url_contains=request.url_contains, tag=request.tag,
-        ).order_by(col(RunRecord.id)).execution_options(yield_per=128)
+        statement = (
+            store._search_run_statement(
+                session,
+                owner=owner,
+                job_id=request.job_id,
+                crawl_id=request.crawl_id,
+                state=request.state,
+                url_contains=request.url_contains,
+                tag=request.tag,
+            )
+            .order_by(col(RunRecord.id))
+            .execution_options(yield_per=128)
+        )
         for run in session.exec(statement):
             if cancelled.is_set():
                 break
@@ -480,7 +590,11 @@ def _retrieve(
                 page.observe(run.id, run.url, run.status)
             try:
                 source = read_source(
-                    store, session, run, query=request.query, allow_skip=request.mode == "lexical",
+                    store,
+                    session,
+                    run,
+                    query=request.query,
+                    allow_skip=request.mode == "lexical",
                 )
             except UnicodeError:
                 response.unreadable += 1
@@ -502,7 +616,9 @@ def _retrieve(
             assert evidence is not None
             sections = source.sections
             if sections is None:
-                sections = _extract_sections_for_embedding(markdown, job_id=run.id, evidence=evidence)
+                sections = _extract_sections_for_embedding(
+                    markdown, job_id=run.id, evidence=evidence
+                )
             repairs.add(run, source)
             by_id = {str(section["section_id"]): section for section in sections}
             regions = evidence.visible
@@ -513,7 +629,9 @@ def _retrieve(
                 assert query_vector is not None
                 missing_sections = set(by_id)
                 for row in iter_retrieval_embeddings(
-                    session=session, run_id=run.id, query_vector=query_vector,
+                    session=session,
+                    run_id=run.id,
+                    query_vector=query_vector,
                 ):
                     if cancelled.is_set():
                         break
@@ -522,19 +640,20 @@ def _retrieve(
                         continue
                     missing_sections.discard(str(row["section_id"]))
                     if (
-                        row["model"] != request.model or row["dim"] != len(query_vector)
+                        row["model"] != request.model
+                        or row["dim"] != len(query_vector)
                         or row["embedding_space"] != embedding_space
                     ):
                         incompatible = True
                         continue
                     section = by_id.get(str(row["section_id"]))
                     if (
-                        row["markdown_sha256"] != digest or section is None
+                        row["markdown_sha256"] != digest
+                        or section is None
                         or row["start_char"] != section["start_char"]
                         or row["end_char"] != section["end_char"]
-                        or row["text_sha256"] != hashlib.sha256(
-                            section["text"].encode("utf-8")
-                        ).hexdigest()
+                        or row["text_sha256"]
+                        != hashlib.sha256(section["text"].encode("utf-8")).hexdigest()
                     ):
                         stale = True
                         continue
@@ -552,7 +671,11 @@ def _retrieve(
                 if cancelled.is_set():
                     break
                 excerpt = _section_excerpt(
-                    markdown, section, regions, patterns, request.context_chars,
+                    markdown,
+                    section,
+                    regions,
+                    patterns,
+                    request.context_chars,
                 )
                 if excerpt is None:
                     continue
@@ -564,23 +687,34 @@ def _retrieve(
                     continue
                 response.total_matched += 1
                 hit = RetrievalHit(
-                    job_id=run.id, url=run.url, state=run.status,
-                    section_id=str(section["section_id"]), quote=quote,
-                    markdown_sha256=digest, match_start=start, match_end=end,
+                    job_id=run.id,
+                    url=run.url,
+                    state=run.status,
+                    section_id=str(section["section_id"]),
+                    quote=quote,
+                    markdown_sha256=digest,
+                    match_start=start,
+                    match_end=end,
                     line_number=bisect.bisect_left(newlines, start) + 1,
-                    tile_start=section["tile_start"], tile_end=section["tile_end"], score=0.0,
-                    lexical_score=lexical_score, vector_similarity=similarity,
+                    tile_start=section["tile_start"],
+                    tile_end=section["tile_end"],
+                    score=0.0,
+                    lexical_score=lexical_score,
+                    vector_similarity=similarity,
                 )
                 candidate = _Candidate(hit, lexical_score, similarity)
                 group = (
                     run.url if request.distinct_revisions else run.id,
                     digest if request.distinct_revisions else "",
-                    hit.section_id, start,
+                    hit.section_id,
+                    start,
                 )
                 incomplete = int(request.distinct_revisions and run.status != "DONE")
                 if eligible_lexical:
                     assert lexical_score is not None
-                    lexical.offer(group, (-lexical_score, incomplete, *candidate.identity), candidate)
+                    lexical.offer(
+                        group, (-lexical_score, incomplete, *candidate.identity), candidate
+                    )
                 if eligible_vector:
                     assert similarity is not None
                     vectors.offer(group, (-similarity, incomplete, *candidate.identity), candidate)
@@ -611,9 +745,8 @@ def _retrieve(
     if page is not None:
         page.observe(response.unreadable, response.oversized)
         response.next_cursor = page.finish(returned=response.returned, has_more=len(merged) > end)
-        response.rank_window_exhausted = (
-            response.next_cursor is None
-            and (len(lexical.entries) > window or len(vectors.entries) > window)
+        response.rank_window_exhausted = response.next_cursor is None and (
+            len(lexical.entries) > window or len(vectors.entries) > window
         )
     response.partial = bool(
         response.unreadable or response.unindexed or response.stale or response.incompatible
@@ -627,7 +760,9 @@ def _retrieve(
     if response.stale:
         response.warnings.append("Some embedding bindings are stale; reindex those captures.")
     if response.incompatible:
-        response.warnings.append("Some captures use a different embedding model, dimension or space.")
+        response.warnings.append(
+            "Some captures use a different embedding model, dimension or space."
+        )
     return response
 
 
@@ -643,9 +778,13 @@ async def retrieve(
     """Keep the Store permits until every cancelled scan has actually stopped."""
     async with store._search_slots:
         cancelled = threading.Event()
-        worker = asyncio.create_task(store._run_file_io(
-            partial(_retrieve, store, request, owner, query_vector, embedding_space, cancelled, page)
-        ))
+        worker = asyncio.create_task(
+            store._run_file_io(
+                partial(
+                    _retrieve, store, request, owner, query_vector, embedding_space, cancelled, page
+                )
+            )
+        )
         try:
             return await asyncio.shield(worker)
         except asyncio.CancelledError:

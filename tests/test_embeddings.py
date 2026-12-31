@@ -304,15 +304,28 @@ def _stored_index(store: Store, job_id: str) -> tuple:
         run = session.get(RunRecord, job_id)
         return (
             (run.embedding_model, run.embedding_dim) if run else None,
-            *(tuple(tuple(row) for row in session.connection().exec_driver_sql(
-                f"SELECT * FROM {table} WHERE run_id = ? ORDER BY section_id", (job_id,),
-            )) for table in ("section_embeddings", "section_embedding_meta", "section_embedding_sources")),
+            *(
+                tuple(
+                    tuple(row)
+                    for row in session.connection().exec_driver_sql(
+                        f"SELECT * FROM {table} WHERE run_id = ? ORDER BY section_id",
+                        (job_id,),
+                    )
+                )
+                for table in (
+                    "section_embeddings",
+                    "section_embedding_meta",
+                    "section_embedding_sources",
+                )
+            ),
         )
 
 
 @pytest.mark.parametrize("race", ["source", "deleted", "revoked", "reused-id", "stale-input"])
 def test_automatic_indexing_never_publishes_for_a_superseded_capture(
-    store: Store, monkeypatch: pytest.MonkeyPatch, race: str,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+    race: str,
 ) -> None:
     import app.embedders as embedders
     from app.auth import ResourceOwner, queued_owner
@@ -335,9 +348,12 @@ def test_automatic_indexing_never_publishes_for_a_superseded_capture(
         def embed_batch(self, texts):
             if race == "source":
                 # A same-size replacement must still invalidate this result.
-                store.write_markdown(job_id="first", content=article.replace("Old", "New"), index_sections=False)
+                store.write_markdown(
+                    job_id="first", content=article.replace("Old", "New"), index_sections=False
+                )
                 store.upsert_embeddings(
-                    run_id="first", sections=[SectionEmbedding("new", 0, 0, _vector(1, 0))],
+                    run_id="first",
+                    sections=[SectionEmbedding("new", 0, 0, _vector(1, 0))],
                 )
             elif race == "revoked":
                 with store.session() as session:
@@ -351,7 +367,9 @@ def test_automatic_indexing_never_publishes_for_a_superseded_capture(
                 assert store.delete_run("first")
                 if race == "reused-id":
                     store.allocate_run(
-                        job_id="first", url="https://example.com/new", started_at=datetime.now(timezone.utc),
+                        job_id="first",
+                        url="https://example.com/new",
+                        started_at=datetime.now(timezone.utc),
                     )
                     store.write_markdown(job_id="first", content=article, index_sections=False)
             current.append(_stored_index(store, "first"))
@@ -360,7 +378,9 @@ def test_automatic_indexing_never_publishes_for_a_superseded_capture(
     monkeypatch.setitem(embedders._EMBEDDERS, "hash-bucket-v1", RacingEmbedder())
     with queued_owner("owner:alice" if race == "revoked" else None):
         with pytest.raises(IndexRebuildError) as changed:
-            store.index_markdown(job_id="first", markdown="wrong" if race == "stale-input" else article)
+            store.index_markdown(
+                job_id="first", markdown="wrong" if race == "stale-input" else article
+            )
     assert changed.value.status_code == (404 if race in {"revoked", "deleted"} else 409)
     assert len(current) == (1 if race == "stale-input" else 2)
     assert _stored_index(store, "first") == current[-1]
@@ -369,7 +389,10 @@ def test_automatic_indexing_never_publishes_for_a_superseded_capture(
 @pytest.mark.parametrize("replace", [False, True])
 @pytest.mark.parametrize("race", ["source", "deleted", "revoked", "reused-id"])
 def test_http_index_publication_rechecks_current_run_and_revision(
-    store: Store, monkeypatch: pytest.MonkeyPatch, race: str, replace: bool,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+    race: str,
+    replace: bool,
 ) -> None:
     import app.embedders as embedders
     import app.main as main
@@ -394,10 +417,12 @@ def test_http_index_publication_rechecks_current_run_and_revision(
             # A separate transaction wins while provider input is in flight.
             if race == "source":
                 store._paths_for_job("first").markdown_path.write_text(
-                    "# Guide\nNew instructions.\n", encoding="utf-8",
+                    "# Guide\nNew instructions.\n",
+                    encoding="utf-8",
                 )
                 store.upsert_embeddings(
-                    run_id="first", sections=[SectionEmbedding("new", 0, 0, _vector(1, 0))],
+                    run_id="first",
+                    sections=[SectionEmbedding("new", 0, 0, _vector(1, 0))],
                 )
             elif race == "revoked":
                 with store.session() as session:
@@ -409,7 +434,8 @@ def test_http_index_publication_rechecks_current_run_and_revision(
                 assert store.delete_run("first")
                 if race == "reused-id":
                     store.allocate_run(
-                        job_id="first", url="https://example.com/replacement",
+                        job_id="first",
+                        url="https://example.com/replacement",
                         started_at=datetime.now(timezone.utc),
                     )
             published.append(_stored_index(store, "first"))
@@ -428,7 +454,9 @@ def test_http_index_publication_rechecks_current_run_and_revision(
 
 @pytest.mark.parametrize("target", ["missing", "canonical-limit", "custom-limit", "byte-limit"])
 def test_http_index_rejects_missing_or_unbounded_input_before_embedding(
-    store: Store, monkeypatch: pytest.MonkeyPatch, target: str,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
 ) -> None:
     import app.main as main
     import app.retrieval as retrieval
@@ -447,11 +475,14 @@ def test_http_index_rejects_missing_or_unbounded_input_before_embedding(
     monkeypatch.setattr(main, "_embed_texts", provider)
     job_id = "absent" if target == "missing" else "first"
     sections = {
-        "missing": ["custom"], "canonical-limit": None, "custom-limit": ["a", "b", "c"],
+        "missing": ["custom"],
+        "canonical-limit": None,
+        "custom-limit": ["a", "b", "c"],
         "byte-limit": ["é" * 40, "é" * 40],
     }[target]
     response = TestClient(main.app).post(
-        f"/jobs/{job_id}/embeddings/store", json={"replace": True, "sections": sections},
+        f"/jobs/{job_id}/embeddings/store",
+        json={"replace": True, "sections": sections},
     )
     assert response.status_code == (404 if target == "missing" else 413), response.text
     assert attempted == []
@@ -460,7 +491,8 @@ def test_http_index_rejects_missing_or_unbounded_input_before_embedding(
 
 
 def test_http_empty_index_replacement_rolls_back_if_run_metadata_cannot_be_cleared(
-    store: Store, monkeypatch: pytest.MonkeyPatch,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import app.main as main
     from sqlalchemy import event
@@ -480,7 +512,8 @@ def test_http_empty_index_replacement_rolls_back_if_run_metadata_cannot_be_clear
     event.listen(Engine, "before_cursor_execute", reject_metadata)
     try:
         response = TestClient(main.app, raise_server_exceptions=False).post(
-            "/jobs/first/embeddings/store", json={"replace": True},
+            "/jobs/first/embeddings/store",
+            json={"replace": True},
         )
     finally:
         event.remove(Engine, "before_cursor_execute", reject_metadata)
@@ -1219,10 +1252,15 @@ async def test_http_embedding_identity_comes_from_the_vector_producer_off_loop(
             else:
                 assert result["matches"][0]["similarity"] == 1.0
         with store.session() as session:
-            saved_spaces = session.connection().exec_driver_sql(
-                "SELECT embedding_space FROM section_embedding_sources WHERE run_id = ?",
-                ("first",),
-            ).scalars().all()
+            saved_spaces = (
+                session.connection()
+                .exec_driver_sql(
+                    "SELECT embedding_space FROM section_embedding_sources WHERE run_id = ?",
+                    ("first",),
+                )
+                .scalars()
+                .all()
+            )
         assert saved_spaces == [expected_space, expected_space]
     finally:
         await store.aclose()
@@ -1949,13 +1987,17 @@ def test_http_reindex_preserves_prior_index_when_a_later_batch_is_invalid(
 
 @pytest.mark.parametrize("rebuild", [False, True], ids=["capture-index", "http-rebuild"])
 def test_large_canonical_reindex_keeps_all_prior_bindings_on_late_provider_failure(
-    store: Store, monkeypatch: pytest.MonkeyPatch, rebuild: bool,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+    rebuild: bool,
 ) -> None:
     import app.embedders as embedders
     import app.main as main
     from app.store import EMBEDDING_PASSAGE_MAX_BYTES
 
-    markdown = "# Large article\n\n" + "A complete source paragraph with useful information.\n\n" * 3500
+    markdown = (
+        "# Large article\n\n" + "A complete source paragraph with useful information.\n\n" * 3500
+    )
     assert len(markdown.encode()) > embedders.EMBEDDING_BATCH_MAX_BYTES
     store.write_markdown(job_id="first", content=markdown)
     before = store.search_section_embeddings(job_id="first", vector=_vector(1, 0), top_k=100)
@@ -1963,10 +2005,15 @@ def test_large_canonical_reindex_keeps_all_prior_bindings_on_late_provider_failu
 
     def bindings():
         with store.session() as session:
-            return [tuple(row) for row in session.connection().exec_driver_sql(
-                "SELECT * FROM section_embedding_sources WHERE run_id = ? ORDER BY section_id",
-                ("first",),
-            ).all()]
+            return [
+                tuple(row)
+                for row in session.connection()
+                .exec_driver_sql(
+                    "SELECT * FROM section_embedding_sources WHERE run_id = ? ORDER BY section_id",
+                    ("first",),
+                )
+                .all()
+            ]
 
     original_bindings = bindings()
     calls = 0
@@ -1983,13 +2030,15 @@ def test_large_canonical_reindex_keeps_all_prior_bindings_on_late_provider_failu
 
     clients, requests = _embedding_http(monkeypatch, respond)
     embedder = embedders.OpenAICompatibleEmbedder(
-        base_url="https://embeddings.example", model="semantic-v1",
+        base_url="https://embeddings.example",
+        model="semantic-v1",
     )
     monkeypatch.setitem(embedders._EMBEDDERS, "openai-compatible", embedder)
     if rebuild:
         monkeypatch.setattr(main, "store", store)
         response = TestClient(main.app).post(
-            "/jobs/first/embeddings/store", json={"model": "openai-compatible", "replace": True},
+            "/jobs/first/embeddings/store",
+            json={"model": "openai-compatible", "replace": True},
         )
         assert response.status_code == 503, response.text
     else:
@@ -1998,4 +2047,6 @@ def test_large_canonical_reindex_keeps_all_prior_bindings_on_late_provider_failu
 
     assert len(requests) == 2 and len(clients) == 1 and clients[0].is_closed
     assert bindings() == original_bindings
-    assert store.search_section_embeddings(job_id="first", vector=_vector(1, 0), top_k=100) == before
+    assert (
+        store.search_section_embeddings(job_id="first", vector=_vector(1, 0), top_k=100) == before
+    )

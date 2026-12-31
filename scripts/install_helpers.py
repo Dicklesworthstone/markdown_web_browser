@@ -114,7 +114,10 @@ def local_ocr_server_available() -> bool:
 
 
 def repair_ocr_defaults(
-    path: Path, *, tesseract: bool, server_available: Callable[[], bool] = local_ocr_server_available
+    path: Path,
+    *,
+    tesseract: bool,
+    server_available: Callable[[], bool] = local_ocr_server_available,
 ) -> tuple[Path, bool] | None:
     """Let a capture finish with the OCR settings that installers wrote before 2026-12-30.
 
@@ -137,7 +140,8 @@ def repair_ocr_defaults(
     unconfigured = (
         all(values.get(name, "") in {"", "sk-***"} for name in ("OLMOCR_API_KEY", "OCR_API_KEY"))
         and all(
-            values.get(name, HOSTED_OCR) in {"", HOSTED_OCR} for name in ("OLMOCR_SERVER", "OCR_SERVER")
+            values.get(name, HOSTED_OCR) in {"", HOSTED_OCR}
+            for name in ("OLMOCR_SERVER", "OCR_SERVER")
         )
         and not values.get("OCR_REMOTE_PROVIDER")
         and values.get("MDWB_OCR_BACKEND", "auto").lower() == "auto"
@@ -216,9 +220,7 @@ def _is_pinned_fmd(executable: Path) -> bool:
     return run.stdout.strip() == f"fmd {FMD_VERSION}".encode()
 
 
-def install_fmd(
-    directory: Path | None = None, fetch: Callable[[str], bytes] = download
-) -> Path:
+def install_fmd(directory: Path | None = None, fetch: Callable[[str], bytes] = download) -> Path:
     """Place the verified fmd beside this Python, where exports look for it first.
 
     The archive is hashed in memory. A program that doesn't start on this system or names
@@ -258,7 +260,9 @@ def main(argv: list[str] | None = None) -> int:
     repair = commands.add_parser("repair-legacy-env", help="remove pre-a4585d6 installer residue")
     repair.add_argument("--env", type=Path, default=Path(".env"))
     repair.add_argument("--build", required=True)
-    ocr = commands.add_parser("repair-ocr-defaults", help="replace the OCR defaults that never worked")
+    ocr = commands.add_parser(
+        "repair-ocr-defaults", help="replace the OCR defaults that never worked"
+    )
     ocr.add_argument("--env", type=Path, default=Path(".env"))
     fetch = commands.add_parser("install-cft", help="fetch the pinned Linux CfT archive")
     fetch.add_argument("--build", required=True)
