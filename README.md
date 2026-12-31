@@ -319,7 +319,7 @@ curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/markdown_web_brow
 2. FastAPI `/jobs` endpoint enqueues a capture via the `JobManager`.
 3. Playwright (Chromium CfT, viewport 1280×2000, DPR 2, reduced motion) performs a deterministic viewport sweep.
 4. `pyvips` slices sweeps into ≤1288 px tiles (2560 px for Tesseract) with ≈120 px overlap; each tile carries offsets, DPR, hashes.
-5. The OCR client reads tiles with Tesseract or submits them (HTTP/2) to hosted or local olmOCR, with retries + concurrency autotune.
+5. The OCR client reads tiles with Tesseract, the first ones while the sweep still goes on, or submits them (HTTP/2) to hosted or local olmOCR, with retries + concurrency autotune.
 6. Stitcher merges Markdown, aligns headings with the DOM outline, trims overlaps via SSIM + fuzzy text comparisons, injects provenance comments (with tile metadata + highlight links), and builds the Links Appendix.
 7. `Store` writes artifacts under a content-addressed path and updates sqlite + sqlite-vec metadata for embeddings search.
 8. `/jobs/{id}`, `/jobs/{id}/stream`, `/jobs/{id}/events`, `/jobs/{id}/links.json`, etc., feed all UI layers (Browser UI, Dashboard, CLI) with consistent data.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
 import hashlib
@@ -25,6 +26,8 @@ _MAX_TEXT_BYTES = 1024 * 1024
 _MAX_DIAGNOSTIC_BYTES = 64 * 1024
 _MAX_MODEL_BYTES = 512 * 1024 * 1024
 _PNG_PREFIX = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+# Getting a tile ready takes up to 300 MB for a few tenths of a second, reading it 110 MB for some seconds.
+_GET_READY = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mdwb-tile")
 
 
 class TesseractError(RuntimeError):
@@ -762,17 +765,17 @@ async def recognize_tile(
     width, height = struct.unpack_from("!II", png, 16)
     if not 1 <= min(width, height) <= max(width, height) <= 4096:
         raise TesseractError("Tesseract tile dimensions exceed the supported range")
-    binary = _resolve(executable, timeout_seconds)
+    binary, loop = _resolve(executable, timeout_seconds), asyncio.get_running_loop()
     try:
         async with asyncio.timeout(timeout_seconds):
             args = ("stdin", "stdout", "-l", language, "--dpi", "150")
             if include_layout:
                 args += ("tsv",)
-            png = await asyncio.to_thread(_legible, png)
+            png = await loop.run_in_executor(_GET_READY, _legible, png)
             output = await _command(binary, args, inherited_fds, png)
             if include_layout:
                 result = await asyncio.to_thread(_parse_tsv, output, width, height)
-                if again := await asyncio.to_thread(_in_context, png, result.layout["lines"]):
+                if again := await loop.run_in_executor(_GET_READY, _in_context, png, result.layout["lines"]):
                     output = await _command(binary, (*args[:-1], "--psm", "6", "tsv"), inherited_fds, again[0])
                     result = await asyncio.to_thread(_add_brackets, result, output, *again)
                 return result

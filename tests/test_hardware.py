@@ -3,6 +3,9 @@ from __future__ import annotations
 import subprocess
 from typing import Sequence
 
+import pytest
+
+from app import hardware
 from app.hardware import (
     detect_host_capabilities,
     get_host_capabilities,
@@ -21,6 +24,28 @@ def _runner(stdout: str, *, returncode: int = 0):
         )
 
     return _invoke
+
+
+@pytest.mark.parametrize(("own", "limits", "cores"), [
+    pytest.param("0::/\n", {"": "150000 100000"}, 2, id="container with one and a half"),
+    pytest.param("0::/a.slice/b.service\n", {"/a.slice/b.service": "400000 100000", "": "100000 100000"}, 4,
+                 id="service with four"),
+    pytest.param("0::/docker/1f\n", {"": "50000 100000"}, 1, id="container that sees the host's name"),
+    pytest.param("0::/\n", {"": "max 100000"}, 16, id="no limit"),
+    pytest.param("0::/\n", {"": "9900000 100000"}, 16, id="limit above the machine"),
+    pytest.param(None, {}, 16, id="no such files, as on a Mac"),
+])
+def test_available_cores_respect_the_limit_of_a_container(tmp_path, monkeypatch, own, limits, cores) -> None:
+    monkeypatch.setattr(hardware.os, "process_cpu_count", lambda: 16)
+    monkeypatch.setattr(hardware, "_CGROUPS", tmp_path / "groups")
+    monkeypatch.setattr(hardware, "_OWN_CGROUP", tmp_path / "own")
+    if own is not None:
+        (tmp_path / "own").write_text(own)
+    for group, limit in limits.items():
+        folder = tmp_path / f"groups{group}"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "cpu.max").write_text(limit + "\n")
+    assert hardware.available_cores() == cores
 
 
 def test_detect_host_capabilities_handles_missing_nvidia_smi() -> None:

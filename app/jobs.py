@@ -67,7 +67,7 @@ from app.egress import (
     validate_network_url,
 )
 from app.ocr_client import (
-    OCRCheckpointError, OCRCheckpointStore, OCRRequest, SubmitTilesResult,
+    EarlyReader, OCRCheckpointError, OCRCheckpointStore, OCRRequest, SubmitTilesResult,
     compatible_ocr_cache_fingerprints, resolve_ocr_backend, submit_tiles,
 )
 from app.ocr_policy import resolve_model_policy, settings_for_policy
@@ -3941,6 +3941,7 @@ async def execute_capture_job(
         config or CaptureConfig(url=url, capture_mode=request.capture_mode if request else "screenshot"),
         capacity_db_path=storage.db_path,
     )
+    early: EarlyReader | None = None
     try:
         capture_settings = settings_for_policy(
             global_settings, request.ocr_policy if request else None
@@ -3975,6 +3976,11 @@ async def execute_capture_job(
         if saved_identity is not None and capture_result is None:
             raise ValueError("Saved capture source lost its durable checkpoint")
         if capture_result is None:
+            if EarlyReader.helps(capture_settings):
+                early = EarlyReader(replace(
+                    capture_settings, storage=replace(capture_settings.storage, db_path=storage.db_path),
+                ))
+                capture_config.tiles_callback = early.offer
             capture_result = await capture_tiles(capture_config)
             # Observed browser builds still define final result-cache identity.
             # Recovery independently checks the requested identity above.
@@ -4029,6 +4035,7 @@ async def execute_capture_job(
                 store=storage, job_id=job_id, owner=owner,
                 source_sha256=checkpoint_sha256, capture=capture_result,
             ),
+            early=early,
         )
         capture_result.manifest.ocr_ms = ocr_ms
         capture_result.manifest.stitch_ms = stitch_ms
@@ -4045,8 +4052,9 @@ async def execute_capture_job(
             source_artifacts=source_artifacts,
         )
         metrics.observe_manifest_metrics(capture_result.manifest)
-    except Exception:
-        raise
+    finally:
+        if early is not None:
+            await _await_admitted_task(asyncio.create_task(early.aclose()))
 
     return capture_result, tile_artifacts
 
@@ -4412,6 +4420,7 @@ async def _run_ocr_pipeline(
     config: CaptureConfig | None = None,
     capacity_db_path: Path | None = None,
     checkpoint_store: OCRCheckpointStore | None = None,
+    early: EarlyReader | None = None,
 ) -> tuple[str, int | None, int | None, Sequence[LinkRecord]]:
     """Submit tiles to the selected OCR/vision API and stitch the Markdown."""
 
@@ -4511,6 +4520,8 @@ async def _run_ocr_pipeline(
         submission_options["on_preview"] = report_preview
     if checkpoint_store is not None:
         submission_options["checkpoint_store"] = checkpoint_store
+    if early is not None:
+        submission_options["early"] = early
     ocr_output = await submit_tiles(
         requests=requests,
         settings=effective_settings,
@@ -4883,7 +4894,6 @@ def _build_cache_seed(
         "ocr_model": settings.ocr.model,
         "ocr_use_fp8": settings.ocr.use_fp8,
         "ocr_prompt_version": _OCR_PROMPT_VERSION,  # Bump when OCR prompt/model changes
-        "ocr_max_concurrency": settings.ocr.max_concurrency,
         "embedding_backend": settings.embedders.default_model,
         "semantic_post": {
             "enabled": config.semantic_post_enabled,

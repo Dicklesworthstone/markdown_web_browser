@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib import import_module
+import math
 import os
+from pathlib import Path
 import platform
 import subprocess
 from typing import Callable, Sequence
 
+_CGROUPS = Path("/sys/fs/cgroup")
+_OWN_CGROUP = Path("/proc/self/cgroup")
 _MB = 1024 * 1024
 _NVIDIA_QUERY = (
     "nvidia-smi",
@@ -186,6 +191,19 @@ def _detect_torch_gpus() -> tuple[list[GPUDeviceCapability], list[str]]:
     except Exception:
         warnings.append("torch-mps-probe-error")
     return devices, warnings
+
+
+def available_cores() -> int:
+    """How many cores this process may use. A container is often limited to fewer than the machine has."""
+    cores = os.process_cpu_count() or 1
+    own = ""
+    with suppress(OSError):
+        own = _OWN_CGROUP.read_text().rpartition("0::")[2].strip()
+    for group in (own, ""):
+        with suppress(OSError, ValueError):  # no such group, or "max" for no limit
+            quota, period = Path(f"{_CGROUPS}{group}/cpu.max").read_text().split()
+            return max(1, min(cores, math.ceil(int(quota) / int(period))))
+    return cores
 
 
 def _safe_physical_core_count(logical_cores: int) -> int:

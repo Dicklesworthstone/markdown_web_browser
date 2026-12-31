@@ -13,6 +13,7 @@ import pytest
 
 from app import capture, jobs, main, tesseract
 from app.ocr_client import (
+    EarlyReader,
     OCRCheckpointError,
     OCRRequest,
     healthcheck_ocr_backend,
@@ -21,6 +22,7 @@ from app.ocr_client import (
     submit_tiles,
 )
 from app.ocr_policy import settings_for_policy
+from app.schemas import JobCreateRequest
 from app.settings import get_settings
 from app.store import StorageConfig, Store
 from tests.test_ocr_client import _MemoryOCRCheckpoints
@@ -42,7 +44,7 @@ def local(tmp_path):
 
 
 async def test_explicit_policy_cannot_route_pixels_to_network(local, monkeypatch):
-    assert local.ocr.max_concurrency == 2 and local.ocr.model == "tesseract:eng"
+    assert local.ocr.max_concurrency == 4 and local.ocr.model == "tesseract:eng"
     assert not local.ocr.remote_provider and not local.ocr.local_autostart
     assert resolve_ocr_backend(local).fallback_chain == ("tesseract",)
     for name in ("luna", "focr", "olmocr-2-7b-1025"):
@@ -117,9 +119,11 @@ async def test_resume_binds_pixels_and_installed_engine_without_billing(local, m
         await run()
 
 
-async def test_pool_is_bounded_and_results_follow_input_order(local, monkeypatch):
+@pytest.mark.parametrize(("cores", "at_once"), [(2, 2), (64, 4)])
+async def test_pool_is_bounded_and_results_follow_input_order(local, monkeypatch, cores, at_once):
+    """One process per core, up to OCR_MAX_CONCURRENCY, which is 4 here."""
     active = high_water = 0
-    started = asyncio.Barrier(2)
+    started = asyncio.Barrier(at_once)
     second_done = asyncio.Event()
 
     async def probe(**kwargs):
@@ -129,7 +133,7 @@ async def test_pool_is_bounded_and_results_follow_input_order(local, monkeypatch
         nonlocal active, high_water
         active += 1
         high_water = max(active, high_water)
-        if pixels in (b"0", b"1"):
+        if int(pixels) < at_once:
             await asyncio.wait_for(started.wait(), timeout=3)
         if pixels == b"0":
             await asyncio.wait_for(second_done.wait(), timeout=3)
@@ -144,9 +148,104 @@ async def test_pool_is_bounded_and_results_follow_input_order(local, monkeypatch
 
     monkeypatch.setattr(tesseract, "probe_identity", probe)
     monkeypatch.setattr(tesseract, "recognize_tile", recognize)
+    monkeypatch.setattr("app.ocr_client.available_cores", lambda: cores)
     texts = [str(index) for index in range(12)]
     result = await submit_tiles(settings=local, requests=[OCRRequest(t, t.encode()) for t in texts])
-    assert high_water == 2 and result.markdown_chunks == texts
+    assert high_water == at_once and result.markdown_chunks == texts
+
+
+async def test_what_was_read_during_the_capture_is_not_read_again(local, monkeypatch):
+    """Only a submitted picture counts, only without an error, and only from the same engine."""
+    calls, stopped = [], []
+    fingerprint = "1" * 64
+    go_on = asyncio.Event()
+
+    async def until(condition):
+        async with asyncio.timeout(3):
+            while not condition():
+                await asyncio.sleep(0.01)
+
+    async def probe(**kwargs):
+        return "5.5.0", fingerprint
+
+    async def recognize(pixels, **kwargs):
+        calls.append(pixels)
+        if pixels == b"broken" and calls.count(pixels) == 1:
+            raise tesseract.TesseractError("interrupted")
+        if pixels.startswith(b"slow"):
+            try:
+                await go_on.wait()
+            except asyncio.CancelledError:
+                stopped.append(pixels)
+                raise
+        return tesseract.TesseractResult(pixels.decode(), {"lines": []})
+
+    monkeypatch.setattr(tesseract, "probe_identity", probe)
+    monkeypatch.setattr(tesseract, "recognize_tile", recognize)
+    monkeypatch.setattr("app.ocr_client.available_cores", lambda: 6)
+    assert EarlyReader.helps(local) and not EarlyReader.helps(replace(local, ocr=replace(local.ocr, backend="auto")))
+    early, other_capture = EarlyReader(local), EarlyReader(local)
+    texts = ["first", "slow 1", "slow 2", "broken", "in line"]
+
+    async def submit():
+        requests = [OCRRequest(text, text.encode()) for text in texts]
+        return await submit_tiles(settings=local, requests=requests, early=early)
+
+    try:
+        early.offer([b"first", b"broken", b"first"])
+        await until(lambda: len(calls) == 2)
+        early.offer([b"slow 1", b"slow 2", b"slow, of a page that shrank"])
+        await until(lambda: len(calls) == 5)
+        early.offer([b"in line"])
+        other_capture.offer([b"another page"])
+        await asyncio.sleep(0.1)
+        assert len(calls) == 5  # Half of the six cores are left to the browsers.
+        await other_capture.aclose()
+        submission = asyncio.create_task(submit())
+        await until(lambda: b"in line" in calls and calls.count(b"broken") == 2)
+        assert stopped == [b"slow, of a page that shrank"] and not submission.done()
+        go_on.set()
+        assert (await submission).markdown_chunks == texts
+        assert sorted(calls) == sorted([*(text.encode() for text in texts), b"broken", *stopped])
+        fingerprint, before = "2" * 64, len(calls)
+        assert (await submit()).markdown_chunks == texts and len(calls) == before + len(texts)
+    finally:
+        await early.aclose()
+
+
+async def test_a_failed_capture_leaves_no_reading_behind(local, tmp_path, monkeypatch):
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def probe(**kwargs):
+        return "5.5.0", "1" * 64
+
+    async def recognize(pixels, **kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    async def broken_capture(config):
+        config.tiles_callback([b"first screenshot"])
+        await asyncio.wait_for(started.wait(), timeout=3)
+        raise RuntimeError("the browser is gone")
+
+    monkeypatch.setattr(tesseract, "probe_identity", probe)
+    monkeypatch.setattr(tesseract, "recognize_tile", recognize)
+    monkeypatch.setattr("app.ocr_client.available_cores", lambda: 4)
+    monkeypatch.setattr(jobs, "capture_tiles", broken_capture)
+    monkeypatch.setattr(jobs, "global_settings", local)
+    store = Store(StorageConfig(tmp_path / "cache", tmp_path / "runs.db"))
+    manager = jobs.JobManager(store=store)
+    try:
+        job = (await manager.create_job(JobCreateRequest(url="https://example.com/gone")))["id"]
+        with pytest.raises(RuntimeError, match="the browser is gone"):
+            await manager._tasks[job]
+        assert stopped.is_set()
+    finally:
+        await manager.shutdown()
+        await store.aclose()
 
 
 @pytest.mark.skipif(not shutil.which("tesseract"), reason="Optional local Tesseract unavailable")
@@ -289,11 +388,25 @@ async def test_real_web_page_gives_agents_its_tasks_table_and_section_links(loca
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
             async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
                 site = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+                order = []
+
+                def noted(function, name):
+                    async def call(*args, **kwargs):
+                        order.append(name)
+                        return await function(*args, **kwargs)
+                    return call
+
+                monkeypatch.setattr("app.ocr_client.available_cores", lambda: 4)
+                monkeypatch.setattr(tesseract, "recognize_tile", noted(tesseract.recognize_tile, "read"))
+                monkeypatch.setattr(jobs, "_run_ocr_pipeline", noted(jobs._run_ocr_pipeline, "capture over"))
                 response = await client.post("/jobs", json={"url": f"{site}/guide", "long_side_px": 1600})
                 assert response.is_success, response.text
                 job = response.json()["id"]
                 await _done(client, job)
             await manager.wait_for_job_cleanup(job)
+            # The first screenshot was read before the last one was taken, and none was read twice.
+            tiles = list(store.resolve_artifact(job, "artifact/tiles/tile_0000.png").parent.glob("*.png"))
+            assert order[0] == "read" and order.count("read") == len(tiles) > 1, (order, tiles)
             todos = (await client.get(f"/jobs/{job}/todos")).json()
             assert todos["todos"] == ["Renew the pier lease", "Order red paint"], store.read_markdown(job)
             extracted = (await client.get(f"/jobs/{job}/extract")).json()

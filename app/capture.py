@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from html import escape
 from importlib import metadata
 from pathlib import Path
-from typing import Any, Callable, List, Literal, Sequence
+from typing import Any, Callable, Coroutine, List, Literal, Sequence
 
 from playwright.async_api import (
     Browser, BrowserContext, CDPSession, ElementHandle, Error as PlaywrightError, Page, Request, Response,
@@ -125,6 +125,8 @@ class CaptureConfig:
     profile_snapshot: ProfileSnapshot | None = field(default=None, repr=False, compare=False)
     stage_callback: Callable[[str, int | None, int | None], None] | None = None
     preview_callback: Callable[[str, dict[str, Any]], None] | None = None
+    # Gets the PNGs of each screenshot at once. A page that shrinks can make them worthless.
+    tiles_callback: Callable[[Sequence[bytes]], None] | None = None
     capture_mode: CaptureMode = "screenshot"
 
     def report_stage(self, stage: str, done: int | None = None, total: int | None = None) -> None:
@@ -946,6 +948,25 @@ class _ViewportActivity:
         self.remaining_data_wait -= time.monotonic() - started
 
 
+class _Cutting:
+    """The screenshot that becomes tiles while the page already scrolls on. PNG encoding takes long."""
+
+    def __init__(self) -> None:
+        self._task: asyncio.Task[None] | None = None
+
+    def start(self, work: Coroutine[Any, Any, None]) -> None:
+        self._task = asyncio.create_task(work)
+
+    async def done(self) -> None:
+        if self._task:
+            await self._task
+
+    async def stop(self) -> None:
+        if self._task:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+
+
 type _SweepResult = tuple[
     List[TileSlice],
     SweepStats,
@@ -1003,6 +1024,7 @@ async def _perform_viewport_sweeps(
             if restart:
                 navigation["document_restarts"] = restart
             artifacts: dict[str, Any] = {}
+            cutting = _Cutting()
             try:
                 await page.wait_for_load_state("domcontentloaded", timeout=30000)
                 result = await _sweep_document(
@@ -1010,7 +1032,7 @@ async def _perform_viewport_sweeps(
                     target_long_side_px=target_long_side_px, settle_ms=settle_ms, max_steps=max_steps,
                     mask_selectors=mask_selectors, shrink_retry_limit=shrink_retry_limit,
                     blocklist_config=blocklist_config, warning_settings=warning_settings,
-                    _artifacts_out=artifacts, activity=activity, tracker=tracker,
+                    _artifacts_out=artifacts, activity=activity, tracker=tracker, cutting=cutting,
                     generation=generation, navigation=navigation,
                 )
             except (PlaywrightError, RuntimeError):
@@ -1021,6 +1043,8 @@ async def _perform_viewport_sweeps(
                     if _artifacts_out is not None:
                         _artifacts_out.update(artifacts)
                     return result
+            finally:
+                await cutting.stop()
         raise RuntimeError("The main document kept changing during capture; refusing mixed-document evidence")
     finally:
         await _close(page)
@@ -1127,6 +1151,7 @@ async def _sweep_document(
     _artifacts_out: dict[str, Any],
     activity: _ViewportActivity,
     tracker: _DocumentTracker,
+    cutting: _Cutting,
     generation: int,
     navigation: dict[str, object],
 ) -> _SweepResult:
@@ -1176,6 +1201,7 @@ async def _sweep_document(
     scroll_height = await _scroll_height(page)
     y_offset = 0.0
     previous_tile: TileSlice | None = None
+    last_offset: float | None = None  # of the last screenshot; its tiles may still be in the making
     reached_bottom = False
     shown_until = 0.0  # the row up to which nothing hides text in the screenshots so far
     end_covered = False  # whether a bar hides text at the end of the last screenshot
@@ -1200,11 +1226,76 @@ async def _sweep_document(
         await _stabilize_viewport(page, settle_ms=settle_ms)
         return True
 
+    async def cut(
+        screenshot: bytes, *, y_offset: float, skip_top_css: float, stop_css: float | None,
+        bottom_hash: str | None, fits_below: float | None,
+    ) -> None:
+        """Make tiles of a screenshot. Below the row fits_below it has to show what the last one shows."""
+        nonlocal previous_tile, tile_index, overlap_pairs, matching_pairs
+        new_tiles = await slice_into_tiles(
+            screenshot,
+            overlap_px=tile_overlap_px,
+            tile_index_offset=tile_index,
+            viewport_y_offset=y_offset,
+            target_long_side_px=target_long_side_px,
+            device_scale_factor=config.device_scale_factor,
+            skip_top_css=skip_top_css,
+            stop_css=stop_css,
+            start_x_css=pane_left,
+            stop_x_css=pane_right,
+        )
+        if pane:
+            for tile in new_tiles:
+                tile.coordinate_space = "CSS offsets in expanded scroll pane; screenshot physical-pixel source_rect"
+        validate_tiles(new_tiles)
+
+        # Coordinate adjacency alone does not prove overlap. A snapped
+        # viewport may touch the previous one without sharing any pixels.
+        previous_end = (
+            previous_tile.source_y_offset
+            + previous_tile.height
+            / ((previous_tile.scale_y or previous_tile.scale) * previous_tile.device_scale_factor)
+            if previous_tile is not None
+            else 0.0
+        )
+        if previous_tile is not None and new_tiles[0].source_y_offset < previous_end:
+            top_hash = _seam_hash(new_tiles[0].source_y_offset)
+            new_tiles[0].seam_top_hash = top_hash
+            previous_tile.seam_bottom_hash = top_hash
+        for intra_idx in range(len(new_tiles) - 1):
+            intra_seam = _seam_hash(new_tiles[intra_idx + 1].css_y_offset)
+            new_tiles[intra_idx].seam_bottom_hash = intra_seam
+            new_tiles[intra_idx + 1].seam_top_hash = intra_seam
+        if bottom_hash:
+            new_tiles[-1].seam_bottom_hash = bottom_hash
+
+        for tile in new_tiles:
+            if previous_tile:
+                await asyncio.to_thread(set_tile_overlap, previous_tile, tile)
+                # Does not rehash when set_tile_overlap already stored strip evidence.
+                align_cross_sweep_overlap(previous_tile, tile)
+                # Tiles of one screenshot always fit. Where a bar lies in only one of two
+                # screenshots, a difference isn't a fault.
+                if tile is new_tiles[0] and fits_below is not None:
+                    under_bar = fits_below - tile.source_y_offset
+                    match = await asyncio.to_thread(
+                        overlap_matches, previous_tile, tile,
+                        hidden_px=max(0, math.ceil(under_bar * (tile.scale_y or tile.scale) * tile.device_scale_factor)),
+                    )
+                    overlap_pairs += match is not None
+                    matching_pairs += bool(match)
+            previous_tile = tile
+        tiles.extend(new_tiles)
+        tile_index += len(new_tiles)
+        if config.tiles_callback:
+            config.tiles_callback([tile.png_bytes for tile in new_tiles])
+
     async def restart_shrunk_attempt(new_height: int) -> None:
         nonlocal shrink_events, retry_attempts, attempt_count, tile_index, sweep_count
-        nonlocal overlap_pairs, matching_pairs, previous_tile, y_offset, scroll_height
+        nonlocal overlap_pairs, matching_pairs, previous_tile, last_offset, y_offset, scroll_height
         nonlocal busy_timeout_count, again, went_back, covered_sweeps, moves, asked_offset
         again, went_back, covered_sweeps, moves, asked_offset = False, 0, 0, 0, 0.0
+        await cutting.done()
         shrink_events += 1
         if retry_attempts >= shrink_retry_limit:
             raise RuntimeError(
@@ -1228,7 +1319,7 @@ async def _sweep_document(
         sweep_count = 0
         overlap_pairs = 0
         matching_pairs = 0
-        previous_tile = None
+        previous_tile = last_offset = None
         dom_overlay_entries.clear()
         seen_overlay.clear()
         validation_failures.clear()
@@ -1263,7 +1354,7 @@ async def _sweep_document(
         # A requested scroll offset is not evidence of where the browser landed:
         # scroll snapping, anchoring and layout shrink can all move the viewport.
         x_offset, y_offset, observed_height = await _viewport_geometry(page, pane)
-        if previous_tile is None and pane is None and observed_height <= config.viewport_height:
+        if last_offset is None and pane is None and observed_height <= config.viewport_height:
             pane, unhandled_readers = await _InnerScrollport.find(page)
             if pane:
                 pane_left, pane_right = pane.left, pane.right
@@ -1279,7 +1370,7 @@ async def _sweep_document(
                     "The page contains unsupported or ambiguous independently scrolling reading panes; "
                     "refusing to publish an incomplete capture."
                 )
-        if previous_tile is not None and await kept_place(shown_until):
+        if last_offset is not None and await kept_place(shown_until):
             continue
         if observed_height < scroll_height:
             await restart_shrunk_attempt(observed_height)
@@ -1290,14 +1381,14 @@ async def _sweep_document(
                 f"Viewport moved horizontally to x={x_offset}; "
                 "vertical capture cannot label those pixels safely"
             )
-        if previous_tile is None:
+        if last_offset is None:
             if y_offset != 0:
                 raise RuntimeError(
                     f"Viewport did not reach the document top (y={y_offset}); "
                     "refusing an incomplete capture"
                 )
         else:
-            if y_offset <= previous_tile.viewport_y_offset and not again:
+            if y_offset <= last_offset and not again:
                 if scroll_height <= shown_until:
                     # The empty end of the page went away, and everything above it is captured.
                     reached_bottom = True
@@ -1312,11 +1403,11 @@ async def _sweep_document(
                 )
         covered = await _uncover_viewport(
             page, (pane_left, pane_top, pane_right, pane_bottom), pane,
-            y_offset=y_offset, first=previous_tile is None, again=again,
+            y_offset=y_offset, first=last_offset is None, again=again,
         )
-        if previous_tile is not None and y_offset + covered.above > shown_until:
+        if last_offset is not None and y_offset + covered.above > shown_until:
             # A bar that wasn't there before hides rows that the last screenshot didn't have.
-            back = max(previous_tile.viewport_y_offset + 1, shown_until - covered.above)
+            back = max(last_offset + 1, shown_until - covered.above)
             if went_back < 3 and back < y_offset:
                 went_back += 1
                 asked_offset = back
@@ -1346,7 +1437,7 @@ async def _sweep_document(
         screenshot_x, screenshot_y, screenshot_height = await _viewport_geometry(page, pane)
         moved = (screenshot_x, screenshot_y) != (x_offset, y_offset)
         # An ad above the screen can push the page's text down, or a header can shrink.
-        if previous_tile is not None and await kept_place(shown_until):
+        if last_offset is not None and await kept_place(shown_until):
             continue
         if moved:
             if screenshot_height < scroll_height:
@@ -1400,6 +1491,7 @@ async def _sweep_document(
                 seen_overlay[dedup_key] = box_entry
                 dom_overlay_entries.append(box_entry)
         config.report_stage("TILING")
+        await cutting.done()
         # The browser clamps a final scroll to the page bottom. Keep the
         # configured seam, but do not OCR the entire old viewport a second time.
         skip_top_css = 0.0
@@ -1411,68 +1503,12 @@ async def _sweep_document(
             )
             # The bar for which this screenshot was moved up has to be in it as a whole.
             skip_top_css = float(pane_top) if went_back else max(float(pane_top), first_needed - y_offset)
-        new_tiles = await slice_into_tiles(
-            screenshot,
-            overlap_px=tile_overlap_px,
-            tile_index_offset=tile_index,
-            viewport_y_offset=y_offset,
-            target_long_side_px=target_long_side_px,
-            device_scale_factor=config.device_scale_factor,
-            skip_top_css=skip_top_css,
-            stop_css=capture_bottom if pane and not at_bottom else None,
-            start_x_css=pane_left,
-            stop_x_css=pane_right,
-        )
-        if pane:
-            for tile in new_tiles:
-                tile.coordinate_space = "CSS offsets in expanded scroll pane; screenshot physical-pixel source_rect"
-        try:
-            validate_tiles(new_tiles)
-        except ValueError as exc:
-            failure = f"viewport sweep {sweep_count}: {exc}"
-            validation_failures.append(failure)
-            raise
-
-        if new_tiles:
-            # Coordinate adjacency alone does not prove overlap. A snapped
-            # viewport may touch the previous one without sharing any pixels.
-            previous_end = (
-                previous_tile.source_y_offset
-                + previous_tile.height
-                / ((previous_tile.scale_y or previous_tile.scale) * previous_tile.device_scale_factor)
-                if previous_tile is not None
-                else 0.0
-            )
-            if previous_tile is not None and new_tiles[0].source_y_offset < previous_end:
-                top_hash = _seam_hash(new_tiles[0].source_y_offset)
-                new_tiles[0].seam_top_hash = top_hash
-                previous_tile.seam_bottom_hash = top_hash
-            for intra_idx in range(len(new_tiles) - 1):
-                intra_seam = _seam_hash(new_tiles[intra_idx + 1].css_y_offset)
-                new_tiles[intra_idx].seam_bottom_hash = intra_seam
-                new_tiles[intra_idx + 1].seam_top_hash = intra_seam
-            if bottom_hash:
-                new_tiles[-1].seam_bottom_hash = bottom_hash
-
-        for tile in new_tiles:
-            if previous_tile:
-                await asyncio.to_thread(set_tile_overlap, previous_tile, tile)
-                # Does not rehash when set_tile_overlap already stored strip evidence.
-                align_cross_sweep_overlap(previous_tile, tile)
-                # Tiles of one screenshot always fit. Where a bar lies in only one of two
-                # screenshots, a difference isn't a fault.
-                if tile is new_tiles[0] and not end_covered:
-                    under_bar = y_offset + covered.above - tile.source_y_offset
-                    match = await asyncio.to_thread(
-                        overlap_matches, previous_tile, tile,
-                        hidden_px=max(0, math.ceil(under_bar * (tile.scale_y or tile.scale) * tile.device_scale_factor)),
-                    )
-                    overlap_pairs += match is not None
-                    matching_pairs += bool(match)
-            previous_tile = tile
-
-        tiles.extend(new_tiles)
-        tile_index += len(new_tiles)
+        cutting.start(cut(
+            screenshot, y_offset=y_offset, skip_top_css=skip_top_css,
+            stop_css=capture_bottom if pane and not at_bottom else None, bottom_hash=bottom_hash,
+            fits_below=None if end_covered else y_offset + covered.above,
+        ))
+        last_offset = y_offset
         sweep_count += 1
 
         # For a terminal pane the screenshot and its surrounding geometry
@@ -1543,6 +1579,7 @@ async def _sweep_document(
         # The next iteration observes the actual viewport and current height.
         # Never advance coordinates merely because scrollTo was requested.
 
+    await cutting.done()
     if validation_failures:
         warning_entries.append(CaptureWarningEntry(
             code="visible-images-incomplete",

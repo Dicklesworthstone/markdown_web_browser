@@ -236,6 +236,53 @@ async def test_a_screenshot_is_taken_again_if_the_view_jumped_meanwhile(monkeypa
         assert image.getpoint(50, 90)[0] == (tile.source_y_offset + 90) % 256
 
 
+@pytest.mark.parametrize("trouble", [None, "damaged screenshot", "the browser is gone"])
+async def test_the_page_scrolls_on_while_a_screenshot_becomes_tiles(monkeypatch, trouble) -> None:
+    import pyvips
+
+    slice_into_tiles = capture_module.slice_into_tiles
+    scrolled_on, ended = asyncio.Event(), []
+
+    class GrayPage(_FakePage):
+        def apply_scroll(self, offset: float) -> None:
+            super().apply_scroll(offset)
+            if offset:
+                scrolled_on.set()
+
+        async def screenshot(self, **kwargs: Any) -> bytes:
+            self.screenshot_calls += 1
+            await asyncio.sleep(0.01)
+            if trouble == "the browser is gone" and self.screenshot_calls == 2:
+                raise RuntimeError(trouble)
+            y = pyvips.Image.xyz(100, 240)[1]
+            return ((y + self.scroll_y) % 256).cast("uchar").pngsave_buffer()
+
+    async def slow(*args, **kwargs):
+        try:
+            await asyncio.wait_for(scrolled_on.wait(), timeout=3)
+            if trouble == "damaged screenshot":
+                raise ValueError(trouble)
+            if trouble:
+                await asyncio.Event().wait()
+            return await slice_into_tiles(*args, **kwargs)
+        finally:
+            ended.append(kwargs["viewport_y_offset"])
+
+    monkeypatch.setattr(capture_module, "slice_into_tiles", slow)
+    page = GrayPage([600] * 60)
+    if trouble:
+        with pytest.raises((RuntimeError, ValueError), match=trouble):
+            await _sweep_geometry_fixture(page, monkeypatch)
+        assert ended == [0]
+        return
+    tiles, stats, *_ = await _sweep_geometry_fixture(page, monkeypatch)
+    assert ended == [tile.source_y_offset for tile in tiles] == [0, 180, 360]
+    assert [tile.index for tile in tiles] == [0, 1, 2] and stats.overlap_match_ratio == 1
+    for tile in tiles:
+        image = pyvips.Image.new_from_buffer(tile.png_bytes, "")
+        assert image.getpoint(50, 90)[0] == (tile.source_y_offset + 90) % 256
+
+
 @pytest.mark.parametrize("resource_type", ["xhr", "fetch", "image"])
 async def test_data_request_during_pixels_qualifies_capture(monkeypatch, resource_type) -> None:
     class ObservedRequest:

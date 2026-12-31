@@ -2482,6 +2482,9 @@ def test_native_ocr_cache_identity_covers_actual_request_semantics(
         changed = replace(settings, ocr=replace(settings.ocr, remote=replace(remote, **changes)))
         assert jobs_module._build_cache_seed(config=config, settings=changed) != original, changes
 
+    # How many tiles are read at once doesn't change what is read.
+    slower = replace(settings, ocr=replace(settings.ocr, min_concurrency=1, max_concurrency=1))
+    assert jobs_module._build_cache_seed(config=config, settings=slower) == original
     different_model = replace(settings, ocr=replace(settings.ocr, model="controlled-other-model"))
     assert jobs_module._build_cache_seed(config=config, settings=different_model) != original
     different_provider = replace(

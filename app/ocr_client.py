@@ -12,11 +12,12 @@ import logging
 import time
 from urllib.parse import urlparse
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Protocol, Sequence
+from weakref import WeakKeyDictionary
 
 import httpx
 
-from app.hardware import HardwareCapabilitySnapshot, get_host_capabilities
+from app.hardware import HardwareCapabilitySnapshot, available_cores, get_host_capabilities
 from app.local_ocr import ensure_local_ocr_service
 from app.ocr_policy import (
     BACKEND_MODE_MAAS,
@@ -54,6 +55,9 @@ from app.worker_capacity import (
     SharedResourceCapacity,
     async_capacity_slot,
 )
+
+if TYPE_CHECKING:
+    from app.tesseract import TesseractResult
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_ENDPOINT_SUFFIX = "/chat/completions"  # OpenAI-compatible endpoint
@@ -1097,6 +1101,7 @@ async def submit_tiles(
     on_progress: Callable[..., None] | None = None,
     on_preview: Callable[[str, dict[str, Any]], None] | None = None,
     checkpoint_store: OCRCheckpointStore | None = None,
+    early: EarlyReader | None = None,
 ) -> SubmitTilesResult:
     """Submit tiles to the selected OCR/vision API and return Markdown + telemetry.
 
@@ -1118,6 +1123,8 @@ async def submit_tiles(
     Otherwise recovery requests only missing tiles from the same backend
     and request identity. Local ``focr`` saves fully decoded rows from a
     validated batch, binding recovery to the installed binary and model files.
+
+    ``early`` holds what Tesseract read during the capture. The caller closes it.
     """
 
     cfg = settings or get_settings()
@@ -1225,6 +1232,7 @@ async def submit_tiles(
             requests, settings=cfg, backend=backend, capabilities=capabilities_snapshot,
             checkpoint_store=checkpoint_store, on_progress=notify_progress,
             on_chunk=lambda i, request, text: preview_chunk(i, request, text, candidate_id="tesseract", attempt=1),
+            early=early,
         )
 
     if backend.backend_id == "focr":
@@ -1585,6 +1593,85 @@ async def _submit_focr_checkpoints(
     )
 
 
+class EarlyReader:
+    """Reads screenshots with Tesseract while the browser still takes the next ones.
+
+    A reading counts only if the same picture is submitted later and the engine is still the
+    same. All captures of a server share half of the cores for this. Chrome needs the others.
+    """
+
+    _shared: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
+
+    def __init__(self, settings: Settings) -> None:
+        self._ocr = settings.ocr
+        self._capacity = SharedResourceCapacity(
+            settings.storage.db_path, settings.ocr.global_max_concurrency, resource="ocr"
+        )
+        self._turns = self._shared.setdefault(
+            asyncio.get_running_loop(), asyncio.Semaphore(min(settings.ocr.max_concurrency, available_cores() // 2))
+        )
+        self._readings: dict[str, asyncio.Task[tuple[TesseractResult, int]]] = {}
+        self._begun: set[str] = set()
+        self._probing = asyncio.Lock()
+        self._recognizer = ""
+
+    @staticmethod
+    def helps(settings: Settings) -> bool:
+        return settings.ocr.backend == "tesseract" and available_cores() >= 4
+
+    def offer(self, pictures: Sequence[bytes]) -> None:
+        """Read these as soon as it is their turn."""
+        for png in pictures:
+            digest = hashlib.sha256(png).hexdigest()
+            if digest not in self._readings:
+                self._readings[digest] = asyncio.create_task(self._read(digest, png))
+
+    async def _read(self, digest: str, png: bytes) -> tuple[TesseractResult, int]:
+        from app.tesseract import probe_identity, recognize_tile
+
+        ocr = self._ocr
+        async with self._turns, async_capacity_slot(self._capacity) as slot:
+            self._begun.add(digest)
+            async with self._probing:
+                if not self._recognizer:
+                    _, self._recognizer = await probe_identity(
+                        executable=ocr.tesseract_executable, language=ocr.tesseract_language,
+                        timeout_seconds=min(ocr.tesseract_timeout_seconds, 5), inherited_fds=slot.inherited_fds,
+                    )
+            started = time.perf_counter()
+            result = await recognize_tile(
+                png, executable=ocr.tesseract_executable, language=ocr.tesseract_language,
+                timeout_seconds=ocr.tesseract_timeout_seconds, inherited_fds=slot.inherited_fds, include_layout=True,
+            )
+            return result, int((time.perf_counter() - started) * 1000)
+
+    def capture_over(self, pictures: Sequence[bytes]) -> None:
+        """Give up what isn't needed, and what hasn't begun: from here on all cores are free for it."""
+        wanted = {hashlib.sha256(png).hexdigest() for png in pictures}
+        for digest, reading in self._readings.items():
+            if digest not in self._begun or digest not in wanted:
+                reading.cancel()
+
+    async def take(self, png: bytes, recognizer: str) -> tuple[TesseractResult, int] | None:
+        """What was read of this picture, or None if it has to be read now."""
+        from app.tesseract import TesseractError
+
+        reading = self._readings.get(hashlib.sha256(png).hexdigest())
+        if reading is None or reading.cancelled() or reading.cancelling():
+            return None
+        try:
+            found = await reading
+        except (TesseractError, CapacityConfigurationError):
+            return None  # The second try reports what is wrong.
+        return found if self._recognizer == recognizer else None
+
+    async def aclose(self) -> None:
+        for reading in self._readings.values():
+            reading.cancel()
+        await asyncio.gather(*self._readings.values(), return_exceptions=True)
+        await self._capacity.aclose()
+
+
 async def _submit_tesseract(
     requests: Sequence[OCRRequest],
     *,
@@ -1594,6 +1681,7 @@ async def _submit_tesseract(
     checkpoint_store: OCRCheckpointStore | None,
     on_progress: Callable[[int, dict[str, Any]], None],
     on_chunk: Callable[[int, OCRRequest, str], None],
+    early: EarlyReader | None = None,
 ) -> SubmitTilesResult:
     """Run a bounded pool of local processes. Never enter the network failover chain."""
     from app.tesseract import probe_identity, recognize_tile
@@ -1605,6 +1693,8 @@ async def _submit_tesseract(
     chunks = [""] * len(requests)
     layouts: list[dict[str, Any] | None] = [None] * len(requests)
     telemetry: list[OCRBatchTelemetry] = []
+    if early is not None:
+        early.capture_over([request.tile_bytes for request in requests])
     try:
         async with async_capacity_slot(capacity) as lease:
             version, digest = await probe_identity(
@@ -1640,19 +1730,25 @@ async def _submit_tesseract(
 
         async def worker() -> None:
             for index, request in pending:
+                # Without a slot: the reading it waits for has one.
+                found = await early.take(request.tile_bytes, digest) if early is not None else None
                 async with async_capacity_slot(capacity) as slot:
-                    started = time.perf_counter()
-                    recognized = await recognize_tile(
-                        request.tile_bytes, executable=ocr.tesseract_executable,
-                        language=ocr.tesseract_language, timeout_seconds=ocr.tesseract_timeout_seconds,
-                        inherited_fds=slot.inherited_fds, include_layout=True,
-                    )
+                    if found is None:
+                        started = time.perf_counter()
+                        recognized = await recognize_tile(
+                            request.tile_bytes, executable=ocr.tesseract_executable,
+                            language=ocr.tesseract_language, timeout_seconds=ocr.tesseract_timeout_seconds,
+                            inherited_fds=slot.inherited_fds, include_layout=True,
+                        )
+                        latency_ms = int((time.perf_counter() - started) * 1000)
+                    else:
+                        recognized, latency_ms = found
                     tile_ids = (request.tile_id,)
                     batch = _BatchResult(
                         tile_ids=tile_ids, markdown=[recognized.markdown], served_model=ocr.model,
                         prompt_template="tesseract-tsv", ocr_layout=recognized.layout,
                         telemetry=OCRBatchTelemetry(
-                            tile_ids=tile_ids, latency_ms=int((time.perf_counter() - started) * 1000),
+                            tile_ids=tile_ids, latency_ms=latency_ms,
                             status_code=0, request_id=None, payload_bytes=len(request.tile_bytes),
                             attempts=1, requested_model=ocr.model, served_model=ocr.model,
                         ),
@@ -1663,7 +1759,8 @@ async def _submit_tesseract(
 
         try:
             async with asyncio.TaskGroup() as group:
-                for _ in range(min(2, ocr.max_concurrency, len(requests) - reused)):
+                # Each process keeps one core busy. More of them only wait for each other.
+                for _ in range(min(available_cores(), ocr.max_concurrency, len(requests) - reused)):
                     group.create_task(worker())
         except ExceptionGroup as errors:
             raise errors.exceptions[0]

@@ -129,7 +129,6 @@ class OCRSettings:
             model=f"tesseract:{language}",
             use_fp8=False,
             min_concurrency=1,
-            max_concurrency=min(2, self.max_concurrency),
             remote_provider=None,
             local_autostart=False,
             local_url=None,

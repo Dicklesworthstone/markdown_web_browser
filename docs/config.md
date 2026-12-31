@@ -165,7 +165,7 @@ reader has more content than the configured sweep budget permits.
 | `OCR_MAX_BATCH_BYTES` | `25000000` | Byte ceiling for a single OCR request; batches exceeding this size are split automatically. |
 | `OCR_DAILY_QUOTA_TILES` | *(unset)* | Optional hosted OCR quota (in tiles). When set, manifests emit warnings at 70 % usage. |
 | `OCR_MIN_CONCURRENCY` | `2` | Minimum OCR concurrency window (`environment.ocr_concurrency.min`). |
-| `OCR_MAX_CONCURRENCY` | `8` | Maximum per-capture OCR concurrency window (`environment.ocr_concurrency.max`). Must be ≥ min. |
+| `OCR_MAX_CONCURRENCY` | `8` | Maximum per-capture OCR concurrency window (`environment.ocr_concurrency.max`). Must be ≥ min. Tesseract keeps one core busy per tile, so a capture also never reads more tiles at once than the server has cores (or the container's CPU limit). |
 | `OCR_GLOBAL_MAX_CONCURRENCY` | `8` | Positive shared OCR request/batch limit across all captures and API/worker processes using the same run database. Independent of the per-capture policy window; recorded as `environment.ocr_global_max_concurrency`. |
 | `CACHE_ROOT` | `.cache` | Root directory for content-addressed artifacts (tiles, manifests, tar bundles) and persistent Chromium profiles (`CACHE_ROOT/profiles/<id>/storage_state.json`). |
 | `RUNS_DB_PATH` | `runs.db` | SQLite file storing `runs`, `links`, and sqlite-vec embeddings. |
@@ -225,6 +225,11 @@ Retry backoff and backend failover release the slot, allowing other captures to
 proceed. Admission waits do not count as provider latency or consume a provider
 request timeout. Per-capture adaptive concurrency and model-policy limits still
 apply, so neither can raise the shared ceiling.
+
+With at least four cores, Tesseract reads the first screenshots while the browser
+takes the next ones. All captures of a server share half of the cores for this,
+and each of these readings holds a slot too. Hosted engines get their tiles only
+after the capture, because a page that changes on the way can make some worthless.
 
 A local `focr ocr-batch` invocation also occupies one global slot. A separate
 singleton pool prevents simultaneous local model loads, including when several
@@ -482,7 +487,8 @@ in `app/schemas.py` (see `ManifestEnvironment`, `ManifestTimings`, and
 * Failover telemetry (`ocr_failover_events`) with backend failure/skip/selection events and stable reason codes for runtime transitions
 * Runtime policy suppression metadata in `ocr_autotune` (`reevaluation_reason_code`, suppression counters, switch-window count) so anti-flap behavior is auditable in events/manifests
 * Timing metrics (`capture_ms`, `ocr_ms`, `stitch_ms`, `total_ms`) once stages
-  execute
+  execute. `ocr_ms` starts when the capture is over; Tesseract may have read
+  screenshots before (`ocr_batches[].latency_ms` has the time for each)
 * Cache metadata (`cache_hit`, `cache_seed`, `cache_key`) so dashboards/CLI output can distinguish fresh captures from cache replays and confirm runtime backend-specific cache partitioning
 * DOM assist overlays (`dom_assists`) plus the summary fields (`dom_assist_summary`) that report counts, assist density (assists ÷ tiles_total), and per-reason ratios so ops/debuggers can monitor hybrid recovery health
 
