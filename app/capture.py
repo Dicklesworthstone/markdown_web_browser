@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from html import escape
 from importlib import metadata
 from pathlib import Path
-from typing import Any, Callable, List, Literal, Optional, Sequence
+from typing import Any, Callable, List, Literal, Sequence
 
 from playwright.async_api import (
     Browser, BrowserContext, CDPSession, ElementHandle, Error as PlaywrightError, Page, Request, async_playwright,
@@ -46,6 +46,7 @@ from app.settings import BrowserSettings, Settings, WarningSettings, get_setting
 from app.tiler import (
     TileSlice,
     align_cross_sweep_overlap,
+    overlap_matches,
     set_tile_overlap,
     slice_into_tiles,
     validate_tiles,
@@ -53,7 +54,7 @@ from app.tiler import (
 from app.worker_capacity import SharedResourceCapacity, async_capacity_slot
 
 LOGGER = logging.getLogger(__name__)
-CAPTURE_PIPELINE_VERSION = "dominant-scroll-capture-v23"
+CAPTURE_PIPELINE_VERSION = "dominant-scroll-capture-v24"
 
 # Do not spend one full network timeout per picture or per scroll step.
 _IMAGE_WAIT_PER_VIEWPORT_MS = 2000
@@ -1125,7 +1126,7 @@ async def _sweep_document(
     retry_attempts = 0
     attempt_count = 1
     overlap_pairs = 0
-    overlap_matches = 0
+    matching_pairs = 0
     tile_index = 0
     tiles: List[TileSlice] = []
     abandoned_tiles: List[TileSlice] = []
@@ -1148,26 +1149,29 @@ async def _sweep_document(
     again = False  # the last screenshot is taken once more, without the bar that hid its end
     went_back = 0  # how often this screenshot was moved up, to show what a new bar hides
     covered_sweeps = 0
-    space_changes = 0  # how often bars changed their size before this screenshot
+    moves = 0  # how often the page moved its text before this screenshot
+    asked_offset = 0.0  # where the page was last told to scroll to
 
-    async def kept_space() -> bool:
-        """Whether only bars made the page shorter or longer, and their space is as it was."""
-        nonlocal scroll_height, space_changes
-        if space_changes >= 5:
+    async def kept_place(seam: float) -> bool:
+        """Whether the page moved its text, and what follows the seam is back where it was."""
+        nonlocal scroll_height, moves
+        if pane or moves >= 5:
             return False
-        space_changes += 1
-        height = await _keep_space(page, pane, scroll_height)
+        height = await _keep_place(page, height=scroll_height, seam=seam)
         if height is None:
             return False
+        moves += 1
         scroll_height = height
+        # The browser scrolls along with text that something above pushes down.
+        await page.evaluate(f"window.scrollTo(0, {asked_offset})")
         await _stabilize_viewport(page, settle_ms=settle_ms)
         return True
 
     async def restart_shrunk_attempt(new_height: int) -> None:
         nonlocal shrink_events, retry_attempts, attempt_count, tile_index, sweep_count
-        nonlocal overlap_pairs, overlap_matches, previous_tile, y_offset, scroll_height
-        nonlocal busy_timeout_count, again, went_back, covered_sweeps, space_changes
-        again, went_back, covered_sweeps, space_changes = False, 0, 0, 0
+        nonlocal overlap_pairs, matching_pairs, previous_tile, y_offset, scroll_height
+        nonlocal busy_timeout_count, again, went_back, covered_sweeps, moves, asked_offset
+        again, went_back, covered_sweeps, moves, asked_offset = False, 0, 0, 0, 0.0
         nonlocal unsettled_sweeps
         shrink_events += 1
         if retry_attempts >= shrink_retry_limit:
@@ -1191,7 +1195,7 @@ async def _sweep_document(
         tile_index = 0
         sweep_count = 0
         overlap_pairs = 0
-        overlap_matches = 0
+        matching_pairs = 0
         previous_tile = None
         dom_overlay_entries.clear()
         seen_overlay.clear()
@@ -1200,7 +1204,7 @@ async def _sweep_document(
         y_offset = 0.0
         scroll_height = new_height
         attempt_count += 1
-        await _free_space(page)
+        await _forget_places(page)
         if pane:
             await pane.scroll_to(0)
         else:
@@ -1251,7 +1255,7 @@ async def _sweep_document(
                     "The page contains unsupported or ambiguous independently scrolling reading panes; "
                     "refusing to publish an incomplete capture."
                 )
-        if previous_tile is not None and observed_height != scroll_height and await kept_space():
+        if previous_tile is not None and await kept_place(shown_until):
             continue
         if observed_height < scroll_height:
             await restart_shrunk_attempt(observed_height)
@@ -1270,6 +1274,10 @@ async def _sweep_document(
                 )
         else:
             if y_offset <= previous_tile.viewport_y_offset and not again:
+                if scroll_height <= shown_until:
+                    # The empty end of the page went away, and everything above it is captured.
+                    reached_bottom = True
+                    break
                 raise RuntimeError(
                     f"Viewport scrolling stalled at y={y_offset} before the document bottom"
                 )
@@ -1287,6 +1295,7 @@ async def _sweep_document(
             back = max(previous_tile.viewport_y_offset + 1, shown_until - covered.above)
             if went_back < 3 and back < y_offset:
                 went_back += 1
+                asked_offset = back
                 await (pane.scroll_to(back) if pane else page.evaluate(f"window.scrollTo(0, {back})"))
                 await _stabilize_viewport(page, settle_ms=settle_ms)
                 continue
@@ -1311,10 +1320,19 @@ async def _sweep_document(
             mask=mask_locators if mask_locators else None,
         )
         screenshot_x, screenshot_y, screenshot_height = await _viewport_geometry(page, pane)
-        if (screenshot_x, screenshot_y) != (x_offset, y_offset):
+        moved = (screenshot_x, screenshot_y) != (x_offset, y_offset)
+        # An ad above the screen can push the page's text down, or a header can shrink.
+        if previous_tile is not None and await kept_place(shown_until):
+            continue
+        if moved:
             if screenshot_height < scroll_height:
-                if not await kept_space():
-                    await restart_shrunk_attempt(screenshot_height)
+                await restart_shrunk_attempt(screenshot_height)
+                continue
+            if moves < 5:
+                # The text is in its place, only the view jumped. Take this screenshot again.
+                moves += 1
+                await (pane.scroll_to(asked_offset) if pane else page.evaluate(f"window.scrollTo(0, {asked_offset})"))
+                await _stabilize_viewport(page, settle_ms=settle_ms)
                 continue
             raise RuntimeError(
                 "Viewport moved while taking the screenshot; "
@@ -1415,12 +1433,16 @@ async def _sweep_document(
                 await asyncio.to_thread(set_tile_overlap, previous_tile, tile)
                 # Does not rehash when set_tile_overlap already stored strip evidence.
                 align_cross_sweep_overlap(previous_tile, tile)
-                # Where a bar lies in only one of two screenshots, a difference isn't a fault.
-                match = None if end_covered and tile is new_tiles[0] else _overlap_match(previous_tile, tile)
-                if match is not None:
-                    overlap_pairs += 1
-                    if match:
-                        overlap_matches += 1
+                # Tiles of one screenshot always fit. Where a bar lies in only one of two
+                # screenshots, a difference isn't a fault.
+                if tile is new_tiles[0] and not end_covered:
+                    under_bar = y_offset + covered.above - tile.source_y_offset
+                    match = await asyncio.to_thread(
+                        overlap_matches, previous_tile, tile,
+                        hidden_px=max(0, math.ceil(under_bar * (tile.scale_y or tile.scale) * tile.device_scale_factor)),
+                    )
+                    overlap_pairs += match is not None
+                    matching_pairs += bool(match)
             previous_tile = tile
 
         tiles.extend(new_tiles)
@@ -1430,18 +1452,18 @@ async def _sweep_document(
         # For a terminal pane the screenshot and its surrounding geometry
         # checks establish the instant the bottom and its footer were observed.
         new_height = screenshot_height if pane and at_bottom else await _scroll_height(page, pane)
-        if new_height < scroll_height:
-            if not await kept_space():
-                await restart_shrunk_attempt(new_height)
-                continue
+        free_end = pane_bottom if covered.below is None else covered.below
+        if new_height != scroll_height and await kept_place(y_offset + free_end):
             new_height = scroll_height
+        if new_height < scroll_height:
+            await restart_shrunk_attempt(new_height)
+            continue
         scroll_height = new_height
 
         await _remember_bars(page)
         covered_sweeps += covered.behind > 0
-        was_again, again, went_back, space_changes = again, False, 0, 0
+        was_again, again, went_back, moves = again, False, 0, 0
         end_covered = covered.below is not None
-        free_end = pane_bottom if covered.below is None else covered.below
         shown_until = y_offset + free_end
         if y_offset + config.viewport_height >= scroll_height:
             if end_covered and not was_again and sweep_count < max_steps:
@@ -1465,6 +1487,7 @@ async def _sweep_document(
             break
 
         config.report_stage("SCROLLING")
+        asked_offset = next_offset
         if pane:
             await pane.scroll_to(next_offset)
         else:
@@ -1541,7 +1564,6 @@ async def _sweep_document(
 
     user_agent = await page.evaluate("navigator.userAgent")
     await _show_bars(page)
-    await _free_space(page)
     dom_html = await page.content()
     document_url = page.url
 
@@ -1551,7 +1573,7 @@ async def _sweep_document(
         shrink_events=shrink_events,
         retry_attempts=retry_attempts,
         overlap_pairs=overlap_pairs,
-        overlap_match_ratio=_safe_ratio(overlap_matches, overlap_pairs),
+        overlap_match_ratio=_safe_ratio(matching_pairs, overlap_pairs),
         attempt_count=attempt_count,
         abandoned_tile_count=len(abandoned_tiles),
         truncated_by_max_steps=truncated_by_max_steps,
@@ -2456,9 +2478,10 @@ async def _uncover_viewport(
     sheet.replaceSync(`
       [data-mdwb-shown], [data-mdwb-shown] * { transition: none !important }
       [data-mdwb-shown=""], [data-mdwb-shown=""] * { visibility: hidden !important }
+      :root {}
     `);
     document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
-    window[memory] = { sheet, hidden: [], space: new Map(), styles: [] };
+    window[memory] = { sheet, hidden: [], shift: 0 };
   }
   const { sheet, hidden } = window[memory];
   // Look at the page with everything that was hidden before: a bar can have new text. It keeps
@@ -2524,24 +2547,29 @@ async def _uncover_viewport(
   };
   const bars = [];
   const half = (bottom - top) / 2;
-  const { space } = window[memory];
-  const flow = window[memory].flow = new Map();
-  const moving = new Set();
+  const places = window[memory].places = new Map();
+  const floating = new Set();
+  const shows = (el) => {
+    if (/^(img|canvas|video)$/.test(el.localName)) return true;
+    for (let node = el.firstChild; node; node = node.nextSibling) {
+      if (node.nodeType === Node.TEXT_NODE && /\\S/.test(node.data)) return true;
+    }
+    return false;
+  };
   for (const el of elements) {
-    const { position } = window.getComputedStyle(el);
-    // Where everything in the page's flow is, for _keep_space.
-    const parent = parentOf(el);
-    const out = /^(fixed|absolute)$/.test(position);
-    if (moving.has(parent)) {
-      moving.add(el);
+    const { position, transform, translate, overflowY } = window.getComputedStyle(el);
+    // Where the page's text from here on is, for _keep_place. What slides in, or runs through a
+    // small box, moves on its own.
+    if (floating.has(el) || floating.has(parentOf(el)) || /^(fixed|absolute|sticky)$/.test(position)
+        || (transform !== 'none' && new DOMMatrix(transform).m42) || /^\\S+ [^0]/.test(translate)) {
+      floating.add(el);
     } else {
-      const area = el.getBoundingClientRect();
-      if (out || position === 'sticky') moving.add(el);
-      if (space.has(el) || (!out && area.height > 0)) {
-        flow.set(el, {
-          top: area.top + yOffset, bottom: area.bottom + yOffset, height: out ? 0 : area.height,
-          small: area.height < half, sticky: position === 'sticky', before: el.previousElementSibling, parent,
-        });
+      if (overflowY !== 'visible' && el.clientHeight < half && el.scrollHeight > el.clientHeight + 1) {
+        for (const child of el.children) floating.add(child);
+      }
+      if (shows(el)) {
+        const area = el.getBoundingClientRect();
+        if (area.height > 0 && area.top >= top) places.set(el, { start: area.top + yOffset, end: area.bottom + yOffset });
       }
     }
     if (!/^(fixed|sticky)$/.test(position) || !visible(el)) continue;
@@ -2628,91 +2656,58 @@ async def _remember_bars(page: Page) -> None:
     }""")
 
 
-async def _keep_space(page: Page, pane: _InnerScrollport | None, height: int) -> int | None:
-    """Give the page back the space of a bar that shrank or vanished since the last screenshot.
+async def _keep_place(page: Page, *, height: int, seam: float) -> int | None:
+    """Move the page so that the text after the last screenshot is where it was.
 
-    Many headers get smaller as soon as the page scrolls. Everything below moves up with them and
-    the page gets shorter, although none of its text is gone. Returns the page's new height if
-    such bars explain the whole difference from ``height``; otherwise the page stays as it is.
+    Many headers get smaller as soon as the page scrolls, and an ad that loads late pushes
+    everything down. The text that isn't captured yet moves with them, which would tear or repeat
+    rows at the ``seam``, the end of what the screenshots show so far. Returns the page's new
+    height, or None if nothing moved or if text that isn't captured yet could be missing.
     """
     result = await page.evaluate(
         """
-({ pane, height }) => {
+({ height, seam }) => {
   const memory = window[Symbol.for('mdwb.bars')];
-  if (!memory?.flow) return null;
-  const { flow, space, styles } = memory;
-  const total = () => (pane || document.scrollingElement).scrollHeight;
-  if (total() > height && !space.size) return null;
-  const flows = (el) => el.isConnected && el.getClientRects().length > 0
-    && !/^(fixed|absolute)$/.test(window.getComputedStyle(el).position);
-  const undo = [], earlier = new Map(space), changed = styles.length;
-  const set = (el, name, value) => {
-    const old = [el, name, el.style.getPropertyValue(name), el.style.getPropertyPriority(name)];
-    undo.push(old);
-    if (!styles.some(([other, property]) => other === el && property === name)) styles.push(old);
-    el.style.setProperty(name, value, 'important');
-  };
-  const add = ({ target, side }, pixels) => {
-    set(target, 'transition', 'none');
-    set(target, side, `${(parseFloat(window.getComputedStyle(target).getPropertyValue(side)) || 0) + pixels}px`);
-  };
-  const order = [...flow.keys()];
-  // A bar that left the page is still where it was.
-  const within = (el, outer) => {
-    while (el && el !== outer) el = el.parentElement || el.getRootNode().host || flow.get(el)?.parent;
-    return Boolean(el);
-  };
-  const bars = [];
-  for (const [index, el] of order.entries()) {
-    const { height: size, small, sticky, before, parent } = flow.get(el);
-    if (!small || (!sticky && !/^(fixed|sticky)$/.test(window.getComputedStyle(el).position))) continue;
-    if (bars.some((bar) => within(el, bar))) continue;
-    bars.push(el);
-    const now = flows(el) ? el.getBoundingClientRect().height : 0;
-    if (Math.abs(now - size) < 0.1) continue;
-    // The text above and below the bar gets the distance back that it had. Adding up sizes
-    // would be wrong where margins collapse.
-    const usable = (other) => !flow.get(other).sticky && flows(other) && !within(el, other) && !within(other, el);
-    const above = order.slice(0, index).findLast(usable);
-    const below = order.slice(index + 1).find(usable);
-    const distance = () => {
-      const scrolled = (pane || document.scrollingElement).scrollTop;
-      return (below ? below.getBoundingClientRect().top + scrolled : total())
-        - (above ? above.getBoundingClientRect().bottom + scrolled : 0);
-    };
-    const wanted = (below ? flow.get(below).top : height) - (above ? flow.get(above).bottom : 0);
-    // The space goes below the bar, or to where it was.
-    let place = { target: el, side: 'margin-bottom' };
-    if (!now) {
-      let neighbor = before;
-      while (neighbor && !flows(neighbor)) neighbor = neighbor.isConnected ? neighbor.previousElementSibling : flow.get(neighbor)?.before;
-      place = neighbor ? { target: neighbor, side: 'margin-bottom' } : { target: parent, side: 'padding-top' };
+  if (!memory?.places?.size) return null;
+  const total = () => document.scrollingElement.scrollHeight;
+  // How far the text just before and just after the seam moved, and whether all text and pictures
+  // that follow are there: then only empty space can have made the page shorter.
+  const moves = () => {
+    const before = [], after = [];
+    let whole = true;
+    for (const [el, { start, end }] of memory.places) {
+      const { top, width, height: size } = el.getBoundingClientRect();
+      const gone = !el.isConnected || size <= 0;
+      if (end > seam && (gone || end - start - size > 0.5)) whole = false;
+      if (!gone) (start < seam ? before : after).push({ far: Math.abs(start - seam), move: top + window.scrollY - start, area: width * size });
     }
-    if (!place.target?.isConnected) continue;
-    const kept = space.get(el);
-    let added = kept?.added ?? 0;
-    if (kept && kept.target !== place.target) {
-      add(kept, -added);
-      added = 0;
-    }
-    for (let turn = 0; turn < 3; turn++) {
-      const next = Math.max(0, added + wanted - distance());
-      if (Math.abs(next - added) < 0.1) break;
-      add(place, next - added);
-      added = next;
-    }
-    if (added) space.set(el, { ...place, added });
-    else space.delete(el);
-  }
-  if (undo.length && Math.abs(total() - height) <= 1) return total();
-  for (const [el, name, value, priority] of undo.reverse()) el.style.setProperty(name, value, priority);
-  styles.length = changed;
-  space.clear();
-  for (const [el, kept] of earlier) space.set(el, kept);
+    // The larger text decides: beside an article that moves there can be a column that doesn't.
+    const near = [before, after].map((list) => {
+      const first = list.sort((a, b) => a.far - b.far).slice(0, 9).sort((a, b) => a.move - b.move);
+      let half = first.reduce((sum, { area }) => sum + area, 0) / 2;
+      return first.find(({ area }) => (half -= area) <= 0)?.move ?? null;
+    });
+    return [...near, whole];
+  };
+  const shift = (pixels) => {
+    const { style } = memory.sheet.cssRules[2];
+    memory.shift = pixels;
+    style.cssText = pixels ? `margin-top: ${pixels}px !important; transition: none !important` : '';
+  };
+  const [before, after, whole] = moves();
+  const move = after ?? before ?? 0;
+  if (Math.abs(move) < 0.5) return whole && total() < height ? total() : null;
+  // If the text before the seam stayed, something new appeared right there.
+  if (move > 0 && (before === null || Math.abs(before - move) > 1)) return null;
+  const earlier = memory.shift;
+  shift(earlier - move);
+  const rest = moves();
+  if (Math.abs(rest[1] ?? rest[0] ?? 0) < 1 && (rest[2] || total() >= height - 1)) return total();
+  shift(earlier);
   return null;
 }
         """,
-        {"pane": pane.element if pane else None, "height": height},
+        {"height": height, "seam": seam},
     )
     return result if isinstance(result, int) else None
 
@@ -2724,17 +2719,14 @@ async def _show_bars(page: Page) -> None:
     }""")
 
 
-async def _free_space(page: Page) -> None:
-    """Undo _keep_space, before a new attempt from the top and before the markup is saved."""
+async def _forget_places(page: Page) -> None:
+    """Undo _keep_place before a new attempt from the top."""
     await page.evaluate("""() => {
       const memory = window[Symbol.for('mdwb.bars')];
       if (!memory) return;
-      for (const [el, name, value, priority] of memory.styles.splice(0)) {
-        el.style.setProperty(name, value, priority);
-        if (!el.getAttribute('style')) el.removeAttribute('style');
-      }
-      memory.space.clear();
-      memory.flow = null;
+      memory.sheet.cssRules[2].style.cssText = '';
+      memory.shift = 0;
+      memory.places = null;
     }""")
 
 
@@ -3079,12 +3071,6 @@ def _profile_storage_state_path(
     base: Path, profile_id: str, *, owner: str | None = None
 ) -> Path:
     return profile_state_path(base, profile_id, owner=owner)
-
-
-def _overlap_match(previous_tile: TileSlice, current_tile: TileSlice) -> Optional[bool]:
-    if not previous_tile.bottom_overlap_sha256 or not current_tile.top_overlap_sha256:
-        return None
-    return previous_tile.bottom_overlap_sha256 == current_tile.top_overlap_sha256
 
 
 def _safe_ratio(numerator: int, denominator: int) -> float:

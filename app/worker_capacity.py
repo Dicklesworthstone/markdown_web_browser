@@ -17,6 +17,10 @@ from pathlib import Path
 from threading import Lock
 from typing import BinaryIO, Literal
 from uuid import uuid4
+from weakref import WeakKeyDictionary
+
+# Who waits for a slot, in order: one line per event loop and slot directory.
+_LINES: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[Path, asyncio.Lock]] = WeakKeyDictionary()
 
 
 class CapacityConfigurationError(ValueError):
@@ -198,37 +202,43 @@ async def async_capacity_slot(
     leaving the context. Acquisition and release both run off-loop and drain
     their executor threads before cancellation propagates, even after repeated
     cancels. A release may wait on another admission's filesystem operations.
+
+    Within an event loop, slots go out in the order of asking. Only the first in
+    line looks at the files. If all did, a freed slot would go to whoever looks
+    at the right moment, and some would be passed over again and again.
     """
     if not math.isfinite(poll_interval) or poll_interval <= 0:
         raise ValueError("Capacity poll interval must be finite and positive")
+    lines = _LINES.setdefault(asyncio.get_running_loop(), {})
     lease: CapacityLease | None = None
     try:
-        while lease is None:
-            admission = asyncio.create_task(asyncio.to_thread(capacity.try_acquire))
-            try:
-                lease = await asyncio.shield(admission)
-            except OSError as exc:
-                raise CapacityConfigurationError(
-                    f"Could not access shared {capacity.resource} capacity"
-                ) from exc
-            except asyncio.CancelledError:
-                while not admission.done():
-                    try:
-                        await asyncio.shield(admission)
-                    except asyncio.CancelledError:
-                        continue
-                    except Exception:
-                        break
-                if not admission.cancelled():
-                    try:
-                        lease = admission.result()
-                    except Exception:
-                        # Cancellation remains the caller's outcome, while the
-                        # completed thread's exception has still been observed.
-                        pass
-                raise
-            if lease is None:
-                await asyncio.sleep(poll_interval)
+        async with lines.setdefault(capacity.directory, asyncio.Lock()):
+            while lease is None:
+                admission = asyncio.create_task(asyncio.to_thread(capacity.try_acquire))
+                try:
+                    lease = await asyncio.shield(admission)
+                except OSError as exc:
+                    raise CapacityConfigurationError(
+                        f"Could not access shared {capacity.resource} capacity"
+                    ) from exc
+                except asyncio.CancelledError:
+                    while not admission.done():
+                        try:
+                            await asyncio.shield(admission)
+                        except asyncio.CancelledError:
+                            continue
+                        except Exception:
+                            break
+                    if not admission.cancelled():
+                        try:
+                            lease = admission.result()
+                        except Exception:
+                            # Cancellation remains the caller's outcome, while the
+                            # completed thread's exception has still been observed.
+                            pass
+                    raise
+                if lease is None:
+                    await asyncio.sleep(poll_interval)
         yield lease
     finally:
         if lease is not None:

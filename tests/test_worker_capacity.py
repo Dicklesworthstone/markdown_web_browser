@@ -461,6 +461,51 @@ async def test_waiting_ocr_capacity_is_cancellable_without_provider_work(tmp_pat
         capacity.close()
 
 
+async def test_slots_go_out_in_the_order_of_asking(tmp_path, monkeypatch):
+    database = tmp_path / "runs.db"
+    holder = SharedResourceCapacity(database, 2, resource="browser")
+    held = [holder.try_acquire(), holder.try_acquire()]
+    # Every capture brings an object of its own.
+    capacities = [SharedResourceCapacity(database, 2, resource="browser") for _ in range(12)]
+    asking, served = [], []
+    original = SharedResourceCapacity.try_acquire
+
+    def try_acquire(capacity):
+        asking.append(capacities.index(capacity))
+        return original(capacity)
+
+    monkeypatch.setattr(SharedResourceCapacity, "try_acquire", try_acquire)
+
+    async def submit(number):
+        async with async_capacity_slot(capacities[number], poll_interval=0.01):
+            served.append(number)
+            await asyncio.sleep(0.03 if number % 2 else 0.05)
+
+    waiting = [asyncio.create_task(submit(number)) for number in range(12)]
+    try:
+        await asyncio.sleep(0.1)
+        assert set(asking) == {0} and not served
+        # Whoever gives up, first in line or not, doesn't hold up the others.
+        waiting[0].cancel()
+        waiting[5].cancel()
+        await asyncio.sleep(0.05)
+        assert set(asking) == {0, 1} and not served
+        for lease in held:
+            assert lease is not None
+            lease.close()
+        await asyncio.wait_for(asyncio.gather(*waiting, return_exceptions=True), 5)
+        assert served == [1, 2, 3, 4, 6, 7, 8, 9, 10, 11]
+    finally:
+        for lease in held:
+            if lease is not None:
+                lease.close()
+        for task in waiting:
+            task.cancel()
+        await asyncio.gather(*waiting, return_exceptions=True)
+        for capacity in [*capacities, holder]:
+            capacity.close()
+
+
 async def test_ocr_release_keeps_loop_responsive_and_drains_repeated_cancellation(
     tmp_path, monkeypatch
 ):

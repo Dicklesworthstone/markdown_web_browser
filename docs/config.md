@@ -182,7 +182,7 @@ reader has more content than the configured sweep budget permits.
 | `CANVAS_WARNING_THRESHOLD` | `3` | Canvas element count that emits a `canvas-heavy` capture warning. |
 | `VIDEO_WARNING_THRESHOLD` | `2` | Video element count that emits a `video-heavy` capture warning. |
 | `SCROLL_SHRINK_WARNING_THRESHOLD` | `1` | Number of scroll-height shrink events before emitting a `scroll-shrink` warning. |
-| `OVERLAP_WARNING_RATIO` | `0.65` | Minimum acceptable overlap match ratio (0–1); lower ratios trigger `overlap-low`. |
+| `OVERLAP_WARNING_RATIO` | `1.0` | Share of neighboring screenshots that must fit together (0–1). Below it, the capture gets the warning `overlap-low`: the page changed in between, so lines there can be missing or repeated. `1.0` warns about every such place, `0` never. |
 | `BLOCKLIST_PATH` | `config/blocklist.json` | JSON selectors injected during capture; recorded via `manifest.blocklist_version`. |
 | `WARNING_LOG_PATH` | `ops/warnings.jsonl` | JSONL file that stores capture warning/blocklist incidents. |
 | `MDWB_SMOKE_ROOT` | `benchmarks/production` | Optional override for the smoke pointer directory consumed by `scripts/show_latest_smoke.py`; set when the latest summary/manifest/weekly files live elsewhere (e.g., CI artifacts). |
@@ -720,7 +720,9 @@ above.
 processes, direct CLI captures and Redis workers that share the run database.
 This separate browser budget is acquired before Playwright starts and released
 only after browser/driver cleanup finishes, including repeated cancellation.
-Waiting captures remain cancellable without launching a browser. Browser slots
+Waiting captures remain cancellable without launching a browser. Within one
+process, browser and OCR slots go out in the order of asking; between processes
+the order isn't fixed. Browser slots
 are released before OCR and artifact persistence so slow inference does not
 hold unused browser capacity. Manifests record `browser_max_concurrency` and
 `browser_capacity_wait_ms` separately from `capture_ms`. The executing Store

@@ -11,6 +11,7 @@ import pyvips
 import pytest
 from playwright.async_api import BrowserContext, async_playwright
 
+import app.capture as capture_module
 from app.blocklist import BlocklistConfig
 from app.capture import CaptureConfig, _perform_viewport_sweeps
 from app.settings import WarningSettings
@@ -300,6 +301,29 @@ CHANGING_BARS = {
     "last": ("<script>onload = () => { document.body.insertAdjacentHTML('beforeend', "
              "'<button id=\"up\" style=\"position:sticky;bottom:0;display:block;height:60px\">Up</button>');"
              "onscroll = () => { up.style.display = scrollY > 1000 ? 'none' : 'block' } }</script>", 0),
+    "several parts": ('<div id="menu" style="height:62px">Menu</div><div id="logo" style="height:48px">Harbour</div>'
+                      "<script>onscroll = () => { const down = scrollY > 0; menu.style.position = down ? 'fixed' : 'static';"
+                      "document.body.style.paddingTop = down ? '62px' : 0; logo.style.height = down ? '39px' : '48px' }</script>", 110),
+    "advertisement": ("<div id=\"ad\"></div><script>onscroll = () => { ad.style.height = '160px' }</script>", 0),
+    "advertisements beside the text": (
+        "<style>#side { float: right; width: 60px } #side div { height: 9px }</style><div id=\"side\"></div><div id=\"ad\"></div>"
+        "<script>side.innerHTML = '<div><div>.</div></div>'.repeat(150); onscroll = () => { ad.style.height = '29px' }</script>", 0),
+    "something else replaced": (
+        "<div id=\"ad\"></div><script>onload = () => { document.body.insertAdjacentHTML('beforeend', '<div id=\"slot\" style=\"height:90px\"></div>');"
+        "onscroll = () => { onscroll = null; ad.style.height = '160px'; slot.replaceWith(slot.cloneNode()) } }</script>", 0),
+    "same height": (
+        "<div id=\"ad\"></div><script>onload = () => { document.body.insertAdjacentHTML('beforeend', '<div id=\"end\" style=\"height:300px\"></div>');"
+        "onscroll = () => { ad.style.height = '160px'; end.style.height = '140px' } }</script>", 0),
+    "empty end": (
+        "<script>onload = () => { document.body.insertAdjacentHTML('beforeend', '<div id=\"end\" style=\"height:180px\"></div>');"
+        "const { end } = window; onscroll = () => { if (scrollY > 1370) end.remove() } }</script>", 0),
+    "text slides in": (
+        "<script>onload = () => { const rows = [...document.querySelectorAll('p')].slice(10);"
+        "for (const row of rows) row.style.transform = 'translateY(30px)';"
+        "onscroll = () => { for (const row of rows) row.style.transform = '' } }</script>", 0),
+    "a small box scrolls": (
+        "<script>onload = () => { document.querySelectorAll('p')[10].innerHTML = '<span id=\"news\" style=\"display:block;height:20px;overflow:hidden\">'"
+        "+ '<b style=\"display:block;height:20px\"></b>'.repeat(20) + '</span>'; onscroll = () => { news.scrollTop = 30 } }</script>", 0),
 }
 
 
@@ -316,21 +340,62 @@ def _row_places(result, columns, count: int) -> dict[int, set[int]]:
 
 
 @pytest.mark.parametrize("kind", CHANGING_BARS)
-async def test_a_bar_that_shrinks_while_scrolling_moves_nothing(browser_context: BrowserContext, tmp_path: Path, kind: str) -> None:
+async def test_rows_keep_their_places_when_the_page_moves_them(browser_context: BrowserContext, tmp_path: Path, kind: str) -> None:
     bar, start = CHANGING_BARS[kind]
-    result, columns, _artifacts = await _capture_rows(browser_context, tmp_path / "shrinks.html", bar, 40)
+    result, columns, _artifacts = await _capture_rows(browser_context, tmp_path / "moves.html", bar, 40)
     assert _row_places(result, columns, 40) == {n: {start + 40 * n} for n in range(40)}
     assert result[1].shrink_events == 0
-    markup = result[5]
-    assert markup and not any(name in markup for name in (b"margin-bottom", b"padding-top", b"transition: none"))
+    assert result[1].overlap_pairs and result[1].overlap_match_ratio == 1.0
+    assert result[5] and b"margin-top" not in result[5]
 
 
-async def test_a_page_that_loses_text_starts_again_even_if_its_header_shrinks(browser_context: BrowserContext, tmp_path: Path) -> None:
-    bar = STICKY + f"<script>let lost; onscroll = () => {{ {SMALLER}; (lost ??= document.querySelectorAll('p')[30]).remove() }}</script>"
+@pytest.mark.parametrize("anchor", ["auto", "none"])
+async def test_a_page_can_move_its_rows_while_the_screenshot_is_taken(
+    browser_context: BrowserContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, anchor: str
+) -> None:
+    harvest = capture_module._harvest_viewport_dom_overlay
+
+    async def loads_an_advertisement(page, **options):
+        boxes = await harvest(page, **options)
+        if options["y_offset"] > 0:
+            await page.evaluate("""() => new Promise((done) => {
+              ad.style.height = '160px';
+              requestAnimationFrame(() => requestAnimationFrame(done));
+            })""")
+        return boxes
+
+    monkeypatch.setattr(capture_module, "_harvest_viewport_dom_overlay", loads_an_advertisement)
+    page = f'<style>html {{ overflow-anchor: {anchor} }}</style><div id="ad"></div>'
+    result, columns, artifacts = await _capture_rows(browser_context, tmp_path / "ad.html", page, 40)
+    assert _row_places(result, columns, 40) == {n: {40 * n} for n in range(40)}
+    rows = [(int(box["text"][4:]), box["css_box"]["y"]) for box in artifacts["dom_overlay"] if box["text"].startswith("Row ")]
+    assert {n for n, _ in rows} == set(range(40))
+    assert all(abs(y - 40 * n) < 20 for n, y in rows)
+
+
+async def test_new_text_at_the_seam_is_not_skipped(browser_context: BrowserContext, tmp_path: Path) -> None:
+    """The first screenshot ends with row 9; what appears before row 10 has to be in the next one."""
+    script = """<script>onscroll = () => {
+      onscroll = null;
+      const added = document.createElement('p');
+      added.style.cssText = 'margin:0;height:40px;background:rgb(0,200,200)';
+      document.querySelectorAll('p')[10].before(added);
+    }</script>"""
+    result, columns, _artifacts = await _capture_rows(browser_context, tmp_path / "new.html", script, 40)
+    assert _row_places(result, columns, 40) == {n: {40 * n + 40 * (n > 9)} for n in range(40)}
+    assert any(column.count((0, 200, 200)) == 40 for column in columns)
+
+
+@pytest.mark.parametrize(("change", "less"), [("remove()", 40), ("style.setProperty('height', '20px')", 20)])
+async def test_a_page_that_loses_text_starts_again_even_if_its_header_shrinks(
+    browser_context: BrowserContext, tmp_path: Path, change: str, less: int
+) -> None:
+    bar = STICKY + f"<script>let lost; onscroll = () => {{ {SMALLER}; (lost ??= document.querySelectorAll('p')[30]).{change} }}</script>"
     result, columns, _artifacts = await _capture_rows(browser_context, tmp_path / "loses.html", bar, 40)
     assert result[1].shrink_events == 1
-    places = {n: 110 + 40 * (n - (n > 30)) for n in range(40) if n != 30}
-    assert _row_places(result, columns, 40) == {n: {places[n]} if n in places else set() for n in range(40)}
+    assert _row_places(result, columns, 40) == {
+        n: {110 + 40 * n - less * (n > 30)} if n != 30 else set() for n in range(40)
+    }
 
 
 async def test_what_is_behind_a_dialog_stays_hidden_and_is_reported(browser_context: BrowserContext, tmp_path: Path) -> None:

@@ -615,7 +615,7 @@ def get_settings(env_path: str = ".env") -> Settings:
         canvas_warning_threshold=_int(cfg, "CANVAS_WARNING_THRESHOLD", default=3),
         video_warning_threshold=_int(cfg, "VIDEO_WARNING_THRESHOLD", default=2),
         shrink_warning_threshold=_int(cfg, "SCROLL_SHRINK_WARNING_THRESHOLD", default=1),
-        overlap_warning_ratio=_float(cfg, "OVERLAP_WARNING_RATIO", default=0.65),
+        overlap_warning_ratio=_float(cfg, "OVERLAP_WARNING_RATIO", default=1.0),
     )
     dedup_settings = DeduplicationSettings(
         enabled=_bool(cfg, "DEDUP_ENABLED", default=True),

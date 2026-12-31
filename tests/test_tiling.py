@@ -8,7 +8,7 @@ import math
 import pytest
 import pyvips
 
-from app.tiler import _PNG_ENCODE_ARGS, TileSlice, slice_into_tiles, validate_tiles
+from app.tiler import _PNG_ENCODE_ARGS, TileSlice, overlap_matches, set_tile_overlap, slice_into_tiles, validate_tiles
 
 
 def _png_bytes(width: int = 10, height: int = 10) -> bytes:
@@ -394,6 +394,69 @@ async def test_invalid_geometry_refused_before_decode(size, overlap, dpr):
         await slice_into_tiles(
             b"not a PNG", target_long_side_px=size, overlap_px=overlap, device_scale_factor=dpr
         )
+
+
+@pytest.mark.parametrize(
+    ("moved", "sidebar", "fits"),
+    [(0, False, True), (0, True, True), (29, False, False), (29, True, False), (-36, True, False)],
+)
+@pytest.mark.parametrize("scaled", [False, True])
+async def test_two_screenshots_fit_if_the_text_is_in_its_place_in_both(
+    moved: int, sidebar: bool, fits: bool, scaled: bool,
+) -> None:
+    """A list beside the text that stays on screen is no fault; text that moved is one.
+
+    Scaled down one by one, as for olmOCR, two pictures of the same text are not equal.
+    """
+    import numpy as np
+
+    def words(rows: int, columns: int, seed: int) -> np.ndarray:
+        random = np.random.default_rng(seed)
+        page = np.full((rows, columns), 255, np.uint8)
+        for y in range(6, rows - 14, 24):
+            for x in range(4, columns - 12, 12):
+                page[y:y + random.integers(6, 14), x:x + random.integers(3, 10)] = random.integers(0, 90)
+        return page
+
+    page, side, header = words(1000, 480, 1), words(400, 128, 2), words(100, 640, 3)
+
+    async def screenshot(top: int, shift: int, bar: int = 0) -> TileSlice:
+        view = np.full((400, 640), 255, np.uint8)
+        view[:, 160:] = page[top - shift:top - shift + 400]
+        if sidebar:
+            view[:, :128] = side
+        view[:bar] = header[:bar]
+        image = pyvips.Image.new_from_memory(view.tobytes(), 640, 400, 1, "uchar")
+        if scaled:
+            image = image.resize(2, kernel="nearest")
+        [tile] = await slice_into_tiles(
+            image.pngsave_buffer(), overlap_px=0, tile_index_offset=top, viewport_y_offset=top,
+            target_long_side_px=644 if scaled else 640, device_scale_factor=2 if scaled else 1,
+        )
+        return tile
+
+    first, second = await screenshot(100, 0), await screenshot(380, moved)
+    set_tile_overlap(first, second)
+    assert first.bottom_overlap_px == second.top_overlap_px == (121 if scaled else 120)
+    if not moved and not sidebar:
+        assert (first.bottom_overlap_sha256 == second.top_overlap_sha256) is not scaled
+    assert overlap_matches(first, second) is fits
+
+    # A header that is new in the second screenshot says nothing about the text below it.
+    second = await screenshot(380, moved, bar=100)
+    set_tile_overlap(first, second)
+    assert overlap_matches(first, second) is False
+    assert overlap_matches(first, second, hidden_px=101 if scaled else 100) is fits
+    assert overlap_matches(first, second, hidden_px=110) is None
+
+    # An advertisement that appears where both show nothing else isn't enough to tell by.
+    page[360:500] = side[:] = 255
+    first, second = await screenshot(100, 0), await screenshot(380, 0)
+    page[400:410, 100:200] = 0
+    third = await screenshot(380, 0)
+    for current, result in ((second, True), (third, None)):
+        set_tile_overlap(first, current)
+        assert overlap_matches(first, current) is result
 
 
 async def test_short_final_viewport_uses_actual_common_pixels():

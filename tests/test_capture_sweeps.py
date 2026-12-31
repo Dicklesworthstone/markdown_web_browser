@@ -208,10 +208,31 @@ async def test_screenshot_scroll_race_refuses_incorrect_coordinates(monkeypatch)
             self.scroll_y += 1
             return image
 
-    page = MovingPage([960] * 3)
+    page = MovingPage([960] * 60)
     with pytest.raises(RuntimeError, match="Viewport moved while taking the screenshot"):
         await _sweep_geometry_fixture(page, monkeypatch)
-    assert page.screenshot_calls == 1
+    assert page.screenshot_calls == 6
+
+
+async def test_a_screenshot_is_taken_again_if_the_view_jumped_meanwhile(monkeypatch) -> None:
+    import pyvips
+
+    class JumpingPage(_FakePage):
+        async def screenshot(self, **kwargs: Any) -> bytes:
+            if self.screenshot_calls in {0, 2, 3}:
+                self.scroll_y += 60
+            self.screenshot_calls += 1
+            y = pyvips.Image.xyz(100, 240)[1]
+            return ((y + self.scroll_y) % 256).cast("uchar").pngsave_buffer()
+
+    page = JumpingPage([600] * 60)
+    tiles, stats, *_ = await _sweep_geometry_fixture(page, monkeypatch)
+    assert page.screenshot_calls == 6
+    assert [tile.source_y_offset for tile in tiles] == [0, 180, 360]
+    assert (stats.sweep_count, stats.shrink_events) == (3, 0)
+    for tile in tiles:
+        image = pyvips.Image.new_from_buffer(tile.png_bytes, "")
+        assert image.getpoint(50, 90)[0] == (tile.source_y_offset + 90) % 256
 
 
 @pytest.mark.parametrize("resource_type", ["xhr", "fetch", "image"])

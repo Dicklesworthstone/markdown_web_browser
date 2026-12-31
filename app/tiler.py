@@ -8,6 +8,8 @@ import math
 from dataclasses import dataclass
 from typing import Any, Iterable, List, Optional, TYPE_CHECKING
 
+import numpy as np
+
 try:  # pragma: no cover - exercised indirectly via helper
     import pyvips as _pyvips
 except Exception as exc:  # pragma: no cover - missing native dependency
@@ -314,6 +316,47 @@ def set_tile_overlap(previous: TileSlice, current: TileSlice) -> None:
         previous_image, position="bottom", overlap_px=previous_px
     )
     current.top_overlap_sha256 = _overlap_sha(current_image, position="top", overlap_px=current_px)
+
+
+def overlap_matches(previous: TileSlice, current: TileSlice, *, hidden_px: int = 0) -> bool | None:
+    """Whether the rows that two tiles share show the same text, or None if there is hardly any.
+
+    ``hidden_px`` are the first rows of ``current`` that lie under a bar which is new there.
+
+    A sidebar that stays on screen is somewhere else in the next screenshot, so the rows are
+    seldom equal to the last pixel. If the page moved in between, hardly anything is in its place.
+    Screenshots are scaled down one by one, so the same letter can be up to a pixel off.
+    """
+    if not previous.bottom_overlap_sha256 or not current.top_overlap_sha256:
+        return None
+    if previous.bottom_overlap_sha256 == current.top_overlap_sha256:
+        return True
+    rows = (min(previous.bottom_overlap_px, current.top_overlap_px) - hidden_px) // 16
+    columns = min(previous.width, current.width) // 32
+    if rows < 1 or not columns:
+        return None
+    vips = _require_pyvips()
+
+    def squares(tile: TileSlice, top: int) -> list[np.ndarray]:
+        """The strip, and the darkest and brightest of the nine pixels around each place."""
+        image = vips.Image.new_from_buffer(tile.png_bytes, "").crop(0, top, columns * 32, rows * 16)
+        image = image.colourspace("b-w")[0].copy_memory()
+        return [
+            view.numpy().astype(np.int16).reshape(rows, 16, columns, 32)
+            for view in (image, image.rank(3, 3, 0), image.rank(3, 3, 8))
+        ]
+
+    start = previous.height - previous.bottom_overlap_px
+    above, above_dark, above_bright = squares(previous, start + hidden_px)
+    below, below_dark, below_bright = squares(current, hidden_px)
+    shows = np.maximum(np.ptp(above, axis=(1, 3)), np.ptp(below, axis=(1, 3))) > 40
+    off = np.maximum.reduce(
+        [below_dark - above, above - below_bright, above_dark - below, below - above_bright]
+    )
+    same = (off > 40).mean(axis=(1, 3)) < 0.02
+    if shows.sum() < 10:
+        return None  # Too little to tell by: often just an advertisement between two paragraphs.
+    return bool(same[shows].mean() >= 1 / 3)
 
 
 def align_cross_sweep_overlap(prev_tile: TileSlice, curr_tile: TileSlice) -> None:
