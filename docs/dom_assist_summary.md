@@ -13,6 +13,8 @@ Hybrid text recovery (bd-805) now emits DOM-assist summaries everywhere (manifes
 
 With Tesseract most entries aren't repairs. `heading-h1` to `heading-h6`, `list`, `table` and `code` say where the page's own elements gave the recognized text its structure, and `columns` marks a tile in which text standing side by side was put back in page order. `repeated` holds text left out of a tile because it stays on screen and an earlier tile already has it, such as a sidebar (its first 500 characters).
 
+`word` is a repair: Tesseract misread a word, and the page's own text at that place has one that looks like it. `dom_text` is the word that was taken and `original_text` what was read. A word is only taken if Tesseract itself wasn't sure of it (below 93 of 100), or if the two differ in nothing but accents and capital letters, and only next to words that agree. Expect a few per page in English and up to one word in five in languages with many accents, unless `MDWB_TESSERACT_LANGUAGE` names the language.
+
 All fields are optional but present when the underlying data exists. Manifest snapshots now include this block even when the raw `dom_assists` list is trimmed or unavailable (cache hits, SSE snapshots, etc.).
 
 ## Consumers

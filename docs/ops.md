@@ -181,7 +181,7 @@ the workflows converge.
 - Custom metrics include:
   - `mdwb_capture_duration_seconds`, `mdwb_ocr_duration_seconds`, `mdwb_stitch_duration_seconds`
     (histograms for stage timing telemetry, already bucketed for the alert budgets in PLAN §20).
-  - `mdwb_dom_assist_density` (assist density per run) and `mdwb_dom_assist_reason_ratio{reason="…"}` so dashboards can alert when hybrid recovery spikes (alert when any reason ratio >0.01 for critical categories). With Tesseract the reasons `heading-h1` to `heading-h6`, `list`, `table`, `code`, `columns` and `repeated` are normal on every page: they count structure taken from the page. Leave them out of the alert, and don't use the density, which includes them.
+  - `mdwb_dom_assist_density` (assist density per run) and `mdwb_dom_assist_reason_ratio{reason="…"}` so dashboards can alert when hybrid recovery spikes (alert when any reason ratio >0.01 for critical categories). With Tesseract the reasons `heading-h1` to `heading-h6`, `list`, `table`, `code`, `columns` and `repeated` are normal on every page: they count structure taken from the page. So is `word`, which counts misread words; it is highest on pages in other languages than `MDWB_TESSERACT_LANGUAGE`. Leave them out of the alert, and don't use the density, which includes them.
 - `mdwb_capture_warnings_total{code="…"}` and `mdwb_blocklist_hits_total{selector="…"}` so
   noisy overlays or seams that don't match trigger dashboards without parsing manifests.
 - `mdwb_job_completions_total{state="DONE|FAILED"}` to track success rates and

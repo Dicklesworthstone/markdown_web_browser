@@ -55,7 +55,7 @@ from app.tiler import (
 from app.worker_capacity import SharedResourceCapacity, async_capacity_slot
 
 LOGGER = logging.getLogger(__name__)
-CAPTURE_PIPELINE_VERSION = "dominant-scroll-capture-v24"
+CAPTURE_PIPELINE_VERSION = "dominant-scroll-capture-v25"
 
 # Do not spend one full network timeout per picture or per scroll step.
 _IMAGE_WAIT_PER_VIEWPORT_MS = 2000
@@ -2477,7 +2477,7 @@ async def _harvest_viewport_dom_overlay(
         ...forcedBreaks(el, rect, shownText), ...hyphenated(style, shownText),
       }),
       ...(row && { cell: [row.rowIndex, el.cellIndex, el.colSpan, el.rowSpan] }),
-      text: text.slice(0, source === 'block' ? 80 : 500),
+      text: text.slice(0, source === 'block' ? 80 : 2000),
       href,
       resolved_href: resolvedHref,
       document_url: document.URL,

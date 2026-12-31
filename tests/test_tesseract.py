@@ -271,13 +271,22 @@ def test_tsv_preserves_reading_order_paragraphs_literal_text_and_word_union():
     assert result.markdown == "Invoice 7359\n\\*\\*total\\*\\*\n\n\\# Heading"
     assert result.layout["lines"][0] == {
         "text": "Invoice 7359", "left": 32, "top": 19, "width": 283, "height": 30,
-        "words": [[32, 180], [225, 90]],
+        "words": [[32, 180, 95], [225, 90, 87]],
     }
     validate_layout(result.layout, result.markdown)
     line = result.layout["lines"][0]
-    for words in ([[32, 180]], [[31, 180], [225, 90]], [[32, 180], [225, 91]], [[32, 0], [225, 90]], [[32], [225, 90]], "ab"):
+
+    def with_words(words):
+        return {**result.layout, "lines": [{**line, "words": words}, *result.layout["lines"][1:]]}
+
+    # Captures from before words had it don't say how sure Tesseract was.
+    validate_layout(with_words([[32, 180], [225, 90]]), result.markdown)
+    for words in (
+        [[32, 180]], [[31, 180], [225, 90]], [[32, 180], [225, 91]], [[32, 0], [225, 90]], [[32], [225, 90]], "ab",
+        [[32, 180, 95.5], [225, 90, 87]], [[32, 180, 95, 1], [225, 90, 87]],
+    ):
         with pytest.raises(TesseractError, match="evidence"):
-            validate_layout({**result.layout, "lines": [{**line, "words": words}, *result.layout["lines"][1:]]}, result.markdown)
+            validate_layout(with_words(words), result.markdown)
     # Saved captures hold only the lines.
     del line["words"]
     validate_layout(result.layout, result.markdown)

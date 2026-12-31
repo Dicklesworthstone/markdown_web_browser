@@ -27,7 +27,7 @@ from app.extraction import extract_markdown, extract_source_todos
 from app.jobs import _parse_markdown_sections, _stitch_capture_markdown
 from app.rendering import _readable
 from app.stitch import stitch_markdown
-from app.tesseract import _literal_markdown, recognize_tile, validate_layout
+from app.tesseract import _literal_markdown, recognize_tile, recognized_text, validate_layout
 from app.tiler import TileSlice
 
 
@@ -263,7 +263,7 @@ def test_approximate_overlap_cannot_remove_a_distinct_witnessed_title():
 def _read(*lines, height=20) -> tuple[str, dict[str, Any]]:
     """What Tesseract returns for (text, left, top) lines of 10 pixel wide letters.
 
-    ">300" in a text continues the line at that position.
+    ">300" in a text continues the line at that position, and it isn't sure of a word that begins with "¿".
     """
     markdown, rows = [], []
     for text, left, top in lines:
@@ -274,8 +274,9 @@ def _read(*lines, height=20) -> tuple[str, dict[str, Any]]:
             if re.fullmatch(r">\d+", word):
                 x = int(word[1:])
                 continue
+            sure, word = 60 if word[0] == "¿" else 96, word.removeprefix("¿")
             letters.append(word)
-            words.append([x, 10 * len(word)])
+            words.append([x, 10 * len(word), sure])
             x += 10 * len(word) + 10
         text = _literal_markdown(" ".join(letters).encode())
         rows.append({
@@ -1282,6 +1283,90 @@ def test_lines_two_tiles_share_are_written_once():
     assert "at noon from" in text and "at n00n from" in text and "tnc piei" in text and not result.dedup_events
 
 
+def _words(result):
+    return [(assist.original_text, assist.dom_text) for assist in result.dom_assists if assist.reason == "word"]
+
+
+def test_misread_words_are_taken_from_the_page_where_their_neighbors_agree():
+    boxes = [
+        _element("h1", "Die Leuchttürme", 40, 20, 400, 40),
+        _element("p", "Größere Türme an der Küste haben 1902 ein Feuer für Schiffe. 1913. war das letzte Jahr.", 40, 100, 500, 80),
+        _element("li", "Bei Köln 1.5 m [dostęp 2020]", 60, 300, 400, 25, marker="disc"),
+        _element("table", "Höhe Ort 82 Malmö", 40, 400, 400, 60),
+        _element("td", "Höhe", 40, 400, 200, 25, cell=[0, 0, 1, 1]), _element("td", "Ort", 240, 400, 200, 25, cell=[0, 1, 1, 1]),
+        _element("td", "82", 40, 430, 200, 25, cell=[1, 0, 1, 1]), _element("td", "Malmö", 240, 430, 200, 25, cell=[1, 1, 1, 1]),
+    ]
+    text, result = _assemble(boxes, (0, [
+        ("Die ¿Leuchttiirme", 40, 30),
+        ("¿Gréf&ere ¿Tiirme an der ¿Kiiste haben", 40, 102), ("¿19O2 ein Feuer ¿fiir Schiffe.", 40, 127), ("1913. war das letzte Jahr.", 40, 152),
+        ("¿e Bei ¿K6In ¿1.S m [dostep 2020]", 40, 302),
+        ("Hohe >240 Ort", 40, 402), ("82 >240 ¿Malm6", 40, 432),
+    ]))
+    assert "# Die Leuchttürme" in text
+    assert "Größere Türme an der Küste haben\n1902 ein Feuer für Schiffe.\n1913\\. war das letzte Jahr." in text
+    assert "- Bei Köln 1.5 m [dostęp 2020]" in recognized_text(text)
+    assert "| Höhe | Ort |" in text and "| 82 | Malmö |" in text
+    assert sorted(_words(result)) == sorted([
+        ("Leuchttiirme", "Leuchttürme"), ("Gréf&ere", "Größere"), ("Tiirme", "Türme"), ("Kiiste", "Küste"), ("19O2", "1902"),
+        ("fiir", "für"), ("K6In", "Köln"), ("1.S", "1.5"), ("[dostep", "[dostęp"), ("Hohe", "Höhe"), ("Malm6", "Malmö"),
+    ])
+    # One comment for the heading, the item, the table and each of two lines, not for each of the eleven words.
+    assert result.markdown.count("reason=word") == 5
+
+
+@pytest.mark.parametrize(("page", "read", "result"), [
+    # Tesseract was sure of another word, or none of the page's words is like it.
+    ("The harbour is closed now for repairs", "The harbour is closed not for repairs", None),
+    ("The harbour is closed now for repairs", "The harbour is ¿stormy now for repairs", None),
+    # More or fewer words stand between those that agree.
+    ("The harbour is closed now for repairs", "The harbour ¿isclased now for repairs", None),
+    # The caption beside the paragraph isn't its next words, even when some letters are alike.
+    ("Lights stood on this coast, where the Errichtung cost more than a ship", "Lights stood on this coast, where ¿Der ¿Leuchtturm", None),
+    ("The line begins and ends inside the text. Another lamp burned colza oil", "¿Anotner lamp ¿bumed colza", "Another lamp burned colza"),
+    ("Outside the light went out, and die Laterne stood dark", "¿Der Laterne stood dark", None),
+    # A single short word can be any of the text.
+    ("Il y a une lampe à huile", "¿Photo: >300 a", None),
+    # The picture shows more than the text has, or the word goes on in the next line.
+    ("Read this carefully before departure", "Read this ¿care", None),
+    ("Do not enter the engine room", "¿9.Do not enter the engine room", None),
+    # The same look in another alphabet, letters nobody can see, and half of a footnote mark.
+    ("Pay at the р\u0430ypal desk today", "Pay at the ¿paypal desk today", None),
+    ("Pay at the pay\u200bpal desk today", "Pay at the ¿paypa1 desk today", None),
+    ("It is radioactive[note 1] and hot", "It is ¿radioactive?* and hot", None),
+    # Capital letters and signs, and an accent that Tesseract doesn't know and was sure about.
+    ("Use FROM in the query, not — ever — WHERE", "Use ¿From in the query, not ¿- ever — WHERE", "Use FROM in the query, not — ever — WHERE"),
+    ("La lumière est très forte", "La lumiere est trés forte", "La lumière est très forte"),
+    ("The résumé is short", "The resumé is SHORT", "The résumé is SHORT"),
+])
+def test_other_words_stay_as_they_were_read(page, read, result):
+    text, stitched = _assemble([_element("p", page, 40, 100, 700, 25)], (0, [(read, 40, 102)]))
+    as_read = " ".join(word.removeprefix("¿") for word in read.split() if not re.fullmatch(r">\d+", word))
+    assert recognized_text(text) == (result or as_read)
+    assert bool(_words(stitched)) == bool(result)
+
+
+@pytest.mark.parametrize("more", ["", " returns", " returns the path"])  # in the next line
+def test_a_word_read_in_two_parts_gets_no_sign_twice(more):
+    page = _element("p", f"Path.match(pattern, strict=None){more}", 40, 100, 700, 25)
+    text, _ = _assemble([page], (0, [("Path.match(pattern, ¿strict=None >355 )", 40, 102)]))
+    assert recognized_text(text) == "Path.match(pattern, strict=None)"
+
+
+def test_a_corrected_number_at_the_start_of_a_line_begins_no_list():
+    text, result = _assemble([_element("p", "1913. was the last year of the old lamp", 40, 100, 700, 25)], (0, [("¿19l3. was the last year of the old lamp", 40, 102)]))
+    assert text == "1913\\. was the last year of the old lamp" and _words(result) == [("19l3.", "1913.")]
+
+
+def test_words_of_captures_without_confidence_get_only_their_accents():
+    markdown, layout = _read(("Die Hohe ist ¿groB", 40, 102))
+    layout["lines"][0]["words"] = [word[:2] for word in layout["lines"][0]["words"]]
+    result = stitch_markdown(
+        [markdown], [_tile(0, 0)], dom_overlays=overlays_from_dom_boxes([_element("p", "Die Höhe ist groß", 40, 100, 700, 25)]),
+        ocr_layouts=[layout], tesseract_text=True,
+    )
+    assert "Die Höhe ist groB" in result.markdown
+
+
 def test_what_stays_on_screen_is_written_once():
     def menu(y, **more):
         return [
@@ -1304,6 +1389,44 @@ def test_what_stays_on_screen_is_written_once():
     assert "Lunch" in text
     text, _ = _assemble(article, (0, [("The ferry leaves", 400, 102)]), (500, [("e Return to the start", 40, 102)]))
     assert "- Return to the start" in text
+
+
+async def test_a_real_page_in_another_language_is_corrected_to_its_end():
+    """Tesseract knows only English here, and the text goes on far beyond its first 500 characters."""
+    if not shutil.which("tesseract"):
+        pytest.skip("Optional local Tesseract unavailable")
+    page_text = (
+        "Die ältesten Leuchttürme waren einfache Türme mit offenem Feuer, für das Wächter die ganze Nacht Holz hinauftrugen. "
+        "Später brannten Kohlen, dann Öl, und große Spiegel bündelten das Licht über dem Meer. Wer an der Küste wohnte, hörte "
+        "bei Nebel zusätzlich eine Glocke. Heute löschen Behörden viele dieser Lichter, denn Schiffe finden ihren Weg längst "
+        "ohne sie. Einige Türme gehören jetzt Vereinen, die sie für Gäste öffnen. Im Frühjahr müssen die Mitglieder zuerst "
+        "das Salz von den Fenstern waschen und die Geländer neu streichen. Dafür dürfen sie abends hinaufsteigen und den "
+        "Schiffen nachsehen. Über hundert Stufen führen nach oben, und die letzten zwölf sind so schmal, dass größere Koffer "
+        "unten bleiben müssen."
+    )
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(channel="chromium", headless=True)
+        try:
+            page = await browser.new_page(viewport={"width": 900, "height": 800})
+            await page.set_content(f"<body style='font: 24px/1.5 sans-serif; margin: 30px'><p>{page_text}</p>")
+            boxes = await _harvest_viewport_dom_overlay(page, y_offset=0, sweep_index=1, dpr=1)
+            picture = await page.screenshot()
+        finally:
+            await browser.close()
+    read = await recognize_tile(picture, executable="tesseract", language="eng", timeout_seconds=30, include_layout=True)
+    tile = replace(_tile(data=picture), width=900, height=800)
+    capture = _capture(tile, boxes)
+    capture.ocr_layout = [{"tile_index": 0, "tile_sha256": tile.sha256, **read.layout}]
+    result = _stitch_capture_markdown(capture_result=capture, chunks=[read.markdown], job_id="demo")
+    def misread(text):
+        words = re.sub(r"<!--.*?-->", "", text, flags=re.S).split()
+        assert len(words) == len(page_text.split())
+        return [word for word, page in zip(words, page_text.split()) if word != page]
+
+    # One stays, a "fiir" that Tesseract was sure of.
+    assert len(misread(read.markdown)) > 20 and len(misread(result.markdown)) <= 1
+    assert result.markdown.endswith(page_text[-200:])
+    assert {"Türme", "größere", "müssen."} <= {page for _, page in _words(result)}
 
 
 async def test_real_page_keeps_its_structure():

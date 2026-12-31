@@ -71,8 +71,9 @@ def validate_layout(layout: Any, markdown: str) -> None:
         words = line.get("words")
         if words is not None and (
             not isinstance(words, list) or len(words) != len(line["text"].split())
+            # Its left end, its width and how sure Tesseract was, which older captures don't have.
             or any(
-                not isinstance(word, list) or len(word) != 2 or any(type(value) is not int for value in word)
+                not isinstance(word, list) or len(word) not in (2, 3) or any(type(value) is not int for value in word)
                 or word[0] < line["left"] or word[1] <= 0 or word[0] + word[1] > line["left"] + line["width"]
                 for word in words
             )
@@ -88,7 +89,7 @@ def _parse_tsv(output: bytes, width: int, height: int) -> TesseractResult:
     header = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext"
     if not rows or rows[0] != header or b"\x00" in output:
         raise TesseractError("Invalid Tesseract TSV output")
-    groups: dict[tuple[int, int, int], list[tuple[str, int, int, int, int]]] = {}
+    groups: dict[tuple[int, int, int], list[tuple[str, int, int, int, int, int]]] = {}
     page_seen = False
     previous = None
     for row in rows[1:]:
@@ -117,7 +118,7 @@ def _parse_tsv(output: bytes, width: int, height: int) -> TesseractResult:
         key = (block, paragraph, line)
         if key in groups and key != previous:
             raise TesseractError("Tesseract line order is ambiguous")
-        groups.setdefault(key, []).append((text, left, top, w, h))
+        groups.setdefault(key, []).append((text, left, top, w, h, math.floor(confidence)))
         previous = key
     if not page_seen:
         raise TesseractError("Tesseract output has no source page")
@@ -133,7 +134,7 @@ def _parse_tsv(output: bytes, width: int, height: int) -> TesseractResult:
             "text": text, "left": left, "top": top, "width": right - left, "height": bottom - top,
         }
         if len(text.split()) == len(words):
-            line["words"] = [[word[1], word[3]] for word in words]
+            line["words"] = [[word[1], word[3], word[5]] for word in words]
         lines.append(line)
         if markdown and key[:2] != previous_paragraph:
             markdown.append("")
@@ -696,7 +697,7 @@ def _add_brackets(result: TesseractResult, output: bytes, sheet: bytes, signs: l
         words = [
             (start, word) for line in read
             if "words" in line and top <= line["top"] + line["height"] / 2 <= bottom
-            for word, (start, size) in zip(recognized_text(line["text"]).split(), line["words"], strict=False)
+            for word, (start, size, *_) in zip(recognized_text(line["text"]).split(), line["words"], strict=False)
             if start < right and start + size > left
         ]
         text = "".join(word for _, word in words)

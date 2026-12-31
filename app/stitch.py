@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter, deque
 from dataclasses import dataclass, field, replace
 import difflib
+from functools import lru_cache
 from heapq import heapify, heappop, heappush
 from itertools import accumulate
 import math
@@ -230,9 +231,9 @@ class _TesseractHeadings:
         self._boxes: dict[str, list[DomTextOverlay]] = {}
         by_text: dict[str, list[DomTextOverlay]] = {}
         for box in overlays or ():
-            # The viewport collector truncates at 500 JavaScript string units.
+            # The viewport collector truncates at 2000 JavaScript string units.
             # A truncated title could falsely match the start of a longer one.
-            if re.search(r"[\x00\ud800-\udfff]", box.text) or len(box.text.encode("utf-16-le")) >= 1000:
+            if re.search(r"[\x00\ud800-\udfff]", box.text) or len(box.text.encode("utf-16-le")) >= 4000:
                 continue
             if box.source == "icon":
                 continue  # Its text describes the picture and isn't shown.
@@ -327,6 +328,7 @@ class _Piece:
     code: str = ""  # a line of code with its indentation
     marks: list[_Mark] = field(default_factory=list)  # links and code in its text
     marked: list[_Marked] = field(default_factory=list)  # the same in the rows of a table
+    corrected: list[tuple[str, str]] = field(default_factory=list)  # words from the page, and what was read
 
     @property
     def text(self) -> str:
@@ -364,7 +366,7 @@ def _layout_lines(layout: dict[str, Any]) -> list[_Piece]:
         spans = row.get("words")
         lines.append(_Piece(
             number, number, row["text"].split() if spans else [row["text"]],
-            [(left, left + width) for left, width in spans or [[row["left"], row["width"]]]],
+            [(left, left + width) for left, width, *_ in spans or [[row["left"], row["width"]]]],
             row["top"], row["top"] + row["height"],
         ))
     return lines
@@ -384,9 +386,10 @@ class _TesseractLayout:
     """Recover headings, lists, tables, code and paragraphs from where the recognized words are.
 
     A word belongs to the smallest captured element around it. The words stay as they
-    were read. Only a list's bullet, for which Tesseract returns some similar sign, is
-    replaced, a table row cut by the edge of a tile is left to the tile that shows all
-    of it, or put together from two tiles, and a menu that stays on screen is written once.
+    were read, except those Tesseract wasn't sure of, see ``_correct_words``. A list's
+    bullet, for which it returns some similar sign, is replaced, a table row cut by the
+    edge of a tile is left to the tile that shows all of it, or put together from two
+    tiles, and a menu that stays on screen is written once.
     """
 
     def __init__(
@@ -421,6 +424,7 @@ class _TesseractLayout:
         self._confirmed: dict[int, bool] = {}  # code: whether what was read agrees with the page
         self._from_page: set[int] = set()  # code with lines from the page in this tile
         self._beside_code: list[str] = []  # words in this tile that are in the box of code, but not in the code
+        self._unsure: tuple[set[_Span], set[_Span]] = set(), set()  # see _unsure_words: in this tile and in the next
         self._shown_code: set[tuple[int, int]] = set()  # lines of code that earlier tiles have
         self._last: list[_Place] = []  # where the lines are that the last tile showed whole
         self._left = False  # whether the last tile left lines to this one
@@ -444,6 +448,7 @@ class _TesseractLayout:
         if not rows or [row["text"] for row in rows] != texts:
             return None
         lines = _layout_lines(layout)
+        self._unsure = _unsure_words(layout), _unsure_words(following)
         usual = sorted(row["height"] for row in rows)[len(rows) // 2]
         blocks = self._blocks_in(tile)
         self._drop_icons(lines, blocks, tile)
@@ -474,6 +479,8 @@ class _TesseractLayout:
                         piece.block = piece.place  # of a table that only arranges the page
         inline = self._inline_places(tile)
         for piece in pieces:
+            if piece.block and piece.block.source != "pre" and piece.rows is None:
+                piece.words, piece.corrected = _correct_words(piece.words, piece.spans, piece.block, self._unsure[0])
             if piece.rows is None and not (piece.block and piece.block.source == "pre"):
                 piece.marks = _find_marks(piece.words, piece.spans, piece.middle, inline)
             if piece.block and piece.block.source != "pre" and piece.rows is None:
@@ -866,7 +873,10 @@ class _TesseractLayout:
                     for part in pieces[index - 1:end]:
                         marks += [mark.moved(letters) for mark in part.marks]
                         letters += _letters(part.text)
-                    piece = replace(piece, last=pieces[end - 1].last, words=[text], level=int(box.source[1]), marks=marks)
+                    piece = replace(
+                        piece, last=pieces[end - 1].last, words=[text], level=int(box.source[1]), marks=marks,
+                        corrected=[entry for part in pieces[index - 1:end] for entry in part.corrected],
+                    )
                     index = end
             result.append(piece)
         return result
@@ -999,6 +1009,7 @@ class _TesseractLayout:
         boxes_by_key = {id(box): box for _, row in grid for box in row if box}
 
         marks: dict[tuple[int, int], list[_Mark]] = {}  # by tile and cell
+        corrected: list[tuple[str, str]] = []
 
         def by_cell(
             lines: list[_Piece], places: dict[int, _Rect], source: TileSlice,
@@ -1007,6 +1018,7 @@ class _TesseractLayout:
             found: dict[int, tuple[list[str], list[tuple[float, float]]]] = {}
             everything = True
             inline = self._inline_places(source) if lines else []
+            unsure = self._unsure[source is not tile]
             # Tesseract can return the lower line of a cell first, and a line in two parts.
             ordered: list[list[_Piece]] = []
             for line in sorted(lines, key=lambda line: line.middle):
@@ -1027,6 +1039,8 @@ class _TesseractLayout:
                         words.append(word)
                         spans.append((left, right))
                 for key, (words, spans) in here.items():
+                    words, changed = _correct_words(words, spans, boxes_by_key[key], unsure)
+                    corrected.extend(changed)
                     read_words, read_spans = found.setdefault(key, ([], []))
                     letters = _letters("".join(read_words))
                     marks.setdefault((source.index, key), []).extend(
@@ -1120,7 +1134,7 @@ class _TesseractLayout:
             lines[0], last=lines[-1].line, block=table, bottom=max(line.bottom for line in lines),
             spans=[(min(line.spans[0][0] for line in lines), max(line.spans[-1][1] for line in lines))],
             rows=[*header, *result] if new else [], continued=continued, kept=new,
-            marked=[*titles, *marked] if new else [],
+            marked=[*titles, *marked] if new else [], corrected=corrected if new else [],
         )
 
     def _join_code(self, pieces: list[_Piece], tile: TileSlice) -> list[_Piece]:
@@ -1270,6 +1284,9 @@ class _TesseractLayout:
                         or (not same and (beside or (len(blocks) > 1 or blocks == {"p"}) and piece.block and previous and previous.block))
                     ))
                     indents, items = {}, []
+            assists += [
+                DomAssistEntry(tile.index, max(0, len(output) - 1), "word", page, read) for page, read in piece.corrected
+            ]
             if piece.marks and piece.rows is None:
                 output[-1], places = _place_marks(
                     output[-1], list(filter(is_written_here, piece.marks)),
@@ -1764,6 +1781,119 @@ def _literal_code(line: str) -> str:
 def _agree(read: str, shown: str, least: float = 0.8) -> bool:
     """Whether two texts are the same but for a few misread characters."""
     return difflib.SequenceMatcher(None, read, shown, autojunk=False).ratio() >= least
+
+
+_Span = tuple[float, float]
+# Quotation marks and dashes that look alike.
+_ALIKE = str.maketrans("‘’‚“”„–—−", "'''\"\"\"---")
+
+
+def _unsure_words(layout: dict[str, Any] | None) -> set[_Span]:
+    """Where the words are, by their left and right end, that Tesseract wasn't sure of.
+
+    That is so for 95 of 100 words with misread letters, and for 11 of 100 others.
+    """
+    return {
+        (word[0], word[0] + word[1]) for line in (layout or {}).get("lines", ()) for word in line.get("words", ())
+        if len(word) > 2 and word[2] < 93
+    }
+
+
+def _look(text: str) -> str:
+    """A text without the differences between capital and small letters, accents and similar signs."""
+    letters = unicodedata.normalize("NFKD", text.translate(_ALIKE).casefold())
+    return "".join(letter for letter in letters if not unicodedata.combining(letter))
+
+
+@lru_cache(maxsize=256)  # The lines of a text come one after another.
+def _shown_words(text: str) -> tuple[list[str], list[str]]:
+    """The words of a text on the page and how they look."""
+    words = text.split()
+    return words, list(map(_look, words))
+
+
+def _is_misread(read: str, page: str, *, sure: bool, first: bool, last: bool, least: float) -> bool:
+    """Whether a word that was read is this word of the page.
+
+    The first and the last word in a line can be a part of one, and the picture can show
+    more than the page's text has, such as the number of a list or a quotation mark.
+    """
+    def scripts(text: str) -> set[str]:
+        return {unicodedata.name(letter, "").partition(" ")[0] for letter in text if letter.isalpha()}
+
+    # Letters of another script can look the same without being meant, others can't be seen at all.
+    if not scripts(page) <= scripts(read) or any(unicodedata.category(letter)[0] == "C" for letter in page):
+        return False
+    if page.count("[") > page.count("]") and "[" not in read:
+        return False  # the first half of a footnote mark such as [note 1]
+    a, b = _look(read), _look(page)
+    if sure:
+        # A letter that the language doesn't have is read as another one without any doubt.
+        return a == b and any(letter.isalpha() and not letter.isascii() for letter in page)
+    if a == b:
+        return True
+    if b in a or a in b and any(map(str.isalnum, b.replace(a, "", 1))):
+        return False
+    if len(a) != len(b) and (
+        abs(len(a) - len(b)) > 2 or first and a[:1] != b[:1] or last and a[-1:] != b[-1:]
+    ):
+        return False
+    return _agree(a, b, least)
+
+
+def _correct_words(
+    words: list[str], spans: list[_Span], box: DomTextOverlay, unsure: set[_Span],
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """Take words from the page where Tesseract wasn't sure, if the words beside them agree.
+
+    It takes letters for others that look alike, and it doesn't know those of other
+    languages than its own. No word is added or left out. Also returns the words that were
+    taken, each with what was read.
+    """
+    from app.tesseract import recognized_text
+
+    shown, looks = _shown_words(box.text)
+    read_words = list(map(recognized_text, words))
+    if set(shown).issuperset(read_words):
+        return words, []
+    result, corrected = list(words), []
+    read_looks = list(map(_look, read_words))
+    steps = difflib.SequenceMatcher(None, read_looks, looks, autojunk=False).get_opcodes()
+    for number, (kind, start, end, begin, stop) in enumerate(steps):
+        places, page_words = range(start, end), shown[begin:stop]
+        beside = sum(step[2] - step[1] for step in steps[max(0, number - 1):number + 2] if step[0] == "equal")
+        uneven = len(places) != len(page_words)
+        if kind == "equal":
+            if len(places) == 1 and len(read_looks[start]) < 4:
+                continue  # A single short word such as "a" can be another one of the text.
+        elif kind != "replace":
+            continue
+        elif uneven:
+            # The text goes on where the line ends, and the line can go on with something else,
+            # such as the caption of a picture. So start beside the words that agree.
+            if start == 0 and end < len(words):
+                places, page_words = places[::-1], page_words[::-1]
+            elif start == 0 or end < len(words):
+                continue
+        for index, page in zip(places, page_words):
+            read, look = read_words[index], _look(page)
+            if read == page:
+                continue
+            # "None)" that was read as "None" and ")" is for _spaced to join.
+            split = len(page) > len(read) and (
+                index > start and look.startswith(read_looks[index - 1])
+                or index + 1 < end and look.endswith(read_looks[index + 1])
+            )
+            if not split and _is_misread(
+                read, page, sure=spans[index] not in unsure,
+                first=index == 0, last=index == len(words) - 1, least=0.7 if uneven or beside < 2 else 0.5,
+            ):
+                # A number or a sign at the start of a line would begin a list.
+                result[index] = _literal(page) if index == 0 else _literal(f"x {page}")[2:]
+                corrected.append((page, read))
+            elif uneven:
+                break
+    return result, corrected
 
 
 def _spaced(words: list[str], spans: list[tuple[float, float]], box: DomTextOverlay, height: float) -> list[str]:
@@ -2354,10 +2484,11 @@ def stitch_markdown(
             )
 
         dom_assists.extend(assists)
-        markers.extend(
+        # One comment for all corrected words of a paragraph.
+        markers.extend(dict.fromkeys(
             f"<!-- dom-assist: tile={assist.tile_index}, line={assist.line}, reason={assist.reason} -->"
             for assist in assists
-        )
+        ))
         if overlay_index:
             lines, assists = _apply_dom_overlays(
                 lines,

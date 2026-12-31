@@ -145,14 +145,17 @@ versions of the same URL and can show the screenshot behind a passage.
 On web captures with Tesseract, each recognized word is matched with the page element
 drawn around it, which gives headings, lists, tables, code blocks and paragraphs. The text
 follows the order of the page. A paragraph is one line, however often the browser wrapped it,
-and a word the browser hyphenated is whole again; line breaks the page itself makes stay. The
-words themselves stay as Tesseract read them, mistakes included. Links and inline code stand
-at their words, footnote marks like [9] too, if what Tesseract read there agrees with the
-page. Inline code and footnote marks it misread are corrected from the page. A `dom-assist`
-comment names each heading, list, table and code block formed this way, and each such
-correction. A menu or bar that stays on screen while the page scrolls is written once. Text
-that doesn't fit the page's elements is left as it was read. Scanned PDFs and offline replay
-skip this step.
+and a word the browser hyphenated is whole again; line breaks the page itself makes stay.
+
+A misread word is replaced by the one the page has at that place, if they look alike, the
+words beside it agree, and Tesseract itself wasn't sure or lacked only an accent: `Leuchttiirme`
+becomes `Leuchttürme`. Other words stay as they were read. No word is added or left out, and
+the manifest lists each replacement with what was read (`dom_assists`, reason `word`). Links
+and inline code stand at their words, footnote marks like [9] too, if what Tesseract read
+there agrees with the page. A `dom-assist` comment names each heading, list, table and code
+block formed this way, and each paragraph with a correction. A menu or bar that stays on
+screen while the page scrolls is written once. Text that doesn't fit the page's elements is
+left as it was read. Scanned PDFs and offline replay skip this step.
 
 Code is different, because one wrong character breaks it. A line of code is written exactly
 as the page has it, spaces and tabs included, if the letters Tesseract read there agree with
