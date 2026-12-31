@@ -156,8 +156,10 @@ class _Candidate:
 
 def _read_markdown(store: Store, job_id: str, *, record: RunRecord | None = None) -> str:
     """Read at most one bounded source, using Store's artifact confinement."""
-    paths = store._paths_for_record(record) if record is not None else store._paths_for_job(job_id)
-    path = paths.markdown_path
+    path = (
+        store._markdown_path_for_record(record) if record is not None
+        else store._paths_for_job(job_id).markdown_path
+    )
     with path.open("rb") as source:
         content = source.read(MAX_MARKDOWN_BYTES + 1)
     if len(content) > MAX_MARKDOWN_BYTES:
@@ -638,23 +640,24 @@ async def retrieve(
     embedding_space: str | None = None,
     page: SearchPage | None = None,
 ) -> RetrievalResponse:
-    """Keep the Store IO permit until every cancelled scan has actually stopped."""
-    cancelled = threading.Event()
-    worker = asyncio.create_task(store._run_file_io(
-        partial(_retrieve, store, request, owner, query_vector, embedding_space, cancelled, page)
-    ))
-    try:
-        return await asyncio.shield(worker)
-    except asyncio.CancelledError:
-        cancelled.set()
-        worker.cancel()
-        while not worker.done():
-            try:
-                await asyncio.shield(worker)
-            except asyncio.CancelledError:
-                continue
-            except Exception:
-                break
-        if not worker.cancelled():
-            worker.exception()
-        raise
+    """Keep the Store permits until every cancelled scan has actually stopped."""
+    async with store._search_slots:
+        cancelled = threading.Event()
+        worker = asyncio.create_task(store._run_file_io(
+            partial(_retrieve, store, request, owner, query_vector, embedding_space, cancelled, page)
+        ))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            cancelled.set()
+            worker.cancel()
+            while not worker.done():
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not worker.cancelled():
+                worker.exception()
+            raise

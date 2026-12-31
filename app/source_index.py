@@ -131,7 +131,7 @@ def _identity(record: RunRecord) -> str:
 
 
 def _file_signature(store: Store, record: RunRecord) -> list[str | int]:
-    path = store._paths_for_record(record).markdown_path
+    path = store._markdown_path_for_record(record)
     info = path.stat()
     if not stat.S_ISREG(info.st_mode):
         raise OSError("Canonical Markdown is not a regular file")

@@ -687,6 +687,9 @@ class Store:
             expire_on_commit=False,
         )
         self._io_semaphore = asyncio.Semaphore(32)
+        # Searches mostly compute in Python, so more at once take just as long together. They
+        # would only keep everyone waiting who opens a capture.
+        self._search_slots = asyncio.Semaphore(4)
         self._active_task_sessions: dict[int, int] = {}
         self.session_sharing_violations: int = 0
         from app.source_index import ensure_source_index
@@ -4305,7 +4308,7 @@ class Store:
 
     async def asearch_markdown(self, **options: Any) -> dict[str, Any]:
         """Keep admission until a cancelled scan has actually stopped its worker."""
-        async with self._io_semaphore:
+        async with self._search_slots, self._io_semaphore:
             cancelled = threading.Event()
             task = asyncio.create_task(
                 asyncio.to_thread(self.search_markdown, **options, cancelled=cancelled)
@@ -4923,8 +4926,7 @@ class Store:
             raise KeyError(f"Run {job_id} not found")
         return self._paths_for_record(record)
 
-    def _paths_for_record(self, record: RunRecord) -> RunPaths:
-        """Confine an already scoped run without acquiring another DB connection."""
+    def _confined_root(self, record: RunRecord) -> tuple[RunPaths, Path]:
         owner = current_owner()
         if owner is not None and record.owner_key != owner:
             raise KeyError(f"Run {record.id} not found")
@@ -4932,6 +4934,18 @@ class Store:
         root = paths.root.resolve()
         if not root.is_relative_to(self.config.cache_root.resolve()):
             raise FileNotFoundError("Run root is outside configured cache")
+        return paths, root
+
+    def _markdown_path_for_record(self, record: RunRecord) -> Path:
+        """Like _paths_for_record for this one file, as a search asks for it in every capture."""
+        paths, root = self._confined_root(record)
+        if not paths.markdown_path.resolve().is_relative_to(root):
+            raise FileNotFoundError("Run artifact path escapes its root")
+        return paths.markdown_path
+
+    def _paths_for_record(self, record: RunRecord) -> RunPaths:
+        """Confine an already scoped run without acquiring another DB connection."""
+        paths, root = self._confined_root(record)
         for path in (
             paths.manifest_path,
             paths.markdown_path,

@@ -483,6 +483,48 @@ async def test_cancelled_scan_retains_io_slot_and_drains_worker(
     assert not store._io_semaphore.locked()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["ranked", "literal"])
+async def test_a_capture_opens_while_many_searches_run(
+    store: Store, monkeypatch: pytest.MonkeyPatch, target: str,
+) -> None:
+    _capture(store, "capture", "# Topic\nneedle\n")
+    release, running, most = threading.Event(), 0, 0
+    counting = threading.Lock()
+    module, name = (retrieval, "_retrieve") if target == "ranked" else (store, "search_markdown")
+    original = getattr(module, name)
+
+    def slow(*args, **kwargs):
+        nonlocal running, most
+        with counting:
+            running += 1
+            most = max(most, running)
+        assert release.wait(5)
+        with counting:
+            running -= 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, slow)
+    searches = [
+        asyncio.create_task(
+            _search(store, "needle", mode="lexical") if target == "ranked"
+            else store.asearch_markdown(query="needle", owner=None)
+        )
+        for _ in range(40)
+    ]
+    try:
+        await asyncio.sleep(0.2)
+        assert running == 4
+        assert "needle" in await asyncio.wait_for(store.aread_markdown("capture"), 2)
+        for search in searches[2:20]:
+            search.cancel()
+    finally:
+        release.set()
+    results = await asyncio.gather(*searches, return_exceptions=True)
+    assert [isinstance(result, asyncio.CancelledError) for result in results] == [2 <= n < 20 for n in range(40)]
+    assert most == 4 and not store._search_slots.locked()
+
+
 def test_fingerprint_distinguishes_model_dimension_endpoint_but_never_credentials() -> None:
     first = SimpleNamespace(
         model="model-a", base_url="https://user:secret@example.com/v1?api_key=secret",

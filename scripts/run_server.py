@@ -20,6 +20,11 @@ app = typer.Typer(
 _STOP_SECONDS_UVICORN = 3
 _STOP_SECONDS_GRANIAN = 8
 
+# Both would take uvloop if it is installed. It starts programs with fork(), which copies the
+# server's memory tables while nothing else runs: 140 ms at 1.5 GB, for every tile Tesseract
+# reads. Python's own loop takes 1 ms.
+_LOOP = "asyncio"
+
 
 def _env_str(key: str, default: str) -> str:
     return os.getenv(key, default)
@@ -106,6 +111,7 @@ def serve(  # type: ignore[no-untyped-def]
             reload=reload,
             workers=max(1, workers),
             log_level=log_level,
+            loop=_LOOP,
             timeout_graceful_shutdown=_STOP_SECONDS_UVICORN,
         )
         return
@@ -122,7 +128,7 @@ def serve(  # type: ignore[no-untyped-def]
         reload=reload,
         runtime_threads=max(1, granian_runtime_threads),
         log_level=_granian_log_level(log_level),
-        loop=Loops.auto,
+        loop=Loops(_LOOP),
         workers_kill_timeout=_STOP_SECONDS_GRANIAN,
     )
     granian_server.serve()
