@@ -79,9 +79,12 @@ cache identity for the next capture.
 Each PDF page becomes one PNG, in order, with no overlap. OCR reads those
 pixels. After Tesseract, the visible text of the PDF corrects misread words, if
 most of the line agrees with it; `dom_assists` in the manifest lists them, and
-`artifact/dom_overlay.json` has the lines of that text, their places, font size
-and whether they are bold (`tag` is `line`). The lines of a paragraph are then
-joined, also in scans; `artifact/ocr_layout.json` keeps them as they were read.
+`artifact/dom_overlay.json` has the lines of that text, their places, font size,
+whether they are bold, and the level of their bookmark in `heading` (`tag` is
+`line`). The bookmarks and fonts tell the headings; these have the exact words
+of the PDF, and the reason of such a correction is `heading`. The lines of a
+paragraph are then joined, also in scans, which have no headings;
+`artifact/ocr_layout.json` keeps them as they were read.
 The service retains the page images and the original document hash.
 The original PDF bytes are discarded. `/result.json` includes the final URL,
 `pdf_sha256`, `pdf_bytes`, `pdf_pages` and renderer information under

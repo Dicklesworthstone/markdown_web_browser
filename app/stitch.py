@@ -2668,6 +2668,32 @@ def _spaced(
 _JUMBLED = re.compile("[\u0600-\u0dff\u0f00-\u109f\u1780-\u17ff]")
 
 
+def _pdf_order(words: list[str]) -> str:
+    """Words of a PDF, with a sign that nothing looks like for those that can be in a wrong order."""
+    # Hebrew letters are in order, but not the signs and numbers beside them.
+    hebrew = any(unicodedata.bidirectional(letter) == "R" for word in words for letter in word)
+    return " ".join(
+        "\ufffd" if hebrew and not word.isalpha() or _JUMBLED.search(word) else word
+        for word in words
+    )
+
+
+def _pdf_text(row: _Piece) -> str | None:
+    """The text of the PDF for a line, None if it isn't the one that was read."""
+    from app.tesseract import recognized_text
+
+    if not row.block:
+        return None
+    read, own = recognized_text(row.text), _pdf_order(row.block.text.split())
+    first = read.partition(" ")[0]
+    # The number in front of a line can be a text of its own.
+    if "\ufffd" in own or _is_label(first) and first[:1] != own[:1]:
+        return None
+    # A bookmark has already told what the line says.
+    least = 0.6 if row.block.heading else 0.8
+    return own if _agree(*(_look(text.replace(" ", "")) for text in (read, own)), least) else None
+
+
 _BULLETS = "•◦▪▫■□●○‣⁃∙·➢➤✓✔❖"
 # What a line begins with if it is an item of its own. A dash or a [3] can also be in the text.
 _ITEM = re.compile(rf"[{_BULLETS}]|\(?(?:\d{{1,3}}|[a-zA-Z]|[ivx]{{1,4}})[.)]$")
@@ -2728,6 +2754,28 @@ def _labelled(numbers: list[int], rows: list[_Piece]) -> tuple[list[int], list[_
     )
 
 
+def _line_height(row: _Piece) -> float:
+    """The font size of a PDF's line, or of what was read if the PDF has no text there."""
+    return (row.block.font_size if row.block else 0) or row.bottom - row.top
+
+
+def _is_row(row: _Piece, numbered: bool) -> bool:
+    """Whether a line has gaps like a table, other than one whose ends are aligned.
+
+    The space after a number in front of it can be wide.
+    """
+    from app.tesseract import recognized_text, runs_on
+
+    ends = sorted(row.spans[1:] if numbered else row.spans)
+    gaps = sorted(after[0] - before[1] for before, after in pairwise(ends))
+    if not gaps:
+        return False
+    text, usual = recognized_text(row.text), gaps[len(gaps) // 2]
+    unspaced = runs_on(text[:1], text[-1:]) is not False
+    limit = (2.5 if unspaced else 1.6) * _line_height(row)
+    return gaps[-1] > max(limit, 3 * usual) or usual > 0.6 * limit
+
+
 def _goes_on(rows: list[_Piece]) -> list[bool]:
     """Whether each line of a PDF's page goes on with the paragraph of the line before it.
 
@@ -2741,14 +2789,11 @@ def _goes_on(rows: list[_Piece]) -> list[bool]:
     starts = [recognized_text(row.words[0]) for row in rows]
     sides = Counter(map(unicodedata.bidirectional, "".join(texts)))
     turned = sides["R"] + sides["AL"] > sides["L"]  # Its lines begin at the right.
-    places, heights, gaps = [], [], []
-    for start, row in zip(starts, rows, strict=True):
+    places, heights = [], list(map(_line_height, rows))
+    for row in rows:
         left, right = min(span[0] for span in row.spans), max(span[1] for span in row.spans)
         places.append((-right, -left) if turned else (left, right))
-        heights.append((row.block.font_size if row.block else 0) or row.bottom - row.top)
-        # The space after the number of an item can be wide.
-        ends = sorted(row.spans[1:] if _is_label(start) else row.spans)
-        gaps.append(sorted(after[0] - before[1] for before, after in pairwise(ends)))
+    in_table = [_is_row(row, _is_label(start)) for start, row in zip(starts, rows, strict=True)]
     usual_height = sorted(heights)[len(heights) // 2] if heights else 0
 
     def below(upper: int, lower: int) -> bool:
@@ -2764,14 +2809,6 @@ def _goes_on(rows: list[_Piece]) -> list[bool]:
         low, high = sorted((heights[one], heights[other]))
         # Tesseract's box of a line without tall letters is lower than others.
         return high <= (1.1 if known else 1.7) * low
-
-    def is_row(index: int) -> bool:
-        """Whether a line has gaps like a table, other than one whose ends are aligned."""
-        if not (wide := gaps[index]):
-            return False
-        unspaced = runs_on(texts[index][:1], texts[index][-1:]) is not False
-        limit, usual = (2.5 if unspaced else 1.6) * heights[index], wide[len(wide) // 2]
-        return wide[-1] > max(limit, 3 * usual) or usual > 0.6 * limit
 
     def full(block: list[int], right: float) -> bool:
         """Whether the first word of each next line wouldn't have fit in the line before it."""
@@ -2794,7 +2831,7 @@ def _goes_on(rows: list[_Piece]) -> list[bool]:
     result = [False] * len(rows)
     for index in range(1, len(rows)):
         last, height = index - 1, max(heights[index - 1], heights[index])
-        if not below(last, index) or not alike(last, index) or is_row(last) or is_row(index):
+        if not below(last, index) or not alike(last, index) or any(in_table[last : index + 1]):
             continue
         # The lines of this column around the two.
         first, end = last, index
@@ -2802,7 +2839,12 @@ def _goes_on(rows: list[_Piece]) -> list[bool]:
             first -= 1
         while end + 1 < len(rows) and end - index < 8 and below(end, end + 1):
             end += 1
-        near = [other for other in range(first, end + 1) if alike(other, index)]
+        near = [
+            other
+            for other in range(first, end + 1)
+            # Signs that were read in a drawing say nothing about the lines of the text.
+            if alike(other, index) and (rows[other].block or not rows[index].block)
+        ]
         pitches = {
             other: space
             for one, other in pairwise(near)
@@ -2869,27 +2911,283 @@ def _undivided(before: str, after: str, known: Counter[str]) -> str | None:
     return before if keep else before[:-1]
 
 
-def _pdf_page(numbers: list[int], rows: list[_Piece], known: Counter[str]) -> str:
+# "3.2 Attention", "A.1 Setup", "§ 107. Fair use", "IV. Results"
+_NUMBERED = re.compile(
+    r"(?:§\s*)?(\d{1,3}(?:\.\d{1,3})*|[A-Z](?:\.\d{1,3})*|[IVXL]{2,6}(?=[.)]))[.):]?\s+[^\W\d_]"
+)
+_CAPTION = re.compile(
+    r"(?i)(?:fig(?:ure|\.)?|table|abb(?:ildung|\.)?|tab(?:elle|\.)?|[図表图])\s*\d"
+)
+
+
+def _pdf_headings(pages: list[list[_Piece]], on: list[list[bool]]) -> list[list[int]]:
+    """The level of each line of a PDF that is a heading, 0 for the others.
+
+    The document's bookmarks name its headings. For what they leave out, and without them, the
+    fonts tell: a heading is short, in bold, large or capital letters, and has text below it. Its
+    number or the size of its letters tells the level. Nothing tells the headings of a scan.
+
+    `on` says which lines go on with the one before, and is corrected for the headings.
+    """
+    from app.tesseract import recognized_text
+
+    def style(row: _Piece) -> tuple[int, int]:
+        """Font size and 2 for bold, 1 for capital letters. (0, 0) if the PDF has no text there."""
+        if not (line := row.block):
+            return 0, 0
+        capitals = line.text.isupper() and sum(map(str.isalpha, line.text)) >= 4
+        return round(line.font_size), 2 if line.bold else int(capitals)
+
+    texts = [[recognized_text(row.text) for row in rows] for rows in pages]
+    letters: Counter[tuple[int, int]] = Counter()
+    for rows, written in zip(pages, texts, strict=True):
+        for row, text in zip(rows, written, strict=True):
+            letters[style(row)] += len(text)
+    del letters[0, 0]
+    levels = [[0] * len(rows) for rows in pages]
+    if not letters:
+        return levels
+    body = letters.most_common(1)[0][0]
+
+    def stands_out(kind: tuple[int, int]) -> bool:
+        # Headings are short, but one line can be a large part of a single page.
+        large = kind[0] >= 1.15 * body[0] and letters[kind] <= max(80, 0.05 * letters.total())
+        # Most letters of a heading in small capitals are smaller than the text.
+        return large or kind[1] > body[1] and kind[0] >= (0.85 if kind[1] == 2 else 0.75) * body[0]
+
+    places: dict[str, list[tuple[int, float]]] = {}
+    for page, rows in enumerate(pages):
+        for index, row in enumerate(rows):
+            if stands_out(style(row)) or row.block and row.block.heading:
+                texts[page][index] = _pdf_text(row) or texts[page][index]
+            for text in {texts[page][index], re.sub(r"\d+", "#", texts[page][index])}:
+                places.setdefault(text, []).append((page, row.middle))
+
+    def running(text: str, row: _Piece) -> bool:
+        """Whether a text is at the same height of other pages too, but for its page number."""
+        for known, least in ((text, 2), (re.sub(r"\d+", "#", text), max(3, 0.3 * len(pages)))):
+            height = row.bottom - row.top
+            alike = {page for page, middle in places[known] if abs(middle - row.middle) < height}
+            if len(alike) >= least:
+                return True
+        return False
+
+    def edges(row: _Piece) -> tuple[float, float]:
+        return min(span[0] for span in row.spans), max(span[1] for span in row.spans)
+
+    def near(rows: list[_Piece], upper: int, lower: int, most: float) -> bool:
+        (a, b), (c, d) = edges(rows[upper]), edges(rows[lower])
+        distance = rows[lower].middle - rows[upper].middle
+        return min(b, d) > max(a, c) and 0 < distance <= most * style(rows[upper])[0]
+
+    highest = 100  # of the numbered headings, only the differences between the levels count
+    marked = 0
+    for page, rows in enumerate(pages):
+        for index, row in enumerate(rows):
+            if row.block and row.block.heading:
+                levels[page][index] = highest + row.block.heading - 1
+                on[page][index] = bool(index and row.block.continued and levels[page][index - 1])
+                marked += not on[page][index]
+            elif index and levels[page][index - 1]:
+                on[page][index] = False
+            elif on[page][index] and stands_out(style(rows[index - 1])) > stands_out(style(row)):
+                # A heading can be as wide as the paragraph below it, but has more space there.
+                space, pitch = (
+                    rows[other].middle - rows[other - 1].middle
+                    if other < len(rows) and on[page][other]
+                    else 0
+                    for other in (index, index + 1)
+                )
+                if pitch and space > 1.15 * pitch:
+                    on[page][index] = False
+
+    # The paragraphs of each page: their first and last lines. The lines of a heading that
+    # don't look like those of a paragraph, as in a narrow column, belong together too.
+    parts: list[list[tuple[int, int]]] = []
+    for page, rows in enumerate(pages):
+        parts.append([])
+        for index, row in enumerate(rows):
+            if on[page][index] or (
+                index
+                and style(row) == style(rows[index - 1])
+                and stands_out(style(row))
+                and not levels[page][index]
+                and not levels[page][index - 1]
+                and not _NUMBERED.match(texts[page][index])
+                and near(rows, index - 1, index, 1.7)
+            ):
+                parts[page][-1] = (parts[page][-1][0], index)
+            else:
+                parts[page].append((index, index))
+
+    def title(page: int, part: tuple[int, int]) -> bool:
+        """Whether a part looks like a heading, apart from what is around it."""
+        first, last = part
+        rows, text = pages[page][first : last + 1], " ".join(texts[page][first : last + 1])
+        return (
+            len(rows) <= 4
+            and len(text) <= 200
+            and bool(re.search(r"[^\W\d_]{2}", text))
+            and len(set(map(style, rows))) == 1
+            and stands_out(style(rows[0]))
+            and not text[0].islower()
+            and not text.endswith((",", ";", ":"))
+            and not (text.endswith((".", "。")) and not _NUMBERED.match(text))
+            # Lines of a table of contents, names of sources, authors with a mark, and addresses.
+            and not re.search(r"(?:\. ?){4}|…|^\[.*\]$|[*∗†‡@]|\w[§¶]|://", text)
+            and not _CAPTION.match(text)
+            and not any(
+                _is_row(row, row is rows[0] and bool(_NUMBERED.match(text))) for row in rows
+            )
+            and _bullet(rows[0]) is None
+        )
+
+    def mark(page: int, part: tuple[int, int], level: int) -> None:
+        first, last = part
+        for index in range(first, last + 1):
+            levels[page][index] = level
+            on[page][index] = index > first
+        if last + 1 < len(on[page]):
+            on[page][last + 1] = False
+
+    def in_table(page: int, part: tuple[int, int]) -> bool:
+        """Whether a part is a cell, with others next to it or the row of a table right at it."""
+        rows, (first, last) = pages[page], part
+        size = style(rows[first])[0]
+        for upper, lower in ((first - 1, first), (last, last + 1)):
+            if 0 <= upper and lower < len(rows) and near(rows, upper, lower, 1.7):
+                if _is_row(rows[upper if lower == first else lower], False):
+                    return True
+        turned = unicodedata.bidirectional(texts[page][first][0]) in {"R", "AL"}
+        for index in range(first, last + 1):
+            (a, b), height = edges(rows[index]), rows[index].bottom - rows[index].top
+            for other, row in enumerate(rows):
+                if first <= other <= last or abs(row.middle - rows[index].middle) > height:
+                    continue
+                c, d = edges(row)
+                # The other columns of a page are farther away, and can also end in front of it.
+                if 0 < (a - d if turned else c - b) < (12 if stands_out(style(row)) else 4) * size:
+                    return True
+        return False
+
+    def followed(page: int, last: int) -> tuple[bool, bool]:
+        """Whether there is a paragraph below a line, and whether there is any text or heading."""
+        rows, below = pages[page], last + 1
+        if below >= len(rows) or not near(rows, last, below, 6):
+            return False, False
+        kind = style(rows[below])
+        if stands_out(kind):
+            return False, kind < style(rows[last]) or bool(_NUMBERED.match(texts[page][below]))
+        paragraph = below + 1 < len(rows) and on[page][below + 1]
+        return paragraph, paragraph or kind == body or levels[page][below] > 0
+
+    # The title is the largest text in the upper part of the first page.
+    lowest = max((row.bottom for row in pages[0]), default=0)
+    large = [
+        (style(pages[0][part[0]])[0], -part[0], part)
+        for part in parts[0]
+        if title(0, part) and pages[0][part[0]].middle < 0.6 * lowest
+    ]
+    heading = max(large)[2] if large and max(large)[0] >= 1.25 * body[0] else None
+    if heading:
+        mark(0, heading, 0)
+
+    known: dict[tuple[int, int], Counter[int]] = {}
+    found: list[tuple[int, tuple[int, int]]] = []
+    for page, rows in enumerate(pages):
+        for part in parts[page]:
+            first, last = part
+            kind, text = style(rows[first]), texts[page][first]
+            if level := levels[page][first]:
+                known.setdefault(kind, Counter())[level] += 1
+                continue
+            if not title(page, part) or running(text, rows[first]):
+                continue
+            if not page and heading and kind == style(rows[heading[0]]):
+                if abs(rows[first].middle - rows[heading[1]].middle) < 2 * kind[0]:
+                    continue  # Another line of the title, which has something beside it.
+            # The number can be a line of its own.
+            number = _NUMBERED.match(" ".join(texts[page][first : last + 1]))
+            if marked < 3 and number and (kind[1] == 2 or kind[1] and followed(page, last)[1]):
+                mark(page, part, level := highest + number[1].count("."))
+                known.setdefault(kind, Counter())[level] += 1
+            elif number or not in_table(page, part):
+                found.append((page, part))
+    if marked >= 3:
+        # Only what looks like most of the headings that the bookmarks name.
+        others = Counter(style(pages[page][part[0]]) for page, part in found)
+        known = {
+            kind: count for kind, count in known.items() if count.total() >= max(3, others[kind])
+        }
+    usual = {kind: count.most_common(1)[0][0] for kind, count in known.items()}
+    start = min(
+        (
+            (page, row)
+            for page, about in enumerate(levels)
+            for row, level in enumerate(about)
+            if level
+        ),
+        default=(0, 0),
+    )
+    # What is in front of the first section can look like a heading, as the names of the authors do.
+    later = Counter(style(pages[page][part[0]]) for page, part in found if (page, part[0]) > start)
+    least_size = 1.15 * style(pages[start[0]][start[1]])[0] if levels[start[0]] else 0
+    more = []
+    for page, part in reversed(found):
+        kind, below = style(pages[page][part[0]]), part[1] + 1
+        paragraph, something = followed(page, part[1])
+        # A larger line right above the first section can be that of a chapter.
+        chapter = kind[0] >= least_size and any(levels[page][below : below + 1])
+        in_front = (page, part[0]) < start and later[kind] < 3 and not chapter
+        if (in_front or kind[1] == 1) and not paragraph:
+            continue
+        if kind not in usual and (marked >= 3 or not something):
+            continue
+        mark(page, part, highest)
+        more.append((page, part, kind))
+    new = sorted({kind for *_, kind in more} - usual.keys())
+    top = max(usual, default=(0, 0))
+    for kind in [kind for kind in new if kind > top]:
+        above = bool(usual) and kind[0] >= 1.15 * max(usual)[0]
+        usual[kind] = min(usual.values(), default=highest) - above
+    for kind in reversed([kind for kind in new if kind < top]):
+        usual[kind] = max(level for other, level in usual.items() if other > kind) + 1
+    for page, part, kind in more:
+        mark(page, part, usual[kind])
+    least = min((level for page in levels for level in page if level), default=2)
+    levels = [[level and min(level - least + 2, 6) for level in page] for page in levels]
+    if heading:
+        for index in range(heading[0], heading[1] + 1):
+            levels[0][index] = 1
+    return levels
+
+
+def _pdf_page(
+    numbers: list[int], rows: list[_Piece], on: list[bool], levels: list[int], known: Counter[str]
+) -> str:
     """Write a page with its paragraphs as lines, and divided words whole."""
     from app.tesseract import recognized_text
 
     result: list[str] = []
     many = False  # the last paragraph has several lines
-    on = _goes_on(rows)
-    item = False
+    item, heading = False, 0
     for index, row in enumerate(rows):
         if not on[index]:
-            bullet, before_item = _bullet(row), item
+            before_item, before_heading, heading = item, heading, levels[index]
+            bullet = None if heading else _bullet(row)
             item = bullet is not None
             text = " ".join(row.words[bullet or 0 :])
             goes_on = index + 1 < len(rows) and on[index + 1]
             if result and (
                 before_item != item
+                or heading
+                or before_heading
                 or not item
                 and (many or goes_on or numbers[index] - numbers[index - 1] > 1)
             ):
                 result.append("")
-            result.append(f"- {text}".rstrip() if item else text)
+            mark = "- " if item else f"{'#' * heading} " if heading else ""
+            result.append(f"{mark}{text}".rstrip())
             many = False
             continue
         many = True
@@ -2915,19 +3213,10 @@ def read_pdf_text(
     That text can be gibberish, belong to something else on the page or have its letters in
     another order, so it counts only for a line that mostly agrees with it. Scans have none.
     """
-    from app.tesseract import recognized_text
+    from app.tesseract import _literal_markdown, recognized_text
 
     def letters(words: Iterable[str]) -> str:
         return "".join(map(_look, words))
-
-    def in_order(words: list[str]) -> str:
-        """The text, with a sign that nothing looks like for words that can be in a wrong order."""
-        # Hebrew letters are in order, but not the signs and numbers beside them.
-        hebrew = any(unicodedata.bidirectional(letter) == "R" for word in words for letter in word)
-        return " ".join(
-            "\ufffd" if hebrew and not word.isalpha() or _JUMBLED.search(word) else word
-            for word in words
-        )
 
     by_page: dict[float, list[DomTextOverlay]] = {}
     for line in lines:
@@ -2957,9 +3246,10 @@ def read_pdf_text(
             # The cells of a table are lines of their own.
             beside = sorted(
                 (
-                    (rect[0], line)
+                    (rect[0], line, away)
                     for rect, line in shown
-                    if abs(2 * row.middle - rect[1] - rect[3]) <= 1.4 * (rect[3] - rect[1])
+                    if (away := abs(2 * row.middle - rect[1] - rect[3]))
+                    <= 1.4 * (rect[3] - rect[1])
                     and 2 * (min(right, rect[2]) - max(left, rect[0]))
                     >= min(right - left, rect[2] - rect[0])
                 ),
@@ -2967,15 +3257,22 @@ def read_pdf_text(
             )
             if not beside:
                 continue
-            words = " ".join(line.text for _, line in beside).split()
+            words = " ".join(line.text for _, line, _ in beside).split()
+            named = [line for _, line, _ in beside if line.heading]
+            nearest = min(away for *_, away in beside) + 0.3 * (row.bottom - row.top)
             row.block = replace(
-                max((line for _, line in beside), key=lambda line: len(line.text)),
+                max(
+                    (line for _, line, away in beside if away <= nearest),
+                    key=lambda line: len(line.text),
+                ),
                 text=" ".join(words),
+                heading=named[0].heading if named else 0,
+                continued=all(line.continued for line in named),
             )
             read = list(map(recognized_text, row.words))
             if words == read or not _agree(letters(read), letters(words), 0.6):
                 continue
-            box = DomTextOverlay(in_order(words), "", "line")
+            box = DomTextOverlay(_pdf_order(words), "", "line")
             now, corrected = _correct_words(row.words, row.spans, box, unsure)
             # The first word keeps its place if _spaced puts words together.
             row.words = _spaced(now, row.spans, box, row.bottom - row.top)
@@ -2993,9 +3290,20 @@ def read_pdf_text(
             cut = bool(re.search(r"\w[-‐]$", text))
             known.update(words[divided : len(words) - cut])
             divided = cut
+    ready = [_labelled(*page) if page else ([], []) for page in pages]
+    on = [_goes_on(rows) for _, rows in ready]
+    levels = _pdf_headings([rows for _, rows in ready], on) if ready else []
+    for tile, (numbers, rows), about in zip(tiles, ready, levels, strict=True):
+        for number, row, level in zip(numbers, rows, about, strict=True):
+            # A heading is cited and looked up by its exact words, so its signs count too.
+            if level and (own := _pdf_text(row)):
+                now = _literal_markdown(own.encode())
+                if now != row.text:
+                    assists.append(DomAssistEntry(tile.index, number, "heading", now, row.text))
+                    row.words = now.split()
     return [
-        _pdf_page(*_labelled(*page), known) if page and page[1] else chunk
-        for chunk, page in zip(chunks, pages, strict=True)
+        _pdf_page(numbers, rows, joined, about, known) if rows else chunk
+        for chunk, (numbers, rows), joined, about in zip(chunks, ready, on, levels, strict=True)
     ], assists
 
 

@@ -649,7 +649,8 @@ async def test_a_pdf_corrects_what_was_misread(local, tmp_path, monkeypatch, see
             header = "level page_num block_num par_num line_num word_num left top width height conf text"
             print(*header.split(), sep="\\t")
             print(1, 1, 0, 0, 0, 0, 0, 0, width, height, -1, "", sep="\\t")
-            for line, words in enumerate(("The Iighthouse of Kie1 is 42 m high", "and very old"), 1):
+            lines = "The Iighthouse of Kie1 is 42 m high", "and very old", "2. Visitors"
+            for line, words in enumerate(lines, 1):
                 left = 64
                 for number, word in enumerate(words.split(), 1):
                     box = (left, 268 + 32 * line, 12 * len(word), 24)
@@ -658,7 +659,8 @@ async def test_a_pdf_corrects_what_was_misread(local, tmp_path, monkeypatch, see
                     print(5, 1, 1, 1, line, number, *box, sure, word, sep="\\t")
         """,
     )
-    data = written("The lighthouse of Kiel is 42 m high\nand very old", mode=0 if seen else 3)
+    words = "The lighthouse of Kiel is 42 m high\nand very old\n2 Visitors"
+    data = written(words, mode=0 if seen else 3, bold="2 Visitors")
     engine = replace(local, ocr=replace(local.ocr, tesseract_executable=binary))
     store, manager = _application(engine, tmp_path, monkeypatch)
     try:
@@ -682,6 +684,10 @@ async def test_a_pdf_corrects_what_was_misread(local, tmp_path, monkeypatch, see
             for job in (first, second):
                 text, manifest = store.read_markdown(job), store.read_manifest(job)
                 taken = [(a["original_text"], a["dom_text"]) for a in manifest["dom_assists"]]
+                contents = (await client.get(f"/jobs/{job}/toc")).json()["sections"]
+                assert [(entry["level"], entry["heading"]) for entry in contents] == (
+                    [(2, "2 Visitors")] if seen else []
+                )
                 # A sentence of two lines, and both of them as its evidence.
                 both = (await client.post(f"/jobs/{job}/cite", json={"span": "high and"})).json()
                 assert both["page_number"] == 1 and both["support"] == "ocr_line", both
@@ -691,10 +697,13 @@ async def test_a_pdf_corrects_what_was_misread(local, tmp_path, monkeypatch, see
                     assert not taken
                     continue
                 assert "The lighthouse of Kiel is 42 m high and very old" in text
-                assert taken == [("Iighthouse", "lighthouse"), ("Kie1", "Kiel")]
-                assert {(a["tile_index"], a["reason"]) for a in manifest["dom_assists"]} == {
-                    (0, "word")
-                }
+                corrected = [("Iighthouse", "lighthouse"), ("Kie1", "Kiel")]
+                assert taken == [*corrected, ("2\\. Visitors", "2 Visitors")]
+                assert [(a["tile_index"], a["reason"]) for a in manifest["dom_assists"]] == [
+                    (0, "word"),
+                    (0, "word"),
+                    (0, "heading"),
+                ]
                 assert not manifest["validation_failures"]
                 cite = (await client.post(f"/jobs/{job}/cite", json={"span": "of Kiel"})).json()
                 # This line of the page, in the pixels of its picture.

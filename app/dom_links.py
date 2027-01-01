@@ -90,6 +90,8 @@ class DomTextOverlay:
     # Of a line of a PDF: the size of its font in the pixels of the page's picture, 0 if unknown.
     font_size: float = 0
     bold: bool = False
+    heading: int = 0  # the level of the bookmark for it, 0 if it has none
+    continued: bool = False  # goes on with the heading of the line before it
 
 
 def extract_headings_from_html(html: bytes | str) -> Sequence[DomHeading]:
@@ -221,11 +223,9 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
             item.get(name) for name in ("code_left", "letter_width", "line_height", "language")
         )
         order, breaks, hyphenated = item.get("order"), item.get("breaks"), item.get("hyphenated")
-        numbers, target, before, size = (
-            item.get("numbers_until"),
-            item.get("resolved_href"),
-            item.get("before"),
-            item.get("font_size"),
+        numbers, target, before, size, heading = (
+            item.get(name)
+            for name in ("numbers_until", "resolved_href", "before", "font_size", "heading")
         )
         result.append(
             DomTextOverlay(
@@ -269,6 +269,8 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
                 hyphenated=tuple(map(str, hyphenated)) if isinstance(hyphenated, list) else None,
                 font_size=float(size) if isinstance(size, (int, float)) else 0,
                 bold=item.get("bold") is True,
+                heading=heading if type(heading) is int else 0,
+                continued=item.get("continued") is True,
             )
         )
     return result

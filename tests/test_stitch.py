@@ -966,7 +966,7 @@ _WIDE = "These lines are as wide as the others on this"
                 (50, 130, "They were built where ships had been lost and", "", 20),
                 (50, 160, "nobody wanted to see it again.", "", 20),
             ],
-            "The history of all lighthouses of the coast\n\n"
+            "## The history of all lighthouses of the coast\n\n"
             "They were built where ships had been lost and nobody wanted to see it again.",
             id="a title in larger letters",
         ),
@@ -1019,6 +1019,26 @@ _WIDE = "These lines are as wide as the others on this"
     ],
 )
 def test_lines_of_a_pdf_become_paragraphs(lines, expected) -> None:
+    result, _ = _read_pages(lines)
+    assert result == [expected]
+
+
+def _read_pages(*pages):
+    """What becomes of these pages: left end, top and text of each line, and what the PDF has."""
+    chunks, tiles, layouts, shown = [], [], [], []
+    for index, lines in enumerate(pages):
+        tile = _tile(index, 1000 * index, height=1000)
+        tile.scale = tile.scale_x = tile.scale_y = 1.0
+        rows, own = _page_rows(lines, tile.source_y_offset)
+        chunks.append("\n".join(row["text"] for row in rows))
+        tiles.append(tile)
+        layouts.append({"lines": rows})
+        shown += own
+    return read_pdf_text(chunks, tiles, layouts, overlays_from_dom_boxes(shown))
+
+
+def _page_rows(lines, offset):
+    names = ("font_size", "bold", "heading", "continued")
     rows, shown = [], []
     for left, top, text, *own in lines:
         words, wide = (text, 60) if isinstance(text, list) else (text.split(), 8)
@@ -1037,16 +1057,154 @@ def test_lines_of_a_pdf_become_paragraphs(lines, expected) -> None:
                 {
                     "tag": "line",
                     "text": own[0] or row["text"],
-                    "font_size": own[1] if len(own) > 1 else 20,
-                    "css_box": {"x": left, "y": top, "width": right - left, "height": 20},
-                    "viewport_y_offset": 0,
+                    "font_size": 20,
+                    **dict(zip(names, own[1:], strict=False)),
+                    "css_box": {
+                        "x": left,
+                        "y": offset + top,
+                        "width": right - left,
+                        "height": 20,
+                    },
+                    "viewport_y_offset": offset,
                 }
             )
-    tile = _tile(0, 0, height=600)
-    tile.scale = tile.scale_x = tile.scale_y = 1.0
-    chunk = "\n".join(row["text"] for row in rows)
-    result, _ = read_pdf_text([chunk], [tile], [{"lines": rows}], overlays_from_dom_boxes(shown))
-    assert result == [expected]
+    return rows, shown
+
+
+def _text(top: int, *lines: str) -> list[tuple]:
+    """A paragraph, which is _TEXT unless told otherwise."""
+    lines = lines or ("The tower has stood on the island for many", "years and is still in use.")
+    return [(50, top + 30 * number, line, "", 20) for number, line in enumerate(lines)]
+
+
+_TEXT = "The tower has stood on the island for many years and is still in use."
+
+
+@pytest.mark.parametrize(
+    ("pages", "expected"),
+    [
+        # Left end, top and text of each line, then the PDF's own text, font size, whether it is
+        # bold, the level of its bookmark and whether that goes on from the line before.
+        pytest.param(
+            [
+                [
+                    (50, 100, "The Lighthouse of Kiel", "", 40),
+                    (50, 180, "1 Where it is", "", 20, True),
+                    *_text(220),
+                    (50, 300, "1.1 The lsland", "1.1 The Island", 20, True),
+                    *_text(340),
+                    (50, 420, "Sources", "", 20, True),
+                    *_text(460),
+                ]
+            ],
+            f"# The Lighthouse of Kiel\n\n## 1 Where it is\n\n{_TEXT}\n\n### 1.1 The Island\n\n"
+            f"{_TEXT}\n\n## Sources\n\n{_TEXT}",
+            id="numbers and bold letters",
+        ),
+        pytest.param(
+            [
+                [
+                    (50, 100, "Foreword", "", 20, False, 1),
+                    *_text(140),
+                    (50, 220, "The tower in the", "", 20, False, 2),
+                    (50, 250, "old town", "", 20, False, 2, True),
+                    *_text(290),
+                    (50, 370, "Visitors", "", 20, False, 2),
+                    *_text(410),
+                    (50, 490, "Important", "", 20, True),
+                    *_text(530),
+                ]
+            ],
+            f"## Foreword\n\n{_TEXT}\n\n### The tower in the old town\n\n{_TEXT}\n\n"
+            f"### Visitors\n\n{_TEXT}\n\nImportant\n\n{_TEXT}",
+            id="bookmarks",
+        ),
+        pytest.param(
+            [
+                [
+                    (50, 100, "ABSTRACT", "", 16),
+                    *_text(140),
+                    (50, 220, "1 INTRODUCTION", "", 16),
+                    *_text(260),
+                    (50, 340, "1.1 RELATED WORK", "", 16),
+                    *_text(380),
+                    (50, 460, "NASA", "", 16),
+                    (50, 500, "1958", "", 20),
+                ]
+            ],
+            f"## ABSTRACT\n\n{_TEXT}\n\n## 1 INTRODUCTION\n\n{_TEXT}\n\n"
+            f"### 1.1 RELATED WORK\n\n{_TEXT}\n\nNASA\n1958",
+            id="small capitals",
+        ),
+        pytest.param(
+            [
+                [
+                    (50, 100, "II.", "", 24, True),
+                    (50, 130, "The Tower", "", 24, True),
+                    (50, 180, "Art 20", "", 20, True),
+                    *_text(220),
+                    (50, 300, "Art 21", "", 20, True),
+                    *_text(340),
+                ]
+            ],
+            f"## II. The Tower\n\n### Art 20\n\n{_TEXT}\n\n### Art 21\n\n{_TEXT}",
+            id="a number in a line of its own",
+        ),
+        pytest.param(
+            [
+                [
+                    (50, 20, "Annual Report 2026", "", 20, True),
+                    *_text(60),
+                    (50, 140, "Figure 1: The tower", "", 20, True),
+                    *_text(180),
+                    (50, 260, "The tower . . . . . . . . 4", "", 20, True),
+                    *_text(300),
+                    (50, 380, "Height", "", 20, True),
+                    (130, 380, "41 metres", "", 20),
+                    *_text(420),
+                    (50, 500, "Important:", "", 20, True),
+                    *_text(540),
+                ],
+                [(50, 20, "Annual Report 2026", "", 20, True), *_text(60)],
+            ],
+            f"Annual Report 2026\n\n{_TEXT}\n\nFigure 1: The tower\n\n{_TEXT}\n\n"
+            f"The tower . . . . . . . . 4\n\n{_TEXT}\n\nHeight\n41 metres\n\n{_TEXT}\n\n"
+            f"Important:\n\n{_TEXT}",
+            id="other bold lines",
+        ),
+        pytest.param(
+            [
+                [
+                    (50, 100, "1. The tower is old and nobody has painted it", "", 20, True),
+                    (50, 130, "for years. It is still in use.", "", 20),
+                    *_text(190),
+                    (50, 270, "Anna Berg*", "", 20, True),
+                    *_text(310),
+                ]
+            ],
+            "1. The tower is old and nobody has painted it for years. It is still in use.\n\n"
+            f"{_TEXT}\n\nAnna Berg*\n\n{_TEXT}",
+            id="bold words in an item and an author",
+        ),
+        pytest.param(
+            [
+                [
+                    (50, 100, "第一章 灯塔的历史", "", 20, True),
+                    *_text(140, "这座灯塔建于一八六四年，至今仍在使", "用，游客很多。"),
+                    (50, 220, "参观", "", 20, True),
+                    *_text(260, "除了暴风雨的日子以外，每天都向游客", "开放。"),
+                ]
+            ],
+            "## 第一章 灯塔的历史\n\n这座灯塔建于一八六四年，至今仍在使用，游客很多。\n\n"
+            "## 参观\n\n除了暴风雨的日子以外，每天都向游客开放。",
+            id="Chinese",
+        ),
+    ],
+)
+def test_headings_of_a_pdf(pages, expected) -> None:
+    result, assists = _read_pages(*pages)
+    assert result[0] == expected
+    assert all(assist.reason == "heading" for assist in assists)
 
 
 def test_inline_literal_heading_can_still_follow_the_dom_outline() -> None:

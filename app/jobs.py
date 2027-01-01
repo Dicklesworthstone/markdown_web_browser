@@ -5485,7 +5485,7 @@ def _build_cache_seed(
         payload["tesseract"] = {
             "executable": settings.ocr.tesseract_executable,
             "language": settings.ocr.tesseract_language,
-            "protocol": "tesseract-tsv-v6",
+            "protocol": "tesseract-tsv-v7",
         }
     elif not settings.ocr.remote_provider:
         payload["compatible_ocr_routes"] = compatible_ocr_cache_fingerprints(settings)

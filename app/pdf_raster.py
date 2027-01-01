@@ -17,6 +17,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
+from itertools import islice
 from typing import Any, NamedTuple
 
 from app.tiler import TileSlice, _PNG_ENCODE_ARGS, _require_pyvips, validate_tiles
@@ -31,6 +32,7 @@ MAX_PDF_LINKS = 1024
 _MAX_ANNOTATIONS_PER_PAGE = 4096
 _MAX_PAGE_LETTERS = 50_000
 _MAX_TEXT_BYTES = 16 * 1024 * 1024
+_MAX_BOOKMARKS = 4000
 _TEXT_PAGES = 20  # enough to tell the languages of a document
 _TEXT_LETTERS = 2000  # of each of these pages
 _TIMEOUT_SECONDS = 90  # without another page, so that a long document may take longer
@@ -67,6 +69,9 @@ class PdfLine(NamedTuple):
     size: float  # of the font of most of its letters, in pixels, 0 if unknown
     bold: bool
     drawn: bool  # False for what nobody sees, such as the text another program read in a scan
+    heading: int = 0  # the level of the bookmark for it, 1 is the highest, 0 if it has none
+    continued: bool = False  # goes on with the heading of the line before it
+    sideways: bool = False  # as the labels of many figures, where OCR reads only signs
 
 
 @dataclass
@@ -213,18 +218,21 @@ def _covered(page) -> set[int | None]:
 
 
 # Names of fonts, such as Arial-BoldMT, NimbusRomNo9L-Medi and CMBX12. Their weights are often wrong.
-_BOLD = re.compile(rb"bold|black|heavy|demi|medi$|cmbx|cmssbx", re.I)
+_BOLD = re.compile(
+    rb"(?i:bold|black|heavy|demi|medi$|cmbx|cmssbx)|-(?:X?Bd|Hv|Blk)(?![a-z])"  # "-BdIt"
+)
 
 
-def _style(thing, scale: float) -> tuple[float, bool, bool]:
-    """The font size of a text in pixels, whether it is bold, and whether it is drawn."""
+def _style(text, index: int, thing, scale: float) -> tuple[float, bool, bool, bool]:
+    """The font size of a letter in pixels, and whether it is bold, drawn and upright on a page."""
     import ctypes
 
     import pypdfium2.raw as raw
 
     size, matrix, name = ctypes.c_float(), raw.FS_MATRIX(), ctypes.create_string_buffer(256)
     pixels = 0.0
-    if raw.FPDFTextObj_GetFontSize(thing, size) and raw.FPDFPageObj_GetMatrix(thing, matrix):
+    # Unlike that of the text, the matrix of a letter tells the scale of the figure it is in.
+    if raw.FPDFTextObj_GetFontSize(thing, size) and raw.FPDFText_GetMatrix(text, index, matrix):
         pixels = size.value * math.hypot(matrix.c, matrix.d) * scale
     if font := raw.FPDFTextObj_GetFont(thing):
         raw.FPDFFont_GetBaseFontName(font, name, len(name))
@@ -232,10 +240,77 @@ def _style(thing, scale: float) -> tuple[float, bool, bool]:
         round(pixels, 1) if 0 < pixels < 1e5 else 0.0,
         bool(_BOLD.search(name.value)),
         raw.FPDFTextObj_GetTextRenderMode(thing) not in (3, 7),  # These leave no ink.
+        abs(matrix.b) <= abs(matrix.a),
     )
 
 
-def _page_lines(page, width: int, height: int, budget: int) -> bytes:
+def _bookmarks(document) -> dict[int, list[tuple[int, str, float | None]]]:
+    """The document's outline by page: the level of each entry, its title and where it points to."""
+    import pypdfium2.raw as raw
+    from pypdfium2 import PdfiumError
+
+    # Which number of these views is the upper end of what they show.
+    tops = {
+        raw.PDFDEST_VIEW_XYZ: 1,
+        raw.PDFDEST_VIEW_FITH: 0,
+        raw.PDFDEST_VIEW_FITBH: 0,
+        raw.PDFDEST_VIEW_FITR: 3,
+    }
+    pages: dict[int, list[tuple[int, str, float | None]]] = {}
+    with suppress(PdfiumError, UnicodeError):
+        for entry in islice(document.get_toc(), _MAX_BOOKMARKS):
+            if not (target := entry.get_dest()) or (index := target.get_index()) is None:
+                continue
+            view, place = target.get_view()
+            top = tops.get(view, len(place))
+            pages.setdefault(index, []).append(
+                (entry.level + 1, entry.get_title()[:300], place[top] if top < len(place) else None)
+            )
+    return pages
+
+
+_TITLE_NUMBER = re.compile(
+    r"\s*(?:(?i:appendix|chapter|section|part)\s+)?"
+    r"(?:\d+(?:\.\d+)*|[A-Z](?:\.\d+)*|[IVXLC]+)[.):]?\s+"
+)
+
+
+def _with_headings(lines: list[PdfLine], marks: list[tuple[int, str, int | None]]) -> list[PdfLine]:
+    """Mark the lines that bookmarks point to. A bookmark often leaves out the heading's number."""
+
+    def titles(text: str) -> set[str]:
+        number = _TITLE_NUMBER.match(text)
+        return {
+            "".join(filter(str.isalnum, part.casefold()))
+            for part in (text, text[number.end() :] if number else text)
+            if any(map(str.isalpha, part))
+        }
+
+    places: dict[str, set[tuple[int, int]]] = {}
+    for first in range(len(lines)):
+        text = ""
+        for last in range(first, min(first + 3, len(lines))):
+            text += f" {lines[last].text}"
+            if not lines[last].drawn or len(text) > 400:
+                break
+            for title in titles(text):
+                places.setdefault(title, set()).add((first, last))
+    for level, title, top in marks:
+        found = [place for name in titles(title) for place in places.get(name, ())]
+        if not found:
+            continue
+        first, last = min(
+            found,
+            key=lambda place: (0 if top is None else abs(lines[place[0]].top - top), place),
+        )
+        for index in range(first, last + 1):
+            lines[index] = lines[index]._replace(heading=level, continued=index > first)
+    return lines
+
+
+def _page_lines(
+    page, width: int, height: int, budget: int, marks: list[tuple[int, str, float | None]]
+) -> bytes:
     """The lines of a page's own text as JSON. They only help, so they may be missing."""
     import ctypes
 
@@ -247,9 +322,10 @@ def _page_lines(page, width: int, height: int, budget: int) -> bytes:
     lines: list[PdfLine] = []
     letters: list[str] = []
     box: list[float] = []
-    styles: dict[int | None, tuple[float, bool, bool]] = {}
-    fonts: Counter[tuple[float, bool]] = Counter()
+    styles: dict[int | None, tuple[float, bool, bool, bool]] = {}
+    fonts: Counter[tuple[float, bool, bool]] = Counter()
     drawn, scale = True, max(width, height) / max(page.get_size())
+    turned = page.get_rotation() in (90, 270)
 
     def finish() -> None:
         text = "".join(letters).strip()
@@ -259,10 +335,11 @@ def _page_lines(page, width: int, height: int, budget: int) -> bytes:
                 raw.FPDF_PageToDevice(page, 0, 0, width, height, 0, x, y, across, down)
                 corners.append((across.value, down.value))
             (a, b), (c, d) = corners  # A turned page has them the other way round.
-            size, bold = fonts.most_common(1)[0][0] if fonts else (0.0, False)
-            lines.append(
-                PdfLine(min(a, c), min(b, d), max(a, c), max(b, d), text, size, bold, drawn)
-            )
+            place = min(a, c), min(b, d), max(a, c), max(b, d)
+            size, _, sideways = fonts.most_common(1)[0][0] if fonts else (0.0, False, False)
+            # More than the first words of a paragraph.
+            bold = sum(fonts[kind] for kind in fonts if kind[1]) > 0.8 * fonts.total()
+            lines.append(PdfLine(*place, text, size, bold, drawn, sideways=sideways))
         letters.clear()
         box.clear()
         fonts.clear()
@@ -281,12 +358,12 @@ def _page_lines(page, width: int, height: int, budget: int) -> bytes:
                     if thing := raw.FPDFText_GetTextObject(text, index):
                         place = _address(thing)
                         if place not in styles:
-                            styles[place] = _style(thing, scale)
-                        size, bold, inked = styles[place]
+                            styles[place] = _style(text, index, thing, scale)
+                        size, bold, inked, upright = styles[place]
                         if (inked and place not in covered) != drawn:
                             finish()
                             drawn = not drawn
-                        fonts[size, bold] += 1
+                        fonts[size, bold, upright == turned] += 1
                     box[:] = (
                         min(left, box[0] if box else left),
                         max(right, box[1] if box else right),
@@ -299,7 +376,12 @@ def _page_lines(page, width: int, height: int, budget: int) -> bytes:
             finish()
     except PdfiumError:
         return b""
-    result = json.dumps(lines).encode("ascii")
+    tops: list[tuple[int, str, int | None]] = []
+    for level, title, top in marks:
+        if top is not None:
+            raw.FPDF_PageToDevice(page, 0, 0, width, height, 0, 0, top, across, down)
+        tops.append((level, title, None if top is None else down.value))
+    result = json.dumps(_with_headings(lines, tops) if tops else lines).encode("ascii")
     return result if len(result) <= budget else b""
 
 
@@ -333,6 +415,7 @@ def _worker(long_side_px: int, include_links: bool) -> int:
             if len(document) > MAX_PDF_PAGES:
                 return 4
             output.write(_COUNT.pack(len(document), _language(document)))
+            marks = _bookmarks(document)
             # PDFium draws one page at a time, while the pictures of earlier ones are compressed.
             encoders = ThreadPoolExecutor(_ENCODERS)
             waiting: deque[tuple[Any, Future[bytes], list[bytes], bytes]] = deque()
@@ -379,7 +462,7 @@ def _worker(long_side_px: int, include_links: bool) -> int:
                     links = (
                         _page_links(document, page, link_count, link_budget) if link_count else []
                     )
-                    text = _page_lines(page, w, h, text_budget)
+                    text = _page_lines(page, w, h, text_budget, marks.get(index, []))
                 link_count -= len(links)
                 link_budget -= sum(map(len, links))
                 text_budget -= len(text)
@@ -406,7 +489,9 @@ def _lines(data: bytes) -> list[PdfLine]:
         all(type(place) is int and abs(place) < 2**31 for place in line[:4])
         and type(line.size) is float
         and 0 <= line.size < 1e5
-        and type(line.bold) is type(line.drawn) is bool
+        and type(line.heading) is int
+        and 0 <= line.heading <= 15
+        and {*map(type, (line.bold, line.drawn, line.continued, line.sideways))} == {bool}
         for line in lines
     ):
         raise PdfRasterError("Invalid PDF text")

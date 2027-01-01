@@ -66,6 +66,7 @@ def written(
     mode: int = 0,
     picture: float = 0,
     font: bytes = b"Helvetica",
+    bold: str = "",
 ) -> bytes:
     """A document with these lines on its pages, and a picture over that share of their height."""
     raw, output = pdfium.raw, io.BytesIO()
@@ -77,7 +78,8 @@ def written(
         for text in pages:
             with closing(doc.new_page(600, 800)) as page:
                 for number, words in enumerate(text.split("\n")):
-                    line = raw.FPDFPageObj_NewTextObj(doc, font, 8)
+                    face = b"Helvetica-Bold" if words == bold else font
+                    line = raw.FPDFPageObj_NewTextObj(doc, face, 8)
                     assert raw.FPDFText_SetText(line, wide(words))
                     assert raw.FPDFTextObj_SetTextRenderMode(line, mode)
                     raw.FPDFPageObj_Transform(line, 1, 0, 0, 1, 20, 700 - 10 * number)
@@ -143,6 +145,7 @@ async def test_lines_and_their_places_in_the_picture():
     [turned] = await _lines(written("Die Leucht", turned=90))
     assert turned.top in (20, 21) and 698 <= turned.left < turned.right <= 710
     assert turned.size == 8
+    assert turned.sideways and not first.sideways and not large.sideways
 
 
 @pytest.mark.parametrize(
@@ -172,15 +175,67 @@ async def test_text_that_nobody_sees_is_marked(changes, drawn):
         b'[[1, 2, 3, 4.5, "a", 8.0, false, true]]',
         b'[[1, 2, 3, 99999999999, "a", 8.0, false, true]]',
         b'[[1, 2, 3, 4, "\\ud800", 8.0, false, true]]',
+        b'[[1, 2, 3, 4, "a", 8.0, false, true, -1, false]]',
+        b'[[1, 2, 3, 4, "a", 8.0, false, true, 1, 0]]',
+        b'[[1, 2, 3, 4, "a", 8.0, false, true, 1, false, "no"]]',
         b"[" * 100_000,
     ],
 )
 def test_lines_of_a_broken_process_are_refused(data):
     with pytest.raises(PdfRasterError, match="Invalid PDF text"):
         pdf_raster._lines(data)
-    assert pdf_raster._lines(b'[[1, 2, 3, 4, "a", 8.0, false, true]]') == [
-        (1, 2, 3, 4, "a", 8.0, False, True)
+    assert pdf_raster._lines(b'[[1, 2, 3, 4, "a", 8.0, false, true, 2, false]]') == [
+        (1, 2, 3, 4, "a", 8.0, False, True, 2, False, False)
     ]
+
+
+def _pdf(*objects: str) -> bytes:
+    """A document from its objects, the first of which is its catalog."""
+    data, places = b"%PDF-1.7\n", []
+    for number, text in enumerate(objects, 1):
+        places.append(len(data))
+        data += f"{number} 0 obj\n{text}\nendobj\n".encode("latin-1")
+    table = "".join(f"{place:010} 00000 n \n" for place in places)
+    size = f"0 {len(objects) + 1}"
+    end = f"xref\n{size}\n0000000000 65535 f \n{table}trailer\n<</Root 1 0 R/Size {size[2:]}>>\n"
+    return data + f"{end}startxref\n{len(data)}\n%%EOF".encode()
+
+
+def _stream(text: str, entries: str = "") -> str:
+    return f"<<{entries}/Length {len(text)}>>\nstream\n{text}\nendstream"
+
+
+async def test_bookmarks_and_the_scale_of_a_figure():
+    lines = ["The Tower", "1 The Tower", "It is old.", "A very long", "heading", "See The Tower"]
+    written_ = "BT /F 8 Tf 20 700 Td 10 TL " + " ".join(f"({line}) Tj T*" for line in lines)
+    fonts = "/Resources<</Font<</F 5 0 R>>/XObject<</X 6 0 R>>>>"
+    data = _pdf(
+        "<</Type/Catalog/Pages 2 0 R/Outlines 7 0 R>>",
+        "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+        f"<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Contents 4 0 R{fonts}>>",
+        _stream(f"{written_} ET q .5 0 0 .5 20 400 cm /X Do Q"),
+        "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+        _stream(
+            "BT /F 16 Tf (In a figure) Tj ET",
+            f"/Type/XObject/Subtype/Form/BBox[0 0 600 800]{fonts.replace('/XObject<</X 6 0 R>>', '')}",
+        ),
+        "<</First 8 0 R/Last 8 0 R/Count 3>>",
+        # It points to the second of two lines that could be meant.
+        "<</Title(The Tower)/Parent 7 0 R/First 9 0 R/Last 10 0 R/Count 2/Dest[3 0 R/XYZ 0 698 0]>>",
+        "<</Title(A very long heading)/Parent 8 0 R/Next 10 0 R/Dest[3 0 R/Fit]>>",
+        "<</Title(Something else)/Parent 8 0 R/Prev 9 0 R/Dest[3 0 R/Fit]>>",
+    )
+    found = {line.text: line for line in await _lines(data)}
+    assert [(text, line.heading, line.continued) for text, line in found.items()] == [
+        ("The Tower", 0, False),
+        ("1 The Tower", 1, False),
+        ("It is old.", 0, False),
+        ("A very long", 2, False),
+        ("heading", 2, True),
+        ("See The Tower", 0, False),
+        ("In a figure", 0, False),
+    ]
+    assert {line.size for line in found.values()} == {8}
 
 
 async def test_a_long_document_may_take_longer_than_a_page(tmp_path, monkeypatch):

@@ -559,6 +559,8 @@ async def capture_pdf(
                 "text": line.text,
                 "font_size": line.size,
                 "bold": line.bold,
+                "heading": line.heading,
+                "continued": line.continued,
                 "href": None,
                 "css_box": {
                     "x": line.left,
@@ -570,6 +572,6 @@ async def capture_pdf(
             }
             for tile, page in zip(tiles, text.pages, strict=True)
             for line in page
-            if line.drawn
+            if line.drawn and not line.sideways
         ],
     )
