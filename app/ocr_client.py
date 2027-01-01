@@ -1733,7 +1733,7 @@ class EarlyReader:
                 self._readings[digest] = asyncio.create_task(self._read(digest, png))
 
     async def _read(self, digest: str, png: bytes) -> tuple[TesseractResult, int]:
-        from app.tesseract import language_for_page, probe_identity, recognize_tile
+        from app.tesseract import language_for_page, probe_identity, recognize_tile, scripts_of
 
         async with self._turns, async_capacity_slot(self._capacity) as slot:
             self._begun.add(digest)
@@ -1741,7 +1741,7 @@ class EarlyReader:
                 ocr = self._ocr
                 if not self._recognizer:
                     language, _ = await language_for_page(
-                        *self._page,
+                        scripts_of(*self._page),
                         configured=ocr.tesseract_language,
                         executable=ocr.tesseract_executable,
                         timeout_seconds=min(ocr.tesseract_timeout_seconds, 5),

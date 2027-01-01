@@ -313,8 +313,9 @@ install_tesseract() {
 }
 
 # Tesseract reads each page in the languages its text needs, if they are installed. Without
-# them, other scripts come back as Latin gibberish. English comes with Tesseract.
-OCR_LANGUAGES="ara chi_sim chi_tra deu ell fra heb hin ita jpn kor nld pol por rus spa tha tur ukr vie"
+# them, other scripts come back as Latin gibberish. English comes with Tesseract. With "osd" it
+# recognizes the script of a scan.
+OCR_LANGUAGES="ara chi_sim chi_tra deu ell fra heb hin ita jpn kor nld osd pol por rus spa tha tur ukr vie"
 
 # Print the languages of this list that Tesseract doesn't have yet.
 missing_ocr_languages() {
@@ -334,6 +335,7 @@ install_ocr_languages() {
     for language in $(missing_ocr_languages); do
         # Debian's package names have no underscores.
         [ "$prefix" = tesseract-ocr- ] && language="${language//_/-}"
+        [ "$prefix$language" = tesseract-langpack-osd ] && packages+=(tesseract-osd) && continue
         packages+=("$prefix$language")
     done
     [ "${#packages[@]}" -gt 0 ] || return 0

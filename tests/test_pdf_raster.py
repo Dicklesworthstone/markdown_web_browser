@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import io
 from contextlib import closing
 
@@ -11,7 +12,7 @@ import pytest
 import pyvips
 
 from app import pdf_raster
-from app.pdf_raster import PdfRasterError, render_pdf
+from app.pdf_raster import PdfRasterError, PdfText, render_pdf
 from app.tiler import validate_tiles
 
 
@@ -54,6 +55,48 @@ def _document(
                         _add_link(page, href)
         doc.save(output)
     return output.getvalue()
+
+
+def written(*pages: str, language: str = "") -> bytes:
+    """A document with one line of text on each page."""
+    raw, output = pdfium.raw, io.BytesIO()
+
+    def wide(text):
+        return (ctypes.c_ushort * (len(text) + 1))(*map(ord, text), 0)
+
+    with pdfium.PdfDocument.new() as doc:
+        for text in pages:
+            with closing(doc.new_page(600, 800)) as page:
+                line = raw.FPDFPageObj_NewTextObj(doc, b"Helvetica", 8)
+                assert raw.FPDFText_SetText(line, wide(text))
+                raw.FPDFPageObj_Transform(line, 1, 0, 0, 1, 20, 700)
+                page.insert_obj(pdfium.PdfObject(line))
+                page.gen_content()
+        if language:
+            assert raw.FPDFCatalog_SetLanguage(doc, wide(language))
+        doc.save(output)
+    return output.getvalue()
+
+
+async def test_text_and_language_of_a_document():
+    text = PdfText()
+    plain = written("Die Türme am Meer", "x" * 3000, language="de-DE")
+    tiles = await render_pdf(plain, long_side_px=320, text=text)
+    assert text == PdfText("de-DE", ["Die Türme am Meer", "x" * 2000])
+    assert await render_pdf(plain, long_side_px=320) == tiles
+    # A scan has neither, and an absurd language is none.
+    text = PdfText()
+    await render_pdf(_document(), long_side_px=320, text=text)
+    assert text == PdfText("", ["", ""])
+    text = PdfText()
+    await render_pdf(written("a", language="x" * 99), long_side_px=320, text=text)
+    assert text == PdfText("", ["a"])
+
+
+async def test_twenty_pages_are_enough_to_tell_the_language():
+    text = PdfText()
+    await render_pdf(written(*["Meer"] * 41), long_side_px=64, text=text)
+    assert [index for index, page in enumerate(text.pages) if page] == list(range(0, 41, 3))
 
 
 async def test_real_pdf_pixels_rotation_offsets_and_progress():

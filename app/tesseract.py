@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
@@ -246,7 +246,7 @@ def validate_language(language: str) -> str:
 
 # The scripts besides Latin that Tesseract can read, and its languages for each. Where a page doesn't
 # name its language, or that one isn't installed, the first installed one of its script reads it.
-_SCRIPT_LANGUAGES: dict[str, Sequence[str]] = {
+SCRIPT_LANGUAGES: dict[str, Sequence[str]] = {
     "Cyrillic": "rus ukr bul srp bel mkd kaz kir mon tgk tat uzb_cyrl".split(),
     "Greek": ["ell"],
     "Arabic": "ara fas urd pus uig snd kur_ara".split(),
@@ -292,7 +292,53 @@ _PAGE_LANGUAGES = {
         "ur:urd uz:uzb vi:vie yi:yid yo:yor"
     ).split()
 }
+_NOT_LATIN = frozenset(name for names in SCRIPT_LANGUAGES.values() for name in names)
+# Some of the commonest words of a language. PDFs seldom say what they are written in, and many say
+# English because the program that made them does.
+_COMMON_WORDS: dict[str, Sequence[str]] = {
+    row.partition(" ")[0]: row.split()[1:]
+    for row in (
+        "eng the of and to is that for with are was this from",
+        "deu der die und das ist nicht den von mit ein auf dem",
+        "fra les des est une dans qui pour sur pas avec sont aux",
+        "spa el los las del una por con para se su como es",
+        "por os do da uma não para com em dos que as ao",
+        "ita il di che della per una sono con gli nel dei non",
+        "nld het een van de dat zijn voor niet met op aan en",
+        "swe och att det som är för på av inte ett den med",
+        "dan og af det er at på til ikke en der som blev",
+        "nor og av det er på til ikke en som ble har fra",
+        "isl og að er var sem til við ekki hann það um frá",
+        "fin ja on ei se että oli myös kun hän sekä mutta ovat",
+        "pol na się nie jest do że przez oraz jako od są jak",
+        "ces je se na že jsou nebo ve pro byl jako také které",
+        "slk je sa na že sú alebo vo pre bol ako tiež ktoré",
+        "slv je in se da so za ki ali tudi bil pri kot",
+        "hrv je se da su za na koji od kao nije bio ili",
+        "hun az egy hogy nem és is volt ez meg vagy csak mint",
+        "ron și în este cu pentru din care nu sunt sau pe prin",
+        "tur ve bir bu için ile olarak da de olan çok gibi en",
+        "vie và của là các có được trong cho một không người với",
+        "ind yang dan di dengan untuk dari ini pada adalah tidak dalam itu",
+        "cat els amb és per les una dels que del són va com",
+        "est ja on ei ka et see oli mis kui ning või aga",
+        "lav un ir ar no kas par ka tika bija uz arī vai",
+        "lit ir yra kad iš su tai buvo kaip bei arba nuo jis",
+        "rus и не на что это как был для или также его при",
+        "ukr і не на що це як був для або також його та",
+        "bul и не на че това като беше за или също от се",
+        "srp и је се да су за на који од као није или",
+        "bel і не на што гэта як быў для або таксама яго ад",
+        "ara في من على إلى أن التي عن هذا مع كان أو ما",
+        "fas در به از که این را با است آن یک برای شد",
+        "urd کے کی میں ہے اور سے کا کو نے پر یہ تھا",
+    )
+}
 _LEAST_SHARE = 0.1  # of a page's letters, for a script to count
+# Of 100, for a text to be read in the right language. On our test PDFs Chinese that was read right
+# had 48 or more, and pages all in a script that Tesseract wasn't told to read had 41 or less.
+LEAST_CERTAINTY = 42
+Script = tuple[str, float, str]  # its name, its share of the letters, the language to read it with
 
 
 def _only_in(character: str, encoding: str, other: str) -> bool:
@@ -305,10 +351,32 @@ def _only_in(character: str, encoding: str, other: str) -> bool:
     return has(encoding) and not has(other)
 
 
-def _scripts(text: str, declared: str | None) -> list[tuple[str, float, Sequence[str]]]:
-    """The scripts of a text, the most frequent first: name, share and the languages that read it.
+def _languages(words: Counter[str], script: str, share: float, own: str) -> list[str]:
+    """What to read a script with: the language its words belong to, and the one the page says."""
+    known = SCRIPT_LANGUAGES.get(script, [])
+    if script == "Latin":
+        own = "" if own in _NOT_LATIN else own
+        counts = {name: 0 for name in _COMMON_WORDS if name not in _NOT_LATIN}
+    else:
+        own = own if own in known else ""
+        counts = {name: 0 for name in _COMMON_WORDS if name in known}
+    for name in counts:
+        counts[name] = sum(words[word] for word in _COMMON_WORDS[name])
+    found = max(counts, key=lambda name: counts[name], default="")
+    if (
+        not found
+        or counts[found] < max(5, 0.04 * share * words.total())
+        # Danish and Norwegian share most of them. Of other languages they say nothing.
+        or (own and counts.get(own, counts[found]) >= 0.8 * counts[found])
+    ):
+        found = ""
+    return [name for name in dict.fromkeys((found, own)) if name] or list(known[:1])
 
-    The language the page says it is in comes first, if it is written in that script.
+
+def scripts_of(text: str, declared: str | None) -> list[Script]:
+    """The scripts a text is written in, the most frequent first, and the languages that read them.
+
+    Latin letters are only among them if the text or the page tells their language.
     """
     letters: Counter[str] = Counter()
     chinese: Counter[str] = Counter()
@@ -335,41 +403,32 @@ def _scripts(text: str, declared: str | None) -> list[tuple[str, float, Sequence
         letters["Simplified Chinese"] = characters - older
 
     own = _PAGE_LANGUAGES.get(re.split("[-_]", (declared or "").strip().casefold())[0], "")
-    result: list[tuple[str, float, Sequence[str]]] = []
+    words = Counter(re.findall(r"[^\W\d_]+", text.casefold()))
+    result: list[Script] = []
     for script, count in letters.most_common():
         if count < _LEAST_SHARE * letters.total() or not count:
             break
-        languages = _SCRIPT_LANGUAGES.get(script, [])
-        if own in languages:
-            languages = [own, *(name for name in languages if name != own)]
-        elif (
-            script == "Latin" and own and not any(own in row for row in _SCRIPT_LANGUAGES.values())
-        ):
-            languages = [own]
-        if languages:
-            result.append((script, count / letters.total(), languages))
+        share = count / letters.total()
+        result.extend((script, share, name) for name in _languages(words, script, share, own))
     return result
 
 
 async def language_for_page(
-    text: str,
-    declared: str | None,
+    scripts: Sequence[Script],
     *,
     configured: str,
     executable: str,
     timeout_seconds: float = 5,
     inherited_fds: tuple[int, ...] = (),
-) -> tuple[str, list[tuple[str, float, str]]]:
-    """Choose installed languages for a page from its own text and the language it says it is in.
+) -> tuple[str, list[Script]]:
+    """Choose installed languages for a page by the scripts of its text.
 
-    The configured ones are always among them. Also return the scripts none of them reads: name,
-    share of the letters and the language to install. English reads other languages in Latin letters
-    with wrong accents, so these aren't among those.
+    The configured ones are always among them. Also return the scripts none of them reads, with the
+    language to install. For Latin letters that is one English reads with wrong accents.
     """
     validate_language(configured)
     names = configured.split("+")
-    scripts = _scripts(text, declared)
-    if all(languages[0] in names for _, _, languages in scripts):
+    if all(language in names for _, _, language in scripts):
         return configured, []
     binary = _resolve(executable, timeout_seconds)
     try:
@@ -380,12 +439,14 @@ async def language_for_page(
     except (OSError, ValueError):
         raise TesseractError("Tesseract installation could not be verified") from None
     chosen, unreadable = [], []
-    for script, share, languages in scripts:
-        order = [languages[0], *(name for name in names if name in languages), *languages]
-        if found := next((name for name in order if name in installed), None):
+    for script, share, language in scripts:
+        others = SCRIPT_LANGUAGES.get(script, [])
+        order = [language, *(name for name in names if name in others), *others]
+        found = next((name for name in order if name in installed), None)
+        if found is None:
+            unreadable.append((script, share, language))
+        elif found not in names:
             chosen.append(found)
-        elif script != "Latin":
-            unreadable.append((script, share, languages[0]))
     return validate_language("+".join(list(dict.fromkeys([*chosen, *names]))[:8])), unreadable
 
 
@@ -1034,6 +1095,62 @@ def _add_brackets(
     return result
 
 
+def _png_size(png: bytes) -> tuple[int, int]:
+    """Width and height. Tesseract would also take a list of local files where it expects a picture."""
+    if (
+        not isinstance(png, bytes)
+        or not 24 <= len(png) <= 128 * 1024 * 1024
+        or not png.startswith(_PNG_PREFIX)
+    ):
+        raise TesseractError("Tesseract requires a PNG tile")
+    width, height = struct.unpack_from("!II", png, 16)
+    if not 1 <= min(width, height) <= max(width, height) <= 4096:
+        raise TesseractError("Tesseract tile dimensions exceed the supported range")
+    return width, height
+
+
+async def guess_script(
+    png: bytes, *, executable: str, timeout_seconds: float, inherited_fds: tuple[int, ...] = ()
+) -> tuple[float, list[str]]:
+    """How sure Tesseract is of a picture's script, and its name in this module.
+
+    It fails if there is too little text or its language data "osd" is missing.
+    """
+    _png_size(png)
+    binary = _resolve(executable, timeout_seconds)
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            args = ("stdin", "stdout", "--psm", "0", "-l", "osd", "--dpi", "150")
+            output = (await _command(binary, args, inherited_fds, png)).decode("utf-8")
+    except TimeoutError:
+        raise TesseractError("Tesseract script detection timed out") from None
+    except (OSError, ValueError):
+        raise TesseractError("Tesseract script detection failed") from None
+    script = re.search(r"^Script: (\w+)$", output, re.M)
+    sure = re.search(r"^Script confidence: (\d+\.\d+)$", output, re.M)
+    if not script or not sure:
+        raise TesseractError("Tesseract did not recognize a script")
+    alike = {
+        "Han": ["Simplified Chinese", "Traditional Chinese"],
+        "Hangul": ["Korean"],
+        "Hiragana": ["Japanese"],
+        "Katakana": ["Japanese"],
+    }
+    return float(sure[1]), alike.get(script[1], [script[1]])
+
+
+def certainty(layouts: Iterable[dict[str, Any] | None]) -> float:
+    """How sure Tesseract was of the words it read, 0 to 100, long ones counting more.
+
+    See LEAST_CERTAINTY. Without enough words to tell, it is 100.
+    """
+    lines = [line for layout in layouts if layout for line in layout["lines"]]
+    words = [word[1:] for line in lines for word in line.get("words", []) if len(word) == 3]
+    if len(words) < 20:
+        return 100.0
+    return sum(width * sure for width, sure in words) / sum(width for width, _ in words)
+
+
 @overload
 async def recognize_tile(
     png: bytes,
@@ -1069,16 +1186,7 @@ async def recognize_tile(
 ) -> str | TesseractResult:
     """Read a single bounded tile through stdin. Blank pages legitimately yield no text."""
     validate_language(language)
-    # Tesseract accepts text lists of local filenames as well as image bytes.
-    if (
-        not isinstance(png, bytes)
-        or not 24 <= len(png) <= 128 * 1024 * 1024
-        or not png.startswith(_PNG_PREFIX)
-    ):
-        raise TesseractError("Tesseract requires a PNG tile")
-    width, height = struct.unpack_from("!II", png, 16)
-    if not 1 <= min(width, height) <= max(width, height) <= 4096:
-        raise TesseractError("Tesseract tile dimensions exceed the supported range")
+    width, height = _png_size(png)
     binary, loop = _resolve(executable, timeout_seconds), asyncio.get_running_loop()
     try:
         async with asyncio.timeout(timeout_seconds):

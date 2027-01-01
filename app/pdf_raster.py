@@ -11,6 +11,7 @@ import struct
 import sys
 from collections.abc import Callable
 from contextlib import closing, suppress
+from dataclasses import dataclass, field
 
 from app.tiler import TileSlice, _PNG_ENCODE_ARGS, _require_pyvips, validate_tiles
 
@@ -22,13 +23,15 @@ MAX_PDF_URI_BYTES = 4096
 MAX_PDF_LINK_BYTES = 256 * 1024
 MAX_PDF_LINKS = 1024
 _MAX_ANNOTATIONS_PER_PAGE = 4096
+_TEXT_PAGES = 20  # enough to tell the languages of a document
+_TEXT_LETTERS = 2000  # of each of these pages
 _TIMEOUT_SECONDS = 90
 
-# stdout is a page count followed by (width, height, PNG length, sha256, link count),
-# the PNG itself, and that page's length-prefixed UTF-8 URI actions.
+# stdout is a page count and the document's language, followed by (width, height, PNG length, sha256,
+# link count, text length), the PNG itself, that page's length-prefixed UTF-8 URI actions and its text.
 # Errors use exit codes only. Never forward parser diagnostics or document bytes.
-_COUNT = struct.Struct("!I")
-_PAGE = struct.Struct("!III32sI")
+_COUNT = struct.Struct("!I16s")
+_PAGE = struct.Struct("!III32sII")
 _URI_SIZE = struct.Struct("!H")
 _ERRORS = {
     2: "Invalid or damaged PDF",
@@ -42,6 +45,17 @@ _ERRORS = {
 
 class PdfRasterError(ValueError):
     """Safe, document-independent failure message for PDF capture."""
+
+
+@dataclass
+class PdfText:
+    """What a PDF says about its language: a code such as "de-DE", and the text of some pages.
+
+    The code is often wrong and the text can be gibberish, so neither stands in for reading the page.
+    """
+
+    language: str = ""
+    pages: list[str] = field(default_factory=list)
 
 
 def _limit_worker() -> None:
@@ -108,6 +122,32 @@ def _page_links(document, page, count: int, budget: int) -> list[bytes]:
     return result
 
 
+def _language(document) -> bytes:
+    """The language the document says it is in."""
+    import ctypes
+
+    import pypdfium2.raw as raw
+
+    size = raw.FPDFCatalog_GetLanguage(document, None, 0)
+    if not 2 < size <= 2 * 16:
+        return b""
+    buffer = ctypes.create_string_buffer(size)
+    raw.FPDFCatalog_GetLanguage(document, ctypes.cast(buffer, ctypes.POINTER(raw.FPDF_WCHAR)), size)
+    return buffer.raw[: size - 2].decode("utf-16-le", "ignore").encode("ascii", "ignore")
+
+
+def _page_text(page) -> bytes:
+    """The start of a page's text layer. It only helps to choose a language, so it may be missing."""
+    from pypdfium2 import PdfiumError
+
+    try:
+        with closing(page.get_textpage()) as text:
+            count = min(text.count_chars(), _TEXT_LETTERS)
+            return text.get_text_range(0, count).encode("utf-8", "ignore") if count else b""
+    except (PdfiumError, AssertionError):  # It checks the size of its buffer with an assertion.
+        return b""
+
+
 def _worker(long_side_px: int, include_links: bool) -> int:
     """Only the subprocess loads PDFium. No forms, JS, action execution or files."""
     _limit_worker()
@@ -136,7 +176,8 @@ def _worker(long_side_px: int, include_links: bool) -> int:
                 return 2
             if len(document) > MAX_PDF_PAGES:
                 return 4
-            output.write(_COUNT.pack(len(document)))
+            output.write(_COUNT.pack(len(document), _language(document)))
+            every = math.ceil(len(document) / _TEXT_PAGES)
             for index in range(len(document)):
                 with closing(document[index]) as page:
                     width, height = page.get_size()
@@ -163,15 +204,18 @@ def _worker(long_side_px: int, include_links: bool) -> int:
                     links = (
                         _page_links(document, page, link_count, link_budget) if link_count else []
                     )
+                    text = b"" if index % every else _page_text(page)
                 remaining -= len(png)
                 if remaining < 0:
                     return 6
-                output.write(_PAGE.pack(w, h, len(png), hashlib.sha256(png).digest(), len(links)))
+                digest = hashlib.sha256(png).digest()
+                output.write(_PAGE.pack(w, h, len(png), digest, len(links), len(text)))
                 output.write(png)
                 for frame in links:
                     output.write(frame)
                     link_budget -= len(frame)
                 link_count -= len(links)
+                output.write(text)
                 output.flush()
     except pdfium.PdfiumError as exc:
         return 3 if exc.err_code == pdfium.raw.FPDF_ERR_PASSWORD else 2
@@ -183,16 +227,20 @@ async def _receive(
     long_side_px: int,
     progress: Callable[[int, int], None] | None,
     links: list[tuple[int, str]],
+    text: PdfText,
 ) -> list[TileSlice]:
-    (count,) = _COUNT.unpack(await reader.readexactly(_COUNT.size))
+    count, language = _COUNT.unpack(await reader.readexactly(_COUNT.size))
     if not 1 <= count <= MAX_PDF_PAGES:
         raise PdfRasterError("Invalid PDF page count")
+    text.language = language.rstrip(b"\0").decode("ascii", "ignore")
     remaining = MAX_PDF_PNG_BYTES
     link_budget = MAX_PDF_LINK_BYTES
     offset = 0
     tiles = []
     for index in range(count):
-        width, height, size, digest, link_count = _PAGE.unpack(await reader.readexactly(_PAGE.size))
+        width, height, size, digest, link_count, letters = _PAGE.unpack(
+            await reader.readexactly(_PAGE.size)
+        )
         if min(width, height) < 1 or max(width, height) != long_side_px:
             raise PdfRasterError(_ERRORS[5])
         if not 0 < size <= min(remaining, width * height * 4 + 65536):
@@ -215,6 +263,9 @@ async def _receive(
             except UnicodeDecodeError:
                 raise PdfRasterError("Invalid PDF link encoding") from None
             links.append((index + 1, href))
+        if letters > 4 * _TEXT_LETTERS:
+            raise PdfRasterError("PDF text byte limit exceeded")
+        text.pages.append((await reader.readexactly(letters)).decode("utf-8", "ignore"))
         tiles.append(
             TileSlice(
                 index=index,
@@ -266,6 +317,7 @@ async def render_pdf(
     long_side_px: int,
     progress: Callable[[int, int], None] | None = None,
     links: list[tuple[int, str]] | None = None,
+    text: PdfText | None = None,
 ) -> list[TileSlice]:
     """Render every page or fail. Append untrusted (one-based page, URI) pairs on success."""
     if len(data) > MAX_PDF_BYTES:
@@ -307,7 +359,9 @@ async def render_pdf(
                 proc.stdin.close()
             extracted: list[tuple[int, str]] = []
             try:
-                tiles = await _receive(proc.stdout, long_side_px, progress, extracted)
+                tiles = await _receive(
+                    proc.stdout, long_side_px, progress, extracted, text or PdfText()
+                )
             except asyncio.IncompleteReadError:
                 status = await proc.wait()
                 raise PdfRasterError(_ERRORS.get(status, "PDF renderer failed")) from None

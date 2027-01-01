@@ -109,8 +109,9 @@ mdwb fetch https://example.org/report.pdf --capture-mode pdf --ocr-policy tesser
 ```
 
 The check starts the browser and reads a generated test image with Tesseract.
-A web page is read in the installed languages that fit its text; if one is missing, the
-capture says so. For PDFs in German, set `MDWB_TESSERACT_LANGUAGE=eng+deu`.
+Web pages and PDFs are read in the installed languages that fit their text; if one is missing,
+the capture says so. Scans have no text, so Tesseract first looks at some of their pages to tell
+the language.
 Set `MDWB_OCR_BACKEND=tesseract` on the API and workers to require this engine.
 Local OCR sends no tiles to a hosted provider. Fetching the original URL still uses
 the network. Tesseract returns plain text. On web pages, headings, lists, tables,

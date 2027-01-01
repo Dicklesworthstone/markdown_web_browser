@@ -33,11 +33,14 @@ from app.tesseract import (
     _literal_markdown,
     _parse_tsv,
     _Sign,
+    certainty,
+    guess_script,
     language_for_page,
     probe_identity,
     probe_version,
     recognize_tile,
     recognized_text,
+    scripts_of,
     validate_language,
     validate_layout,
 )
@@ -698,7 +701,8 @@ async def test_a_page_is_read_in_the_installed_languages_of_its_text(
         print('List of available languages in "/models/" (8):', *names, sep="\\n")
         """,
     )
-    assert await language_for_page(text, declared, configured=configured, executable=binary) == (
+    scripts = scripts_of(text, declared)
+    assert await language_for_page(scripts, configured=configured, executable=binary) == (
         expected,
         [],
     )
@@ -710,13 +714,78 @@ async def test_scripts_without_an_installed_language_are_named(tmp_path):
     )
 
     async def language(text, declared=None):
-        return await language_for_page(text, declared, configured="eng", executable=binary)
+        scripts = scripts_of(text, declared)
+        return await language_for_page(scripts, configured="eng", executable=binary)
 
     assert await language("Φάρος abcde", "el") == ("eng", [("Greek", 0.5, "ell")])
     assert await language("灯台 あ ab", "ja") == ("eng", [("Japanese", 0.6, "jpn")])
-    assert await language("Ein schöner Tag", "de") == ("eng", [])  # Only its accents suffer.
+    assert await language("Ein schöner Tag", "de") == ("eng", [("Latin", 1.0, "deu")])
     with pytest.raises(TesseractError, match="unavailable"):
-        await language_for_page("Φάρος", "el", configured="eng", executable="/missing/binary")
+        await language_for_page(
+            scripts_of("Φάρος", "el"), configured="eng", executable="/missing/binary"
+        )
+
+
+async def test_the_script_of_a_picture_is_guessed(tmp_path):
+    binary = program(
+        tmp_path,
+        """
+        assert sys.argv[1:6] == ["stdin", "stdout", "--psm", "0", "-l"] and sys.argv[6] == "osd"
+        sys.stdin.buffer.read()
+        answer = (Path(__file__).parent / "answer").read_text()
+        print(answer)
+        sys.exit(not answer)
+        """,
+    )
+
+    async def guess(answer):
+        (tmp_path / "answer").write_text(answer)
+        return await guess_script(png(), executable=binary, timeout_seconds=9)
+
+    rows = "Page number: 0\nRotate: 0\nScript: {}\nScript confidence: 7.54"
+    assert await guess(rows.format("Greek")) == (7.54, ["Greek"])
+    assert await guess(rows.format("Hangul")) == (7.54, ["Korean"])
+    assert await guess(rows.format("Han")) == (7.54, ["Simplified Chinese", "Traditional Chinese"])
+    for answer in ("", "Script: Greek", "Too few characters"):
+        with pytest.raises(TesseractError):
+            await guess(answer)
+    with pytest.raises(TesseractError, match="PNG"):
+        await guess_script(b"/etc/passwd", executable=binary, timeout_seconds=9)
+
+
+def test_certainty_counts_long_words_more_and_needs_enough_of_them():
+    def layout(*words):
+        return {"lines": [{"words": [[0, width, sure] for width, sure in words]}, {"text": "?"}]}
+
+    assert certainty([layout(*[(30, 90)] * 10), None, layout(*[(10, 10)] * 10)]) == 70
+    assert certainty([layout(*[(30, 5)] * 19)]) == 100
+    assert certainty([]) == 100
+    assert certainty([{"lines": [{"words": [[0, 9]] * 30}]}]) == 100  # from an older capture
+
+
+# The first article of the Universal Declaration of Human Rights.
+ARTICLE = {
+    "eng": "All human beings are born free and equal in dignity and rights. They are endowed with reason and conscience and should act towards one another in a spirit of brotherhood.",
+    "deu": "Alle Menschen sind frei und gleich an Würde und Rechten geboren. Sie sind mit Vernunft und Gewissen begabt und sollen einander im Geist der Brüderlichkeit begegnen.",
+    "fra": "Tous les êtres humains naissent libres et égaux en dignité et en droits. Ils sont doués de raison et de conscience et doivent agir les uns envers les autres dans un esprit de fraternité.",
+    "spa": "Todos los seres humanos nacen libres e iguales en dignidad y derechos y, dotados como están de razón y conciencia, deben comportarse fraternalmente los unos con los otros.",
+    "por": "Todos os seres humanos nascem livres e iguais em dignidade e em direitos. Dotados de razão e de consciência, devem agir uns para com os outros em espírito de fraternidade.",
+    "ita": "Tutti gli esseri umani nascono liberi ed eguali in dignità e diritti. Essi sono dotati di ragione e di coscienza e devono agire gli uni verso gli altri in spirito di fratellanza.",
+    "nld": "Alle mensen worden vrij en gelijk in waardigheid en rechten geboren. Zij zijn begiftigd met verstand en geweten, en behoren zich jegens elkander in een geest van broederschap te gedragen.",
+    "swe": "Alla människor är födda fria och lika i värde och rättigheter. De är utrustade med förnuft och samvete och bör handla gentemot varandra i en anda av broderskap.",
+    "pol": "Wszyscy ludzie rodzą się wolni i równi pod względem swej godności i swych praw. Są oni obdarzeni rozumem i sumieniem i powinni postępować wobec innych w duchu braterstwa.",
+    "tur": "Bütün insanlar hür, haysiyet ve haklar bakımından eşit doğarlar. Akıl ve vicdana sahiptirler ve birbirlerine karşı kardeşlik zihniyeti ile hareket etmelidirler.",
+    "vie": "Tất cả mọi người sinh ra đều được tự do và bình đẳng về nhân phẩm và quyền lợi. Mọi con người đều được tạo hoá ban cho lý trí và lương tâm và cần phải đối xử với nhau trong tình anh em.",
+    "rus": "Все люди рождаются свободными и равными в своем достоинстве и правах. Они наделены разумом и совестью и должны поступать в отношении друг друга в духе братства.",
+    "ukr": "Всі люди народжуються вільними і рівними у своїй гідності та правах. Вони наділені розумом і совістю і повинні діяти у відношенні один до одного в дусі братерства.",
+}
+
+
+@pytest.mark.parametrize("language", ARTICLE)
+def test_the_commonest_words_tell_a_language(language):
+    # One sentence is little. Two or three paragraphs of a PDF have ten times as many of them.
+    text = " ".join(ARTICLE[language] for _ in range(4))
+    assert [name for _, _, name in scripts_of(text, None)] == [language]
 
 
 @pytest.mark.parametrize(

@@ -4867,15 +4867,22 @@ def _stitch_capture_markdown(
 
 async def _in_page_language(settings: Settings, capture: CaptureResult) -> Settings:
     """Choose Tesseract's languages by the page's text, and note in the manifest what it can't read."""
-    from app.tesseract import TesseractError
+    from app.tesseract import TesseractError, scripts_of
 
     manifest = capture.manifest
     try:
-        settings, unreadable = await settings_for_page(
-            settings,
-            "\n".join(str(box.get("text") or "") for box in capture.dom_overlay),
-            manifest.source_metadata.get("language"),
-        )
+        if manifest.browser_transport == "pdfium":
+            found: Any = manifest.navigation.get("pdf_scripts") or []
+            settings, unreadable = await settings_for_page(
+                settings,
+                [(script, share, language) for script, share, language in found],
+                pdf=[tile.png_bytes for tile in capture.tiles],
+            )
+        else:
+            text = "\n".join(str(box.get("text") or "") for box in capture.dom_overlay)
+            settings, unreadable = await settings_for_page(
+                settings, scripts_of(text, manifest.source_metadata.get("language"))
+            )
     except TesseractError:
         return settings  # Reading the first picture tells what is wrong.
     for failure, share in unreadable:
@@ -4885,6 +4892,31 @@ async def _in_page_language(settings: Settings, capture: CaptureResult) -> Setti
                 CaptureWarningEntry("ocr-language-missing", failure, round(100 * share, 1), 10.0)
             )
     return settings
+
+
+def _note_uncertain_pdf(
+    manifest: CaptureManifest, layouts: Sequence[dict[str, Any] | None]
+) -> None:
+    """Say so if Tesseract could hardly read a PDF. A web page's own text corrects what it misread."""
+    from app.tesseract import LEAST_CERTAINTY, certainty
+
+    sure = certainty(layouts)
+    if (
+        manifest.browser_transport != "pdfium"
+        or sure >= LEAST_CERTAINTY
+        or any(warning.code == "ocr-language-missing" for warning in manifest.warnings)
+    ):
+        return
+    failure = (
+        f"Tesseract was unsure of most words in this PDF ({sure:.0f} of 100 on average), so much of "
+        "the text is wrong. Either the scan is hard to read, or it is in a language that wasn't "
+        "recognized: then set MDWB_TESSERACT_LANGUAGE to it and capture the PDF again."
+    )
+    if failure not in manifest.validation_failures:
+        manifest.validation_failures.append(failure)
+        manifest.warnings.append(
+            CaptureWarningEntry("ocr-uncertain", failure, round(sure, 1), LEAST_CERTAINTY)
+        )
 
 
 async def _run_ocr_pipeline(
@@ -5023,6 +5055,7 @@ async def _run_ocr_pipeline(
                     **layout,
                 }
             )
+        _note_uncertain_pdf(capture_result.manifest, ocr_output.ocr_layouts)
     capture_result.manifest.requested_ocr_policy = request.ocr_policy if request else None
     capture_result.manifest.selected_ocr_model = effective_settings.ocr.model
     capture_result.manifest.selected_ocr_policy = (
@@ -5451,7 +5484,7 @@ def _build_cache_seed(
         payload["tesseract"] = {
             "executable": settings.ocr.tesseract_executable,
             "language": settings.ocr.tesseract_language,
-            "protocol": "tesseract-tsv-v2",
+            "protocol": "tesseract-tsv-v3",
         }
     elif not settings.ocr.remote_provider:
         payload["compatible_ocr_routes"] = compatible_ocr_cache_fingerprints(settings)

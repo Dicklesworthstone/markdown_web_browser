@@ -31,7 +31,9 @@ The worker image and `install.sh` include Tesseract, English and 20 other langua
 
 Submit `{"url": "https://example.com", "ocr_policy": "tesseract"}` to `POST /jobs` or set `MDWB_OCR_BACKEND=tesseract` to require local CPU transcription for every capture. Each process reads a single PNG tile up to 4096 pixels per side. Tesseract preserves text lines and paragraphs. A tile on which Tesseract would miss text is read from a copy: gray if there are blue links beside a dark photo, with dark text on white where the page has plain dark areas, such as code blocks, and without dotted or dashed lines below words, because it skips the whole paragraph around them. The saved tile stays as it was. Short signs that stand alone in a line are read a second time behind the end of a line above them, and taken over only if they are brackets. The adapter escapes Markdown syntax in recognized text so that printed links, headings and source markers remain literal.
 
-A web page is read in the languages it is written in, as far as they are installed. The scripts of its text decide, and for each the language the page declares (`<html lang>`) comes first. The languages in `MDWB_TESSERACT_LANGUAGE` are always used too. `ocr_local_service.language` in the manifest names all of them. If a script makes up a tenth of the page's letters or more and no installed language reads it, the capture is partial, and its warning names the language to install. PDFs and images have no text of their own to go by, so they are read only in the languages you set: `MDWB_TESSERACT_LANGUAGE=eng+deu` is English and German.
+A web page is read in the languages it is written in, as far as they are installed. The scripts of its text decide, and for each the language the page declares (`<html lang>`) comes first. The languages in `MDWB_TESSERACT_LANGUAGE` are always used too. `ocr_local_service.language` in the manifest names all of them. If a script makes up a tenth of the page's letters or more and no installed language reads it, the capture is partial, and its warning names the language to install.
+
+A PDF is read in its own language as well. Its text tells it: the script, and the common words of 33 languages. The language the file declares counts only if the words fit, because many programs write English into every file. A scan has no text, so Tesseract guesses the script of up to four pages from their middle third and reads one of these parts to find the language. That takes a few seconds more, and needs Tesseract's `osd` language data. If the language isn't installed, or Tesseract was unsure of most words, the capture is partial and its warning (`ocr-language-missing` or `ocr-uncertain`) says what to do. If a scan is mostly in Latin letters with a little of another script, set that language yourself: `MDWB_TESSERACT_LANGUAGE=eng+tha` is English and Thai.
 
 The browser also needs fonts for these scripts, or it draws empty boxes. The image and `install.sh` include them.
 
@@ -50,7 +52,7 @@ Replay verifies the archived PNG hashes and dimensions before inference, uses th
 
 Replay defaults to `focr` unless `MDWB_OCR_BACKEND=tesseract`. A required local backend applies to replay too. The command rejects remote policies and ignores the engine recorded in the archive. Only `focr` accepts `--model`, which defaults to `MDWB_FOCR_MODEL`.
 
-The JSON receipt includes hashes of the original and replayed Markdown and the ordered tile digests. For Tesseract, `inference.cli_version` and `inference.language` identify the selected engine and packs. The script of the archived Markdown decides the languages, and `warnings` names any that are missing. `inference.recognizer_sha256` binds the version, executable bytes, language order and each selected traineddata file.
+The JSON receipt includes hashes of the original and replayed Markdown and the ordered tile digests. For Tesseract, `inference.cli_version` and `inference.language` identify the selected engine and packs. The script of the archived Markdown decides the languages, for PDFs the page images do, and `warnings` names any that are missing. `inference.recognizer_sha256` binds the version, executable bytes, language order and each selected traineddata file.
 
 ## HTML and PDF exports
 
@@ -153,7 +155,7 @@ reader has more content than the configured sweep budget permits.
 | `OCR_LOCAL_URL` | *(unset)* | Optional self-hosted olmOCR endpoint; overrides `OLMOCR_SERVER` when set. |
 | `MDWB_OCR_BACKEND` | `auto` | Select `focr` or `tesseract` to require that local backend for all jobs. `auto` uses the HTTP policy unless a job explicitly requests a local engine. `.env.example` and `docker-compose.yml` select `tesseract`; `install.sh --ocr-key` writes `auto`. |
 | `MDWB_TESSERACT_EXECUTABLE` | `tesseract` | Local Tesseract CLI executable name or path. |
-| `MDWB_TESSERACT_LANGUAGE` | `eng` | Ordered list of up to eight installed language IDs separated by `+`. Web pages are read in the languages of their own text as well. |
+| `MDWB_TESSERACT_LANGUAGE` | `eng` | Ordered list of up to eight installed language IDs separated by `+`. Web pages and PDFs are read in the languages of their own text as well. |
 | `MDWB_TESSERACT_TIMEOUT_SECONDS` | `60` | Per-tile wall-clock limit in seconds, from 1 to 600. |
 | `MDWB_FOCR_MODEL` | *(unset)* | Installed model identifier or absolute artifact path on the worker. Setting this enables jobs to request `"ocr_policy": "focr"`. |
 | `MDWB_FOCR_EXECUTABLE` | `focr` | Operator-installed FrankenOCR v0.10.0 executable name or path. |

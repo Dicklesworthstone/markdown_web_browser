@@ -35,6 +35,7 @@ from app.store import (
     Store,
     _unique_fields,
 )
+from app.tesseract import scripts_of
 from app.tiler import TileSlice
 
 
@@ -369,11 +370,12 @@ def replay_bundle(
     text = re.sub(r"<!--.*?-->|\]\([^)]*\)|\w+://\S+", " ", capture["markdown"], flags=re.S)
     metadata = capture["manifest"].get("source_metadata")
     declared = metadata.get("language") if isinstance(metadata, dict) else None
-    local, unreadable = asyncio.run(
-        settings_for_page(local, text, declared if isinstance(declared, str) else None)
-    )
-    result = asyncio.run(submit_tiles(requests=requests, settings=local))
     pdf = capture["manifest"].get("browser_transport") == "pdfium"
+    # An older capture may have read the PDF in the wrong language, so its pages decide.
+    scripts = [] if pdf else scripts_of(text, declared if isinstance(declared, str) else None)
+    pages = [tile.png_bytes for tile in tiles] if pdf else []
+    local, unreadable = asyncio.run(settings_for_page(local, scripts, pdf=pages))
+    result = asyncio.run(submit_tiles(requests=requests, settings=local))
     content = stitch_markdown(
         result.markdown_chunks,
         tiles,

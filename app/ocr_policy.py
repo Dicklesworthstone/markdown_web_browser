@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import lru_cache
@@ -12,9 +15,12 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 from app import bundled_path
+from app.tiler import _require_pyvips
+from app.worker_capacity import SharedResourceCapacity, async_capacity_slot
 
 if TYPE_CHECKING:
     from app.settings import Settings
+    from app.tesseract import Script
 
 
 class OCRModelPolicy(BaseModel):
@@ -107,38 +113,137 @@ def settings_for_policy(settings: Settings, name: str | None) -> Settings:
     )
 
 
+def _middle(png: bytes) -> bytes:
+    """The middle third of a page: enough to tell its language, and read three times as fast."""
+    image = _require_pyvips().Image.new_from_buffer(png, "")
+    third = max(1, image.height // 3)
+    return image.crop(0, (image.height - third) // 2, image.width, third).pngsave_buffer()
+
+
+async def _scripts_of_scan(pictures: Sequence[bytes], settings: Settings) -> list[Script]:
+    """What the pages of a scan are written in. Up to four of them tell it."""
+    some = min(4, len(pictures))
+    pages = [pictures[(2 * number + 1) * len(pictures) // (2 * some)] for number in range(some)]
+    parts = await asyncio.gather(*(asyncio.to_thread(_middle, page) for page in pages))
+    return await _scripts_of_pictures(parts, settings) or await _scripts_of_pictures(
+        pages, settings
+    )
+
+
+async def _scripts_of_pictures(pictures: Sequence[bytes], settings: Settings) -> list[Script]:
+    """Tesseract guesses the script of each. Then one is read, and its words tell the language."""
+    from app.tesseract import (
+        LEAST_CERTAINTY,
+        SCRIPT_LANGUAGES,
+        TesseractError,
+        certainty,
+        guess_script,
+        language_for_page,
+        recognize_tile,
+        recognized_text,
+        scripts_of,
+    )
+
+    ocr = settings.ocr
+    capacity = SharedResourceCapacity(
+        settings.storage.db_path, ocr.global_max_concurrency, resource="ocr"
+    )
+    executable, seconds = ocr.tesseract_executable, ocr.tesseract_timeout_seconds
+
+    async def guess(png: bytes) -> tuple[float, list[str]]:
+        async with async_capacity_slot(capacity) as slot:
+            try:
+                return await guess_script(
+                    png,
+                    executable=executable,
+                    timeout_seconds=seconds,
+                    inherited_fds=slot.inherited_fds,
+                )
+            except TesseractError:
+                return 0.0, []  # An empty page, a drawing, or nothing installed for this.
+
+    guesses = await asyncio.gather(*map(guess, pictures))
+    votes = Counter(script for _, names in guesses for script in names if script != "Latin")
+    _, _, best = max(
+        (max((votes[script] for script in names), default=0), sure, number)
+        for number, (sure, names) in enumerate(guesses)
+    )
+    guessed = [
+        (script, count / len(pictures), SCRIPT_LANGUAGES[script][0])
+        for script, count in votes.most_common()
+        if script in SCRIPT_LANGUAGES
+    ]
+    async with async_capacity_slot(capacity) as slot:
+        language, unreadable = await language_for_page(
+            guessed,
+            configured=ocr.tesseract_language,
+            executable=executable,
+            timeout_seconds=min(seconds, 5),
+            inherited_fds=slot.inherited_fds,
+        )
+        read = await recognize_tile(
+            pictures[best],
+            executable=executable,
+            language=language,
+            timeout_seconds=seconds,
+            inherited_fds=slot.inherited_fds,
+            include_layout=True,
+        )
+    if certainty([read.layout]) < LEAST_CERTAINTY:
+        return unreadable  # If there are none, the guess was wrong.
+    scripts = scripts_of(recognized_text(read.markdown), None)
+    # Read with both, a text in one kind of Chinese characters gets some of the other.
+    chinese = [script for script in scripts if script[0].endswith("Chinese")]
+    return [script for script in scripts if script not in chinese[1:]]
+
+
 async def settings_for_page(
-    settings: Settings, text: str, declared: str | None
+    settings: Settings, scripts: list[Script], pdf: Sequence[bytes] = ()
 ) -> tuple[Settings, list[tuple[str, float]]]:
     """Let Tesseract read a page in the languages it is written in, as far as they are installed.
 
-    Text in a script none of them has comes back as Latin gibberish. For each such script also
-    return what to tell the reader, and its share of the page's letters.
+    The pages of a PDF tell them if its text doesn't. Text in a script none of them has comes back
+    as Latin gibberish. For each such script also return what to tell the reader, and its share of
+    the letters.
     """
     from app.tesseract import language_for_page
 
     ocr = settings.ocr
     if ocr.backend != "tesseract":
         return settings, []
+    if pdf and not scripts:
+        scripts = await _scripts_of_scan(pdf, settings)
     language, unreadable = await language_for_page(
-        text,
-        declared,
+        scripts,
         configured=ocr.tesseract_language,
         executable=ocr.tesseract_executable,
         timeout_seconds=min(ocr.tesseract_timeout_seconds, 5),
     )
     if language != ocr.tesseract_language:
         ocr = replace(ocr, tesseract_language=language).for_tesseract()
-    return replace(settings, ocr=ocr), [
-        (
-            f"{share:.0%} of the letters on this page are {script}, but Tesseract has no language "
-            "installed that reads them, so that text is wrong in the result. Install the language "
-            f"{missing} (Debian and Ubuntu: tesseract-ocr-{missing.replace('_', '-')}) and capture "
-            "the page again.",
-            share,
+    place, it = ("in this PDF", "the PDF") if pdf else ("on this page", "the page")
+    failures = []
+    for script, share, missing in unreadable:
+        if script != "Latin":
+            failure = (
+                f"{share:.0%} of the letters {place} are {script}, but Tesseract has no language "
+                "installed that reads them, so that text is wrong in the result."
+            )
+        elif pdf:
+            failure = (
+                "The language of this PDF isn't installed for Tesseract, so many words with accents "
+                "are wrong in the result."
+            )
+        else:
+            continue  # The page's own text corrects them.
+        failures.append(
+            (
+                f"{failure} Install the language {missing} (Debian and Ubuntu: "
+                f"tesseract-ocr-{missing.replace('_', '-')}) and capture {it} again.",
+                share,
+            )
         )
-        for script, share, missing in unreadable
-    ]
+    return replace(settings, ocr=ocr), failures
 
 
 BACKEND_MODE_OPENAI_COMPATIBLE = "openai-compatible"

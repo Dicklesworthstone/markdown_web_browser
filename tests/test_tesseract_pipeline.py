@@ -11,7 +11,7 @@ import httpx
 from PIL import Image, ImageDraw, ImageFont
 import pytest
 
-from app import capture, jobs, main, tesseract
+from app import bundle_replay, capture, jobs, main, tesseract
 from app.ocr_client import (
     EarlyReader,
     OCRCheckpointError,
@@ -27,6 +27,7 @@ from app.settings import get_settings
 from app.store import StorageConfig, Store
 from tests.test_ocr_client import _MemoryOCRCheckpoints
 from tests.test_pdf_capture import _done
+from tests.test_pdf_raster import _document, written
 from tests.test_tesseract import program
 
 
@@ -49,13 +50,19 @@ def local(tmp_path):
 
 
 def _serving(page):
+    """A server with this web page, or this PDF if it is bytes."""
+    kind, body = b"text/html; charset=utf-8", page
+    if isinstance(page, bytes):
+        kind = b"application/pdf"
+    else:
+        body = page.encode()
+
     async def serve(reader, writer):
         try:
             await reader.readuntil(b"\r\n\r\n")
-            body = page.encode()
             writer.write(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-                b"Connection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body
+                b"HTTP/1.1 200 OK\r\nContent-Type: %s\r\nConnection: close\r\n"
+                b"Content-Length: %d\r\n\r\n" % (kind, len(body)) + body
             )
             await writer.drain()
         finally:
@@ -620,6 +627,95 @@ async def test_a_page_is_read_in_its_own_language_or_reported_as_unreadable(
             (tmp_path / "ell.traineddata").write_text("a newer model")
             third, manifest, _ = await captured()
             assert manifest["source_capture_job_id"] == third
+    finally:
+        await manager.shutdown()
+        await store.aclose()
+
+
+@pytest.mark.parametrize(
+    ("document", "script", "installed", "language", "problem"),
+    [
+        # Its words tell the language. That it says English comes from the program that made it.
+        ("text", "", "eng deu", "deu+eng", ""),
+        ("text", "", "eng", "eng", "Install the language deu"),
+        ("scan", "Greek", "eng ell", "ell+eng", ""),
+        ("scan", "Latin", "eng deu", "deu+eng", ""),
+        ("scan", "Greek", "eng", "eng", "letters in this PDF are Greek"),
+        ("scan", "Latin", "eng", "eng", "was unsure of most words in this PDF (20 of 100"),
+        # A wrong guess doesn't count.
+        ("scan", "Thai", "eng tha", "eng", "was unsure of most words in this PDF (20 of 100"),
+    ],
+)
+async def test_a_pdf_is_read_in_its_own_language(
+    local, tmp_path, monkeypatch, document, script, installed, language, problem
+):
+    """The real path from the request to the result, with an engine that knows two languages."""
+    german = "Der Leuchtturm und die Insel sind das Ziel, und der Weg ist nicht mit dem Auto " * 2
+    (tmp_path / "script").write_text(script)
+    (tmp_path / "languages").write_text(installed)
+    for name in installed.split():
+        (tmp_path / f"{name}.traineddata").write_text(name)
+    (tmp_path / "deu.txt").write_text(german)
+    (tmp_path / "ell.txt").write_text("Ο φάρος και το νησί είναι ο προορισμός " * 3)
+    binary = program(
+        tmp_path,
+        """
+        root = Path(__file__).parent
+        script, names = ((root / name).read_text() for name in ("script", "languages"))
+        if sys.argv[1:] == ["--version"]:
+            print("tesseract 5.5.0")
+        elif sys.argv[1:] == ["--list-langs"]:
+            names = names.split()
+            print(f'List of available languages in "{root}" ({len(names)}):', *names, sep="\\n")
+        elif "osd" in sys.argv:
+            sys.stdin.buffer.read()
+            print(f"Script: {script}\\nScript confidence: 7.54")
+        else:
+            png = sys.stdin.buffer.read()
+            width, height = (int.from_bytes(png[at : at + 4]) for at in (16, 20))
+            wanted = "ell" if script == "Greek" else "deu" if script in ("", "Latin") else ""
+            known = wanted in sys.argv[4].split("+")
+            # English reads the German words, as their letters are almost the same.
+            similar = wanted == "deu" and ("deu" in names or not script)
+            text = (root / f"{wanted}.txt").read_text() if known or similar else "Oapoc " * 30
+            header = "level page_num block_num par_num line_num word_num left top width height conf text"
+            print(*header.split(), sep="\\t")
+            print(1, 1, 0, 0, 0, 0, 0, 0, width, height, -1, "", sep="\\t")
+            for number, word in enumerate(text.split(), 1):
+                sure = 95 if known or similar else 20
+                print(5, 1, 1, 1, 1, number, 30 * number, 90, 25, 30, sure, word, sep="\\t")
+        """,
+    )
+    data = written(german, language="en-US") if document == "text" else _document(pages=1)
+    engine = replace(local, ocr=replace(local.ocr, tesseract_executable=binary))
+    store, manager = _application(engine, tmp_path, monkeypatch)
+    try:
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+            ) as client,
+            await asyncio.start_server(_serving(data), "127.0.0.1", 0) as server,
+        ):
+            url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/a.pdf"
+            response = await client.post("/jobs", json={"url": url, "capture_mode": "pdf"})
+            assert response.is_success, response.text
+            job = response.json()["id"]
+            await _done(client, job)
+            manifest = store.read_manifest(job)
+            assert manifest["ocr_local_service"]["language"] == language
+            failures = manifest["validation_failures"]
+            assert problem in failures[0] and len(failures) == 1 if problem else failures == []
+            known = [["Latin", 1.0, "deu"], ["Latin", 1.0, "eng"]] if document == "text" else []
+            assert manifest["navigation"]["pdf_scripts"] == known
+            read = (await client.post(f"/jobs/{job}/read", json={})).json()
+            assert read["partial"] == bool(problem), read
+        # An archive from before this was read as English, so its text can't tell the language.
+        monkeypatch.setattr(bundle_replay, "get_settings", lambda: engine)
+        archive, out = await asyncio.to_thread(store.build_bundle, job_id=job), tmp_path / "out.md"
+        receipt = await asyncio.to_thread(bundle_replay.replay_bundle, archive, out)
+        assert receipt["inference"]["language"] == language
+        assert receipt["warnings"] == [failure for failure in failures if "Install" in failure]
+        assert ("Oapoc" in out.read_text()) == (bool(problem) and "deu" not in problem)
     finally:
         await manager.shutdown()
         await store.aclose()

@@ -444,7 +444,8 @@ async def capture_pdf(
         SweepStats,
         bind_profile_snapshot,
     )
-    from app.pdf_raster import render_pdf
+    from app.pdf_raster import PdfText, render_pdf
+    from app.tesseract import scripts_of
 
     start = time.perf_counter()
     snapshot = await asyncio.to_thread(
@@ -464,10 +465,12 @@ async def capture_pdf(
     config.report_stage("CAPTURING")
     long_side_px = config.long_side_px or settings.browser.long_side_px
     links: list[tuple[int, str]] = []
+    text = PdfText()
     tiles = await render_pdf(
         data,
         long_side_px=long_side_px,
         links=links,
+        text=text,
         progress=lambda done, total: config.report_stage("TILING", done, total),
     )
     model = config.ocr_model or settings.ocr.model
@@ -528,6 +531,11 @@ async def capture_pdf(
             # Checkpoint serialization sorts object keys. Preserve link ordinals
             # in a sequence so frozen replay keeps the same page and target order.
             "pdf_links": list(_pdf_targets(links, document_url).items()),
+            # None for a scan without a text layer, or if that one isn't in a known language.
+            "pdf_scripts": [
+                (script, round(share, 2), language)
+                for script, share, language in scripts_of("\n".join(text.pages), text.language)
+            ],
             "renderer": "pdfium",
             "pypdfium2_version": renderer_version(),
         },
