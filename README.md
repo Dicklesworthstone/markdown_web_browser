@@ -115,10 +115,11 @@ the language.
 Set `MDWB_OCR_BACKEND=tesseract` on the API and workers to require this engine.
 Local OCR sends no tiles to a hosted provider. Fetching the original URL still uses
 the network. Tesseract returns plain text. On web pages, headings, lists, tables,
-code, paragraphs and columns come back from where the browser drew them. In PDFs, headings and
-paragraphs do, in scans only paragraphs; tables stay plain text. Images aren't described. A restarted job can reuse completed tiles when the pixels,
-executable and language data match, and a new job for the same page reuses a finished
-capture under the same condition. `focr` captures are always made anew.
+code, paragraphs and columns come back from where the browser drew them. In PDFs, headings,
+paragraphs and tables with ruled lines or colored rows do, in scans only paragraphs. Images
+aren't described. A restarted job can reuse completed tiles when the pixels, executable and
+language data match, and a new job for the same page reuses a finished capture under the same
+condition. `focr` captures are always made anew.
 
 ## 🌐 Browser UI - Interactive Web Browsing
 
@@ -166,8 +167,14 @@ are often stored in another order.
 
 The printed lines of a PDF or scan are joined to paragraphs, and a word divided at the end of a
 line is whole again. A line goes on with the one before it if its first word wouldn't have fit
-there and both belong together by their size, distance and indentation. Lists, tables,
-addresses and formulas keep their lines.
+there and both belong together by their size, distance and indentation. Lists, addresses and
+formulas keep their lines.
+
+A PDF has no tables either, only letters and lines. Where ruled lines or colored rows show one,
+its columns are found from the places of the words, and it becomes a Markdown table that
+`extract` and `cite` can use, empty cells included. A title over several columns is part of each
+of their names: "Annual rate 2026 Q1". If it isn't clear which column a value belongs to, the
+table stays lines of text, as do tables without any line or color and those of scans.
 
 The bookmarks of a PDF name its headings and their levels. Without them, and for what they leave
 out, short lines in bold, large or capital letters count as headings if they have text below
