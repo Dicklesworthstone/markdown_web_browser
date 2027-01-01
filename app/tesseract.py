@@ -591,7 +591,7 @@ def _identity(
     root = Path(folder) if folder else _tessdata(binary, installed)
     if not root.is_absolute():
         raise TesseractError("Unrecognized Tesseract language inventory")
-    digest = hashlib.sha256(f"mdwb.tesseract.v5\0{version}\0{language}\0".encode())
+    digest = hashlib.sha256(f"mdwb.tesseract.v6\0{version}\0{language}\0".encode())
     for path in [Path(binary), *(root / f"{name}.traineddata" for name in names)]:
         if not path.is_file():
             raise TesseractError("Tesseract installation is incomplete")
@@ -838,6 +838,22 @@ def _legible(png: bytes) -> bytes:
         elif not areas and not lines.any():
             return png
         return image.pngsave_buffer(compression=1)
+    except vips.Error:
+        return png  # Tesseract says what is wrong with it.
+
+
+# Their letters have many small strokes. With sharp edges Tesseract takes them apart.
+_SOFTENED = {"kor", "chi_sim", "chi_tra"}
+
+
+def _soften(png: bytes) -> bytes:
+    """Blur a picture by 1.6 pixels, or return it as it is."""
+    vips = _require_pyvips()
+    try:
+        image = vips.Image.new_from_buffer(png, "")
+        if image.format != "uchar":
+            return png
+        return image.gaussblur(1.6, precision="float").cast("uchar").pngsave_buffer(compression=1)
     except vips.Error:
         return png  # Tesseract says what is wrong with it.
 
@@ -1195,8 +1211,10 @@ async def recognize_tile(
             args = ("stdin", "stdout", "-l", language, "--dpi", "150", *horizontal)
             if include_layout:
                 args += ("tsv",)
-            png = await loop.run_in_executor(_GET_READY, _legible, png)
-            output = await _command(binary, args, inherited_fds, png)
+            png = shown = await loop.run_in_executor(_GET_READY, _legible, png)
+            if not _SOFTENED.isdisjoint(language.split("+")):
+                shown = await loop.run_in_executor(_GET_READY, _soften, png)
+            output = await _command(binary, args, inherited_fds, shown)
             if include_layout:
                 result = await asyncio.to_thread(_parse_tsv, output, width, height)
                 if again := await loop.run_in_executor(

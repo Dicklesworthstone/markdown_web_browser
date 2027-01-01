@@ -14,6 +14,7 @@ from textwrap import dedent
 from typing import Any
 
 import mistune
+import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 import pytest
 
@@ -842,7 +843,7 @@ async def test_inherits_capacity_only_and_keeps_markdown_literal(tmp_path, monke
             f"""
             assert "MDWB_API_TOKEN" not in os.environ and "TESSDATA_PREFIX" not in os.environ
             assert os.environ["OMP_THREAD_LIMIT"] == "1"
-            assert sys.argv[1:7] == ["stdin", "stdout", "-l", "chi_sim+eng", "--dpi", "150"]
+            assert sys.argv[1:7] == ["stdin", "stdout", "-l", "jpn+eng", "--dpi", "150"]
             assert sys.argv[7:] == ["-c", "textord_tabfind_vertical_text=0"]
             os.write({descriptor}, sys.stdin.buffer.read())
             sys.stdout.buffer.write({sample.encode()!r})
@@ -851,7 +852,7 @@ async def test_inherits_capacity_only_and_keeps_markdown_literal(tmp_path, monke
         text = await recognize_tile(
             page,
             executable=binary,
-            language="chi_sim+eng",
+            language="jpn+eng",
             timeout_seconds=5,
             inherited_fds=(descriptor,),
         )
@@ -865,6 +866,33 @@ async def test_inherits_capacity_only_and_keeps_markdown_literal(tmp_path, monke
     html = mistune.create_markdown(plugins=["url"])(article)
     for tag in ("<a ", "<script", "<strong", "<li", "<hr", "<h1", "<pre", "<!--"):
         assert tag not in html
+
+
+@pytest.mark.parametrize(
+    ("language", "softened"),
+    [("kor+eng", True), ("eng+chi_tra", True), ("chi_sim", True), ("jpn+eng", False)],
+)
+async def test_korean_and_chinese_letters_are_softened_in_place(tmp_path, language, softened):
+    page, observed = png(), tmp_path / "tile"
+    binary = program(
+        tmp_path,
+        f"""
+        with open({str(observed)!r}, "wb") as tile:
+            tile.write(sys.stdin.buffer.read())
+        """,
+    )
+    await recognize_tile(page, executable=binary, language=language, timeout_seconds=5)
+    sharp, shown = (
+        np.asarray(Image.open(BytesIO(picture)).convert("L"), dtype=int)
+        for picture in (page, observed.read_bytes())
+    )
+    assert shown.shape == sharp.shape
+    assert np.abs(np.diff(sharp)).max() > 200
+    assert (np.abs(np.diff(shown)).max() < 100) == softened
+    # The words stay where they are, so their boxes still fit the original picture.
+    places = [np.argwhere(picture < 200) for picture in (sharp, shown)]
+    assert np.abs(places[0].min(axis=0) - places[1].min(axis=0)).max() <= 2
+    assert np.abs(places[0].max(axis=0) - places[1].max(axis=0)).max() <= 2
 
 
 @pytest.mark.parametrize(
