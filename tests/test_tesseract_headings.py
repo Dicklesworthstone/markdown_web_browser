@@ -797,6 +797,29 @@ def test_columns_are_read_one_after_the_other():
     ]
 
 
+def test_chinese_captions_side_by_side_stay_apart_and_menu_entries_together():
+    southern = "位於阿根廷南部火地島的燈塔，是世界最南端的燈塔。"
+    oldest = "位於台灣澎湖縣的漁翁島燈塔，是台灣最古老的燈塔。"
+    text, _ = _assemble(
+        [
+            _element("p", southern, 40, 100, 240, 50, breaks=[]),
+            _element("p", oldest, 300, 100, 240, 50, breaks=[]),
+            _element("p", "首頁", 40, 300, 100, 25),
+            _element("p", "關於我們", 200, 300, 100, 25),
+        ],
+        (
+            0,
+            [
+                (f"{southern[:14]} >300 {oldest[:14]}", 40, 102),
+                (f"{southern[14:]} >300 {oldest[14:]}", 40, 127),
+                ("首頁 >200 關於我們", 40, 302),
+            ],
+        ),
+    )
+    assert southern in text and oldest in text
+    assert "首頁 關於我們" in text
+
+
 def test_a_menu_read_with_the_article_beside_it_is_no_part_of_it():
     whole = "A ferry carries passengers across the water, and most of them leave every hour."
     boxes = [
@@ -2097,6 +2120,52 @@ def test_other_words_stay_as_they_were_read(page, read, result):
     )
     assert recognized_text(text) == (result or as_read)
     assert bool(_words(stitched)) == bool(result)
+
+
+@pytest.mark.parametrize(
+    ("page", "read", "taken"),
+    [
+        # Each with the characters beside it, also where one was read as two.
+        (
+            "燈塔是位於海岸的建築，用來指引船隻。",
+            "¿燈塔是位於海岸的健築，用來指引船售。",
+            "建<健 隻<售",
+        ),
+        ("一个组件会将一个逻辑封装起来", "¿一个组忻会将一个逻辑封装起来", "件<忻"),
+        ("切片开始的字符总是包含在内", "¿切片开始的字符总是包人省在内", "含<人省"),
+        ("自分の国の灯台を守る人々の話", "¿自分の国の灯台を殺る人々の話", "守<殺"),
+        ("나침반은 방향을 알려 주는 도구이다", "나침반은 ¿SHS 알려 주는 도구이다", "방향을<SHS"),
+        # Signs that look alike are the page's, also where Tesseract was sure.
+        ("在芬蘭，一些燈塔（俄羅斯）仍在", "在芬蘭,一些燈塔(俄羅斯)仍在", "，<, （<( ）<)"),
+        # Numbers, a footnote, and the first character of a line inside the text.
+        ("一些人說這座燈塔建於1902年的海岸", "¿一些人說這座燈塔建於1962年的海岸", "0<6"),
+        ("宋沈括《梦溪笔谈》[29]卷二十四", "¿宋沈括《梦溪笔谈光29]卷二十四", "》[<光"),
+        ("这里说明一个组件会将一个逻辑封装", "¿丁个组件会将一个逻辑封装", "一<丁"),
+        # After a line of the text, an icon that was read as a sign isn't the next line's first.
+        ("一个组件会将一个逻辑封装起来，再导出它", "¿一个组件会将一个逻辑封装口", ""),
+        # Tesseract was sure, or the page has a word in Latin letters there.
+        ("一个组件会将一个逻辑封装起来", "一个组忻会将一个逻辑封装起来", ""),
+        ("一些人說這座燈塔建於1902年的海岸", "一些人說這座燈塔建於1962年的海岸", ""),
+        ("我们使用abc组件封装逻辑，再导出它", "¿我们使用忻组件封装逻辑", ""),
+        # Most of the line is something else, or it goes on with something else.
+        ("一个组件会将一个逻辑封装起来", "¿一个太忻少量光另逻辑世速但坚", ""),
+        ("一个组件会将一个逻辑封装起来", "¿一个组件会将一个图片说明", ""),
+        # The caption beside this one says "the oldest" instead of "the southernmost".
+        ("火地群島燈塔，是世界最南端的燈塔。", "¿火地群島燈塔，是台灣最古老的燈塔。", ""),
+        # Much more or less stands between those that agree.
+        ("切片开始的字符总是包含在内", "¿切片开始的忻忻忻忻忻总是包含在内", ""),
+        # A character nobody can see.
+        ("一个组\u200b会将一个逻辑封装起来", "¿一个组忻会将一个逻辑封装起来", ""),
+    ],
+)
+def test_single_characters_are_taken_from_the_page_in_scripts_without_spaces(page, read, taken):
+    text, result = _assemble([_element("p", page, 40, 100, 700, 25)], (0, [(read, 40, 102)]))
+    expected = read.replace("¿", "")
+    for change in taken.split():
+        new, old = change.split("<", 1)
+        expected = expected.replace(old, new, 1)
+    assert recognized_text(text) == expected
+    assert [f"{new}<{old}" for old, new in _words(result)] == taken.split()
 
 
 @pytest.mark.parametrize("more", ["", " returns", " returns the path"])  # in the next line

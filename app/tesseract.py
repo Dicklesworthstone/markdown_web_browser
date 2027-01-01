@@ -109,15 +109,16 @@ _LEAST_BLANK = ((_WIDE, 0.8), (_UNSPACED, 0.6), (_HANGUL, 0.36))
 _LEAST_MIXED = 0.22  # one of them beside anything else
 
 
+def is_unspaced(character: str) -> bool:
+    """Whether it is of a script that has lines without any space."""
+    return any(script.match(character) for script in (_WIDE, _UNSPACED, _HANGUL))
+
+
 def runs_on(before: str, after: str) -> bool | None:
     """Whether a text in these two characters' script goes on without a space. None: it can have one."""
     if all(_WIDE.match(side) or _UNSPACED.match(side) for side in (before, after)):
         return True
-    return (
-        None
-        if any(p.match(s) for p in (_WIDE, _UNSPACED, _HANGUL) for s in (before, after))
-        else False
-    )
+    return None if is_unspaced(before) or is_unspaced(after) else False
 
 
 def _closed_up(

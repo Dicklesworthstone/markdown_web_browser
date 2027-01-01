@@ -2030,6 +2030,13 @@ def _format_inline(lines: list[str], marked: list[_Marked], begins: dict[int, in
     )
 
 
+def _letters_in_latin(text: str) -> int:
+    """About how long a text would be in Latin letters. Chinese says the same with a third of them."""
+    from app.tesseract import _HANGUL, _WIDE
+
+    return len(text) + 2 * len(_WIDE.findall(text)) + len(_HANGUL.findall(text))
+
+
 def _split_line(
     line: _Piece,
     blocks: list[tuple[_Rect, DomTextOverlay]],
@@ -2080,7 +2087,9 @@ def _split_line(
         # one line. Two paragraphs don't, nor does a menu beside an article: these are far
         # apart in the page as well.
         apart = abs((first[1].order or 0) - (second[1].order or 0))
-        shorter, longer = sorted((len(first[1].text), len(second[1].text)))
+        shorter, longer = sorted(
+            (_letters_in_latin(first[1].text), _letters_in_latin(second[1].text))
+        )
         return (
             max(first[0][3] - first[0][1], second[0][3] - second[0][1]) > 2.8 * size
             or shorter > 60
@@ -2418,6 +2427,7 @@ def _is_misread(read: str, page: str, *, sure: bool, first: bool, last: bool, le
     The first and the last word in a line can be a part of one, and the picture can show
     more than the page's text has, such as the number of a list or a quotation mark.
     """
+    from app.tesseract import runs_on
 
     def scripts(text: str) -> set[str]:
         return {
@@ -2431,6 +2441,8 @@ def _is_misread(read: str, page: str, *, sure: bool, first: bool, last: bool, le
         return False
     if page.count("[") > page.count("]") and "[" not in read:
         return False  # the first half of a footnote mark such as [note 1]
+    if sum(runs_on(letter, letter) is True for letter in page) > 3:
+        return False  # A sentence without spaces, where _correct_letters looks at each character.
     a, b = _look(read), _look(page)
     if sure:
         # A letter that the language doesn't have is read as another one without any doubt.
@@ -2444,6 +2456,90 @@ def _is_misread(read: str, page: str, *, sure: bool, first: bool, last: bool, le
     ):
         return False
     return _agree(a, b, least)
+
+
+@lru_cache(maxsize=256)
+def _shown_letters(text: str) -> tuple[str, dict[str, list[int]]]:
+    """A text on the page without its spaces, and where each two characters stand in it."""
+    letters = "".join(text.split())
+    pairs: dict[str, list[int]] = {}
+    for start in range(len(letters) - 1):
+        pairs.setdefault(letters[start : start + 2], []).append(start)
+    return letters, pairs
+
+
+def _correct_letters(
+    words: list[str], spans: list[_Span], text: str, unsure: set[_Span]
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """Take single characters from the page in scripts whose words are whole sentences.
+
+    As for words, those beside them have to agree and Tesseract wasn't sure. Chinese, Japanese and
+    Thai have no spaces between words, and Korean words are often read together.
+    """
+    from app.tesseract import is_unspaced, recognized_text
+
+    read_words = list(map(recognized_text, words))
+    read = "".join(read_words)
+    if sum(map(is_unspaced, read)) < 4:
+        return words, []
+    page, pairs = _shown_letters(text)
+    # The line begins where most of its pairs of characters say.
+    starts = Counter(
+        start - index
+        for index in range(len(read) - 1)
+        for start in pairs.get(read[index : index + 2], ())
+    )
+    if read in page or not starts:
+        return words, []
+    start = max(starts, key=lambda start: sum(starts[start + near] for near in range(-3, 4)))
+    shown = page[max(0, start - 4) : max(0, start + len(read) + 4)]
+    steps = difflib.SequenceMatcher(None, read, shown, autojunk=False).get_opcodes()
+    if 2 * sum(step[2] - step[1] for step in steps if step[0] == "equal") < len(read):
+        return words, []
+
+    owners = [
+        (number, index) for number, word in enumerate(read_words) for index in range(len(word))
+    ]
+    letters, corrected = list(map(list, read_words)), []
+    for step, (kind, first, end, begin, stop) in enumerate(steps):
+        beside = [
+            other[2] - other[1]
+            for other in steps[max(0, step - 1) : step + 2]
+            if other[0] == "equal"
+        ]
+        # "The oldest" and "the southernmost" differ in two characters of five.
+        if kind != "replace" or end - first > min(beside, default=0):
+            continue
+        old, new = read[first:end], shown[begin:stop]
+        if first == 0 and len(old) == 1:
+            new = new[-1]  # The others are in the line before.
+        uneven = len(old) != len(new)
+        if uneven and (
+            # After the text, a line can show an icon or the edge of a picture.
+            first == 0
+            or end == len(read)
+            or abs(len(old) - len(new)) > 2
+            or owners[first][0] != owners[end - 1][0]
+        ):
+            continue
+        if _look(old) != _look(new) and (
+            any(spans[number] not in unsure for number, _ in owners[first:end])
+            # Words in Latin letters are for _correct_words.
+            or not all(is_unspaced(letter) or not letter.isalpha() for letter in new)
+            or any(unicodedata.category(letter)[0] == "C" for letter in new)
+        ):
+            continue
+        for offset, (number, index) in enumerate(owners[first:end]):
+            letters[number][index] = new[offset] if not uneven else new if offset == 0 else ""
+        corrected.append((new, old))
+    return [
+        word
+        if (now := "".join(changed)) == old
+        else _literal(f"x {now}")[2:]
+        if number
+        else _literal(now)
+        for number, (word, old, changed) in enumerate(zip(words, read_words, letters, strict=True))
+    ], corrected
 
 
 def _correct_words(
@@ -2460,11 +2556,12 @@ def _correct_words(
     """
     from app.tesseract import recognized_text
 
+    words, corrected = _correct_letters(words, spans, box.text, unsure)
     shown, looks = _shown_words(box.text)
     read_words = list(map(recognized_text, words))
     if set(shown).issuperset(read_words):
-        return words, []
-    result, corrected = list(words), []
+        return words, corrected
+    result = list(words)
     read_looks = list(map(_look, read_words))
     steps = difflib.SequenceMatcher(None, read_looks, looks, autojunk=False).get_opcodes()
     for number, (kind, start, end, begin, stop) in enumerate(steps):
