@@ -147,7 +147,7 @@ def _tile_ssim(baseline: bytes, candidate: bytes) -> float:
         raise ValueError("SSIM tile geometry differs")
     window = min(11, reference.width, reference.height)
     if window < 3:
-        return 1.0 if (reference != actual).max() == 0 else 0.0
+        return 1.0 if reference.relational(actual, "noteq").max() == 0 else 0.0
     radius = (window - 1) // 2
     weights = [
         [math.exp(-(x * x + y * y) / (2 * 1.5**2)) for x in range(-radius, radius + 1)]

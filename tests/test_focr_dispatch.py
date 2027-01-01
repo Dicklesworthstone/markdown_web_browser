@@ -248,6 +248,7 @@ async def test_focr_recovery_reopens_sqlite_and_reuses_pixels_and_complete_rows(
         assert captured_count == 1
         assert recovered.manifest.capture_reused is True
         assert recovered.manifest.ocr_reused_tiles == 1
+        assert recovered.manifest.ocr_local_service is not None
         assert recovered.manifest.ocr_local_service["reused_tiles"] == 1
         assert [
             len(json.loads(line)) for line in (tmp_path / "observed.calls").read_text().splitlines()

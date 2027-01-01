@@ -104,6 +104,7 @@ async def test_full_capture(
     assert result.tiles[0].source_y_offset == 0
     first_image = pyvips.Image.new_from_buffer(result.tiles[0].png_bytes, "").copy_memory()
     assert first_image.min() == 0, "The known black heading/link glyphs must actually paint"
+    assert config.long_side_px is not None
     for index, tile in enumerate(result.tiles):
         assert tile.index == index
         assert tile.sha256 == hashlib.sha256(tile.png_bytes).hexdigest()

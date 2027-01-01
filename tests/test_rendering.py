@@ -670,13 +670,11 @@ async def test_real_fmd_html_pdf_content_and_determinism(stored_job, real_fmd, t
             from bs4 import BeautifulSoup
 
             document = BeautifulSoup(content, "html.parser")
-            assert document.find("h1").get_text() == "Native export"
+            assert document.select("h1")[0].get_text() == "Native export"
             assert document.find("table") and document.find("code")
             assert not document.find("script")
             assert not document.select('[href^="javascript:"], [onerror], [onload]')
-            policy = document.find("meta", attrs={"http-equiv": "Content-Security-Policy"})[
-                "content"
-            ]
+            policy = document.select('meta[http-equiv="Content-Security-Policy"]')[0]["content"]
             assert "img-src data:" in policy and "script-src 'none'" in policy
         else:
             assert content.startswith(b"%PDF-")

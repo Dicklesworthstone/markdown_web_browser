@@ -193,6 +193,7 @@ async def test_paragraphs_with_dotted_or_dashed_lines_below_words_are_read():
     page = Image.new("RGB", (1400, 760), "white")
     draw = ImageDraw.Draw(page)
     font = ImageFont.load_default(size=30)
+    assert isinstance(font, ImageFont.FreeTypeFont)
     baseline = font.getmetrics()[0]
     draw.rectangle((20, 340, 1000, 740), fill="#f8f8f8")
     below: list[tuple[int, int, int, int]] = []
@@ -258,8 +259,8 @@ async def test_paragraphs_with_dotted_or_dashed_lines_below_words_are_read():
     for area in ((0, 0, 1400, 60), (0, 190, 1400, 340), (0, 360, 1400, 360 + baseline)):
         assert ready.crop(area).tobytes() == page.convert("L").crop(area).tobytes()
     text = await recognize_tile(picture, executable="tesseract", language="eng", timeout_seconds=30)
-    words = "path expects arguments harbour allows referencing other sailors leaves whatever rope left over".split()
-    words += [word for line in code for word in line]
+    prose = "path expects arguments harbour allows referencing other sailors leaves whatever rope left over"
+    words = [*prose.split(), *(word for line in code for word in line)]
     assert not [word for word in words if word not in text], text
 
 

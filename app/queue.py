@@ -1054,7 +1054,7 @@ def create_arq_worker(
     capacity_db_path: Path | None = None,
     priority_rotation: _PriorityRotation | None = None,
     **worker_options: Any,
-) -> Worker:
+) -> SharedCaptureWorker:
     """Create a bounded worker for one named priority queue.
 
     All workers sharing a run database share the smaller of QUEUE_MAX_JOBS and
@@ -1107,7 +1107,7 @@ async def run_arq_workers(
     *,
     priorities: Sequence[JobPriority] | None = None,
     **worker_options: Any,
-) -> list[Worker]:
+) -> list[SharedCaptureWorker]:
     """Run and drain all selected consumers under one supervised lifecycle.
 
     Each queue keeps its own Arq worker and Redis identity. Admission rotates

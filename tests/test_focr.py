@@ -199,6 +199,7 @@ async def test_checkpoints_preserve_complete_rows_and_retry_only_missing(
         requests=inputs(), settings=settings, checkpoint_store=checkpoints
     )
     assert complete.markdown_chunks == resumed.markdown_chunks and complete.reused_tiles == 2
+    assert complete.local_service is not None
     assert complete.local_service["decode_mode"] == "conservative_recipe"
     assert complete.local_service["tiles"] == [
         {"tile_id": row.tile_id, "seconds": 0.25, "finish_reason": "stop", "warnings": []}
@@ -242,6 +243,7 @@ async def test_checkpoint_is_bound_to_recognizer_contents(
         monkeypatch.setenv("FOCR_NO_REPEAT_NGRAM", "4")
     second = await submit_tiles(requests=inputs(), settings=settings, checkpoint_store=checkpoints)
     assert second.reused_tiles == 0
+    assert first.local_service is not None and second.local_service is not None
     assert second.local_service["recognizer_sha256"] != first.local_service["recognizer_sha256"]
     assert len((tmp_path / "observed.calls").read_text().splitlines()) == 2
 

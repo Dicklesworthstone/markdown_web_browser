@@ -1402,7 +1402,9 @@ async def test_the_capture_notes_the_lines_of_links_and_code():
                 '<p>in port<span style="display: none">(hidden)</span><sup><a href="#4">[4]</a></sup></p>'
                 '<p><kbd><kbd>Ctrl</kbd><kbd style="margin-left: 8px">K</kbd></kbd></p>'
             )
-            boxes = await _harvest_viewport_dom_overlay(page, y_offset=0, sweep_index=1, dpr=1)
+            boxes: list[dict[str, Any]] = await _harvest_viewport_dom_overlay(
+                page, y_offset=0, sweep_index=1, dpr=1
+            )
         finally:
             await browser.close()
     letter = 20 * 0.6
@@ -1673,10 +1675,11 @@ def test_lines_of_code_that_two_tiles_show_are_written_once():
     tiles = [_tile(data=_picture((62, 523, "black"))), _tile(1, 480, _picture((62, 43, "black")))]
     # The first tile can also cut the last line it has, although all of it was read.
     cut = [replace(tiles[0], height=572), tiles[1]]
+    shorter: dict[str, Any] = {**above, "height": 572}
     for tiles, layouts in (
         (tiles, [above, below]),
         (tiles, [overlooked, below]),
-        (cut, [{**above, "height": 572}, below]),
+        (cut, [shorter, below]),
     ):
         chunks = ["\n".join(line["text"] for line in layout["lines"]) for layout in layouts]
         result = stitch_markdown(

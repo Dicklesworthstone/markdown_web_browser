@@ -23,7 +23,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing aide only
     import pyvips  # noqa: F401
 
 # PNG encode defaults that match PLAN §19.3 and AGENTS.md guidance (Q=9, palette off, non-interlaced).
-_PNG_ENCODE_ARGS = {
+_PNG_ENCODE_ARGS: dict[str, Any] = {
     "compression": 9,
     "interlace": False,
     "palette": False,

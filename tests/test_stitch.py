@@ -608,7 +608,7 @@ def test_code_fence_spanning_tiles_keeps_literal_text_and_citable_sources() -> N
     assert strip_markdown_comments(result.markdown).strip().split("\n\n")[0] == (
         "~~~~python\n##### Literal heading\n~~~\n~~~ shorter fence\nnull\nRevenue???\n```\n~~~~"
     )
-    assert soup.select_one("h2").get_text() == "Article heading"
+    assert soup.select("h2")[0].get_text() == "Article heading"
     assert result.dom_assists == []
     evidence = _source_evidence(result.markdown)
     for literal, index in [("##### Literal heading", 0), ("null", 1), ("Revenue???", 2)]:
@@ -645,8 +645,8 @@ def test_stitch_closes_final_code_before_generated_appendix() -> None:
     html = mistune.create_markdown(escape=False)(markdown + "\n\n## Links Appendix")
     assert isinstance(html, str)
     soup = BeautifulSoup(html, "html.parser")
-    assert soup.select_one("code").get_text() == "example\n"
-    assert soup.select_one("h2").get_text() == "Links Appendix"
+    assert soup.select("code")[0].get_text() == "example\n"
+    assert soup.select("h2")[0].get_text() == "Links Appendix"
 
 
 @pytest.mark.parametrize(("opener", "closer"), [("$$", "$$"), (r"\[", r"\]")])

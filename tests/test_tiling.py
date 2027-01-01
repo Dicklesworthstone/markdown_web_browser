@@ -19,7 +19,7 @@ from app.tiler import (
 
 
 def _png_bytes(width: int = 10, height: int = 10) -> bytes:
-    image = pyvips.Image.black(width, height).add(1)
+    image = pyvips.Image.black(width, height) + 1
     return image.write_to_buffer(".png")
 
 

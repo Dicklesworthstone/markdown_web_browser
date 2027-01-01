@@ -1670,10 +1670,12 @@ async def test_damaged_evidence_falls_back_to_intact_capture_then_recaptures(
         for _ in range(2):
             snap = await manager.create_job(request.model_copy(update={"reuse_cache": False}))
             await manager._tasks[snap["id"]]
-            assert manager.get_snapshot(snap["id"])["state"] == "DONE"
+            finished = manager.get_snapshot(snap["id"])
+            assert finished is not None and finished["state"] == "DONE"
 
         for position in [1, 0]:
             record = store.fetch_run(captured[position])
+            assert record is not None
             manifest = store.read_manifest(record.id)
             assert {"out.md", "links.json", "artifact/artifacts.json"} <= manifest[
                 "artifact_sha256"
@@ -1689,7 +1691,8 @@ async def test_damaged_evidence_falls_back_to_intact_capture_then_recaptures(
                 assert next_job["cache_hit"] is True
             else:
                 await manager._tasks[next_job["id"]]
-                assert manager.get_snapshot(next_job["id"])["state"] == "DONE"
+                finished = manager.get_snapshot(next_job["id"])
+                assert finished is not None and finished["state"] == "DONE"
                 assert captured == [*captured[:2], next_job["id"]]
                 assert store.read_markdown(next_job["id"]).startswith("[guide]")
     finally:
@@ -5071,16 +5074,15 @@ async def test_status_and_history_reads_do_not_drain_pending_journal_writes(tmp_
     try:
         manager._record_custom_event(job_id, "probe", {"value": "pending"})
         assert await asyncio.to_thread(entered.wait, 2)
-        reads = [
-            asyncio.create_task(main.fetch_job(job_id)),
-            asyncio.create_task(main.job_events_json(job_id)),
-            asyncio.create_task(manager.restore_global_history()),
-        ]
+        status = asyncio.create_task(main.fetch_job(job_id))
+        events = asyncio.create_task(main.job_events_json(job_id))
+        history = asyncio.create_task(manager.restore_global_history())
+        reads = [status, events, history]
         _, pending = await asyncio.wait(reads, timeout=0.2)
         assert not pending, "status/history reads waited for an uncommitted event"
-        assert reads[0].result().state == "DONE"
-        assert reads[1].result().events == original
-        reads[2].result()
+        assert status.result().state == "DONE"
+        assert events.result().events == original
+        history.result()
         assert manager.global_cursor() == cursor
         assert manager.get_events(job_id) == original
         assert queue.empty()
@@ -5118,16 +5120,15 @@ async def test_cold_status_and_history_reads_remain_responsive_with_a_held_sqlit
     try:
         writer.exec_driver_sql("BEGIN IMMEDIATE")
         writer.exec_driver_sql("UPDATE runs SET url = url WHERE id = ?", (job_id,))
-        reads = [
-            asyncio.create_task(main.fetch_job(job_id)),
-            asyncio.create_task(main.job_events_json(job_id)),
-            asyncio.create_task(reopened.restore_global_history()),
-        ]
+        status = asyncio.create_task(main.fetch_job(job_id))
+        events = asyncio.create_task(main.job_events_json(job_id))
+        history = asyncio.create_task(reopened.restore_global_history())
+        reads = [status, events, history]
         _, pending = await asyncio.wait(reads, timeout=0.2)
         assert not pending, "cold status/history reads tried to acquire SQLite's writer lock"
-        assert reads[0].result().state == "DONE"
-        assert reads[1].result().events == original
-        reads[2].result()
+        assert status.result().state == "DONE"
+        assert events.result().events == original
+        history.result()
         assert reopened.global_cursor() == cursor
         assert reopened.get_events(job_id) == original
     finally:
@@ -6111,7 +6112,7 @@ async def test_ocr_preview_streams_source_bound_text_before_completion_and_survi
         request = Request({"type": "http", "method": "GET", "path": "/", "headers": []}, receive)
         for route, sse in ((main.job_stream, True), (main.job_events, False)):
             response = await route(job["id"], request)
-            iterator = aiter(response.body_iterator)
+            iterator = cast(AsyncGenerator[str, None], response.body_iterator)
             iterators.append(iterator)
             async with asyncio.timeout(2):
                 async for frame in iterator:

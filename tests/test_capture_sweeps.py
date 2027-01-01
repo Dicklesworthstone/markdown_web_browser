@@ -620,7 +620,7 @@ async def test_redirected_main_document_status_qualifies_capture(
             self.end_headers()
             self.wfile.write(b"<h1>Response body</h1>")
 
-        def log_message(self, *args):
+        def log_message(self, format, *args):
             pass
 
     settings = replace(
@@ -706,7 +706,7 @@ async def test_capture_waits_for_hydration_and_scroll_fetches(
             self.end_headers()
             self.wfile.write(data)
 
-        def log_message(self, *args):
+        def log_message(self, format, *args):
             pass
 
     settings = replace(
@@ -861,7 +861,7 @@ async def test_only_requests_that_can_bring_something_count_against_a_capture(
 
         do_POST = do_GET
 
-        def log_message(self, *args):
+        def log_message(self, format, *args):
             pass
 
     settings = replace(
@@ -1227,7 +1227,7 @@ async def test_capture_follows_only_committed_main_documents(
                         "reload": "location.reload()",
                         "loop": "location.reload()",
                         "snapshot": "",
-                        "denied": f"location.replace('http://127.0.0.2:{self.server.server_port}/blocked')",
+                        "denied": f"location.replace('http://127.0.0.2:{self.connection.getsockname()[1]}/blocked')",
                         "history": "history.replaceState(null, '', '/virtual#section')",
                     }[scenario]
                     if scenario == "pane-redirect":
@@ -1246,7 +1246,7 @@ async def test_capture_follows_only_committed_main_documents(
             self.end_headers()
             self.wfile.write(html.encode())
 
-        def log_message(self, *args):
+        def log_message(self, format, *args):
             pass
 
     settings = replace(
