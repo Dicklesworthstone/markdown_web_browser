@@ -27,6 +27,7 @@ from app.settings import get_settings
 from app.store import StorageConfig, Store
 from tests.test_ocr_client import _MemoryOCRCheckpoints
 from tests.test_pdf_capture import _done
+from tests.test_tesseract import program
 
 
 @pytest.fixture
@@ -45,6 +46,42 @@ def local(tmp_path):
         ),
     )
     return settings_for_policy(base, "Tesseract")
+
+
+def _serving(page):
+    async def serve(reader, writer):
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            body = page.encode()
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+                b"Connection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    return serve
+
+
+def _application(local, tmp_path, monkeypatch):
+    """Connect the application to a new database and let it capture pages of this computer."""
+    settings = replace(
+        local,
+        REQUIRE_API_KEY=False,
+        NETWORK_TRUST_LOCAL_OPERATOR=True,
+        NETWORK_PRIVATE_CIDRS=("127.0.0.1/32",),
+    )
+    store = Store(StorageConfig(tmp_path / "cache", settings.storage.db_path))
+    manager = jobs.JobManager(store=store)
+    monkeypatch.setenv("REQUIRE_API_KEY", "false")
+    monkeypatch.setattr(main, "settings", settings)
+    monkeypatch.setattr(main, "store", store)
+    monkeypatch.setattr(main, "JOB_MANAGER", manager)
+    monkeypatch.setattr(jobs, "global_settings", settings)
+    monkeypatch.setattr(capture, "get_settings", lambda: settings)
+    return store, manager
 
 
 async def test_explicit_policy_cannot_route_pixels_to_network(local, monkeypatch):
@@ -408,39 +445,12 @@ async def test_real_web_page_gives_agents_its_tasks_table_and_section_links(
       <h2>Safety</h2><div>The <a href="/crew">boat crew</a> hands out life jackets.</div>
       <pre style="font-size: 26px">if fog &gt; 3:\n    stay_ashore()</pre>
       <div style="height: 1500px"></div><p>Thank you for reading.</p>"""
-
-    async def serve(reader, writer):
-        try:
-            await reader.readuntil(b"\r\n\r\n")
-            body = article.encode()
-            writer.write(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-                b"Connection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body
-            )
-            await writer.drain()
-        finally:
-            writer.close()
-            await writer.wait_closed()
-
-    settings = replace(
-        local,
-        REQUIRE_API_KEY=False,
-        NETWORK_TRUST_LOCAL_OPERATOR=True,
-        NETWORK_PRIVATE_CIDRS=("127.0.0.1/32",),
-    )
-    store = Store(StorageConfig(tmp_path / "cache", settings.storage.db_path))
-    manager = jobs.JobManager(store=store)
-    monkeypatch.setenv("REQUIRE_API_KEY", "false")
-    monkeypatch.setattr(main, "settings", settings)
-    monkeypatch.setattr(main, "store", store)
-    monkeypatch.setattr(main, "JOB_MANAGER", manager)
-    monkeypatch.setattr(jobs, "global_settings", settings)
-    monkeypatch.setattr(capture, "get_settings", lambda: settings)
+    store, manager = _application(local, tmp_path, monkeypatch)
     try:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=main.app), base_url="http://test"
         ) as client:
-            async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
+            async with await asyncio.start_server(_serving(article), "127.0.0.1", 0) as server:
                 site = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
                 order = []
 
@@ -537,6 +547,79 @@ async def test_real_web_page_gives_agents_its_tasks_table_and_section_links(
             ):
                 cite = await client.post(f"/jobs/{job}/cite", json={"span": span})
                 assert cite.json()["detail"]["code"] == problem
+    finally:
+        await manager.shutdown()
+        await store.aclose()
+
+
+async def test_a_page_is_read_in_its_own_language_or_reported_as_unreadable(
+    local, tmp_path, monkeypatch
+):
+    """A real browser and server with an engine that returns Greek only with that language."""
+    (tmp_path / "languages").write_text("eng")
+    (tmp_path / "eng.traineddata").write_text("eng")
+    (tmp_path / "ell.traineddata").write_text("ell")
+    binary = program(
+        tmp_path,
+        """
+        root = Path(__file__).parent
+        if sys.argv[1:] == ["--version"]:
+            print("tesseract 5.5.0")
+        elif sys.argv[1:] == ["--list-langs"]:
+            names = (root / "languages").read_text().split()
+            print(f'List of available languages in "{root}" ({len(names)}):', *names, sep="\\n")
+        else:
+            png = sys.stdin.buffer.read()
+            width, height = (int.from_bytes(png[at : at + 4]) for at in (16, 20))
+            text = "Φάρος λιμανιού" if sys.argv[4] == "ell+eng" else "Dapoc Ajaviov"
+            names = "level page_num block_num par_num line_num word_num left top width height conf text"
+            print(*names.split(), sep="\\t")
+            print(1, 1, 0, 0, 0, 0, 0, 0, width, height, -1, "", sep="\\t")
+            for number, word in enumerate(text.split(), 1):
+                print(5, 1, 1, 1, 1, number, 100 * number, 90, 90, 30, 95, word, sep="\\t")
+        """,
+    )
+    greek = replace(local, ocr=replace(local.ocr, tesseract_executable=binary))
+    page = "<!doctype html><html lang=el><title>Φάρος</title><p>Φάρος λιμανιού</p></html>"
+    store, manager = _application(greek, tmp_path, monkeypatch)
+    monkeypatch.setattr("app.ocr_client.available_cores", lambda: 4)
+    try:
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+            ) as client,
+            await asyncio.start_server(_serving(page), "127.0.0.1", 0) as server,
+        ):
+            url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+            async def captured():
+                response = await client.post("/jobs", json={"url": url})
+                assert response.is_success, response.text
+                job = response.json()["id"]
+                await _done(client, job)
+                await manager.wait_for_job_cleanup(job)
+                read = await client.post(f"/jobs/{job}/read", json={})
+                assert read.is_success, read.text
+                return job, store.read_manifest(job), read.json()
+
+            first, manifest, answer = await captured()
+            [failure] = manifest["validation_failures"]
+            assert failure.startswith("100% of the letters on this page are Greek")
+            assert "tesseract-ocr-ell" in failure and answer["partial"]
+            assert any(failure in warning for warning in answer["warnings"]), answer["warnings"]
+            assert [entry["code"] for entry in manifest["warnings"]] == ["ocr-language-missing"]
+
+            (tmp_path / "languages").write_text("eng ell")
+            second, manifest, answer = await captured()
+            assert second != first and not manifest["validation_failures"]
+            assert manifest["ocr_local_service"]["language"] == "ell+eng"
+            assert "Φάρος λιμανιού" in store.read_markdown(second) and not answer["partial"]
+            # A finished capture is used again as long as its own languages stay the same.
+            assert manifest["source_capture_job_id"] == second
+            assert (await captured())[1]["source_capture_job_id"] == second
+            (tmp_path / "ell.traineddata").write_text("a newer model")
+            third, manifest, _ = await captured()
+            assert manifest["source_capture_job_id"] == third
     finally:
         await manager.shutdown()
         await store.aclose()

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
@@ -14,9 +16,11 @@ import re
 import shutil
 import signal
 import stat
+from statistics import median
 import struct
 import threading
 from typing import Any, Literal, overload
+import unicodedata
 
 import numpy as np
 
@@ -96,6 +100,59 @@ def validate_layout(layout: Any, markdown: str) -> None:
         raise invalid
 
 
+# Chinese and Japanese, then scripts with narrower characters that Tesseract also takes apart.
+_WIDE = re.compile("[\u2e80-\u312f\u31a0-\u9fff\uf900-\ufaff\uff00-\uffef\U00020000-\U0003ffff]")
+_UNSPACED = re.compile("[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff]")  # Thai, Lao, Burmese, Khmer
+_HANGUL = re.compile("[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]")
+# How far apart two of them are with a blank between them, in heights of the line's usual word.
+_LEAST_BLANK = ((_WIDE, 0.8), (_UNSPACED, 0.6), (_HANGUL, 0.36))
+_LEAST_MIXED = 0.22  # one of them beside anything else
+
+
+def runs_on(before: str, after: str) -> bool | None:
+    """Whether a text in these two characters' script goes on without a space. None: it can have one."""
+    if all(_WIDE.match(side) or _UNSPACED.match(side) for side in (before, after)):
+        return True
+    return (
+        None
+        if any(p.match(s) for p in (_WIDE, _UNSPACED, _HANGUL) for s in (before, after))
+        else False
+    )
+
+
+def _closed_up(
+    words: list[tuple[str, int, int, int, int, int]],
+) -> list[tuple[str, int, int, int, int, int]]:
+    """Put together what has no space between it in the picture.
+
+    Tesseract returns nearly every character of Chinese, Japanese, Korean and Thai as a word.
+    """
+    height = median(word[4] for word in words)
+    result = words[:1]
+    for word in words[1:]:
+        last = result[-1]
+        sides = last[0][-1], word[0][0]
+        # Measured on real pages. A wide character has some room on both sides.
+        least = next(
+            (gap for script, gap in _LEAST_BLANK if all(map(script.match, sides))), _LEAST_MIXED
+        )
+        if runs_on(*sides) is False or word[1] - last[1] - last[3] >= least * height:
+            result.append(word)
+            continue
+        left, top = min(last[1], word[1]), min(last[2], word[2])
+        right = max(last[1] + last[3], word[1] + word[3])
+        bottom = max(last[2] + last[4], word[2] + word[4])
+        result[-1] = (
+            last[0] + word[0],
+            left,
+            top,
+            right - left,
+            bottom - top,
+            min(last[5], word[5]),
+        )
+    return result
+
+
 def _parse_tsv(output: bytes, width: int, height: int) -> TesseractResult:
     """Group actual word boxes into line bands without guessing text locations."""
     rows = output.decode("utf-8").splitlines()
@@ -142,6 +199,7 @@ def _parse_tsv(output: bytes, width: int, height: int) -> TesseractResult:
     lines = []
     previous_paragraph = None
     for key, words in groups.items():
+        words = _closed_up(words)
         text = _literal_markdown(" ".join(word[0] for word in words).encode("utf-8"))
         left, top = min(word[1] for word in words), min(word[2] for word in words)
         right = max(word[1] + word[3] for word in words)
@@ -183,6 +241,151 @@ def validate_language(language: str) -> str:
     ):
         raise TesseractError("Invalid Tesseract language selection")
     return language
+
+
+# The scripts besides Latin that Tesseract can read, and its languages for each. Where a page doesn't
+# name its language, or that one isn't installed, the first installed one of its script reads it.
+_SCRIPT_LANGUAGES: dict[str, Sequence[str]] = {
+    "Cyrillic": "rus ukr bul srp bel mkd kaz kir mon tgk tat uzb_cyrl".split(),
+    "Greek": ["ell"],
+    "Arabic": "ara fas urd pus uig snd kur_ara".split(),
+    "Hebrew": ["heb", "yid"],
+    "Devanagari": "hin mar nep san".split(),
+    "Japanese": ["jpn"],
+    "Simplified Chinese": ["chi_sim"],
+    "Traditional Chinese": ["chi_tra"],
+    "Korean": ["kor"],
+    "Thai": ["tha"],
+    "Bengali": ["ben", "asm"],
+    "Tamil": ["tam"],
+    "Telugu": ["tel"],
+    "Kannada": ["kan"],
+    "Malayalam": ["mal"],
+    "Gujarati": ["guj"],
+    "Gurmukhi": ["pan"],
+    "Oriya": ["ori"],
+    "Sinhala": ["sin"],
+    "Georgian": ["kat"],
+    "Armenian": ["hye"],
+    "Ethiopic": ["amh", "tir"],
+    "Khmer": ["khm"],
+    "Lao": ["lao"],
+    "Myanmar": ["mya"],
+    "Tibetan": ["bod", "dzo"],
+    "Syriac": ["syr"],
+    "Thaana": ["div"],
+    "Cherokee": ["chr"],
+}
+# The language codes of web pages and Tesseract's names.
+_PAGE_LANGUAGES = {
+    pair.partition(":")[0]: pair.partition(":")[2]
+    for pair in (
+        "af:afr am:amh ar:ara as:asm az:aze be:bel bg:bul bn:ben bo:bod br:bre bs:bos ca:cat ceb:ceb "
+        "chr:chr co:cos cs:ces cy:cym da:dan de:deu dv:div dz:dzo el:ell en:eng eo:epo es:spa et:est "
+        "eu:eus fa:fas fi:fin fil:fil fo:fao fr:fra fy:fry ga:gle gd:gla gl:glg gu:guj he:heb hi:hin "
+        "hr:hrv ht:hat hu:hun hy:hye id:ind is:isl it:ita ja:jpn jv:jav ka:kat kk:kaz km:khm kn:kan "
+        "ko:kor ku:kmr ky:kir la:lat lb:ltz lo:lao lt:lit lv:lav mi:mri mk:mkd ml:mal mn:mon mr:mar "
+        "ms:msa mt:mlt my:mya nb:nor ne:nep nl:nld nn:nor no:nor oc:oci or:ori pa:pan pl:pol ps:pus "
+        "pt:por qu:que ro:ron ru:rus sa:san sd:snd si:sin sk:slk sl:slv sq:sqi sr:srp su:sun sv:swe "
+        "sw:swa syr:syr ta:tam te:tel tg:tgk th:tha ti:tir tl:fil to:ton tr:tur tt:tat ug:uig uk:ukr "
+        "ur:urd uz:uzb vi:vie yi:yid yo:yor"
+    ).split()
+}
+_LEAST_SHARE = 0.1  # of a page's letters, for a script to count
+
+
+def _only_in(character: str, encoding: str, other: str) -> bool:
+    def has(name: str) -> bool:
+        try:
+            return bool(character.encode(name))
+        except UnicodeEncodeError:
+            return False
+
+    return has(encoding) and not has(other)
+
+
+def _scripts(text: str, declared: str | None) -> list[tuple[str, float, Sequence[str]]]:
+    """The scripts of a text, the most frequent first: name, share and the languages that read it.
+
+    The language the page says it is in comes first, if it is written in that script.
+    """
+    letters: Counter[str] = Counter()
+    chinese: Counter[str] = Counter()
+    for character, count in Counter(text).items():
+        if not character.isalpha():
+            continue
+        kind = unicodedata.name(character, "").partition(" ")[0].partition("-")[0]
+        if kind in {"KATAKANA", "HIRAGANA", "HALFWIDTH"}:
+            kind = "KANA"
+        elif kind == "HANGUL":
+            kind = "KOREAN"
+        elif kind == "CJK":
+            # The old Chinese encodings each have only the characters of their own variant.
+            chinese["simplified"] += count * _only_in(character, "gb2312", "big5")
+            chinese["traditional"] += count * _only_in(character, "big5", "gb2312")
+        letters[kind.title()] += count
+    characters, kana = letters.pop("Cjk", 0), letters.pop("Kana", 0)
+    if kana > 0.05 * (characters + kana):
+        letters["Japanese"] = characters + kana
+    else:
+        # Chinese Wikipedia has both on one page.
+        older = characters * chinese["traditional"] // max(1, chinese.total())
+        letters["Traditional Chinese"] = older
+        letters["Simplified Chinese"] = characters - older
+
+    own = _PAGE_LANGUAGES.get(re.split("[-_]", (declared or "").strip().casefold())[0], "")
+    result: list[tuple[str, float, Sequence[str]]] = []
+    for script, count in letters.most_common():
+        if count < _LEAST_SHARE * letters.total() or not count:
+            break
+        languages = _SCRIPT_LANGUAGES.get(script, [])
+        if own in languages:
+            languages = [own, *(name for name in languages if name != own)]
+        elif (
+            script == "Latin" and own and not any(own in row for row in _SCRIPT_LANGUAGES.values())
+        ):
+            languages = [own]
+        if languages:
+            result.append((script, count / letters.total(), languages))
+    return result
+
+
+async def language_for_page(
+    text: str,
+    declared: str | None,
+    *,
+    configured: str,
+    executable: str,
+    timeout_seconds: float = 5,
+    inherited_fds: tuple[int, ...] = (),
+) -> tuple[str, list[tuple[str, float, str]]]:
+    """Choose installed languages for a page from its own text and the language it says it is in.
+
+    The configured ones are always among them. Also return the scripts none of them reads: name,
+    share of the letters and the language to install. English reads other languages in Latin letters
+    with wrong accents, so these aren't among those.
+    """
+    validate_language(configured)
+    names = configured.split("+")
+    scripts = _scripts(text, declared)
+    if all(languages[0] in names for _, _, languages in scripts):
+        return configured, []
+    binary = _resolve(executable, timeout_seconds)
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            _, installed = _inventory(await _command(binary, ("--list-langs",), inherited_fds))
+    except TimeoutError:
+        raise TesseractError("Tesseract probe timed out") from None
+    except (OSError, ValueError):
+        raise TesseractError("Tesseract installation could not be verified") from None
+    chosen, unreadable = [], []
+    for script, share, languages in scripts:
+        order = [languages[0], *(name for name in names if name in languages), *languages]
+        if found := next((name for name in order if name in installed), None):
+            chosen.append(found)
+        elif script != "Latin":
+            unreadable.append((script, share, languages[0]))
+    return validate_language("+".join(list(dict.fromkeys([*chosen, *names]))[:8])), unreadable
 
 
 def _resolve(executable: str, timeout_seconds: float) -> str:
@@ -305,22 +508,28 @@ def _tessdata(binary: str, languages: set[str]) -> Path:
     return matches[0]
 
 
-def _identity(
-    binary: str, version: str, language: str, listing: bytes, stopped: threading.Event
-) -> str:
-    """Bind local checkpoints to installed files, preserving language priority."""
+def _inventory(listing: bytes) -> tuple[str | None, set[str]]:
+    """The folder of the installed languages, if Tesseract tells it, and their names."""
     rows = listing.decode("utf-8").splitlines()
     header = rows[0] if rows else ""
     match = re.fullmatch(r'List of available languages(?: in "([^"]+)")? \((\d+)\):', header)
     if not match or int(match[2]) != len(rows) - 1:
         raise TesseractError("Unrecognized Tesseract language inventory")
+    return match[1], set(rows[1:])
+
+
+def _identity(
+    binary: str, version: str, language: str, listing: bytes, stopped: threading.Event
+) -> str:
+    """Bind local checkpoints to installed files, preserving language priority."""
+    folder, installed = _inventory(listing)
     names = language.split("+")
-    if not set(names).issubset(rows[1:]):
+    if not installed.issuperset(names):
         raise TesseractError("Requested Tesseract language is not installed")
-    root = Path(match[1]) if match[1] else _tessdata(binary, set(rows[1:]))
+    root = Path(folder) if folder else _tessdata(binary, installed)
     if not root.is_absolute():
         raise TesseractError("Unrecognized Tesseract language inventory")
-    digest = hashlib.sha256(f"mdwb.tesseract.v4\0{version}\0{language}\0".encode())
+    digest = hashlib.sha256(f"mdwb.tesseract.v5\0{version}\0{language}\0".encode())
     for path in [Path(binary), *(root / f"{name}.traineddata" for name in names)]:
         if not path.is_file():
             raise TesseractError("Tesseract installation is incomplete")
@@ -872,7 +1081,9 @@ async def recognize_tile(
     binary, loop = _resolve(executable, timeout_seconds), asyncio.get_running_loop()
     try:
         async with asyncio.timeout(timeout_seconds):
-            args = ("stdin", "stdout", "-l", language, "--dpi", "150")
+            # It takes ordinary Korean pages for vertical writing and then reads them sideways.
+            horizontal = ("-c", "textord_tabfind_vertical_text=0")
+            args = ("stdin", "stdout", "-l", language, "--dpi", "150", *horizontal)
             if include_layout:
                 args += ("tsv",)
             png = await loop.run_in_executor(_GET_READY, _legible, png)

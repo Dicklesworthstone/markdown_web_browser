@@ -137,7 +137,10 @@ class CaptureConfig:
     stage_callback: Callable[[str, int | None, int | None], None] | None = None
     preview_callback: Callable[[str, dict[str, Any]], None] | None = None
     # Gets the PNGs of each screenshot at once. A page that shrinks can make them worthless.
-    tiles_callback: Callable[[Sequence[bytes]], None] | None = None
+    # Gets new pictures, the page's elements so far and the language the page says it is in.
+    tiles_callback: (
+        Callable[[Sequence[bytes], Sequence[Mapping[str, object]], str], None] | None
+    ) = None
     capture_mode: CaptureMode = "screenshot"
 
     def report_stage(self, stage: str, done: int | None = None, total: int | None = None) -> None:
@@ -1287,6 +1290,9 @@ async def _sweep_document(
     pane_left, pane_right = 0, config.viewport_width
     pane_top, pane_bottom = 0, config.viewport_height
     scroll_height = await _scroll_height(page)
+    page_language = ""
+    if config.tiles_callback:
+        page_language = str(await page.evaluate("() => `${document.documentElement.lang}`"))[:64]
     y_offset = 0.0
     previous_tile: TileSlice | None = None
     last_offset: float | None = None  # of the last screenshot; its tiles may still be in the making
@@ -1390,7 +1396,9 @@ async def _sweep_document(
         tiles.extend(new_tiles)
         tile_index += len(new_tiles)
         if config.tiles_callback:
-            config.tiles_callback([tile.png_bytes for tile in new_tiles])
+            config.tiles_callback(
+                [tile.png_bytes for tile in new_tiles], dom_overlay_entries, page_language
+            )
 
     async def restart_shrunk_attempt(new_height: int) -> None:
         nonlocal shrink_events, retry_attempts, attempt_count, tile_index, sweep_count

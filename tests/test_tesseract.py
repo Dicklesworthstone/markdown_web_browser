@@ -33,6 +33,7 @@ from app.tesseract import (
     _literal_markdown,
     _parse_tsv,
     _Sign,
+    language_for_page,
     probe_identity,
     probe_version,
     recognize_tile,
@@ -668,6 +669,82 @@ def test_unsafe_languages_rejected(language):
         validate_language(language)
 
 
+@pytest.mark.parametrize(
+    ("text", "declared", "configured", "expected"),
+    [
+        ("Маяк на берегу моря", "ru", "eng", "rus+eng"),
+        ("Маяк на березі моря", "uk-UA", "eng", "ukr+eng"),
+        ("Фар на брегу", "sr", "eng", "rus+eng"),  # Serbian isn't installed.
+        ("灯台は船の目印です", "ja", "eng", "jpn+eng"),
+        ("灯塔为船只指引方向", None, "eng", "chi_sim+eng"),
+        ("燈塔為船隻指引方向", "zh-Hant", "eng", "chi_tra+eng"),
+        ("燈塔為船隻指引方向 灯塔为船只指引", "zh", "eng", "chi_tra+chi_sim+eng"),
+        ("Die Türme am Meer", "de_AT", "eng", "deu+eng"),
+        ("Die Türme am Meer", None, "eng", "eng"),
+        ("Маяк lighthouse", "ru", "eng+rus", "eng+rus"),
+        ("A lighthouse guides the ships at night, in Russian: маяк", "en", "eng", "eng"),
+        ("7.50 + 3 = ?", "../ru", "eng", "eng"),
+        ("", None, "deu", "deu"),
+    ],
+)
+async def test_a_page_is_read_in_the_installed_languages_of_its_text(
+    tmp_path, text, declared, configured, expected
+):
+    binary = program(
+        tmp_path,
+        """
+        assert sys.argv[1:] == ["--list-langs"]
+        names = "chi_sim chi_tra deu eng jpn osd rus ukr".split()
+        print('List of available languages in "/models/" (8):', *names, sep="\\n")
+        """,
+    )
+    assert await language_for_page(text, declared, configured=configured, executable=binary) == (
+        expected,
+        [],
+    )
+
+
+async def test_scripts_without_an_installed_language_are_named(tmp_path):
+    binary = program(
+        tmp_path, """print('List of available languages in "/models/" (1):', "eng", sep="\\n")"""
+    )
+
+    async def language(text, declared=None):
+        return await language_for_page(text, declared, configured="eng", executable=binary)
+
+    assert await language("Φάρος abcde", "el") == ("eng", [("Greek", 0.5, "ell")])
+    assert await language("灯台 あ ab", "ja") == ("eng", [("Japanese", 0.6, "jpn")])
+    assert await language("Ein schöner Tag", "de") == ("eng", [])  # Only its accents suffer.
+    with pytest.raises(TesseractError, match="unavailable"):
+        await language_for_page("Φάρος", "el", configured="eng", executable="/missing/binary")
+
+
+@pytest.mark.parametrize(
+    ("words", "expected"),
+    [
+        # left, width and text; the words are 20 high
+        ([(10, 20, "灯"), (36, 20, "台"), (62, 20, "は")], "灯台は"),
+        ([(10, 20, "灯台"), (46, 20, "船")], "灯台 船"),
+        ([(10, 20, "등"), (34, 20, "대"), (62, 20, "는")], "등대 는"),
+        ([(10, 20, "ประ"), (40, 20, "ภา"), (74, 20, "คาร")], "ประภา คาร"),
+        ([(10, 20, "第"), (33, 10, "4"), (50, 20, "等")], "第4 等"),
+        ([(10, 20, "light"), (31, 20, "house")], "light house"),
+    ],
+)
+def test_characters_are_joined_to_words_where_the_picture_has_no_space(words, expected):
+    rows = (
+        f"5\t1\t1\t1\t1\t{number}\t{left}\t30\t{width}\t20\t{90 - number}\t{text}"
+        for number, (left, width, text) in enumerate(words, 1)
+    )
+    result = _parse_tsv(tsv(*rows), 720, 340)
+    assert result.markdown == expected
+    [line] = result.layout["lines"]
+    assert len(line["words"]) == len(expected.split())
+    assert line["words"][0][0] == 10 and sum(line["words"][-1][:2]) == sum(words[-1][:2])
+    assert line["words"][-1][2] == 90 - len(words)  # as sure as of its least sure part
+    validate_layout(result.layout, result.markdown)
+
+
 async def test_rejects_non_images_and_out_of_bounds_before_launch():
     for data in (b"/tmp/private\n", b"", png()[:16] + (4097).to_bytes(4) + png()[20:]):
         with pytest.raises(TesseractError, match="PNG|dimensions"):
@@ -696,7 +773,8 @@ async def test_inherits_capacity_only_and_keeps_markdown_literal(tmp_path, monke
             f"""
             assert "MDWB_API_TOKEN" not in os.environ and "TESSDATA_PREFIX" not in os.environ
             assert os.environ["OMP_THREAD_LIMIT"] == "1"
-            assert sys.argv[1:] == ["stdin", "stdout", "-l", "chi_sim+eng", "--dpi", "150"]
+            assert sys.argv[1:7] == ["stdin", "stdout", "-l", "chi_sim+eng", "--dpi", "150"]
+            assert sys.argv[7:] == ["-c", "textord_tabfind_vertical_text=0"]
             os.write({descriptor}, sys.stdin.buffer.read())
             sys.stdout.buffer.write({sample.encode()!r})
             """,

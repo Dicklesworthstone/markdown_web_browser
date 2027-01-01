@@ -44,6 +44,7 @@ from app.citations import (
     strip_markdown_comments,
 )
 from app.auth import AUTH_CONTEXT, authenticate, current_owner, owns_resource
+from app.capture_warnings import describe_failures
 from app.comparison import ComparisonCapture, compare_captures
 from app.rate_limit import consume_shared
 from app.queue import JobQueue
@@ -3652,9 +3653,9 @@ def _article_capture_warnings(
         result.warnings.append(
             "Capture reached its viewport-sweep limit; the document may be incomplete."
         )
-    if manifest.get("validation_failures"):
+    if failures := manifest.get("validation_failures"):
         result.partial = True
-        result.warnings.append("Capture completed with validation failures; inspect its manifest.")
+        result.warnings.append(describe_failures(failures))
 
 
 @app.post("/jobs/{job_id}/read", response_model=ArticleReadPage)

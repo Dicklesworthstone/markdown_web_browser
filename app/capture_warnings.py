@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -33,6 +33,13 @@ class CaptureWarningEntry:
     message: str
     count: float
     threshold: float
+
+
+def describe_failures(failures: Sequence[object]) -> str:
+    """One sentence for readers who don't see the manifest, with what went wrong first."""
+    shown = " ".join(str(failure)[:400] for failure in failures[:3])
+    more = f" {len(failures) - 3} more are in its manifest." if len(failures) > 3 else ""
+    return f"Capture completed with validation failures: {shown}{more}"
 
 
 async def collect_warning_stats(page: WarningPage) -> WarningStats:

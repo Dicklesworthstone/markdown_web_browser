@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager, nullcontext
 import base64
 import hashlib
@@ -11,7 +11,7 @@ import json
 import logging
 import time
 from urllib.parse import urlparse
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Callable, Protocol, Sequence
 from weakref import WeakKeyDictionary
 
@@ -1708,32 +1708,52 @@ class EarlyReader:
         self._begun: set[str] = set()
         self._probing = asyncio.Lock()
         self._recognizer = ""
+        self._page: tuple[str, str | None] = "", None
 
     @staticmethod
     def helps(settings: Settings) -> bool:
         return settings.ocr.backend == "tesseract" and available_cores() >= 4
 
-    def offer(self, pictures: Sequence[bytes]) -> None:
-        """Read these as soon as it is their turn."""
+    def offer(
+        self,
+        pictures: Sequence[bytes],
+        elements: Sequence[Mapping[str, object]] = (),
+        declared: str | None = None,
+    ) -> None:
+        """Read these as soon as it is their turn.
+
+        What the first screenshot shows of the page decides in which languages. If all of the page
+        then needs others, nothing read here counts.
+        """
+        if not self._recognizer and not self._page[0]:
+            self._page = "\n".join(str(item.get("text") or "") for item in elements), declared
         for png in pictures:
             digest = hashlib.sha256(png).hexdigest()
             if digest not in self._readings:
                 self._readings[digest] = asyncio.create_task(self._read(digest, png))
 
     async def _read(self, digest: str, png: bytes) -> tuple[TesseractResult, int]:
-        from app.tesseract import probe_identity, recognize_tile
+        from app.tesseract import language_for_page, probe_identity, recognize_tile
 
-        ocr = self._ocr
         async with self._turns, async_capacity_slot(self._capacity) as slot:
             self._begun.add(digest)
             async with self._probing:
+                ocr = self._ocr
                 if not self._recognizer:
-                    _, self._recognizer = await probe_identity(
+                    language, _ = await language_for_page(
+                        *self._page,
+                        configured=ocr.tesseract_language,
                         executable=ocr.tesseract_executable,
-                        language=ocr.tesseract_language,
                         timeout_seconds=min(ocr.tesseract_timeout_seconds, 5),
                         inherited_fds=slot.inherited_fds,
                     )
+                    _, self._recognizer = await probe_identity(
+                        executable=ocr.tesseract_executable,
+                        language=language,
+                        timeout_seconds=min(ocr.tesseract_timeout_seconds, 5),
+                        inherited_fds=slot.inherited_fds,
+                    )
+                    ocr = self._ocr = replace(ocr, tesseract_language=language)
             started = time.perf_counter()
             result = await recognize_tile(
                 png,

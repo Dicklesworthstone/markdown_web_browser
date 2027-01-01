@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter, deque
 from dataclasses import dataclass, field, replace
 import difflib
-from functools import lru_cache
+from functools import lru_cache, reduce
 from heapq import heapify, heappop, heappush
 from itertools import accumulate
 import math
@@ -1085,7 +1085,11 @@ class _TesseractLayout:
                 end = index
                 while end < len(pieces) and pieces[end].block is box:
                     end += 1
-                text = " ".join(part.text for part in pieces[index - 1 : end])
+                text = reduce(
+                    lambda written, part: _next_line(written, part.text, box.text),
+                    pieces[index:end],
+                    piece.text,
+                )
                 # ATX closing hashes would hide visible text.
                 if _agree(text, _literal(box.text)) and not re.search(r"\s#+$", text):
                     self._headings.add(id(box))
@@ -2521,7 +2525,7 @@ def _spaced(
     known = set(shown)
     if known.issuperset(words):
         return words
-    letters = "".join(shown)
+    letters, page = "".join(shown), " ".join(box.text.split())
     begins = {
         offset: number for number, offset in enumerate(accumulate(map(len, shown), initial=0))
     }
@@ -2554,6 +2558,9 @@ def _spaced(
             if len(same) >= number or all(map(joined, range(index, index + number - 1))):
                 found, count = same, number
                 break
+        # The page's words are whole sentences in scripts without spaces.
+        if result and _unspaced(result[-1], found[0], page)[1]:
+            result[-1] += found.pop(0)
         result += found
         index += count
     return result
@@ -2657,6 +2664,27 @@ def _breaks_between(first: _Piece, second: _Piece, tile: TileSlice) -> int | Non
     return 2 if blank else min(1, len(ends))
 
 
+def _unspaced(written: str, text: str, page: str) -> tuple[bool | None, bool | None]:
+    """Whether a text goes on without a space: by its script, and as the page has it.
+
+    Chinese, Japanese and Thai have no spaces between words, and Korean lines also end inside words.
+    """
+    from app.tesseract import recognized_text, runs_on
+
+    before, after = recognized_text(written[-12:])[-3:], recognized_text(text[:12])[:3]
+    usual = runs_on(before[-1:], after[:1])
+    if usual is False:
+        return False, None
+    apart, together = (f"{before}{space}{after}" in page for space in (" ", ""))
+    return usual, None if apart == together else together
+
+
+def _next_line(written: str, text: str, page: str) -> str:
+    """Add a wrapped line."""
+    usual, shown = _unspaced(written, text, " ".join(page.split()))
+    return written + text if (usual if shown is None else shown) else f"{written} {text}"
+
+
 def _continue_line(written: str, first: _Piece, second: _Piece, tile: TileSlice) -> str | None:
     """Add a line that only began because the last one was full, also inside of a word.
 
@@ -2689,7 +2717,7 @@ def _continue_line(written: str, first: _Piece, second: _Piece, tile: TileSlice)
         return None  # It was read together with what stands beside the box.
     start, end = re.search(r"(\w+)-$", written), re.match(r"\w+", text)
     if not start or not end or f"{start[1]}- {end[0]}" in box.text:
-        return f"{written} {text}"
+        return _next_line(written, text, box.text)
     whole = f"{start[1]}-{end[0]}"
     if box.hyphenated is None or whole in box.text or any(whole in word for word in box.hyphenated):
         return written + text

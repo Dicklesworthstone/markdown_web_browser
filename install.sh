@@ -220,6 +220,10 @@ run_apt_get() {
     as_root env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1 apt-get "$@"
 }
 
+update_apt_and_install() {
+    run_apt_get update && run_apt_get install -y "$@"
+}
+
 # Root needs no sudo, and minimal systems and containers don't have it.
 as_root() {
     if [ "$EUID" -eq 0 ]; then "$@"; else sudo "$@"; fi
@@ -308,6 +312,38 @@ install_tesseract() {
     "$@" || print_color "$YELLOW" "⚠ Tesseract could not be installed; captures will need an OCR key."
 }
 
+# Tesseract reads each page in the languages its text needs, if they are installed. Without
+# them, other scripts come back as Latin gibberish. English comes with Tesseract.
+OCR_LANGUAGES="ara chi_sim chi_tra deu ell fra heb hin ita jpn kor nld pol por rus spa tha tur ukr vie"
+
+# Print the languages of this list that Tesseract doesn't have yet.
+missing_ocr_languages() {
+    local installed language
+    installed=" $(tesseract --list-langs 2>/dev/null | tr '\n' ' ') "
+    for language in $OCR_LANGUAGES; do
+        [[ "$installed" == *" $language "* ]] || echo "$language"
+    done
+}
+
+# Usage: install_ocr_languages PACKAGE_PREFIX COMMAND... Languages are an extra, so this never
+# stops an install, nor a nightly update, where sudo can't ask for a password.
+install_ocr_languages() {
+    local prefix="$1" language packages=()
+    shift
+    command_exists tesseract || return 0
+    for language in $(missing_ocr_languages); do
+        # Debian's package names have no underscores.
+        [ "$prefix" = tesseract-ocr- ] && language="${language//_/-}"
+        packages+=("$prefix$language")
+    done
+    [ "${#packages[@]}" -gt 0 ] || return 0
+    print_color "$BLUE" "Installing ${#packages[@]} languages for Tesseract..."
+    if [ "$EUID" -ne 0 ] && [ ! -t 0 ] && ! sudo -n true 2>/dev/null || ! "$@" "${packages[@]}"; then
+        print_color "$YELLOW" "⚠ These languages for Tesseract could not be installed: ${packages[*]}"
+        print_color "$YELLOW" "  Pages in them will be read wrong, and their captures will say so."
+    fi
+}
+
 # Function to install system dependencies
 install_system_deps() {
     if [ "$INSTALL_DEPS" = false ]; then
@@ -327,6 +363,7 @@ install_system_deps() {
             # Without this, every update would need sudo.
             if command_exists git && command_exists tesseract && dpkg -s libatomic1 >/dev/null 2>&1; then
                 print_color "$GREEN" "✓ git, libatomic1 and Tesseract are already installed"
+                install_ocr_languages tesseract-ocr- update_apt_and_install fonts-nanum
                 return 0
             fi
 
@@ -343,23 +380,31 @@ install_system_deps() {
             run_apt_get update
             run_apt_get install -y git libatomic1
             install_tesseract run_apt_get install -y tesseract-ocr
+            # Korean is hard to read in the only Korean font Playwright installs.
+            install_ocr_languages tesseract-ocr- run_apt_get install -y fonts-nanum
             ;;
 
         macos)
             print_color "$BLUE" "Installing Tesseract via Homebrew..."
             install_tesseract brew install tesseract
+            if command_exists tesseract && [ -n "$(missing_ocr_languages)" ]; then
+                # One package has all 160 languages, so leave that choice to the user.
+                print_color "$YELLOW" "  Tesseract reads English now. For other languages: brew install tesseract-lang"
+            fi
             ;;
 
         redhat)
             print_color "$BLUE" "Installing git, libatomic and Tesseract..."
             as_root yum install -y git libatomic
             install_tesseract as_root yum install -y tesseract
+            install_ocr_languages tesseract-langpack- as_root yum install -y
             ;;
 
         arch)
             print_color "$BLUE" "Installing git, libatomic and Tesseract..."
             as_root pacman -S --needed --noconfirm git libatomic
             install_tesseract as_root pacman -S --noconfirm tesseract tesseract-data-eng
+            install_ocr_languages tesseract-data- as_root pacman -S --needed --noconfirm
             ;;
 
         *)
@@ -496,11 +541,17 @@ install_browser_libraries() {
             as_root yum install -y nss nspr atk at-spi2-atk cups-libs libdrm libXcomposite \
                 libXdamage libXfixes libXrandr mesa-libgbm libxkbcommon alsa-lib pango cairo \
                 liberation-sans-fonts liberation-serif-fonts liberation-mono-fonts dejavu-sans-fonts
+            # Without these, Chrome shows empty boxes for other scripts. Names differ between
+            # releases; the two options skip the unknown ones (old and new dnf).
+            as_root yum install -y --setopt=strict=0 --setopt=skip_unavailable=1 \
+                google-noto-sans-cjk-ttc-fonts google-noto-sans-arabic-fonts \
+                google-noto-sans-hebrew-fonts google-noto-sans-devanagari-fonts \
+                google-noto-sans-thai-fonts || true
             ;;
         arch)
             as_root pacman -S --needed --noconfirm nss nspr at-spi2-core cups libdrm libxcomposite \
                 libxdamage libxfixes libxrandr mesa libxkbcommon alsa-lib pango cairo \
-                ttf-liberation ttf-dejavu
+                ttf-liberation ttf-dejavu noto-fonts wqy-zenhei otf-ipafont ttf-baekmuk
             ;;
         *) return 1 ;;
     esac

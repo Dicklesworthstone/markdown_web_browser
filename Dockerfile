@@ -47,6 +47,11 @@ FROM python:3.13-slim-bookworm
 RUN apt-get update && apt-get install -y \
     tesseract-ocr \
     tesseract-ocr-eng \
+    tesseract-ocr-ara tesseract-ocr-chi-sim tesseract-ocr-chi-tra tesseract-ocr-deu \
+    tesseract-ocr-ell tesseract-ocr-fra tesseract-ocr-heb tesseract-ocr-hin tesseract-ocr-ita \
+    tesseract-ocr-jpn tesseract-ocr-kor tesseract-ocr-nld tesseract-ocr-pol tesseract-ocr-por \
+    tesseract-ocr-rus tesseract-ocr-spa tesseract-ocr-tha tesseract-ocr-tur tesseract-ocr-ukr \
+    tesseract-ocr-vie \
     libatomic1 \
     libglib2.0-0 \
     libnss3 \
@@ -72,6 +77,8 @@ RUN apt-get update && apt-get install -y \
     fontconfig \
     fonts-liberation \
     fonts-noto-color-emoji \
+    fonts-freefont-ttf fonts-ipafont-gothic fonts-nanum fonts-tlwg-loma-otf fonts-unifont \
+    fonts-wqy-zenhei \
     && rm -rf /var/lib/apt/lists/*
 
 # Create non-root user

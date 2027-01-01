@@ -20,8 +20,9 @@ from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveFloat, PositiveInt
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.capture_warnings import describe_failures
 from app.ocr_client import OCRRequest, submit_tiles
-from app.ocr_policy import settings_for_policy
+from app.ocr_policy import settings_for_page, settings_for_policy
 from app.settings import get_settings
 from app.stitch import stitch_markdown
 from app.store import (
@@ -144,9 +145,7 @@ def _import_warnings(manifest: dict[str, Any]) -> tuple[bool, list[str]]:
             "Capture reached its viewport-sweep limit; the original document may be incomplete."
         )
     if failures:
-        warnings.append(
-            "Capture completed with validation failures; inspect its original manifest."
-        )
+        warnings.append(describe_failures(failures))
     warnings.append(
         "Imported evidence has no server reprocessing checkpoint. Use local bundle replay to rerun OCR on its retained pixels."
     )
@@ -366,6 +365,13 @@ def replay_bundle(
     requests = [
         OCRRequest(tile_id=f"tile_{tile.index:04d}", tile_bytes=tile.png_bytes) for tile in tiles
     ]
+    # Its first result shows in which script the page is written. Addresses are always Latin.
+    text = re.sub(r"<!--.*?-->|\]\([^)]*\)|\w+://\S+", " ", capture["markdown"], flags=re.S)
+    metadata = capture["manifest"].get("source_metadata")
+    declared = metadata.get("language") if isinstance(metadata, dict) else None
+    local, unreadable = asyncio.run(
+        settings_for_page(local, text, declared if isinstance(declared, str) else None)
+    )
     result = asyncio.run(submit_tiles(requests=requests, settings=local))
     pdf = capture["manifest"].get("browser_transport") == "pdfium"
     content = stitch_markdown(
@@ -388,5 +394,6 @@ def replay_bundle(
         "backend": result.backend.backend_id,
         "model": local.ocr.model,
         "inference": result.local_service,
+        "warnings": [warning for warning, _ in unreadable],
         "output": str(out),
     }

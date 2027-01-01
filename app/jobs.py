@@ -76,7 +76,7 @@ from app.ocr_client import (
     resolve_ocr_backend,
     submit_tiles,
 )
-from app.ocr_policy import resolve_model_policy, settings_for_policy
+from app.ocr_policy import resolve_model_policy, settings_for_page, settings_for_policy
 from app.profiles import ProfileError, read_profile
 from app.schemas import (
     BatchJobRequest,
@@ -692,16 +692,17 @@ class JobManager:
             return record
         from app.tesseract import TesseractError, probe_identity
 
+        manifest = await _await_thread_write(self.store.read_manifest, job_id=record.id)
+        engine = manifest.get("ocr_local_service") or {}
         try:
             _, installed = await probe_identity(
                 executable=ocr.tesseract_executable,
-                language=ocr.tesseract_language,
+                # The languages of that page; the configured ones are part of the cache key.
+                language=engine.get("language") or ocr.tesseract_language,
                 timeout_seconds=min(ocr.tesseract_timeout_seconds, 5),
             )
         except TesseractError:
             return None
-        manifest = await _await_thread_write(self.store.read_manifest, job_id=record.id)
-        engine = manifest.get("ocr_local_service") or {}
         return record if engine.get("recognizer_sha256") == installed else None
 
     async def _finish_local_admission_error(
@@ -4864,6 +4865,28 @@ def _stitch_capture_markdown(
     )
 
 
+async def _in_page_language(settings: Settings, capture: CaptureResult) -> Settings:
+    """Choose Tesseract's languages by the page's text, and note in the manifest what it can't read."""
+    from app.tesseract import TesseractError
+
+    manifest = capture.manifest
+    try:
+        settings, unreadable = await settings_for_page(
+            settings,
+            "\n".join(str(box.get("text") or "") for box in capture.dom_overlay),
+            manifest.source_metadata.get("language"),
+        )
+    except TesseractError:
+        return settings  # Reading the first picture tells what is wrong.
+    for failure, share in unreadable:
+        if failure not in manifest.validation_failures:
+            manifest.validation_failures.append(failure)
+            manifest.warnings.append(
+                CaptureWarningEntry("ocr-language-missing", failure, round(100 * share, 1), 10.0)
+            )
+    return settings
+
+
 async def _run_ocr_pipeline(
     *,
     job_id: str,
@@ -4897,6 +4920,8 @@ async def _run_ocr_pipeline(
             effective_settings,
             storage=replace(effective_settings.storage, db_path=capacity_db_path),
         )
+
+    effective_settings = await _in_page_language(effective_settings, capture_result)
 
     def report_progress(done: int, total: int) -> None:
         if config:

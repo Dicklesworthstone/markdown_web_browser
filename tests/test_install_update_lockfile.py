@@ -8,6 +8,7 @@ revision 3 -> 5) on first use, and each later `git pull --ff-only` refused the d
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -111,14 +112,20 @@ def test_every_uv_run_in_the_installer_is_frozen():
     ]
 
 
-@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize("missing", [False, True, "languages", "languages and sudo"])
 def test_system_packages_are_installed_only_when_one_is_missing(tmp_path, missing):
     """Installing them takes sudo, which can't ask for a password in a nightly update."""
     calls = tmp_path / "calls"
+    languages = re.search(r'^OCR_LANGUAGES="(.+)"$', INSTALL_SH.read_text(), re.M)
+    assert languages and "chi_sim" in languages[1]
+    installed = "eng deu" if missing else languages[1]
     for name in ("apt-get", "dpkg", "git", "sudo", "tesseract", "uv"):
         (tmp_path / name).write_text(
             f'#!/bin/sh\necho "{name} $*" >> "$T_CALLS"\n'
-            f'case "{name} $*" in dpkg*|*--dry-run*) exit {int(missing)} ;; "sudo "*) "$@" ;; esac\n'
+            f'case "{name} $*" in dpkg*|*--dry-run*) exit {int(missing is True)} ;;\n'
+            f'  *--list-langs) printf "%s\\n" {installed} ;;\n'
+            f'  "sudo "*) {"exit 1" if missing == "languages and sudo" else ""}\n'
+            '  [ "$1" = -n ] && shift; "$@" ;; esac\n'
         )
         (tmp_path / name).chmod(0o755)
     env = os.environ | {
@@ -130,12 +137,21 @@ def test_system_packages_are_installed_only_when_one_is_missing(tmp_path, missin
         'set --; source "$T_INSTALL_SH"; OSTYPE=linux-gnu; SKIP_CONFIRM=true; '
         "wait_for_apt_locks() { :; }; install_system_deps; install_playwright_browsers"
     )
-    subprocess.run(
-        ["bash", "-c", script], env=env, check=True, capture_output=True, text=True, timeout=60
+    done = subprocess.run(
+        ["bash", "-c", script],
+        env=env,
+        check=True,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
     made = calls.read_text()
-    assert ("apt-get install" in made) is missing, made
-    assert ("--with-deps" in made) is missing, made
+    assert ("apt-get install" in made) is (missing in (True, "languages")), made
+    assert (" tesseract-ocr-chi-sim " in made) is (missing in (True, "languages")), made
+    assert "tesseract-ocr-deu" not in made, made
+    assert ("could not be installed" in done.stdout) is (missing == "languages and sudo")
+    assert ("--with-deps" in made) is (missing is True), made
     assert "playwright install chromium" in made
 
 

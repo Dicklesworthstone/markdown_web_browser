@@ -1027,6 +1027,14 @@ def test_a_wrapped_paragraph_is_one_line_and_forced_breaks_stay():
         ("a two-", "cycle engine", {"hyphenated": ["two-cycle"]}, "a two-cycle engine"),
         ("pre-", "and post-war", {"text": "pre- and post-war"}, "pre- and post-war"),
         ("a pier -", "closed", {"hyphenated": []}, "a pier - closed"),
+        # Without a space: Chinese, Japanese and Thai. Korean has one, but not inside words.
+        ("灯台は船の", "目印です", {"text": "灯台は船の目印です"}, "灯台は船の目印です"),
+        ("灯台は船の", "目印です", {"text": "灯台は船の 目印です"}, "灯台は船の 目印です"),
+        ("ประภาคาร", "ริมทะเล", {}, "ประภาคารริมทะเล"),
+        ("바다의 등", "대는 밝다", {"text": "바다의 등대는 밝다"}, "바다의 등대는 밝다"),
+        ("바다의", "등대는 밝다", {"text": "바다의 등대는 밝다"}, "바다의 등대는 밝다"),
+        ("灯台の高さは", "134 m", {"text": "灯台の高さは134 m"}, "灯台の高さは134 m"),
+        ("маяк на", "берегу", {"text": "маяк на берегу"}, "маяк на берегу"),
     ],
 )
 def test_words_divided_at_the_end_of_a_line_are_joined(first, second, more, expected):
@@ -1045,6 +1053,9 @@ def test_words_divided_at_the_end_of_a_line_are_joined(first, second, more, expe
             "You can register as a citizen, if",
         ),
         ("The HTML page", "The HT >125 ML page", "The HTML page"),
+        ("船の灯台は海岸にある", "船の灯 台は 海岸にある", "船の灯台は海岸にある"),
+        ("船の灯台は 海岸にある", "船の灯台は 海岸にある", "船の灯台は 海岸にある"),
+        ("港の灯台は船を導く", "港の灯台 を船が見る", "港の灯台 を船が見る"),
         ("See fetch, headers.", "See fetch , headers.", "See fetch, headers."),
         ("The snake_case names", "The snake_casenames", r"The snake\_case names"),
         # These stand apart on the screen, although the page's text has no space there.

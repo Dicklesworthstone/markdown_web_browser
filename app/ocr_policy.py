@@ -107,6 +107,40 @@ def settings_for_policy(settings: Settings, name: str | None) -> Settings:
     )
 
 
+async def settings_for_page(
+    settings: Settings, text: str, declared: str | None
+) -> tuple[Settings, list[tuple[str, float]]]:
+    """Let Tesseract read a page in the languages it is written in, as far as they are installed.
+
+    Text in a script none of them has comes back as Latin gibberish. For each such script also
+    return what to tell the reader, and its share of the page's letters.
+    """
+    from app.tesseract import language_for_page
+
+    ocr = settings.ocr
+    if ocr.backend != "tesseract":
+        return settings, []
+    language, unreadable = await language_for_page(
+        text,
+        declared,
+        configured=ocr.tesseract_language,
+        executable=ocr.tesseract_executable,
+        timeout_seconds=min(ocr.tesseract_timeout_seconds, 5),
+    )
+    if language != ocr.tesseract_language:
+        ocr = replace(ocr, tesseract_language=language).for_tesseract()
+    return replace(settings, ocr=ocr), [
+        (
+            f"{share:.0%} of the letters on this page are {script}, but Tesseract has no language "
+            "installed that reads them, so that text is wrong in the result. Install the language "
+            f"{missing} (Debian and Ubuntu: tesseract-ocr-{missing.replace('_', '-')}) and capture "
+            "the page again.",
+            share,
+        )
+        for script, share, missing in unreadable
+    ]
+
+
 BACKEND_MODE_OPENAI_COMPATIBLE = "openai-compatible"
 BACKEND_MODE_MAAS = "maas"
 

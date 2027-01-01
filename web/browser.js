@@ -1758,7 +1758,8 @@ async function openDataInspector() {
         }
         if (manifest?.validation_failures?.length) {
             context.partial = true;
-            context.warnings.push('Capture completed with validation failures; inspect its manifest.');
+            const failures = manifest.validation_failures.map(String);
+            context.warnings.push(`Capture completed with validation failures: ${failures.slice(0, 3).map((text) => text.slice(0, 400)).join(' ')}${failures.length > 3 ? ` ${failures.length - 3} more are in its manifest.` : ''}`);
         }
         context.url = overview.url;
         context.totalTables = overview.total_tables;

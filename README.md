@@ -99,8 +99,8 @@ This screenshot from Finviz shows a financial visualization dashboard with vario
 
 ## Read screenshots and scanned PDFs with local CPU OCR
 
-The installer and the Docker image include Tesseract and its English language pack.
-Check the installation on the worker, then submit a capture to the running API.
+The installer and the Docker image include Tesseract with English and 20 other languages,
+from Arabic to Vietnamese. Check the installation on the worker, then submit a capture to the running API.
 
 ```sh
 mdwb doctor --ocr-policy tesseract
@@ -109,7 +109,8 @@ mdwb fetch https://example.org/report.pdf --capture-mode pdf --ocr-policy tesser
 ```
 
 The check starts the browser and reads a generated test image with Tesseract.
-Set `MDWB_TESSERACT_LANGUAGE=eng+deu` for installed English and German packs.
+A web page is read in the installed languages that fit its text; if one is missing, the
+capture says so. For PDFs in German, set `MDWB_TESSERACT_LANGUAGE=eng+deu`.
 Set `MDWB_OCR_BACKEND=tesseract` on the API and workers to require this engine.
 Local OCR sends no tiles to a hosted provider. Fetching the original URL still uses
 the network. Tesseract returns plain text. On web pages, headings, lists, tables,
@@ -254,7 +255,7 @@ curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/markdown_web_brow
 
 1. **Checks your system** - Detects your OS (Ubuntu/Debian, macOS, RHEL, Arch)
 2. **Installs uv package manager** - The modern Python package manager from Astral
-3. **Installs system dependencies** - Git, `libatomic` and Tesseract, which reads the captured pages on your machine. libvips (image processing library) comes ready-made with the Python packages
+3. **Installs system dependencies** - Git, `libatomic` and Tesseract, which reads the captured pages on your machine, with its most common languages. libvips (image processing library) comes ready-made with the Python packages
 4. **Clones the repository** - Downloads the latest Markdown Web Browser code
 5. **Sets up Python 3.13 environment** - Creates isolated virtual environment with all dependencies
 6. **Installs Playwright browsers** - Downloads Chrome for Testing with bot detection evasion built-in

@@ -3616,11 +3616,11 @@ def _agent_capture_warnings(outcome: dict[str, Any], snapshot: dict[str, Any]) -
             outcome["warnings"].append(
                 "Capture reached its viewport-sweep limit; the document may be incomplete."
             )
-        if manifest.get("validation_failures"):
+        if failures := manifest.get("validation_failures"):
+            from app.capture_warnings import describe_failures
+
             outcome["status"] = "partial"
-            outcome["warnings"].append(
-                "Capture completed with validation failures; inspect its manifest."
-            )
+            outcome["warnings"].append(describe_failures(failures))
 
 
 def _agent_validate_wait_options(timeout: float, poll_interval: float) -> None:
