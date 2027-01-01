@@ -14,7 +14,7 @@ from app.dom_links import (
     normalize_heading_text,
     overlays_from_dom_boxes,
 )
-from app.stitch import stitch_markdown
+from app.stitch import correct_pdf_text, stitch_markdown
 from app.tiler import TileSlice
 
 
@@ -833,6 +833,69 @@ def test_math_markers_in_code_do_not_protect_following_article_prose() -> None:
     )
     assert "```text\n$$\n\\[\n```" in result.markdown
     assert result.markdown.endswith("\n## Article")
+
+
+@pytest.mark.parametrize(
+    ("read", "shown", "expected"),
+    [
+        # Each line that the PDF has: left end, top and text. The line that was read is at 50, 100.
+        (
+            "der Leuchttunn von Kiel",
+            [(50, 100, "der Leuchtturm von Kiel")],
+            "der Leuchtturm von Kiel",
+        ),
+        # The cells of a table are lines of their own, in any order.
+        (
+            "Kie1 Leuchttunn Meer",
+            [(150, 102, "Leuchtturm Meer"), (50, 98, "Kiel")],
+            "Kiel Leuchtturm Meer",
+        ),
+        # Another line, or another column, or gibberish from a font without a proper table.
+        ("der Leuchttunn von Kiel", [(50, 140, "der Leuchtturm von Kiel")], None),
+        ("der Leuchttunn von Kiel", [(600, 100, "der Leuchtturm von Kiel")], None),
+        ("der Leuchttunn von Kiel", [(50, 100, "efs Mfvdiuuvsn wpo Ljfm")], None),
+        # Hebrew letters are in order, but the signs beside them aren't.
+        ("מגדל הטברית שלום", [(50, 100, "מגדל העברית שלום")], "מגדל העברית שלום"),
+        ("מגדל (הטברית) שלום", [(50, 100, "מגדל )העברית( שלום")], None),
+        # Arabic and Hindi letters often aren't, so nothing is taken.
+        ("برج المتارة القديم", [(50, 100, "برج المنارة القديم")], None),
+        ("यह प्रकाशस्तम्म पुराना है", [(50, 100, "यह प्रकाशस्तम्भ पुराना है")], None),
+    ],
+)
+def test_words_of_a_pdf_are_corrected_only_by_their_own_line(read, shown, expected) -> None:
+    boxes, left = [], 50
+    for word in read.split():
+        boxes.append([left, 10 * len(word), 50])
+        left += 10 * len(word) + 8
+    layout = {
+        "lines": [
+            {"text": read, "left": 50, "top": 100, "width": left, "height": 20, "words": boxes}
+        ]
+    }
+    # The second page shows that each one is corrected by its own lines.
+    tiles = [_tile(0, 0, height=300), _tile(1, 300, height=300)]
+    for tile in tiles:
+        tile.scale = tile.scale_x = tile.scale_y = 1.0
+    lines = overlays_from_dom_boxes(
+        [
+            {
+                "tag": "line",
+                "text": text,
+                "css_box": {"x": x, "y": 300 + y, "width": 10 * len(text), "height": 20},
+                "viewport_y_offset": 300,
+            }
+            for x, y, text in shown
+        ]
+    )
+    chunks, assists = correct_pdf_text([read, read], tiles, [layout, layout], lines)
+    assert chunks == [read, expected or read]
+    assert bool(assists) == bool(expected)
+    assert all(
+        (assist.tile_index, assist.line, assist.reason) == (1, 0, "word") for assist in assists
+    )
+    # Nothing is known about a line that isn't in the layout.
+    assert correct_pdf_text([read, f"{read}!"], tiles, [layout, layout], lines)[1] == []
+    assert correct_pdf_text([read, read], tiles, [None, None], lines) == ([read, read], [])
 
 
 def test_inline_literal_heading_can_still_follow_the_dom_outline() -> None:

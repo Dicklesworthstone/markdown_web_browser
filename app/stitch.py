@@ -2663,6 +2663,85 @@ def _spaced(
     return result
 
 
+# PDFium can have the letters of these words in another order than they are written: those of
+# Arabic and similar scripts, India, Tibet, Myanmar and Cambodia.
+_JUMBLED = re.compile("[\u0600-\u0dff\u0f00-\u109f\u1780-\u17ff]")
+
+
+def correct_pdf_text(
+    chunks: Sequence[str],
+    tiles: Sequence[TileSlice],
+    layouts: Sequence[dict[str, Any] | None],
+    lines: Sequence[DomTextOverlay],
+) -> tuple[list[str], list[DomAssistEntry]]:
+    """Correct the words of a PDF from its own text, as those of a web page from its elements.
+
+    That text can be gibberish, belong to something else on the page or have its letters in
+    another order, so it counts only for a line that mostly agrees with it.
+    """
+    from app.tesseract import recognized_text
+
+    def letters(words: Iterable[str]) -> str:
+        return "".join(map(_look, words))
+
+    def in_order(words: list[str]) -> str:
+        """The text, with a sign that nothing looks like for words that can be in a wrong order."""
+        # Hebrew letters are in order, but not the signs and numbers beside them.
+        hebrew = any(unicodedata.bidirectional(letter) == "R" for word in words for letter in word)
+        return " ".join(
+            "\ufffd" if hebrew and not word.isalpha() or _JUMBLED.search(word) else word
+            for word in words
+        )
+
+    by_page: dict[float, list[DomTextOverlay]] = {}
+    for line in lines:
+        if line.seen:
+            by_page.setdefault(line.seen[0], []).append(line)
+    result: list[str] = []
+    assists: list[DomAssistEntry] = []
+    for chunk, tile, layout in zip(chunks, tiles, layouts, strict=True):
+        written = _split_lines(chunk)
+        numbers = [number for number, line in enumerate(written) if line.strip()]
+        shown = [
+            (rect, line)
+            for line in by_page.get(tile.viewport_y_offset, ())
+            if (rect := _tile_rect(line, tile))
+        ]
+        if (
+            not shown
+            or not layout
+            or [written[number] for number in numbers] != [row["text"] for row in layout["lines"]]
+        ):
+            result.append(chunk)
+            continue
+        unsure = _unsure_words(layout)
+        for number, row in zip(numbers, _layout_lines(layout), strict=True):
+            # Words written from right to left begin at the right.
+            left, right = min(span[0] for span in row.spans), max(span[1] for span in row.spans)
+            # The cells of a table are lines of their own.
+            beside = sorted(
+                (rect[0], line.text)
+                for rect, line in shown
+                if abs(2 * row.middle - rect[1] - rect[3]) <= 1.4 * (rect[3] - rect[1])
+                and 2 * (min(right, rect[2]) - max(left, rect[0]))
+                >= min(right - left, rect[2] - rect[0])
+            )
+            words = " ".join(text for _, text in beside).split()
+            read = list(map(recognized_text, row.words))
+            if words == read or not _agree(letters(read), letters(words), 0.6):
+                continue
+            box = DomTextOverlay(in_order(words), "", "line")
+            now, corrected = _correct_words(row.words, row.spans, box, unsure)
+            now = _spaced(now, row.spans, box, row.bottom - row.top)
+            if now != row.words:
+                written[number] = " ".join(now)
+            assists += [
+                DomAssistEntry(tile.index, number, "word", page, old) for page, old in corrected
+            ]
+        result.append("\n".join(written))
+    return result, assists
+
+
 def _code_line(piece: _Piece, box: DomTextOverlay, rect: _Rect, tile: TileSlice) -> str:
     """Return a line of code with its indentation and the spaces inside."""
     from app.tesseract import recognized_text

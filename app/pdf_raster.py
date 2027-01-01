@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import math
 import os
 import signal
 import struct
 import sys
+import unicodedata
+from collections import deque
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
+from typing import Any, NamedTuple
 
 from app.tiler import TileSlice, _PNG_ENCODE_ARGS, _require_pyvips, validate_tiles
 
@@ -23,13 +28,16 @@ MAX_PDF_URI_BYTES = 4096
 MAX_PDF_LINK_BYTES = 256 * 1024
 MAX_PDF_LINKS = 1024
 _MAX_ANNOTATIONS_PER_PAGE = 4096
+_MAX_PAGE_LETTERS = 50_000
+_MAX_TEXT_BYTES = 16 * 1024 * 1024
 _TEXT_PAGES = 20  # enough to tell the languages of a document
 _TEXT_LETTERS = 2000  # of each of these pages
-_TIMEOUT_SECONDS = 90
+_TIMEOUT_SECONDS = 90  # without another page, so that a long document may take longer
+_ENCODERS = 4  # Compressing the picture takes most of the time of a page.
 
 # stdout is a page count and the document's language, followed by (width, height, PNG length, sha256,
-# link count, text length), the PNG itself, that page's length-prefixed UTF-8 URI actions and its text.
-# Errors use exit codes only. Never forward parser diagnostics or document bytes.
+# link count, text length), the PNG itself, that page's length-prefixed UTF-8 URI actions and the
+# lines of its text as JSON. Errors use exit codes only. Never forward parser diagnostics.
 _COUNT = struct.Struct("!I16s")
 _PAGE = struct.Struct("!III32sII")
 _URI_SIZE = struct.Struct("!H")
@@ -47,15 +55,39 @@ class PdfRasterError(ValueError):
     """Safe, document-independent failure message for PDF capture."""
 
 
+class PdfLine(NamedTuple):
+    """A line of a page's own text and where it is in the page's picture."""
+
+    left: int
+    top: int
+    right: int
+    bottom: int
+    text: str
+    drawn: bool  # False for what nobody sees, such as the text another program read in a scan
+
+
 @dataclass
 class PdfText:
-    """What a PDF says about its language: a code such as "de-DE", and the text of some pages.
+    """What a PDF says about itself: a language such as "de-DE", and the lines of each page.
 
-    The code is often wrong and the text can be gibberish, so neither stands in for reading the page.
+    The language is often wrong and the text can be gibberish, so neither stands in for reading the page.
     """
 
     language: str = ""
-    pages: list[str] = field(default_factory=list)
+    pages: list[list[PdfLine]] = field(default_factory=list)
+
+    def sample(self) -> str:
+        """Enough of the text to tell its languages."""
+        every = math.ceil(len(self.pages) / _TEXT_PAGES) or 1
+        return "\n".join(
+            "\n".join(line.text for line in page)[:_TEXT_LETTERS] for page in self.pages[::every]
+        )
+
+    def visible(self) -> float:
+        """The share of the letters that are drawn, 0 if there are none."""
+        lines = [line for page in self.pages for line in page]
+        drawn = sum(len(line.text) for line in lines if line.drawn)
+        return drawn / (sum(len(line.text) for line in lines) or 1)
 
 
 def _limit_worker() -> None:
@@ -65,7 +97,7 @@ def _limit_worker() -> None:
         for kind, cap in (
             (resource.RLIMIT_CORE, 0),
             (resource.RLIMIT_AS, 1536 * 1024 * 1024),
-            (resource.RLIMIT_CPU, 60),
+            (resource.RLIMIT_CPU, 600),  # 100 dense pages need 60 s on a fast server.
         ):
             _, hard = resource.getrlimit(kind)
             limit = cap if hard == resource.RLIM_INFINITY else min(cap, hard)
@@ -136,16 +168,107 @@ def _language(document) -> bytes:
     return buffer.raw[: size - 2].decode("utf-16-le", "ignore").encode("ascii", "ignore")
 
 
-def _page_text(page) -> bytes:
-    """The start of a page's text layer. It only helps to choose a language, so it may be missing."""
+def _letter(code: int) -> str:
+    """A character of a PDF's text. Ligatures and the forms of Arabic letters are ordinary letters."""
+    if code == 2:
+        return "-"  # PDFium marks a hyphen at the end of a line so, without a line break.
+    if code < 32 and code not in (9, 10, 13) or 0xD800 <= code <= 0xDFFF or code > 0x10FFFF:
+        return "\ufffd"
+    letter = chr(code)
+    if 0xFB00 <= code <= 0xFDFF or 0xFE70 <= code <= 0xFEFC:
+        return unicodedata.normalize("NFKC", letter)
+    return letter
+
+
+def _address(thing) -> int | None:
+    import ctypes
+
+    return ctypes.cast(thing, ctypes.c_void_p).value
+
+
+def _covered(page) -> set[int | None]:
+    """The texts under a picture of the page, where some programs leave what they read in a scan."""
+    import ctypes
+
+    import pypdfium2.raw as raw
+
+    sides = [ctypes.c_float() for _ in range(4)]  # left, bottom, right, top
+    width, height = page.get_size()
+    texts: list[int | None] = []
+    covered: set[int | None] = set()
+    for index in range(raw.FPDFPage_CountObjects(page)):
+        thing = raw.FPDFPage_GetObject(page, index)
+        kind = raw.FPDFPageObj_GetType(thing)
+        if kind == raw.FPDF_PAGEOBJ_TEXT:
+            texts.append(_address(thing))
+        elif kind == raw.FPDF_PAGEOBJ_IMAGE and raw.FPDFPageObj_GetBounds(thing, *sides):
+            left, bottom, right, top = (side.value for side in sides)
+            if 2 * (right - left) * (top - bottom) >= width * height:
+                covered.update(texts)
+                texts.clear()
+    return covered
+
+
+def _page_lines(page, width: int, height: int, budget: int) -> bytes:
+    """The lines of a page's own text as JSON. They only help, so they may be missing."""
+    import ctypes
+
+    import pypdfium2.raw as raw
     from pypdfium2 import PdfiumError
+
+    across, down = ctypes.c_int(), ctypes.c_int()
+    sides = [ctypes.c_double() for _ in range(4)]  # left, right, bottom, top
+    lines: list[tuple[int, int, int, int, str, bool]] = []
+    letters: list[str] = []
+    box: list[float] = []
+    drawn = True
+
+    def finish() -> None:
+        text = "".join(letters).strip()
+        if box and text:
+            corners = []
+            for x, y in ((box[0], box[2]), (box[1], box[3])):
+                raw.FPDF_PageToDevice(page, 0, 0, width, height, 0, x, y, across, down)
+                corners.append((across.value, down.value))
+            (a, b), (c, d) = corners  # A turned page has them the other way round.
+            lines.append((min(a, c), min(b, d), max(a, c), max(b, d), text, drawn))
+        letters.clear()
+        box.clear()
 
     try:
         with closing(page.get_textpage()) as text:
-            count = min(text.count_chars(), _TEXT_LETTERS)
-            return text.get_text_range(0, count).encode("utf-8", "ignore") if count else b""
-    except (PdfiumError, AssertionError):  # It checks the size of its buffer with an assertion.
+            covered = _covered(page)
+            for index in range(min(text.count_chars(), _MAX_PAGE_LETTERS)):
+                code = raw.FPDFText_GetUnicode(text, index)
+                letter = _letter(code)
+                if letter in "\r\n":
+                    finish()
+                    continue
+                if not letter.isspace() and raw.FPDFText_GetCharBox(text, index, *sides):
+                    left, right, bottom, top = (side.value for side in sides)
+                    if thing := raw.FPDFText_GetTextObject(text, index):
+                        # Modes 3 and 7 leave no ink.
+                        now = (
+                            raw.FPDFTextObj_GetTextRenderMode(thing) not in (3, 7)
+                            and _address(thing) not in covered
+                        )
+                        if now != drawn:
+                            finish()
+                            drawn = now
+                    box[:] = (
+                        min(left, box[0] if box else left),
+                        max(right, box[1] if box else right),
+                        min(bottom, box[2] if box else bottom),
+                        max(top, box[3] if box else top),
+                    )
+                letters.append(letter)
+                if code == 2:
+                    finish()
+            finish()
+    except PdfiumError:
         return b""
+    result = json.dumps(lines).encode("ascii")
+    return result if len(result) <= budget else b""
 
 
 def _worker(long_side_px: int, include_links: bool) -> int:
@@ -166,6 +289,7 @@ def _worker(long_side_px: int, include_links: bool) -> int:
     remaining = MAX_PDF_PNG_BYTES
     link_count = MAX_PDF_LINKS if include_links else 0
     link_budget = MAX_PDF_LINK_BYTES
+    text_budget = _MAX_TEXT_BYTES
     try:
         with pdfium.PdfDocument(data) as document:
             if pdfium.raw.FPDF_GetSecurityHandlerRevision(document) != -1:
@@ -177,7 +301,28 @@ def _worker(long_side_px: int, include_links: bool) -> int:
             if len(document) > MAX_PDF_PAGES:
                 return 4
             output.write(_COUNT.pack(len(document), _language(document)))
-            every = math.ceil(len(document) / _TEXT_PAGES)
+            # PDFium draws one page at a time, while the pictures of earlier ones are compressed.
+            encoders = ThreadPoolExecutor(_ENCODERS)
+            waiting: deque[tuple[Any, Future[bytes], list[bytes], bytes]] = deque()
+
+            def finish() -> bool:
+                """Write the first page that waits, if there is still room for its picture."""
+                nonlocal remaining
+                bitmap, encoded, links, text = waiting.popleft()
+                with closing(bitmap):
+                    png = encoded.result()
+                remaining -= len(png)
+                if remaining < 0:
+                    return False
+                digest = hashlib.sha256(png).digest()
+                output.write(
+                    _PAGE.pack(bitmap.width, bitmap.height, len(png), digest, len(links), len(text))
+                )
+                for part in (png, *links, text):
+                    output.write(part)
+                output.flush()
+                return True
+
             for index in range(len(document)):
                 with closing(document[index]) as page:
                     width, height = page.get_size()
@@ -187,45 +332,57 @@ def _worker(long_side_px: int, include_links: bool) -> int:
                         return 5
                     # PDFium rounds up each dimension. Avoid an extra row from float error.
                     scale = math.nextafter(long_side_px / max(width, height), 0.0)
-                    with closing(
-                        page.render(
-                            scale=scale, rev_byteorder=True, may_draw_forms=False, draw_annots=False
-                        )
-                    ) as bitmap:
-                        w, h = bitmap.width, bitmap.height
-                        if min(w, h) < 1 or max(w, h) != long_side_px:
-                            return 5
-                        if bitmap.mode != "RGB" or bitmap.stride != 3 * w:
-                            return 2
-                        image = pyvips.Image.new_from_memory(
-                            memoryview(bitmap.buffer), w, h, 3, "uchar"
-                        )
-                        png = image.pngsave_buffer(**_PNG_ENCODE_ARGS)
+                    bitmap = page.render(
+                        scale=scale, rev_byteorder=True, may_draw_forms=False, draw_annots=False
+                    )
+                    w, h = bitmap.width, bitmap.height
+                    if min(w, h) < 1 or max(w, h) != long_side_px:
+                        return 5
+                    if bitmap.mode != "RGB" or bitmap.stride != 3 * w:
+                        return 2
+                    image = pyvips.Image.new_from_memory(
+                        memoryview(bitmap.buffer), w, h, 3, "uchar"
+                    )
+                    encoded = encoders.submit(image.pngsave_buffer, **_PNG_ENCODE_ARGS)
                     links = (
                         _page_links(document, page, link_count, link_budget) if link_count else []
                     )
-                    text = b"" if index % every else _page_text(page)
-                remaining -= len(png)
-                if remaining < 0:
-                    return 6
-                digest = hashlib.sha256(png).digest()
-                output.write(_PAGE.pack(w, h, len(png), digest, len(links), len(text)))
-                output.write(png)
-                for frame in links:
-                    output.write(frame)
-                    link_budget -= len(frame)
+                    text = _page_lines(page, w, h, text_budget)
                 link_count -= len(links)
-                output.write(text)
-                output.flush()
+                link_budget -= sum(map(len, links))
+                text_budget -= len(text)
+                waiting.append((bitmap, encoded, links, text))
+                if len(waiting) > _ENCODERS and not finish():
+                    return 6
+            while waiting:
+                if not finish():
+                    return 6
     except pdfium.PdfiumError as exc:
         return 3 if exc.err_code == pdfium.raw.FPDF_ERR_PASSWORD else 2
     return 0
 
 
+def _lines(data: bytes) -> list[PdfLine]:
+    """Check the lines that the process read, which had an untrusted file in its memory."""
+    try:
+        rows = json.loads(data) if data else []
+        lines = [PdfLine(*row) for row in rows]
+        "".join(line.text for line in lines).encode()  # Half a letter can't be stored later.
+    except (ValueError, TypeError, RecursionError):
+        raise PdfRasterError("Invalid PDF text") from None
+    if not all(
+        all(type(place) is int and abs(place) < 2**31 for place in line[:4])
+        and type(line.drawn) is bool
+        for line in lines
+    ):
+        raise PdfRasterError("Invalid PDF text")
+    return lines
+
+
 async def _receive(
     reader: asyncio.StreamReader,
     long_side_px: int,
-    progress: Callable[[int, int], None] | None,
+    progress: Callable[[int, int], None],
     links: list[tuple[int, str]],
     text: PdfText,
 ) -> list[TileSlice]:
@@ -235,6 +392,7 @@ async def _receive(
     text.language = language.rstrip(b"\0").decode("ascii", "ignore")
     remaining = MAX_PDF_PNG_BYTES
     link_budget = MAX_PDF_LINK_BYTES
+    text_budget = _MAX_TEXT_BYTES
     offset = 0
     tiles = []
     for index in range(count):
@@ -263,9 +421,10 @@ async def _receive(
             except UnicodeDecodeError:
                 raise PdfRasterError("Invalid PDF link encoding") from None
             links.append((index + 1, href))
-        if letters > 4 * _TEXT_LETTERS:
+        text_budget -= letters
+        if text_budget < 0:
             raise PdfRasterError("PDF text byte limit exceeded")
-        text.pages.append((await reader.readexactly(letters)).decode("utf-8", "ignore"))
+        text.pages.append(_lines(await reader.readexactly(letters)))
         tiles.append(
             TileSlice(
                 index=index,
@@ -286,8 +445,7 @@ async def _receive(
             )
         )
         offset += height
-        if progress is not None:
-            progress(index + 1, count)
+        progress(index + 1, count)
     if await reader.read(1):
         raise PdfRasterError("Unexpected data after final PDF page")
     return tiles
@@ -347,7 +505,13 @@ async def render_pdf(
         )
     )
     try:
-        async with asyncio.timeout(_TIMEOUT_SECONDS):
+        async with asyncio.timeout(_TIMEOUT_SECONDS) as limit:
+
+            def received(done: int, total: int) -> None:
+                limit.reschedule(asyncio.get_running_loop().time() + _TIMEOUT_SECONDS)
+                if progress is not None:
+                    progress(done, total)
+
             proc = await asyncio.shield(spawning)
             assert proc.stdin is not None and proc.stdout is not None
             try:
@@ -360,7 +524,7 @@ async def render_pdf(
             extracted: list[tuple[int, str]] = []
             try:
                 tiles = await _receive(
-                    proc.stdout, long_side_px, progress, extracted, text or PdfText()
+                    proc.stdout, long_side_px, received, extracted, text or PdfText()
                 )
             except asyncio.IncompleteReadError:
                 status = await proc.wait()

@@ -632,12 +632,83 @@ async def test_a_page_is_read_in_its_own_language_or_reported_as_unreadable(
         await store.aclose()
 
 
+@pytest.mark.parametrize("seen", [True, False])
+async def test_a_pdf_corrects_what_was_misread(local, tmp_path, monkeypatch, seen):
+    """By its own text, but not by what another program read in the picture of a scan."""
+    (tmp_path / "eng.traineddata").write_text("eng")
+    binary = program(
+        tmp_path,
+        """
+        if sys.argv[1:] == ["--version"]:
+            print("tesseract 5.5.0")
+        elif sys.argv[1:] == ["--list-langs"]:
+            print(f'List of available languages in "{Path(__file__).parent}" (1):', "eng", sep="\\n")
+        else:
+            png = sys.stdin.buffer.read()
+            width, height = (int.from_bytes(png[at : at + 4]) for at in (16, 20))
+            header = "level page_num block_num par_num line_num word_num left top width height conf text"
+            print(*header.split(), sep="\\t")
+            print(1, 1, 0, 0, 0, 0, 0, 0, width, height, -1, "", sep="\\t")
+            for line, words in enumerate(("The Iighthouse of Kie1 is 42 m high", "and very old"), 1):
+                left = 64
+                for number, word in enumerate(words.split(), 1):
+                    box = (left, 268 + 32 * line, 12 * len(word), 24)
+                    left += 12 * len(word) + 10
+                    sure = 30 if word in ("Iighthouse", "Kie1") else 96
+                    print(5, 1, 1, 1, line, number, *box, sure, word, sep="\\t")
+        """,
+    )
+    data = written("The lighthouse of Kiel is 42 m high\nand very old", mode=0 if seen else 3)
+    engine = replace(local, ocr=replace(local.ocr, tesseract_executable=binary))
+    store, manager = _application(engine, tmp_path, monkeypatch)
+    try:
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+            ) as client,
+            await asyncio.start_server(_serving(data), "127.0.0.1", 0) as server,
+        ):
+            url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/a.pdf"
+            response = await client.post("/jobs", json={"url": url, "capture_mode": "pdf"})
+            assert response.is_success, response.text
+            first = response.json()["id"]
+            await _done(client, first)
+            await manager.wait_for_job_cleanup(first)
+            # The saved pages are read again without the document, and corrected the same way.
+            child = await client.post(f"/jobs/{first}/reprocess", json={"ocr_policy": "tesseract"})
+            assert child.is_success, child.text
+            second = child.json()["new_job_id"]
+            await _done(client, second)
+            for job in (first, second):
+                text, manifest = store.read_markdown(job), store.read_manifest(job)
+                taken = [(a["original_text"], a["dom_text"]) for a in manifest["dom_assists"]]
+                if not seen:
+                    assert "The Iighthouse of Kie1 is 42 m high\nand very old" in text
+                    assert not taken
+                    continue
+                assert "The lighthouse of Kiel is 42 m high\nand very old" in text
+                assert taken == [("Iighthouse", "lighthouse"), ("Kie1", "Kiel")]
+                assert {(a["tile_index"], a["reason"]) for a in manifest["dom_assists"]} == {
+                    (0, "word")
+                }
+                assert not manifest["validation_failures"]
+                cite = (await client.post(f"/jobs/{job}/cite", json={"span": "of Kiel"})).json()
+                # This line of the page, in the pixels of its picture.
+                assert cite["page_number"] == 1 and cite["support"] == "dom_element", cite
+                assert 290 <= cite["y0_px"] < cite["y1_px"] <= 332, cite
+    finally:
+        await manager.shutdown()
+        await store.aclose()
+
+
 @pytest.mark.parametrize(
     ("document", "script", "installed", "language", "problem"),
     [
         # Its words tell the language. That it says English comes from the program that made it.
         ("text", "", "eng deu", "deu+eng", ""),
-        ("text", "", "eng", "eng", "Install the language deu"),
+        # Its text also corrects the accents, if it isn't what another program read in a scan.
+        ("text", "", "eng", "eng", ""),
+        ("hidden", "", "eng", "eng", "Install the language deu"),
         ("scan", "Greek", "eng ell", "ell+eng", ""),
         ("scan", "Latin", "eng deu", "deu+eng", ""),
         ("scan", "Greek", "eng", "eng", "letters in this PDF are Greek"),
@@ -686,7 +757,9 @@ async def test_a_pdf_is_read_in_its_own_language(
                 print(5, 1, 1, 1, 1, number, 30 * number, 90, 25, 30, sure, word, sep="\\t")
         """,
     )
-    data = written(german, language="en-US") if document == "text" else _document(pages=1)
+    data = _document(pages=1)
+    if document != "scan":
+        data = written(german, language="en-US", mode=3 if document == "hidden" else 0)
     engine = replace(local, ocr=replace(local.ocr, tesseract_executable=binary))
     store, manager = _application(engine, tmp_path, monkeypatch)
     try:
@@ -705,8 +778,9 @@ async def test_a_pdf_is_read_in_its_own_language(
             assert manifest["ocr_local_service"]["language"] == language
             failures = manifest["validation_failures"]
             assert problem in failures[0] and len(failures) == 1 if problem else failures == []
-            known = [["Latin", 1.0, "deu"], ["Latin", 1.0, "eng"]] if document == "text" else []
+            known = [] if document == "scan" else [["Latin", 1.0, "deu"], ["Latin", 1.0, "eng"]]
             assert manifest["navigation"]["pdf_scripts"] == known
+            assert manifest["navigation"]["pdf_visible_text"] == (document == "text")
             read = (await client.post(f"/jobs/{job}/read", json={})).json()
             assert read["partial"] == bool(problem), read
         # An archive from before this was read as English, so its text can't tell the language.
@@ -714,7 +788,11 @@ async def test_a_pdf_is_read_in_its_own_language(
         archive, out = await asyncio.to_thread(store.build_bundle, job_id=job), tmp_path / "out.md"
         receipt = await asyncio.to_thread(bundle_replay.replay_bundle, archive, out)
         assert receipt["inference"]["language"] == language
-        assert receipt["warnings"] == [failure for failure in failures if "Install" in failure]
+        if document == "text" and language == "eng":  # A replay has only the pictures.
+            [failure] = receipt["warnings"]
+            assert "Install the language deu" in failure
+        else:
+            assert receipt["warnings"] == [failure for failure in failures if "Install" in failure]
         assert ("Oapoc" in out.read_text()) == (bool(problem) and "deu" not in problem)
     finally:
         await manager.shutdown()

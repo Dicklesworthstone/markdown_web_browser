@@ -198,13 +198,18 @@ async def _scripts_of_pictures(pictures: Sequence[bytes], settings: Settings) ->
 
 
 async def settings_for_page(
-    settings: Settings, scripts: list[Script], pdf: Sequence[bytes] = ()
+    settings: Settings,
+    scripts: list[Script],
+    pdf: Sequence[bytes] = (),
+    *,
+    corrected: bool = False,
 ) -> tuple[Settings, list[tuple[str, float]]]:
     """Let Tesseract read a page in the languages it is written in, as far as they are installed.
 
     The pages of a PDF tell them if its text doesn't. Text in a script none of them has comes back
     as Latin gibberish. For each such script also return what to tell the reader, and its share of
-    the letters.
+    the letters. Wrong accents don't count on a web page, nor in a PDF that is ``corrected`` by
+    its own text.
     """
     from app.tesseract import language_for_page
 
@@ -229,13 +234,13 @@ async def settings_for_page(
                 f"{share:.0%} of the letters {place} are {script}, but Tesseract has no language "
                 "installed that reads them, so that text is wrong in the result."
             )
-        elif pdf:
+        elif pdf and not corrected:
             failure = (
                 "The language of this PDF isn't installed for Tesseract, so many words with accents "
                 "are wrong in the result."
             )
         else:
-            continue  # The page's own text corrects them.
+            continue
         failures.append(
             (
                 f"{failure} Install the language {missing} (Debian and Ubuntu: "

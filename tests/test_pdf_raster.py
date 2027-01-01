@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import io
+import sys
+import time
 from contextlib import closing
 
 import pypdfium2 as pdfium
@@ -57,8 +59,10 @@ def _document(
     return output.getvalue()
 
 
-def written(*pages: str, language: str = "") -> bytes:
-    """A document with one line of text on each page."""
+def written(
+    *pages: str, language: str = "", turned: int = 0, mode: int = 0, picture: float = 0
+) -> bytes:
+    """A document with these lines on its pages, and a picture over that share of their height."""
     raw, output = pdfium.raw, io.BytesIO()
 
     def wide(text):
@@ -67,10 +71,18 @@ def written(*pages: str, language: str = "") -> bytes:
     with pdfium.PdfDocument.new() as doc:
         for text in pages:
             with closing(doc.new_page(600, 800)) as page:
-                line = raw.FPDFPageObj_NewTextObj(doc, b"Helvetica", 8)
-                assert raw.FPDFText_SetText(line, wide(text))
-                raw.FPDFPageObj_Transform(line, 1, 0, 0, 1, 20, 700)
-                page.insert_obj(pdfium.PdfObject(line))
+                for number, words in enumerate(text.split("\n")):
+                    line = raw.FPDFPageObj_NewTextObj(doc, b"Helvetica", 8)
+                    assert raw.FPDFText_SetText(line, wide(words))
+                    assert raw.FPDFTextObj_SetTextRenderMode(line, mode)
+                    raw.FPDFPageObj_Transform(line, 1, 0, 0, 1, 20, 700 - 10 * number)
+                    page.insert_obj(pdfium.PdfObject(line))
+                if picture:
+                    image = pdfium.PdfImage.new(doc)
+                    image.set_bitmap(pdfium.PdfBitmap.new_native(6, 8, 2))
+                    image.set_matrix(pdfium.PdfMatrix().scale(600, 800 * picture))
+                    page.insert_obj(image)
+                page.set_rotation(turned)
                 page.gen_content()
         if language:
             assert raw.FPDFCatalog_SetLanguage(doc, wide(language))
@@ -78,25 +90,109 @@ def written(*pages: str, language: str = "") -> bytes:
     return output.getvalue()
 
 
+async def _lines(data: bytes, side: int = 800) -> list[pdf_raster.PdfLine]:
+    """Of the first page. At this size its points are the pixels of the picture."""
+    text = PdfText()
+    await render_pdf(data, long_side_px=side, text=text)
+    return text.pages[0]
+
+
 async def test_text_and_language_of_a_document():
     text = PdfText()
     plain = written("Die Türme am Meer", "x" * 3000, language="de-DE")
     tiles = await render_pdf(plain, long_side_px=320, text=text)
-    assert text == PdfText("de-DE", ["Die Türme am Meer", "x" * 2000])
+    assert text.language == "de-DE"
+    assert [[line.text for line in page] for page in text.pages] == [
+        ["Die Türme am Meer"],
+        ["x" * 3000],
+    ]
+    assert text.sample() == "Die Türme am Meer\n" + "x" * 2000
     assert await render_pdf(plain, long_side_px=320) == tiles
     # A scan has neither, and an absurd language is none.
     text = PdfText()
     await render_pdf(_document(), long_side_px=320, text=text)
-    assert text == PdfText("", ["", ""])
+    assert text == PdfText("", [[], []]) and not text.sample().strip()
     text = PdfText()
     await render_pdf(written("a", language="x" * 99), long_side_px=320, text=text)
-    assert text == PdfText("", ["a"])
+    assert (text.language, text.sample()) == ("", "a")
 
 
 async def test_twenty_pages_are_enough_to_tell_the_language():
     text = PdfText()
-    await render_pdf(written(*["Meer"] * 41), long_side_px=64, text=text)
-    assert [index for index, page in enumerate(text.pages) if page] == list(range(0, 41, 3))
+    await render_pdf(written(*map(str, range(41))), long_side_px=64, text=text)
+    assert text.sample().split() == [str(page) for page in range(0, 41, 3)]
+
+
+async def test_lines_and_their_places_in_the_picture():
+    first, second = await _lines(written("Die Leucht-\ntürme am Meer"))
+    # PDFium joins these lines, as if the word weren't divided.
+    assert (first.text, second.text) == ("Die Leucht-", "türme am Meer")
+    assert first.left in (20, 21) and 90 <= first.top < first.bottom <= 102
+    assert second.top in range(first.top + 9, first.top + 12) and second.right > first.right
+    assert first.drawn and second.drawn
+    # Twice the size, and a page that is turned to the right.
+    [large] = await _lines(written("Die Leucht"), side=1600)
+    assert large.left in (40, 41) and 180 <= large.top < large.bottom <= 204
+    [turned] = await _lines(written("Die Leucht", turned=90))
+    assert turned.top in (20, 21) and 698 <= turned.left < turned.right <= 710
+
+
+@pytest.mark.parametrize(
+    ("changes", "drawn"),
+    [
+        ({"mode": 3}, False),
+        # Some programs put what they read in a scan under its picture.
+        ({"picture": 1}, False),
+        ({"picture": 0.4}, True),  # only the lower part of the page
+    ],
+)
+async def test_text_that_nobody_sees_is_marked(changes, drawn):
+    [line] = await _lines(written("Die Türme", **changes))
+    assert (line.text, line.drawn) == ("Die Türme", drawn)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"{",
+        b"[[1, 2, 3, 4]]",
+        b'[[1, 2, 3, 4, "a", 1]]',
+        b"[[1, 2, 3, 4, 5, true]]",
+        b'[[1, 2, 3, 4.5, "a", true]]',
+        b'[[1, 2, 3, 99999999999, "a", true]]',
+        b'[[1, 2, 3, 4, "\\ud800", true]]',
+        b"[" * 100_000,
+    ],
+)
+def test_lines_of_a_broken_process_are_refused(data):
+    with pytest.raises(PdfRasterError, match="Invalid PDF text"):
+        pdf_raster._lines(data)
+    assert pdf_raster._lines(b'[[1, 2, 3, 4, "a", true]]') == [(1, 2, 3, 4, "a", True)]
+
+
+async def test_a_long_document_may_take_longer_than_a_page(tmp_path, monkeypatch):
+    """Here a page arrives every half second, and the limit is three seconds."""
+    picture = pyvips.Image.black(1, 1, bands=3).copy(interpretation="srgb")
+    worker = tmp_path / "slow"
+    worker.write_text(
+        f"#!{sys.executable}\n"
+        "import hashlib, struct, sys, time\n"
+        f"png = {picture.pngsave_buffer()!r}\n"
+        "sys.stdin.buffer.read()\n"
+        "sys.stdout.buffer.write(struct.pack('!I16s', 8, b''))\n"
+        "for _ in range(8):\n"
+        "    time.sleep(0.5)\n"
+        f"    head = struct.pack({pdf_raster._PAGE.format!r}, 1, 1, len(png), "
+        "hashlib.sha256(png).digest(), 0, 0)\n"
+        "    sys.stdout.buffer.write(head + png)\n"
+        "    sys.stdout.buffer.flush()\n"
+    )
+    worker.chmod(0o700)
+    monkeypatch.setattr(pdf_raster.sys, "executable", str(worker))
+    monkeypatch.setattr(pdf_raster, "_TIMEOUT_SECONDS", 3)
+    began = time.monotonic()
+    assert len(await render_pdf(written("a"), long_side_px=1)) == 8
+    assert time.monotonic() - began > 3
 
 
 async def test_real_pdf_pixels_rotation_offsets_and_progress():

@@ -113,7 +113,7 @@ from app.store import (
 )
 from app.queue import JobPriority, JobQueue
 from app.semantic_post import SemanticPostSettings, apply_semantic_post
-from app.stitch import StitchResult, stitch_markdown
+from app.stitch import DomAssistEntry, StitchResult, correct_pdf_text, stitch_markdown
 from app.warning_log import append_warning_log, summarize_dom_assists
 
 LOGGER = logging.getLogger(__name__)
@@ -4823,9 +4823,9 @@ def _stitch_capture_markdown(
     dom_headings = None
     dom_overlays = None
     dom_snapshot = capture_result.dom_snapshot
+    pdf = capture_result.manifest.browser_transport == "pdfium"
     tesseract_text = (
-        getattr(capture_result.manifest, "selected_ocr_policy", None) == "tesseract"
-        and capture_result.manifest.browser_transport != "pdfium"
+        getattr(capture_result.manifest, "selected_ocr_policy", None) == "tesseract" and not pdf
     )
     # For plain text, only the boxes actually observed in each captured
     # viewport can support a heading. The final HTML may have changed.
@@ -4848,21 +4848,25 @@ def _stitch_capture_markdown(
                 dom_overlays = box_overlays
         except Exception as exc:  # pragma: no cover - defensive logging
             LOGGER.warning("Failed to parse DOM overlay boxes for %s: %s", job_id, exc)
-    layouts = {row["tile_index"]: row for row in getattr(capture_result, "ocr_layout", None) or ()}
-    return stitch_markdown(
+    rows = {row["tile_index"]: row for row in getattr(capture_result, "ocr_layout", None) or ()}
+    layouts = [rows.get(tile.index) for tile in capture_result.tiles]
+    corrected: list[DomAssistEntry] = []
+    if pdf and dom_overlays:
+        # A PDF has lines instead of elements, and only Tesseract says where it was unsure.
+        chunks, corrected = correct_pdf_text(chunks, capture_result.tiles, layouts, dom_overlays)
+        dom_overlays = None
+    stitched = stitch_markdown(
         chunks,
         capture_result.tiles,
-        ocr_layouts=[layouts.get(tile.index) for tile in capture_result.tiles]
-        if tesseract_text
-        else None,
-        deduplicate_overlaps=False
-        if capture_result.manifest.browser_transport == "pdfium"
-        else None,
+        ocr_layouts=layouts if tesseract_text else None,
+        deduplicate_overlaps=False if pdf else None,
         tesseract_text=tesseract_text,
         dom_headings=dom_headings,
         dom_overlays=dom_overlays,
         job_id=job_id,
     )
+    stitched.dom_assists[:0] = corrected
+    return stitched
 
 
 async def _in_page_language(settings: Settings, capture: CaptureResult) -> Settings:
@@ -4873,10 +4877,12 @@ async def _in_page_language(settings: Settings, capture: CaptureResult) -> Setti
     try:
         if manifest.browser_transport == "pdfium":
             found: Any = manifest.navigation.get("pdf_scripts") or []
+            visible: Any = manifest.navigation.get("pdf_visible_text") or 0
             settings, unreadable = await settings_for_page(
                 settings,
                 [(script, share, language) for script, share, language in found],
                 pdf=[tile.png_bytes for tile in capture.tiles],
+                corrected=visible >= 0.9,
             )
         else:
             text = "\n".join(str(box.get("text") or "") for box in capture.dom_overlay)
@@ -5479,7 +5485,7 @@ def _build_cache_seed(
         payload["tesseract"] = {
             "executable": settings.ocr.tesseract_executable,
             "language": settings.ocr.tesseract_language,
-            "protocol": "tesseract-tsv-v4",
+            "protocol": "tesseract-tsv-v5",
         }
     elif not settings.ocr.remote_provider:
         payload["compatible_ocr_routes"] = compatible_ocr_cache_fingerprints(settings)

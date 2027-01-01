@@ -538,12 +538,36 @@ async def capture_pdf(
             # None for a scan without a text layer, or if that one isn't in a known language.
             "pdf_scripts": [
                 (script, round(share, 2), language)
-                for script, share, language in scripts_of("\n".join(text.pages), text.language)
+                for script, share, language in scripts_of(text.sample(), text.language)
             ],
+            # Only this part of the text corrects what was misread.
+            "pdf_visible_text": round(text.visible(), 2),
             "renderer": "pdfium",
             "pypdfium2_version": renderer_version(),
         },
     )
     if auto_detect:
         manifest.navigation["pdf_detection"] = AUTO_DETECT_VERSION
-    return CaptureResult(tiles=tiles, manifest=manifest, document_url=document_url)
+    return CaptureResult(
+        tiles=tiles,
+        manifest=manifest,
+        document_url=document_url,
+        # As the elements of a web page, so that they correct what was misread.
+        dom_overlay=[
+            {
+                "tag": "line",
+                "text": line.text,
+                "href": None,
+                "css_box": {
+                    "x": line.left,
+                    "y": tile.source_y_offset + line.top,
+                    "width": line.right - line.left,
+                    "height": line.bottom - line.top,
+                },
+                "viewport_y_offset": tile.source_y_offset,
+            }
+            for tile, page in zip(tiles, text.pages, strict=True)
+            for line in page
+            if line.drawn
+        ],
+    )

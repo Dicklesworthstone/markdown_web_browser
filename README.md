@@ -157,7 +157,12 @@ and inline code stand at their words, footnote marks like [9] too, if what Tesse
 there agrees with the page. A `dom-assist` comment names each heading, list, table and code
 block formed this way, and each paragraph with a correction. A menu or bar that stays on
 screen while the page scrolls is written once. Text that doesn't fit the page's elements is
-left as it was read. Scanned PDFs and offline replay skip this step.
+left as it was read. Offline replay skips this step.
+
+PDFs have no such elements, but most have text, and misread words are corrected from it line
+by line in the same way. Text that isn't visible doesn't count, such as what another program
+read in a scan. Arabic and the scripts of India stay as they were read, because their letters
+are often stored in another order.
 
 Code is different, because one wrong character breaks it. A line of code is written exactly
 as the page has it, spaces and tabs included, if the letters Tesseract read there agree with
