@@ -19,7 +19,9 @@ Install the v0.10.0 binary and the desired model and tokenizer on each worker. T
 
 Set `MDWB_FOCR_MODEL` on the API and worker, then submit `{"url": "https://example.com", "ocr_policy": "focr"}` to `POST /jobs`. Set `MDWB_OCR_BACKEND=focr` to make local OCR mandatory for the service. The pipeline sends pending tiles to one `ocr-batch` invocation per attempt. A local batch failure still fails that attempt, but fully decoded, uniquely identified rows are saved before progress or provisional Markdown is published. When the same interrupted capture resumes, it reuses those rows and submits only missing tiles. Failed or token-limited rows never become reusable output; malformed or ambiguous reports save no rows. A process killed before producing its final JSON report has no newly reported rows to save.
 
-Run `mdwb doctor --ocr-policy focr` on the worker to verify the CLI version, load the model and run a generated image through the same batch adapter. This can take as long as the batch timeout.
+Run `mdwb doctor --ocr-policy focr` on the worker to verify the CLI version, load the model and run a generated image through the same batch adapter. This can take as long as `MDWB_FOCR_TIMEOUT_SECONDS`.
+
+Expect long captures without a fast machine. With the model `unlimited-ocr`, v0.10.0 needed 43 and 55 seconds for two tiles of Wikipedia's article on lighthouses, using 40 threads and 7.7 GB of memory on an otherwise quiet server. Tesseract needs 2 to 3 seconds for a tile and got more of the words right, 97 % instead of 96 %. A capture that runs inside the API server ends after ten minutes, which is enough for about ten tiles. Use the durable workers for longer pages; their limit is `QUEUE_JOB_TIMEOUT`, one hour by default.
 
 The manifest records the requested model, CLI version, decode mode, tile IDs, and batch diagnostics. Capture recovery first uses `focr ocr --check --json` to resolve the installed artifact without inference, then hashes the executable, model weights, all indexed shards, and supported tokenizer/configuration sidecars. It also binds focr runtime switches and checks file identities around inference. The checksum and preflight model ID appear as `ocr_local_service.recognizer_sha256` and `resolved_model_id`; neither is an accuracy measurement. This check reads model contents, has the configured local timeout, and refuses installations over 64 GiB, shard indexes over 16 MiB, or indexes with more than 256 shards.
 
@@ -159,7 +161,7 @@ reader has more content than the configured sweep budget permits.
 | `MDWB_TESSERACT_TIMEOUT_SECONDS` | `60` | Per-tile wall-clock limit in seconds, from 1 to 600. |
 | `MDWB_FOCR_MODEL` | *(unset)* | Installed model identifier or absolute artifact path on the worker. Setting this enables jobs to request `"ocr_policy": "focr"`. |
 | `MDWB_FOCR_EXECUTABLE` | `focr` | Operator-installed FrankenOCR v0.10.0 executable name or path. |
-| `MDWB_FOCR_TIMEOUT_SECONDS` | `300` | Positive wall-clock budget in seconds for the local batch. |
+| `MDWB_FOCR_TIMEOUT_SECONDS` | `300` | Wall-clock limit in seconds for each tile. One run reads all tiles of a capture, and its limit is this times their number. |
 | `MDWB_FMD_EXECUTABLE` | `fmd` | fmd v0.11.1 executable name or absolute path on the API server; used only for requested HTML/PDF exports. A name is looked up in the virtual environment, where `install.sh` puts it, and then on `PATH`. |
 | `MDWB_EXPORT_TIMEOUT_SECONDS` | `30` | Export deadline in seconds, from 1 to 300, including version probing, rendering and publication. |
 | `OCR_LOCAL_AUTOSTART` | `true` | Enables automatic probe/reuse + local server autostart for local OpenAI-compatible OCR backends. |

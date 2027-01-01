@@ -1196,11 +1196,11 @@ async def test_capture_follows_only_committed_main_documents(
 
     import pyvips
 
-    source_requests = 0
+    source_requests = opened = sweeps = 0
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            nonlocal source_requests
+            nonlocal source_requests, opened
             if self.path == "/hop":
                 self.send_response(302)
                 self.send_header("Location", "/destination")
@@ -1211,6 +1211,7 @@ async def test_capture_follows_only_committed_main_documents(
             else:
                 if self.path == "/start":
                     source_requests += 1
+                    opened += self.headers["Sec-Fetch-Site"] == "none"  # not by the page itself
                 final = self.path == "/destination" or scenario == "reload" and source_requests > 1
                 color, name = ("#ff0000", "Final article") if final else ("#0000ff", "First page")
                 status = (
@@ -1274,6 +1275,14 @@ async def test_capture_follows_only_committed_main_documents(
             return await real_content(page, **kwargs)
 
         monkeypatch.setattr(Page, "content", content_after_navigation)
+    real_sweep = capture_module._sweep_document
+
+    async def counted_sweep(*args, **kwargs):
+        nonlocal sweeps
+        sweeps += 1
+        return await real_sweep(*args, **kwargs)
+
+    monkeypatch.setattr(capture_module, "_sweep_document", counted_sweep)
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         origin = f"http://127.0.0.1:{server.server_port}"
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1295,7 +1304,10 @@ async def test_capture_follows_only_committed_main_documents(
             if scenario == "loop":
                 with pytest.raises(RuntimeError, match="document.*chang"):
                     await capture
-                assert 2 <= source_requests <= 6
+                # How often the page reloads itself depends on the machine. The capture opens it
+                # once, because that could repeat an order, and gives up after a few new starts.
+                assert source_requests >= 2 and opened == 1
+                assert sweeps <= capture_module._MAX_DOCUMENT_RESTARTS + 1
                 return
             result = await capture
         finally:

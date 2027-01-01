@@ -208,6 +208,27 @@ async def test_checkpoints_preserve_complete_rows_and_retry_only_missing(
     assert (tmp_path / "observed.calls").read_text().splitlines() == calls
 
 
+async def test_the_time_limit_grows_with_the_tiles_left_to_read(executable, tmp_path, monkeypatch):
+    settings = checkpoint_settings(executable, tmp_path)
+    limits = []
+
+    async def observed(**arguments):
+        limits.append(arguments["timeout_seconds"])
+        return await run_focr_batch(**arguments)
+
+    monkeypatch.setattr("app.focr.run_focr_batch", observed)
+    one = settings.ocr.focr_timeout_seconds
+    await submit_tiles(requests=inputs(), settings=settings)
+    assert limits == [2 * one]
+    checkpoints = Checkpoints()
+    await submit_tiles(requests=inputs()[:1], settings=settings, checkpoint_store=checkpoints)
+    await submit_tiles(requests=inputs(), settings=settings, checkpoint_store=checkpoints)
+    assert limits == [2 * one, one, one]  # The first tile was there already.
+    more = [OCRRequest(f"tile {number}", b"%d" % number) for number in range(3)]
+    await submit_tiles(requests=more, settings=settings, checkpoint_store=checkpoints)
+    assert limits[3:] == [3 * one]
+
+
 @pytest.mark.parametrize("mode", ["duplicate", "other", "wrong-schema", "broken", "mutate-model"])
 async def test_checkpoint_refuses_ambiguous_reports_or_changed_installation(
     executable, tmp_path, monkeypatch, mode

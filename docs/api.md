@@ -1270,8 +1270,8 @@ request; checkpointing does not provide exactly-once execution at the provider.
 
 Recovery is automatic for interrupted jobs. Explicit `/reprocess` creates a new
 job with its own OCR receipts and performs the requested new processing. The
-local `focr` CLI currently returns only a complete batch, so it does not yet
-resume individual completed tiles.
+local `focr` CLI reports all tiles together at the end. If it is stopped before
+that, no tile of this run is saved; otherwise a resumed job reuses the finished ones.
 
 ### Health Check
 

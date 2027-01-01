@@ -1298,7 +1298,7 @@ async def submit_tiles(
                 requests=requests,
                 executable=cfg.ocr.focr_executable,
                 model=cfg.ocr.model,
-                timeout_seconds=cfg.ocr.focr_timeout_seconds,
+                timeout_seconds=cfg.ocr.focr_timeout_seconds * len(requests),
                 inherited_fds=inherited_fds,
             )
         telemetry = OCRBatchTelemetry(
@@ -1615,7 +1615,7 @@ async def _submit_focr_checkpoints(
                     requests=[requests[index] for index in pending],
                     executable=installation.executable,
                     model=installation.model,
-                    timeout_seconds=ocr.focr_timeout_seconds,
+                    timeout_seconds=ocr.focr_timeout_seconds * len(pending),
                     inherited_fds=inherited_fds,
                     identity=installation,
                 )
