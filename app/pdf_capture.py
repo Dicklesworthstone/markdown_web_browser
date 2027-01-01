@@ -557,6 +557,8 @@ async def capture_pdf(
             {
                 "tag": "line",
                 "text": line.text,
+                "font_size": line.size,
+                "bold": line.bold,
                 "href": None,
                 "css_box": {
                     "x": line.left,

@@ -7,11 +7,12 @@ import hashlib
 import json
 import math
 import os
+import re
 import signal
 import struct
 import sys
 import unicodedata
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, suppress
@@ -63,6 +64,8 @@ class PdfLine(NamedTuple):
     right: int
     bottom: int
     text: str
+    size: float  # of the font of most of its letters, in pixels, 0 if unknown
+    bold: bool
     drawn: bool  # False for what nobody sees, such as the text another program read in a scan
 
 
@@ -209,6 +212,29 @@ def _covered(page) -> set[int | None]:
     return covered
 
 
+# Names of fonts, such as Arial-BoldMT, NimbusRomNo9L-Medi and CMBX12. Their weights are often wrong.
+_BOLD = re.compile(rb"bold|black|heavy|demi|medi$|cmbx|cmssbx", re.I)
+
+
+def _style(thing, scale: float) -> tuple[float, bool, bool]:
+    """The font size of a text in pixels, whether it is bold, and whether it is drawn."""
+    import ctypes
+
+    import pypdfium2.raw as raw
+
+    size, matrix, name = ctypes.c_float(), raw.FS_MATRIX(), ctypes.create_string_buffer(256)
+    pixels = 0.0
+    if raw.FPDFTextObj_GetFontSize(thing, size) and raw.FPDFPageObj_GetMatrix(thing, matrix):
+        pixels = size.value * math.hypot(matrix.c, matrix.d) * scale
+    if font := raw.FPDFTextObj_GetFont(thing):
+        raw.FPDFFont_GetBaseFontName(font, name, len(name))
+    return (
+        round(pixels, 1) if 0 < pixels < 1e5 else 0.0,
+        bool(_BOLD.search(name.value)),
+        raw.FPDFTextObj_GetTextRenderMode(thing) not in (3, 7),  # These leave no ink.
+    )
+
+
 def _page_lines(page, width: int, height: int, budget: int) -> bytes:
     """The lines of a page's own text as JSON. They only help, so they may be missing."""
     import ctypes
@@ -218,10 +244,12 @@ def _page_lines(page, width: int, height: int, budget: int) -> bytes:
 
     across, down = ctypes.c_int(), ctypes.c_int()
     sides = [ctypes.c_double() for _ in range(4)]  # left, right, bottom, top
-    lines: list[tuple[int, int, int, int, str, bool]] = []
+    lines: list[PdfLine] = []
     letters: list[str] = []
     box: list[float] = []
-    drawn = True
+    styles: dict[int | None, tuple[float, bool, bool]] = {}
+    fonts: Counter[tuple[float, bool]] = Counter()
+    drawn, scale = True, max(width, height) / max(page.get_size())
 
     def finish() -> None:
         text = "".join(letters).strip()
@@ -231,9 +259,13 @@ def _page_lines(page, width: int, height: int, budget: int) -> bytes:
                 raw.FPDF_PageToDevice(page, 0, 0, width, height, 0, x, y, across, down)
                 corners.append((across.value, down.value))
             (a, b), (c, d) = corners  # A turned page has them the other way round.
-            lines.append((min(a, c), min(b, d), max(a, c), max(b, d), text, drawn))
+            size, bold = fonts.most_common(1)[0][0] if fonts else (0.0, False)
+            lines.append(
+                PdfLine(min(a, c), min(b, d), max(a, c), max(b, d), text, size, bold, drawn)
+            )
         letters.clear()
         box.clear()
+        fonts.clear()
 
     try:
         with closing(page.get_textpage()) as text:
@@ -247,14 +279,14 @@ def _page_lines(page, width: int, height: int, budget: int) -> bytes:
                 if not letter.isspace() and raw.FPDFText_GetCharBox(text, index, *sides):
                     left, right, bottom, top = (side.value for side in sides)
                     if thing := raw.FPDFText_GetTextObject(text, index):
-                        # Modes 3 and 7 leave no ink.
-                        now = (
-                            raw.FPDFTextObj_GetTextRenderMode(thing) not in (3, 7)
-                            and _address(thing) not in covered
-                        )
-                        if now != drawn:
+                        place = _address(thing)
+                        if place not in styles:
+                            styles[place] = _style(thing, scale)
+                        size, bold, inked = styles[place]
+                        if (inked and place not in covered) != drawn:
                             finish()
-                            drawn = now
+                            drawn = not drawn
+                        fonts[size, bold] += 1
                     box[:] = (
                         min(left, box[0] if box else left),
                         max(right, box[1] if box else right),
@@ -372,7 +404,9 @@ def _lines(data: bytes) -> list[PdfLine]:
         raise PdfRasterError("Invalid PDF text") from None
     if not all(
         all(type(place) is int and abs(place) < 2**31 for place in line[:4])
-        and type(line.drawn) is bool
+        and type(line.size) is float
+        and 0 <= line.size < 1e5
+        and type(line.bold) is type(line.drawn) is bool
         for line in lines
     ):
         raise PdfRasterError("Invalid PDF text")

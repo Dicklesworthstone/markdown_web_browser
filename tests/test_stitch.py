@@ -14,7 +14,7 @@ from app.dom_links import (
     normalize_heading_text,
     overlays_from_dom_boxes,
 )
-from app.stitch import correct_pdf_text, stitch_markdown
+from app.stitch import read_pdf_text, stitch_markdown
 from app.tiler import TileSlice
 
 
@@ -887,15 +887,166 @@ def test_words_of_a_pdf_are_corrected_only_by_their_own_line(read, shown, expect
             for x, y, text in shown
         ]
     )
-    chunks, assists = correct_pdf_text([read, read], tiles, [layout, layout], lines)
+    chunks, assists = read_pdf_text([read, read], tiles, [layout, layout], lines)
     assert chunks == [read, expected or read]
     assert bool(assists) == bool(expected)
     assert all(
         (assist.tile_index, assist.line, assist.reason) == (1, 0, "word") for assist in assists
     )
     # Nothing is known about a line that isn't in the layout.
-    assert correct_pdf_text([read, f"{read}!"], tiles, [layout, layout], lines)[1] == []
-    assert correct_pdf_text([read, read], tiles, [None, None], lines) == ([read, read], [])
+    assert read_pdf_text([read, f"{read}!"], tiles, [layout, layout], lines)[1] == []
+    assert read_pdf_text([read, read], tiles, [None, None], lines) == ([read, read], [])
+
+
+_WIDE = "These lines are as wide as the others on this"
+
+
+@pytest.mark.parametrize(
+    ("lines", "expected"),
+    [
+        # Left end, top and text of each line, and what the PDF has there: text and font size.
+        pytest.param(
+            [
+                (50, 100, "The lighthouse of Kiel was built in the year"),
+                (50, 130, "1864 and is still in use."),
+                (50, 160, "It is open to visitors every day except when"),
+                (50, 190, "there is a storm."),
+            ],
+            "The lighthouse of Kiel was built in the year 1864 and is still in use.\n\n"
+            "It is open to visitors every day except when there is a storm.",
+            id="paragraphs without space between them",
+        ),
+        pytest.param(
+            [
+                (50, 100, "The networks and a network of light- and sea-"),
+                (50, 130, "marks use self-attention, which is why deep net-"),
+                (50, 160, "works with attention have a 101-layer and self-"),
+                (50, 190, "attention with 34-"),
+            ],
+            "The networks and a network of light- and seamarks use self-attention, which is why "
+            "deep networks with attention have a 101-layer and self-attention with 34-",
+            id="words divided at the end of a line",
+        ),
+        pytest.param(
+            [
+                (50, 100, "Kiel Harbour Office and"),
+                (50, 130, "Kiel 24103"),
+                (50, 160, "Germany and the rest"),
+                (50, 300, f"{_WIDE} page"),
+                (50, 330, "and go on here."),
+            ],
+            "Kiel Harbour Office and\nKiel 24103\nGermany and the rest\n\n"
+            f"{_WIDE} page and go on here.",
+            id="short lines stay",
+        ),
+        pytest.param(
+            [
+                (50, 100, "A narrow paragraph beside other"),
+                (50, 130, "things has shorter lines than a"),
+                (50, 160, "wide one below it."),
+                (50, 400, f"{_WIDE} page, and on the next one"),
+                (50, 430, "as well."),
+            ],
+            "A narrow paragraph beside other things has shorter lines than a wide one below it.\n\n"
+            f"{_WIDE} page, and on the next one as well.",
+            id="a narrow paragraph",
+        ),
+        pytest.param(
+            [
+                (50, 100, ["Model", "Layers", "Hidden", "Heads"]),
+                (50, 130, ["Base", "12", "768", "12"]),
+                (50, 160, ["Large", "24", "1024", "16"]),
+            ],
+            "Model Layers Hidden Heads\nBase 12 768 12\nLarge 24 1024 16",
+            id="the rows of a table",
+        ),
+        pytest.param(
+            [
+                (50, 100, "The history of all lighthouses of the coast", "", 26),
+                (50, 130, "They were built where ships had been lost and", "", 20),
+                (50, 160, "nobody wanted to see it again.", "", 20),
+            ],
+            "The history of all lighthouses of the coast\n\n"
+            "They were built where ships had been lost and nobody wanted to see it again.",
+            id="a title in larger letters",
+        ),
+        pytest.param(
+            [
+                (50, 100, "A list follows:"),
+                (70, 130, "e A tower that has been seen from far away and", "• A tower that"),
+                (90, 160, "is high."),
+                (70, 190, "A lamp", "• A lamp"),
+                (50, 220, "It ends here."),
+            ],
+            "A list follows:\n\n- A tower that has been seen from far away and is high.\n- A lamp\n\n"
+            "It ends here.",
+            id="bullets that the PDF's text has",
+        ),
+        pytest.param(
+            [
+                (50, 100, r"\[5\]"),
+                (50, 160, r"\[6\]"),
+                (110, 100, "Cho and others, on learning with an encoder"),
+                (110, 130, "and a decoder."),
+                (110, 160, "Chollet, on convolutions."),
+            ],
+            r"\[5\] Cho and others, on learning with an encoder and a decoder."
+            "\n\n"
+            r"\[6\] Chollet, on convolutions.",
+            id="numbers that were read as a column of their own",
+        ),
+        pytest.param(
+            [
+                (70, 100, "An indented first line that is full, and the"),
+                (50, 130, "second one, which is the last."),
+                (70, 160, "Another indented first line that is full as it"),
+                (50, 190, "was above."),
+            ],
+            "An indented first line that is full, and the second one, which is the last.\n\n"
+            "Another indented first line that is full as it was above.",
+            id="indented first lines",
+        ),
+        pytest.param(
+            [(50, 100, "灯塔是位于海岸的塔状建筑"), (50, 130, "物，用来引导船只。")],
+            "灯塔是位于海岸的塔状建筑物，用来引导船只。",
+            id="no spaces in Chinese",
+        ),
+        pytest.param(
+            [(50, 100, "המגדלור הוא מבנה גבוה על חוף הים ומשמש"), (350, 130, "לניווט")],
+            "המגדלור הוא מבנה גבוה על חוף הים ומשמש לניווט",
+            id="lines that begin at the right",
+        ),
+    ],
+)
+def test_lines_of_a_pdf_become_paragraphs(lines, expected) -> None:
+    rows, shown = [], []
+    for left, top, text, *own in lines:
+        words, wide = (text, 60) if isinstance(text, list) else (text.split(), 8)
+        size = [20 if "\u4e00" <= word[0] <= "\u9fff" else 10 for word in words]
+        boxes, end = [], left
+        for word, letter in zip(words, size, strict=True):
+            boxes.append([end, letter * len(word), 95])
+            end += letter * len(word) + wide
+        right = end - wide
+        if "\u05d0" <= words[0][0] <= "\u05ea":  # The first word is at the right.
+            boxes = [[left + right - x - width, width, sure] for x, width, sure in boxes]
+        row = {"text": " ".join(words), "left": left, "top": top, "width": right - left}
+        rows.append({**row, "height": 20, "words": boxes})
+        if own:
+            shown.append(
+                {
+                    "tag": "line",
+                    "text": own[0] or row["text"],
+                    "font_size": own[1] if len(own) > 1 else 20,
+                    "css_box": {"x": left, "y": top, "width": right - left, "height": 20},
+                    "viewport_y_offset": 0,
+                }
+            )
+    tile = _tile(0, 0, height=600)
+    tile.scale = tile.scale_x = tile.scale_y = 1.0
+    chunk = "\n".join(row["text"] for row in rows)
+    result, _ = read_pdf_text([chunk], [tile], [{"lines": rows}], overlays_from_dom_boxes(shown))
+    assert result == [expected]
 
 
 def test_inline_literal_heading_can_still_follow_the_dom_outline() -> None:

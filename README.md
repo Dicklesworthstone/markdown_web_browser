@@ -115,8 +115,8 @@ the language.
 Set `MDWB_OCR_BACKEND=tesseract` on the API and workers to require this engine.
 Local OCR sends no tiles to a hosted provider. Fetching the original URL still uses
 the network. Tesseract returns plain text. On web pages, headings, lists, tables,
-code, paragraphs and columns come back from where the browser drew them. PDFs and scans
-stay plain text, and images aren't described. A restarted job can reuse completed tiles when the pixels,
+code, paragraphs and columns come back from where the browser drew them. In PDFs and scans,
+paragraphs do; headings and tables stay plain text. Images aren't described. A restarted job can reuse completed tiles when the pixels,
 executable and language data match, and a new job for the same page reuses a finished
 capture under the same condition. `focr` captures are always made anew.
 
@@ -163,6 +163,11 @@ PDFs have no such elements, but most have text, and misread words are corrected 
 by line in the same way. Text that isn't visible doesn't count, such as what another program
 read in a scan. Arabic and the scripts of India stay as they were read, because their letters
 are often stored in another order.
+
+The printed lines of a PDF or scan are joined to paragraphs, and a word divided at the end of a
+line is whole again. A line goes on with the one before it if its first word wouldn't have fit
+there and both belong together by their size, distance and indentation. Lists, tables,
+addresses and formulas keep their lines.
 
 Code is different, because one wrong character breaks it. A line of code is written exactly
 as the page has it, spaces and tabs included, if the letters Tesseract read there agree with

@@ -87,6 +87,9 @@ class DomTextOverlay:
     # and if the browser hyphenates its words, those that have a hyphen of their own.
     breaks: tuple[float, ...] | None = None
     hyphenated: tuple[str, ...] | None = None
+    # Of a line of a PDF: the size of its font in the pixels of the page's picture, 0 if unknown.
+    font_size: float = 0
+    bold: bool = False
 
 
 def extract_headings_from_html(html: bytes | str) -> Sequence[DomHeading]:
@@ -218,10 +221,11 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
             item.get(name) for name in ("code_left", "letter_width", "line_height", "language")
         )
         order, breaks, hyphenated = item.get("order"), item.get("breaks"), item.get("hyphenated")
-        numbers, target, before = (
+        numbers, target, before, size = (
             item.get("numbers_until"),
             item.get("resolved_href"),
             item.get("before"),
+            item.get("font_size"),
         )
         result.append(
             DomTextOverlay(
@@ -263,6 +267,8 @@ def overlays_from_dom_boxes(boxes: Sequence[Mapping[str, Any]]) -> list[DomTextO
                 and all(isinstance(value, (int, float)) for value in breaks)
                 else None,
                 hyphenated=tuple(map(str, hyphenated)) if isinstance(hyphenated, list) else None,
+                font_size=float(size) if isinstance(size, (int, float)) else 0,
+                bold=item.get("bold") is True,
             )
         )
     return result

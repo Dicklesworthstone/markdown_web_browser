@@ -682,11 +682,15 @@ async def test_a_pdf_corrects_what_was_misread(local, tmp_path, monkeypatch, see
             for job in (first, second):
                 text, manifest = store.read_markdown(job), store.read_manifest(job)
                 taken = [(a["original_text"], a["dom_text"]) for a in manifest["dom_assists"]]
+                # A sentence of two lines, and both of them as its evidence.
+                both = (await client.post(f"/jobs/{job}/cite", json={"span": "high and"})).json()
+                assert both["page_number"] == 1 and both["support"] == "ocr_line", both
+                assert (both["y0_px"], both["y1_px"]) == (300, 356), both
                 if not seen:
-                    assert "The Iighthouse of Kie1 is 42 m high\nand very old" in text
+                    assert "The Iighthouse of Kie1 is 42 m high and very old" in text
                     assert not taken
                     continue
-                assert "The lighthouse of Kiel is 42 m high\nand very old" in text
+                assert "The lighthouse of Kiel is 42 m high and very old" in text
                 assert taken == [("Iighthouse", "lighthouse"), ("Kie1", "Kiel")]
                 assert {(a["tile_index"], a["reason"]) for a in manifest["dom_assists"]} == {
                     (0, "word")
@@ -696,6 +700,10 @@ async def test_a_pdf_corrects_what_was_misread(local, tmp_path, monkeypatch, see
                 # This line of the page, in the pixels of its picture.
                 assert cite["page_number"] == 1 and cite["support"] == "dom_element", cite
                 assert 290 <= cite["y0_px"] < cite["y1_px"] <= 332, cite
+                span = {"span": "Kiel is 42 m high and very"}
+                both = (await client.post(f"/jobs/{job}/cite", json=span)).json()
+                assert both["support"] == "dom_element", both
+                assert both["y0_px"] == cite["y0_px"] and both["y1_px"] > 332, both
     finally:
         await manager.shutdown()
         await store.aclose()

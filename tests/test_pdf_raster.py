@@ -60,7 +60,12 @@ def _document(
 
 
 def written(
-    *pages: str, language: str = "", turned: int = 0, mode: int = 0, picture: float = 0
+    *pages: str,
+    language: str = "",
+    turned: int = 0,
+    mode: int = 0,
+    picture: float = 0,
+    font: bytes = b"Helvetica",
 ) -> bytes:
     """A document with these lines on its pages, and a picture over that share of their height."""
     raw, output = pdfium.raw, io.BytesIO()
@@ -72,7 +77,7 @@ def written(
         for text in pages:
             with closing(doc.new_page(600, 800)) as page:
                 for number, words in enumerate(text.split("\n")):
-                    line = raw.FPDFPageObj_NewTextObj(doc, b"Helvetica", 8)
+                    line = raw.FPDFPageObj_NewTextObj(doc, font, 8)
                     assert raw.FPDFText_SetText(line, wide(words))
                     assert raw.FPDFTextObj_SetTextRenderMode(line, mode)
                     raw.FPDFPageObj_Transform(line, 1, 0, 0, 1, 20, 700 - 10 * number)
@@ -130,11 +135,14 @@ async def test_lines_and_their_places_in_the_picture():
     assert first.left in (20, 21) and 90 <= first.top < first.bottom <= 102
     assert second.top in range(first.top + 9, first.top + 12) and second.right > first.right
     assert first.drawn and second.drawn
+    assert (first.size, first.bold) == (8, False)
     # Twice the size, and a page that is turned to the right.
-    [large] = await _lines(written("Die Leucht"), side=1600)
+    [large] = await _lines(written("Die Leucht", font=b"Helvetica-Bold"), side=1600)
     assert large.left in (40, 41) and 180 <= large.top < large.bottom <= 204
+    assert (large.size, large.bold) == (16, True)
     [turned] = await _lines(written("Die Leucht", turned=90))
     assert turned.top in (20, 21) and 698 <= turned.left < turned.right <= 710
+    assert turned.size == 8
 
 
 @pytest.mark.parametrize(
@@ -156,18 +164,23 @@ async def test_text_that_nobody_sees_is_marked(changes, drawn):
     [
         b"{",
         b"[[1, 2, 3, 4]]",
-        b'[[1, 2, 3, 4, "a", 1]]',
-        b"[[1, 2, 3, 4, 5, true]]",
-        b'[[1, 2, 3, 4.5, "a", true]]',
-        b'[[1, 2, 3, 99999999999, "a", true]]',
-        b'[[1, 2, 3, 4, "\\ud800", true]]',
+        b'[[1, 2, 3, 4, "a", 8.0, false, 1]]',
+        b'[[1, 2, 3, 4, "a", 8.0, 0, true]]',
+        b'[[1, 2, 3, 4, "a", NaN, false, true]]',
+        b'[[1, 2, 3, 4, "a", "8", false, true]]',
+        b"[[1, 2, 3, 4, 5, 8.0, false, true]]",
+        b'[[1, 2, 3, 4.5, "a", 8.0, false, true]]',
+        b'[[1, 2, 3, 99999999999, "a", 8.0, false, true]]',
+        b'[[1, 2, 3, 4, "\\ud800", 8.0, false, true]]',
         b"[" * 100_000,
     ],
 )
 def test_lines_of_a_broken_process_are_refused(data):
     with pytest.raises(PdfRasterError, match="Invalid PDF text"):
         pdf_raster._lines(data)
-    assert pdf_raster._lines(b'[[1, 2, 3, 4, "a", true]]') == [(1, 2, 3, 4, "a", True)]
+    assert pdf_raster._lines(b'[[1, 2, 3, 4, "a", 8.0, false, true]]') == [
+        (1, 2, 3, 4, "a", 8.0, False, True)
+    ]
 
 
 async def test_a_long_document_may_take_longer_than_a_page(tmp_path, monkeypatch):

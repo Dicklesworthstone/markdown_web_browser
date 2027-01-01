@@ -113,7 +113,7 @@ from app.store import (
 )
 from app.queue import JobPriority, JobQueue
 from app.semantic_post import SemanticPostSettings, apply_semantic_post
-from app.stitch import DomAssistEntry, StitchResult, correct_pdf_text, stitch_markdown
+from app.stitch import DomAssistEntry, StitchResult, read_pdf_text, stitch_markdown
 from app.warning_log import append_warning_log, summarize_dom_assists
 
 LOGGER = logging.getLogger(__name__)
@@ -4851,9 +4851,9 @@ def _stitch_capture_markdown(
     rows = {row["tile_index"]: row for row in getattr(capture_result, "ocr_layout", None) or ()}
     layouts = [rows.get(tile.index) for tile in capture_result.tiles]
     corrected: list[DomAssistEntry] = []
-    if pdf and dom_overlays:
-        # A PDF has lines instead of elements, and only Tesseract says where it was unsure.
-        chunks, corrected = correct_pdf_text(chunks, capture_result.tiles, layouts, dom_overlays)
+    if pdf:
+        # A PDF has lines instead of elements, and only Tesseract says where the words were.
+        chunks, corrected = read_pdf_text(chunks, capture_result.tiles, layouts, dom_overlays or ())
         dom_overlays = None
     stitched = stitch_markdown(
         chunks,
@@ -5485,7 +5485,7 @@ def _build_cache_seed(
         payload["tesseract"] = {
             "executable": settings.ocr.tesseract_executable,
             "language": settings.ocr.tesseract_language,
-            "protocol": "tesseract-tsv-v5",
+            "protocol": "tesseract-tsv-v6",
         }
     elif not settings.ocr.remote_provider:
         payload["compatible_ocr_routes"] = compatible_ocr_cache_fingerprints(settings)

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 import difflib
 from functools import lru_cache, reduce
 from heapq import heapify, heappop, heappush
-from itertools import accumulate
+from itertools import accumulate, pairwise
 import math
 import re
 from typing import Any, Iterable, Iterator, Sequence, cast
@@ -2668,16 +2668,252 @@ def _spaced(
 _JUMBLED = re.compile("[\u0600-\u0dff\u0f00-\u109f\u1780-\u17ff]")
 
 
-def correct_pdf_text(
+_BULLETS = "•◦▪▫■□●○‣⁃∙·➢➤✓✔❖"
+# What a line begins with if it is an item of its own. A dash or a [3] can also be in the text.
+_ITEM = re.compile(rf"[{_BULLETS}]|\(?(?:\d{{1,3}}|[a-zA-Z]|[ivx]{{1,4}})[.)]$")
+_MAYBE_ITEM = re.compile(r"(?:[*–—-]|\[\d{1,3}\]|\d{1,3}(?:\.\d{1,3})+\.?)$")
+
+
+def _is_label(text: str) -> bool:
+    return bool(_ITEM.match(text) or _MAYBE_ITEM.match(text))
+
+
+def _bullet(row: _Piece) -> int | None:
+    """How many words of a line stand for its bullet, None if it has no bullet.
+
+    Tesseract takes a bullet for a letter or a sign, or leaves it out. The PDF's text has it.
+    """
+    from app.tesseract import recognized_text
+
+    first, *more = map(recognized_text, row.words[:2])
+    if first in _BULLETS:
+        return 1
+    if not row.block or row.block.text[:1] not in _BULLETS:
+        return None
+    text = row.block.text[1:].split()
+    return int(bool(more and text) and len(first) == 1 and first != text[0])
+
+
+def _labelled(numbers: list[int], rows: list[_Piece]) -> tuple[list[int], list[_Piece]]:
+    """Put numbers and bullets back in front of their texts.
+
+    Tesseract reads those of a long list as a column of their own.
+    """
+    from app.tesseract import recognized_text
+
+    texts = [recognized_text(row.text) for row in rows]
+    labels = {index for index, text in enumerate(texts) if _is_label(text)}
+    result = list(rows)
+    for index in labels:
+        label = rows[index]
+        found = []
+        for other, row in enumerate(rows):
+            height = row.bottom - row.top
+            if other in labels or abs(row.middle - label.middle) > 0.5 * height:
+                continue
+            left, right = min(span[0] for span in row.spans), max(span[1] for span in row.spans)
+            turned = unicodedata.bidirectional(texts[other][:1]) in {"R", "AL"}
+            space = label.spans[0][0] - right if turned else left - label.spans[0][1]
+            if 0 < space <= 4 * height:
+                found.append(other)
+        if len(found) == 1:
+            row = rows[found[0]]
+            result[found[0]] = replace(
+                row, words=label.words + row.words, spans=label.spans + row.spans
+            )
+            result[index] = replace(label, words=[])
+    return (
+        [number for number, row in zip(numbers, result, strict=True) if row.words],
+        [row for row in result if row.words],
+    )
+
+
+def _goes_on(rows: list[_Piece]) -> list[bool]:
+    """Whether each line of a PDF's page goes on with the paragraph of the line before it.
+
+    It does if that line is full, so that the next word wouldn't have fit, and if both are as
+    large, as close and as far to the left as the lines of one paragraph are. The rows of tables
+    and the lines of lists, code, formulas and addresses stay apart.
+    """
+    from app.tesseract import recognized_text, runs_on
+
+    texts = [recognized_text(row.text) for row in rows]
+    starts = [recognized_text(row.words[0]) for row in rows]
+    sides = Counter(map(unicodedata.bidirectional, "".join(texts)))
+    turned = sides["R"] + sides["AL"] > sides["L"]  # Its lines begin at the right.
+    places, heights, gaps = [], [], []
+    for start, row in zip(starts, rows, strict=True):
+        left, right = min(span[0] for span in row.spans), max(span[1] for span in row.spans)
+        places.append((-right, -left) if turned else (left, right))
+        heights.append((row.block.font_size if row.block else 0) or row.bottom - row.top)
+        # The space after the number of an item can be wide.
+        ends = sorted(row.spans[1:] if _is_label(start) else row.spans)
+        gaps.append(sorted(after[0] - before[1] for before, after in pairwise(ends)))
+    usual_height = sorted(heights)[len(heights) // 2] if heights else 0
+
+    def below(upper: int, lower: int) -> bool:
+        """Whether a line is under another one in the same column."""
+        (a, b), (c, d) = places[upper], places[lower]
+        return (
+            min(b, d) - max(a, c) >= 0.3 * min(b - a, d - c)
+            and 0 < rows[lower].middle - rows[upper].middle <= 6 * usual_height
+        )
+
+    def alike(one: int, other: int) -> bool:
+        known = all(block and block.font_size for block in (rows[one].block, rows[other].block))
+        low, high = sorted((heights[one], heights[other]))
+        # Tesseract's box of a line without tall letters is lower than others.
+        return high <= (1.1 if known else 1.7) * low
+
+    def is_row(index: int) -> bool:
+        """Whether a line has gaps like a table, other than one whose ends are aligned."""
+        if not (wide := gaps[index]):
+            return False
+        unspaced = runs_on(texts[index][:1], texts[index][-1:]) is not False
+        limit, usual = (2.5 if unspaced else 1.6) * heights[index], wide[len(wide) // 2]
+        return wide[-1] > max(limit, 3 * usual) or usual > 0.6 * limit
+
+    def full(block: list[int], right: float) -> bool:
+        """Whether the first word of each next line wouldn't have fit in the line before it."""
+        for last, index in pairwise(block):
+            height = max(heights[last], heights[index])
+            word = rows[index].spans[0][1] - rows[index].spans[0][0]
+            if runs_on(texts[last][-1:], texts[index][:1]) is not False:
+                # These scripts end a line anywhere, but not before a full stop.
+                word = min(word, 1.3 * (rows[last].bottom - rows[last].top))
+            if places[last][1] + 0.35 * height + word <= right - 0.25 * height:
+                return False
+        return True
+
+    def end_of(lines: list[int]) -> float:
+        """Where the widest line ends. Nothing is full in a column too narrow for sentences."""
+        right = max(places[line][1] for line in lines)
+        narrow = right - min(places[line][0] for line in lines) < 12 * heights[lines[0]]
+        return math.inf if narrow else right
+
+    result = [False] * len(rows)
+    for index in range(1, len(rows)):
+        last, height = index - 1, max(heights[index - 1], heights[index])
+        if not below(last, index) or not alike(last, index) or is_row(last) or is_row(index):
+            continue
+        # The lines of this column around the two.
+        first, end = last, index
+        while first > 0 and last - first < 8 and below(first - 1, first):
+            first -= 1
+        while end + 1 < len(rows) and end - index < 8 and below(end, end + 1):
+            end += 1
+        near = [other for other in range(first, end + 1) if alike(other, index)]
+        pitches = {
+            other: space
+            for one, other in pairwise(near)
+            if other == one + 1
+            and 0.5 * height < (space := rows[other].middle - rows[one].middle) < 4 * height
+        }
+        usual = sorted(pitches.values())
+        most = 1.3 * usual[len(usual) // 4] if len(usual) > 1 else 1.8 * height
+        if pitches.get(index, math.inf) > most:
+            continue
+        if not full([last, index], end_of(near)):
+            # A narrow paragraph beside or near wider lines. All of its lines have to be full.
+            first, end = last, index
+            while pitches.get(first, math.inf) <= most:
+                first -= 1
+            while pitches.get(end + 1, math.inf) <= most:
+                end += 1
+            block = list(range(first, end + 1))
+            few = len(block) < 3 and not texts[index][:1].islower()
+            if few or not full(block, end_of(block)):
+                continue
+        if _ITEM.match(starts[index]) or _bullet(rows[index]) is not None:
+            continue
+        indent = places[index][0] - places[last][0]
+        centered = abs(sum(places[index]) - sum(places[last])) < 0.7 * height
+        if indent > 0.6 * height and not centered:
+            # Only its first line is indented, or all but that one.
+            hanging = index + 1 <= end and abs(places[index + 1][0] - places[index][0]) < (
+                0.6 * height
+            )
+            if not hanging and not _is_label(starts[last]) and _bullet(rows[last]) is None:
+                continue
+        elif indent < -0.6 * height and not centered:
+            if result[last] or _MAYBE_ITEM.match(starts[index]):
+                continue
+        elif _MAYBE_ITEM.match(starts[index]) and _MAYBE_ITEM.match(starts[last]):
+            continue
+        result[index] = True
+    return result
+
+
+def _undivided(before: str, after: str, known: Counter[str]) -> str | None:
+    """A word that a line of a PDF ends in the middle of, None if the two parts are words.
+
+    The hyphen can also belong to the word. The rest of the document tells.
+    """
+    first, second = re.search(r"([^\W_]+(?:-\w+)*)[-‐]$", before), re.match(r"[^\W_]+", after)
+    if not first or not second or second[0] in {"and", "or", "und", "oder", "et", "ou", "y", "o"}:
+        return None
+    start, end = first[1].casefold(), second[0].casefold()
+    compound, whole = known[f"{start}-{end}"], known[start + end]
+    if compound == whole:
+        # "self-" and "attention" are words, "transduc-" and "tion" aren't, "in-" can be both.
+        # Nothing is divided after its first letter or after a number.
+        part = start.rpartition("-")[2]
+        keep = (
+            not second[0][0].islower()
+            or len(part) == 1
+            or part[-1].isdigit()
+            or bool(len(part) > 2 and known[part] and known[end])
+        )
+    else:
+        keep = compound > whole
+    return before if keep else before[:-1]
+
+
+def _pdf_page(numbers: list[int], rows: list[_Piece], known: Counter[str]) -> str:
+    """Write a page with its paragraphs as lines, and divided words whole."""
+    from app.tesseract import recognized_text
+
+    result: list[str] = []
+    many = False  # the last paragraph has several lines
+    on = _goes_on(rows)
+    item = False
+    for index, row in enumerate(rows):
+        if not on[index]:
+            bullet, before_item = _bullet(row), item
+            item = bullet is not None
+            text = " ".join(row.words[bullet or 0 :])
+            goes_on = index + 1 < len(rows) and on[index + 1]
+            if result and (
+                before_item != item
+                or not item
+                and (many or goes_on or numbers[index] - numbers[index - 1] > 1)
+            ):
+                result.append("")
+            result.append(f"- {text}".rstrip() if item else text)
+            many = False
+            continue
+        many = True
+        text = row.text
+        before, after = rows[index - 1].words[-1], row.words[0]
+        joined = _undivided(recognized_text(before), recognized_text(after), known)
+        if joined is None:
+            result[-1] = _next_line(result[-1], text, "")
+        else:
+            dropped = len(recognized_text(before)) - len(joined)
+            result[-1] = result[-1][: len(result[-1]) - dropped] + text
+    return "\n".join(result)
+
+
+def read_pdf_text(
     chunks: Sequence[str],
     tiles: Sequence[TileSlice],
     layouts: Sequence[dict[str, Any] | None],
     lines: Sequence[DomTextOverlay],
 ) -> tuple[list[str], list[DomAssistEntry]]:
-    """Correct the words of a PDF from its own text, as those of a web page from its elements.
+    """Correct the words of a PDF from its own text, and join the lines of its paragraphs.
 
     That text can be gibberish, belong to something else on the page or have its letters in
-    another order, so it counts only for a line that mostly agrees with it.
+    another order, so it counts only for a line that mostly agrees with it. Scans have none.
     """
     from app.tesseract import recognized_text
 
@@ -2697,49 +2933,70 @@ def correct_pdf_text(
     for line in lines:
         if line.seen:
             by_page.setdefault(line.seen[0], []).append(line)
-    result: list[str] = []
     assists: list[DomAssistEntry] = []
+    pages: list[tuple[list[int], list[_Piece]] | None] = []
     for chunk, tile, layout in zip(chunks, tiles, layouts, strict=True):
         written = _split_lines(chunk)
         numbers = [number for number, line in enumerate(written) if line.strip()]
+        if not layout or [written[number] for number in numbers] != [
+            row["text"] for row in layout["lines"]
+        ]:
+            pages.append(None)
+            continue
         shown = [
             (rect, line)
             for line in by_page.get(tile.viewport_y_offset, ())
             if (rect := _tile_rect(line, tile))
         ]
-        if (
-            not shown
-            or not layout
-            or [written[number] for number in numbers] != [row["text"] for row in layout["lines"]]
-        ):
-            result.append(chunk)
-            continue
         unsure = _unsure_words(layout)
-        for number, row in zip(numbers, _layout_lines(layout), strict=True):
+        rows = _layout_lines(layout)
+        pages.append((numbers, rows))
+        for number, row in zip(numbers, rows, strict=True):
             # Words written from right to left begin at the right.
             left, right = min(span[0] for span in row.spans), max(span[1] for span in row.spans)
             # The cells of a table are lines of their own.
             beside = sorted(
-                (rect[0], line.text)
-                for rect, line in shown
-                if abs(2 * row.middle - rect[1] - rect[3]) <= 1.4 * (rect[3] - rect[1])
-                and 2 * (min(right, rect[2]) - max(left, rect[0]))
-                >= min(right - left, rect[2] - rect[0])
+                (
+                    (rect[0], line)
+                    for rect, line in shown
+                    if abs(2 * row.middle - rect[1] - rect[3]) <= 1.4 * (rect[3] - rect[1])
+                    and 2 * (min(right, rect[2]) - max(left, rect[0]))
+                    >= min(right - left, rect[2] - rect[0])
+                ),
+                key=lambda entry: entry[0],
             )
-            words = " ".join(text for _, text in beside).split()
+            if not beside:
+                continue
+            words = " ".join(line.text for _, line in beside).split()
+            row.block = replace(
+                max((line for _, line in beside), key=lambda line: len(line.text)),
+                text=" ".join(words),
+            )
             read = list(map(recognized_text, row.words))
             if words == read or not _agree(letters(read), letters(words), 0.6):
                 continue
             box = DomTextOverlay(in_order(words), "", "line")
             now, corrected = _correct_words(row.words, row.spans, box, unsure)
-            now = _spaced(now, row.spans, box, row.bottom - row.top)
-            if now != row.words:
-                written[number] = " ".join(now)
+            # The first word keeps its place if _spaced puts words together.
+            row.words = _spaced(now, row.spans, box, row.bottom - row.top)
             assists += [
                 DomAssistEntry(tile.index, number, "word", page, old) for page, old in corrected
             ]
-        result.append("\n".join(written))
-    return result, assists
+
+    known: Counter[str] = Counter()
+    for _, rows in filter(None, pages):
+        divided = False
+        for row in rows:
+            text = recognized_text(row.text).casefold()
+            words = re.findall(r"\w+(?:-\w+)*", text)
+            # The two parts of a divided word aren't words.
+            cut = bool(re.search(r"\w[-‐]$", text))
+            known.update(words[divided : len(words) - cut])
+            divided = cut
+    return [
+        _pdf_page(*_labelled(*page), known) if page and page[1] else chunk
+        for chunk, page in zip(chunks, pages, strict=True)
+    ], assists
 
 
 def _code_line(piece: _Piece, box: DomTextOverlay, rect: _Rect, tile: TileSlice) -> str:

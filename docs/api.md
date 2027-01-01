@@ -79,8 +79,10 @@ cache identity for the next capture.
 Each PDF page becomes one PNG, in order, with no overlap. OCR reads those
 pixels. After Tesseract, the visible text of the PDF corrects misread words, if
 most of the line agrees with it; `dom_assists` in the manifest lists them, and
-`artifact/dom_overlay.json` has the lines of that text and their places (`tag`
-is `line`). The service retains the page images and the original document hash.
+`artifact/dom_overlay.json` has the lines of that text, their places, font size
+and whether they are bold (`tag` is `line`). The lines of a paragraph are then
+joined, also in scans; `artifact/ocr_layout.json` keeps them as they were read.
+The service retains the page images and the original document hash.
 The original PDF bytes are discarded. `/result.json` includes the final URL,
 `pdf_sha256`, `pdf_bytes`, `pdf_pages` and renderer information under
 `source_metadata`. A successful `POST /jobs/{id}/cite` for a PDF includes
@@ -1115,7 +1117,7 @@ its answer is stored that way.
 
 The fields remain optional. Without `start_char`, the quotation can be written as the page shows it or as `result.md?raw=true` has it, with links and backticks (see `/find`); `span` in the answer is the stored text. It must occur exactly once in eligible captured content; repeated text returns HTTP 409 and `code: ambiguous_span`. With an offset, repeated text can resolve to its particular source tile. Selecting generated provenance comments, crossing a provenance boundary, or selecting a generated link destination still fails with `source_unavailable`. Source-like comments and appendix headings inside fenced code are literal captured examples and do not change provenance. When code contains a marker matching an actual captured tile, the server refuses uncertain attribution with `source_unavailable` rather than assigning text to the preceding tile.
 
-Successful responses include the verified document/tile SHA-256 values, the selected half-open `start_char`/`end_char` range, the tile path, and `support`. `dom_element` support includes a corroborated pixel band and highlight URL; in a PDF with text it is one of its lines. Local Tesseract captures can return `ocr_line`, with `y0_px` and `y1_px` bounding the matching recognized line in the saved PNG, or all lines that the quotation runs over. This also works for scanned PDF pages and frozen-source OCR reruns. It identifies whole lines, not individual characters or words.
+Successful responses include the verified document/tile SHA-256 values, the selected half-open `start_char`/`end_char` range, the tile path, and `support`. `dom_element` support includes a corroborated pixel band and highlight URL; in a PDF with text it is the lines that the quotation runs over. Local Tesseract captures can return `ocr_line`, with `y0_px` and `y1_px` bounding the matching recognized line in the saved PNG, or all lines that the quotation runs over. This also works for scanned PDF pages and frozen-source OCR reruns. It identifies whole lines, not individual characters or words.
 
 OCR line evidence is saved in `artifact/ocr_layout.json` and bound to the image and published artifact hashes. Altered evidence returns `409 source_mismatch`. Text that the tile shows more than once and selections cutting through generated Markdown escapes or entities do not receive an OCR line highlight. `tile` support verifies the whole source tile when a unique visual band is unavailable. Tile bytes and geometry must agree with stored provenance. The CLI preserves the same checks:
 

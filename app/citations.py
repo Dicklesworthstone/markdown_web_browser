@@ -1453,6 +1453,57 @@ def _literal_span_bounds(text: str, start: int, end: int) -> bool:
     return True
 
 
+def _squeezed(text: str) -> str:
+    """Text without spaces and hyphens.
+
+    The Markdown can have other spaces than the line it comes from, and joining wrapped lines
+    can remove the hyphen of a divided word.
+    """
+    return re.sub(r"[\s-]+", "", text)
+
+
+def _quoted_lines(
+    span: str, lines: list[str], literal: Callable[[str, int, int], bool] | None = None
+) -> tuple[int, int] | None:
+    """The first and the last line that a quotation runs over, if it is there exactly once."""
+    quoted, *parts = map(_squeezed, (span, *lines))
+    whole = "".join(parts)
+    ends = list(accumulate(map(len, parts)))
+    places: set[tuple[int, int]] = set()
+    start = whole.find(quoted) if quoted else -1
+    # Do not pick the first repeated occurrence. A line band deliberately
+    # makes no claim about individual word boxes.
+    while start >= 0 and len(places) < 2:
+        end = start + len(quoted)
+        if literal is None or literal(whole, start, end):
+            places.add((bisect.bisect_right(ends, start), bisect.bisect_left(ends, end)))
+        start = whole.find(quoted, start + 1)
+    return places.pop() if len(places) == 1 else None
+
+
+def _pdf_line_band(
+    span: str, tile: dict[str, Any], overlays: list[dict[str, Any]]
+) -> tuple[int, int] | None:
+    """Find the lines of a PDF's page that a quotation runs over in the page's own text."""
+    from app.tesseract import recognized_text
+
+    lines = [
+        overlay
+        for overlay in overlays
+        if overlay.get("tag") == "line"
+        and overlay.get("viewport_y_offset") == tile.get("viewport_y_offset")
+        and isinstance(overlay.get("text"), str)
+    ]
+    found = _quoted_lines(recognized_text(span), [line["text"] for line in lines])
+    if found is None:
+        return None
+    bands = [_element_band(line["text"], tile, [line]) for line in lines[found[0] : found[1] + 1]]
+    known = [band for band in bands if band]
+    if len(known) < len(bands):
+        return None
+    return min(band[0] for band in known), max(band[1] for band in known)
+
+
 def _ocr_line_band(
     span: str,
     tile: dict[str, Any],
@@ -1491,30 +1542,14 @@ def _ocr_line_band(
         validate_layout(layout, "\n".join(line.get("text", "") for line in lines))
     except (TesseractError, TypeError) as exc:
         raise invalid from exc
-    # The Markdown can have other spaces than the recognized line, and joining wrapped lines
-    # can remove the hyphen of a divided word.
-    quoted, *parts = (
-        re.sub(r"[\s-]+", "", text)
-        for text in (
-            span,
-            *(recognized_text(line["text"]) if code else line["text"] for line in lines),
-        )
+    places = _quoted_lines(
+        span,
+        [recognized_text(line["text"]) if code else line["text"] for line in lines],
+        None if code else _literal_span_bounds,
     )
-    whole = "".join(parts)
-    ends = list(accumulate(map(len, parts)))
-    places: set[tuple[int, int]] = set()
-    start = whole.find(quoted) if quoted else -1
-    # Do not pick the first repeated occurrence. A line band deliberately
-    # makes no claim about individual word boxes.
-    while start >= 0 and len(places) < 2:
-        end = start + len(quoted)
-        if code or _literal_span_bounds(whole, start, end):
-            places.add((bisect.bisect_right(ends, start), bisect.bisect_left(ends, end)))
-        start = whole.find(quoted, start + 1)
-    if len(places) != 1:
+    if places is None:
         return None
-    first, last = places.pop()
-    found = lines[first : last + 1]
+    found = lines[places[0] : places[1] + 1]
     return min(line["top"] for line in found), max(line["top"] + line["height"] for line in found)
 
 
@@ -1661,9 +1696,12 @@ def cite_span(
     band = _ocr_line_band(span, tile, layouts, code=code) if literal else None
     support: Literal["tile", "dom_element", "ocr_line"] = "ocr_line" if band else "tile"
     if band is None and literal:
-        band = (_code_band(span, tile, overlays) if code else None) or _element_band(
-            span, tile, overlays
-        )
+        if manifest.get("browser_transport") == "pdfium":
+            band = _pdf_line_band(span, tile, overlays)
+        else:
+            band = (_code_band(span, tile, overlays) if code else None) or _element_band(
+                span, tile, overlays
+            )
         if band:
             support = "dom_element"
     if band is None:
