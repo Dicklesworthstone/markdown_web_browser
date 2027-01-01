@@ -13,13 +13,14 @@ import struct
 import sys
 import unicodedata
 from collections import Counter, deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
-from itertools import islice
+from itertools import islice, pairwise
 from typing import Any, NamedTuple
 
+from app.pdf_tables import PAGE_SIDE, Drawn, Rule, Word, find_tables, text_of
 from app.tiler import TileSlice, _PNG_ENCODE_ARGS, _require_pyvips, validate_tiles
 
 MAX_PDF_BYTES = 32 * 1024 * 1024
@@ -31,6 +32,8 @@ MAX_PDF_LINK_BYTES = 256 * 1024
 MAX_PDF_LINKS = 1024
 _MAX_ANNOTATIONS_PER_PAGE = 4096
 _MAX_PAGE_LETTERS = 50_000
+_MAX_PAGE_PATHS = 200_000  # objects and points of a page that is searched for tables
+_MAX_PAGE_RULES = 4000
 _MAX_TEXT_BYTES = 16 * 1024 * 1024
 _MAX_BOOKMARKS = 4000
 _TEXT_PAGES = 20  # enough to tell the languages of a document
@@ -40,7 +43,7 @@ _ENCODERS = 4  # Compressing the picture takes most of the time of a page.
 
 # stdout is a page count and the document's language, followed by (width, height, PNG length, sha256,
 # link count, text length), the PNG itself, that page's length-prefixed UTF-8 URI actions and the
-# lines of its text as JSON. Errors use exit codes only. Never forward parser diagnostics.
+# lines and tables of its text as JSON. Errors use exit codes only. Never forward parser diagnostics.
 _COUNT = struct.Struct("!I16s")
 _PAGE = struct.Struct("!III32sII")
 _URI_SIZE = struct.Struct("!H")
@@ -74,15 +77,34 @@ class PdfLine(NamedTuple):
     sideways: bool = False  # as the labels of many figures, where OCR reads only signs
 
 
+class PdfCell(NamedTuple):
+    left: int
+    top: int
+    right: int
+    bottom: int
+    text: str
+
+
+class PdfTable(NamedTuple):
+    """A table that the lines and words of a page make up. Its first row has the columns' names."""
+
+    left: int
+    top: int
+    right: int
+    bottom: int
+    rows: list[list[PdfCell | None]]  # None for an empty cell
+
+
 @dataclass
 class PdfText:
-    """What a PDF says about itself: a language such as "de-DE", and the lines of each page.
+    """What a PDF says about itself: a language such as "de-DE", and the lines and tables of each page.
 
     The language is often wrong and the text can be gibberish, so neither stands in for reading the page.
     """
 
     language: str = ""
     pages: list[list[PdfLine]] = field(default_factory=list)
+    tables: list[list[PdfTable]] = field(default_factory=list)
 
     def sample(self) -> str:
         """Enough of the text to tell its languages."""
@@ -308,10 +330,326 @@ def _with_headings(lines: list[PdfLine], marks: list[tuple[int, str, int | None]
     return lines
 
 
+type _Point = tuple[float, float]
+
+
+def _to_picture(page, side: float) -> Callable[[float, float], _Point]:
+    """Where a point of the page is in a picture whose longer side has so many pixels."""
+    import ctypes
+
+    import pypdfium2.raw as raw
+
+    fine = 1 << 20  # PDFium tells only whole pixels, so ask for those of a huge picture.
+    width, height = (round(length * fine / max(page.get_size())) for length in page.get_size())
+    across, down = ctypes.c_int(), ctypes.c_int()
+
+    def place(x: float, y: float) -> _Point:
+        raw.FPDF_PageToDevice(page, 0, 0, width, height, 0, x, y, across, down)
+        return across.value * side / fine, down.value * side / fine
+
+    (e, f), (a, b), (c, d) = place(0, 0), place(1000, 0), place(0, 1000)
+    return lambda x, y: (
+        e + (a - e) * x / 1000 + (c - e) * y / 1000,
+        f + (b - f) * x / 1000 + (d - f) * y / 1000,
+    )
+
+
+def _page_rules(
+    page, to_picture: Callable[[float, float], _Point]
+) -> tuple[list[Rule], list[Rule], list[Rule], list[_Point]]:
+    """The straight lines across and down a page, the upper and lower ends of colored cells and
+    rows, and points of its curves and slanted lines."""
+    import ctypes
+
+    import pypdfium2.raw as raw
+
+    across: list[Rule] = []
+    down: list[Rule] = []
+    colored: list[Rule] = []
+    curves: list[_Point] = []
+    fill, stroke = ctypes.c_int(), ctypes.c_int()
+    x, y, matrix = ctypes.c_float(), ctypes.c_float(), raw.FS_MATRIX()
+    shade = [ctypes.c_uint() for _ in range(4)]  # red, green, blue, alpha
+    columns, rows = ctypes.c_uint(), ctypes.c_uint()
+    thick = ctypes.c_float()
+    left = _MAX_PAGE_PATHS
+
+    def add(one: _Point, other: _Point, high: float) -> None:
+        (a, b), (c, d) = one, other
+        if high > 8 and min(abs(a - c), abs(b - d)) <= 2:
+            if high < min(abs(a - c), 250):  # It is as high as the row that it colors.
+                ends = min(a, c), max(a, c)
+                colored.extend(Rule((b + d + part) / 2, *ends) for part in (-high, high))
+        elif abs(b - d) <= 2:
+            if abs(a - c) >= 8:
+                across.append(Rule((b + d) / 2, min(a, c), max(a, c)))
+        elif abs(a - c) <= 2:
+            if abs(b - d) >= 8:
+                down.append(Rule((a + c) / 2, min(b, d), max(b, d)))
+        else:
+            curves.append(((a + c) / 2, (b + d) / 2))
+
+    def paths(thing, outer: tuple[float, ...]) -> list[list[_Point | None]]:
+        """The corners of each part of a path, and None for each point of a curve."""
+        nonlocal left
+        result: list[list[_Point | None]] = []
+        a, b, c, d, e, f = outer
+        count = max(0, raw.FPDFPath_CountSegments(thing))
+        if count > 1000:
+            return result  # part of a drawing
+        left -= count
+        for number in range(count):
+            segment = raw.FPDFPath_GetPathSegment(thing, number)
+            raw.FPDFPathSegment_GetPoint(segment, x, y)
+            px, py = x.value, y.value
+            point = to_picture(px * a + py * c + e, px * b + py * d + f)
+            kind = raw.FPDFPathSegment_GetType(segment)
+            if kind == raw.FPDF_SEGMENT_MOVETO or not result:
+                result.append([])
+            result[-1].append(None if kind == raw.FPDF_SEGMENT_BEZIERTO else point)
+            if raw.FPDFPathSegment_GetClose(segment):
+                result[-1].append(result[-1][0])
+        return result
+
+    def walk(things: Iterable[Any], outer: tuple[float, ...], depth: int) -> None:
+        nonlocal left
+        for thing in things:
+            left -= 1
+            if left < 0 or depth > 10:
+                return
+            kind = raw.FPDFPageObj_GetType(thing)
+            if kind == raw.FPDF_PAGEOBJ_IMAGE:
+                # dvips and Ghostscript draw a line as a picture of one pixel.
+                raw.FPDFImageObj_GetImagePixelSize(thing, columns, rows)
+                if not columns.value == rows.value == 1:
+                    continue
+            elif kind not in (raw.FPDF_PAGEOBJ_PATH, raw.FPDF_PAGEOBJ_FORM):
+                continue
+            if not raw.FPDFPageObj_GetMatrix(thing, matrix):
+                continue
+            (a, b, c, d, e, f), (oa, ob, oc, od, oe, of) = (
+                (matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f),
+                outer,
+            )
+            inner = (
+                a * oa + b * oc,
+                a * ob + b * od,
+                c * oa + d * oc,
+                c * ob + d * od,
+                e * oa + f * oc + oe,
+                e * ob + f * od + of,
+            )
+            if kind == raw.FPDF_PAGEOBJ_FORM:
+                count = raw.FPDFFormObj_CountObjects(thing)
+                walk((raw.FPDFFormObj_GetObject(thing, n) for n in range(count)), inner, depth + 1)
+                continue
+            if kind == raw.FPDF_PAGEOBJ_IMAGE:
+                stroke.value = 0
+            elif not raw.FPDFPath_GetDrawMode(thing, fill, stroke) or not (
+                fill.value or stroke.value
+            ):
+                continue
+            color = raw.FPDFPageObj_GetStrokeColor if stroke.value else raw.FPDFPageObj_GetFillColor
+            color(thing, *shade)
+            if min(part.value for part in shade[:3]) > 250 or not shade[3].value:
+                continue  # white or transparent
+            a, b, c, d, e, f = inner
+            corners = [
+                to_picture(u * a + v * c + e, u * b + v * d + f)
+                for u, v in ((0, 0), (1, 0), (1, 1), (0, 1))
+            ]
+            for path in paths(thing, inner) if kind == raw.FPDF_PAGEOBJ_PATH else [corners]:
+                if not (points := [point for point in path if point]):
+                    continue
+                xs, ys = zip(*points, strict=True)
+                wide, high = max(xs) - min(xs), max(ys) - min(ys)
+                if len(points) < len(path):
+                    if max(wide, high) > 30:  # not a mere dot
+                        curves.extend(points)
+                elif stroke.value:
+                    raw.FPDFPageObj_GetStrokeWidth(thing, thick)
+                    (ax, ay), (bx, by), _, (dx, dy) = corners
+                    size = abs((bx - ax) * (dy - ay) - (by - ay) * (dx - ax)) ** 0.5
+                    for one, other in pairwise(points):
+                        add(one, other, thick.value * size)
+                elif len(points) >= 4 and high <= 8 < wide:  # A thin box is a line too.
+                    across.append(Rule((min(ys) + max(ys)) / 2, min(xs), max(xs)))
+                elif len(points) >= 4 and wide <= 8 < high:
+                    down.append(Rule((min(xs) + max(xs)) / 2, min(ys), max(ys)))
+                elif len(set(points)) == 4 and 8 < high < min(wide, 250):  # a colored cell or row
+                    colored.extend(Rule(y, min(xs), max(xs)) for y in (min(ys), max(ys)))
+
+    count = raw.FPDFPage_CountObjects(page)
+    walk((raw.FPDFPage_GetObject(page, n) for n in range(count)), (1, 0, 0, 1, 0, 0), 0)
+    if left < 0 or len(across) + len(down) + len(colored) > _MAX_PAGE_RULES:
+        return [], [], [], []  # a drawing
+
+    def whole(rules: list[Rule]) -> list[Rule]:
+        """Put parts of one line together, such as the borders of its cells."""
+        for _ in range(2):  # Two long parts can be known before the one between them.
+            result: list[Rule] = []
+            for rule in sorted(rules):
+                index = len(result)
+                while index and rule.at - result[index - 1].at <= 3:
+                    index -= 1
+                    at, start, end = result[index]
+                    if rule.start <= end + 6 and rule.end >= start - 6:
+                        result[index] = Rule(at, min(rule.start, start), max(rule.end, end))
+                        break
+                else:
+                    result.append(rule)
+            rules = result
+        return rules
+
+    return whole(across), whole(down), whole(colored), curves
+
+
+def _page_words(
+    page, to_picture: Callable[[float, float], _Point]
+) -> tuple[list[Word], list[Word]]:
+    """The words that are drawn on a page: upright ones, and those that run from the bottom up."""
+    import ctypes
+
+    import pypdfium2.raw as raw
+
+    sides = [ctypes.c_double() for _ in range(4)]  # left, right, bottom, top
+    loose, matrix = raw.FS_RECTF(), raw.FS_MATRIX()
+    origin = to_picture(0, 0)
+    upright: list[Word] = []
+    sideways: list[Word] = []
+    inked: dict[int | None, bool] = {}
+    last: list[Word] | None = None  # the list that the word before this letter is in
+    begun, raised, apart = 0.0, False, False  # where its last letter begins, and if that is raised
+    place_end = 0.0
+
+    with closing(page.get_textpage()) as text:
+        covered = _covered(page)
+        for index in range(min(text.count_chars(), _MAX_PAGE_LETTERS)):
+            letter = _letter(raw.FPDFText_GetUnicode(text, index))
+            if letter.isspace():
+                if not raw.FPDFText_IsGenerated(text, index):
+                    last = None
+                apart = True  # PDFium puts a space where letters are a little apart.
+                continue
+            if not (thing := raw.FPDFText_GetTextObject(text, index)):
+                continue
+            if (place := _address(thing)) not in inked:
+                mode = raw.FPDFTextObj_GetTextRenderMode(thing)
+                inked[place] = mode not in (3, 7) and place not in covered
+            if (
+                not inked[place]
+                or not raw.FPDFText_GetMatrix(text, index, matrix)
+                or not raw.FPDFText_GetLooseCharBox(text, index, loose)
+                or not raw.FPDFText_GetCharBox(text, index, *sides)
+            ):
+                continue
+            (a, b), (c, d) = (
+                to_picture(loose.left, loose.bottom),
+                to_picture(loose.right, loose.top),
+            )
+            left, top, right, bottom = min(a, c), min(b, d), max(a, c), max(b, d)
+            x, y = to_picture(matrix.a, matrix.b)
+            x, y = x - origin[0], y - origin[1]  # the way the text runs
+            # The place of a letter includes the space beside it, but not its picture.
+            (a, b), (c, d) = (
+                to_picture(sides[0].value, sides[2].value),
+                to_picture(sides[1].value, sides[3].value),
+            )
+            if y < 0 and abs(x) < 0.3 * -y:
+                top, bottom = min(b, d), max(b, d)
+                word = sideways[-1] if last is sideways else None
+                if (
+                    word
+                    and abs(left - word.left) < 0.6 * (right - left) + 4
+                    and min(abs(bottom - word.top), abs(top - word.bottom))
+                    < 0.4 * max(right - left, 8)
+                ):
+                    sideways[-1] = Word(
+                        min(left, word.left),
+                        min(top, word.top),
+                        max(right, word.right),
+                        max(bottom, word.bottom),
+                        word.text + letter,
+                    )
+                else:
+                    sideways.append(Word(left, top, right, bottom, letter))
+                last = sideways
+                continue
+            if x <= 0 or abs(y) > 0.3 * x:
+                last = None  # slanted, upside down or from the top down
+                continue
+            # Nothing is between two letters if the place of one begins where the other's ends. In
+            # "111" their pictures are further apart than some words.
+            beside, place_end = not apart and left < place_end + 0.04 * (bottom - top), right
+            left, right = min(a, c), max(a, c)
+            space, apart = 0.12 if apart else 0.25, False
+            if word := upright[-1] if last is upright else None:
+                high = word.bottom - word.top
+                small = (
+                    bottom - top < 0.85 * high
+                    and word.bottom - bottom > 0.15 * high
+                    and top < word.top + 0.3 * high
+                )
+                same_line = (
+                    word.top - 0.5 * (bottom - top)
+                    < (top + bottom) / 2
+                    < word.bottom + 0.3 * (bottom - top)
+                )
+                if (
+                    same_line
+                    and left > begun - 2
+                    and (beside or left - word.right < space * high)
+                    and (space > 0.2 or small or raised and bottom > word.bottom - 0.3 * high)
+                ):
+                    # "10^19", not "1019"
+                    exponent = letter.isdigit() or letter in "-−–+"
+                    if small and not raised and exponent:
+                        if word.text[-1].isalnum() or word.text[-1] in ")]":
+                            letter = f"^{letter}"
+                    upright[-1] = word._replace(
+                        right=max(right, word.right), text=word.text + letter
+                    )
+                    begun, raised = left, small
+                    continue
+            upright.append(Word(left, top, right, bottom, letter))
+            last, begun, raised = upright, left, False
+    return upright, sideways
+
+
+def _page_tables(page, long_side_px: int) -> list[PdfTable]:
+    """The tables of a page, in pixels of its picture."""
+    to_picture = _to_picture(page, PAGE_SIDE)
+    across, down, colored, curves = _page_rules(page, to_picture)
+    if not (across or colored):
+        return []
+    scale = long_side_px / PAGE_SIDE
+    found = find_tables(Drawn(*_page_words(page, to_picture), across, down, colored, curves))
+
+    def box(*sides: float) -> tuple[int, int, int, int]:
+        left, top, right, bottom = (round(side * scale) for side in sides)
+        return left, top, right, bottom
+
+    def around(words: list[Word], *more: float) -> tuple[int, int, int, int]:
+        lefts, tops, rights, bottoms, _ = zip(*words, *([(*more, "")] if more else []), strict=True)
+        return box(min(lefts), min(tops), max(rights), max(bottoms))
+
+    return [
+        PdfTable(
+            # The names of the columns can be above the first line.
+            *around([word for row in rows for cell in row for word in cell], *sides),
+            [
+                [PdfCell(*around(cell), text_of(cell)) if cell else None for cell in row]
+                for row in rows
+            ],
+        )
+        for *sides, rows in found
+    ]
+
+
 def _page_lines(
-    page, width: int, height: int, budget: int, marks: list[tuple[int, str, float | None]]
-) -> bytes:
-    """The lines of a page's own text as JSON. They only help, so they may be missing."""
+    page, width: int, height: int, marks: list[tuple[int, str, float | None]]
+) -> list[PdfLine]:
+    """The lines of a page's own text. They only help, so they may be missing."""
     import ctypes
 
     import pypdfium2.raw as raw
@@ -375,14 +713,29 @@ def _page_lines(
                     finish()
             finish()
     except PdfiumError:
-        return b""
+        return []
     tops: list[tuple[int, str, int | None]] = []
     for level, title, top in marks:
         if top is not None:
             raw.FPDF_PageToDevice(page, 0, 0, width, height, 0, 0, top, across, down)
         tops.append((level, title, None if top is None else down.value))
-    result = json.dumps(_with_headings(lines, tops) if tops else lines).encode("ascii")
-    return result if len(result) <= budget else b""
+    return _with_headings(lines, tops) if tops else lines
+
+
+def _page_text(
+    page, width: int, height: int, budget: int, marks: list[tuple[int, str, float | None]]
+) -> bytes:
+    """The lines and tables of a page as JSON, as far as there is room for them."""
+    from pypdfium2 import PdfiumError
+
+    lines, tables = _page_lines(page, width, height, marks), []
+    with suppress(PdfiumError):
+        tables = _page_tables(page, max(width, height)) if lines else []
+    for content in ((lines, tables), (lines, ())):
+        result = json.dumps(content).encode("ascii")
+        if len(result) <= budget:
+            return result
+    return b""
 
 
 def _worker(long_side_px: int, include_links: bool) -> int:
@@ -462,7 +815,7 @@ def _worker(long_side_px: int, include_links: bool) -> int:
                     links = (
                         _page_links(document, page, link_count, link_budget) if link_count else []
                     )
-                    text = _page_lines(page, w, h, text_budget, marks.get(index, []))
+                    text = _page_text(page, w, h, text_budget, marks.get(index, []))
                 link_count -= len(links)
                 link_budget -= sum(map(len, links))
                 text_budget -= len(text)
@@ -477,25 +830,41 @@ def _worker(long_side_px: int, include_links: bool) -> int:
     return 0
 
 
-def _lines(data: bytes) -> list[PdfLine]:
-    """Check the lines that the process read, which had an untrusted file in its memory."""
+def _checked(data: bytes) -> tuple[list[PdfLine], list[PdfTable]]:
+    """Check the text that the process read, which had an untrusted file in its memory."""
     try:
-        rows = json.loads(data) if data else []
-        lines = [PdfLine(*row) for row in rows]
-        "".join(line.text for line in lines).encode()  # Half a letter can't be stored later.
+        lines, tables = json.loads(data) if data else ([], [])
+        lines = [PdfLine(*row) for row in lines]
+        tables = [
+            PdfTable(*sides, [[PdfCell(*cell) if cell else None for cell in row] for row in rows])
+            for *sides, rows in tables
+        ]
+        cells = [cell for table in tables for row in table.rows for cell in row if cell]
+        # Half a letter can't be stored later.
+        "".join(part.text for part in (*lines, *cells)).encode()
     except (ValueError, TypeError, RecursionError):
         raise PdfRasterError("Invalid PDF text") from None
-    if not all(
-        all(type(place) is int and abs(place) < 2**31 for place in line[:4])
-        and type(line.size) is float
-        and 0 <= line.size < 1e5
-        and type(line.heading) is int
-        and 0 <= line.heading <= 15
-        and {*map(type, (line.bold, line.drawn, line.continued, line.sideways))} == {bool}
-        for line in lines
+    if not (
+        all(
+            type(line.size) is float
+            and 0 <= line.size < 1e5
+            and type(line.heading) is int
+            and 0 <= line.heading <= 15
+            and {*map(type, (line.bold, line.drawn, line.continued, line.sideways))} == {bool}
+            for line in lines
+        )
+        and all(
+            type(place) is int and abs(place) < 2**31
+            for part in (*lines, *tables, *cells)
+            for place in part[:4]
+        )
+        and all(
+            len(table.rows) > 1 and len({*map(len, table.rows)}) == 1 and len(table.rows[0]) > 1
+            for table in tables
+        )
     ):
         raise PdfRasterError("Invalid PDF text")
-    return lines
+    return lines, tables
 
 
 async def _receive(
@@ -543,7 +912,9 @@ async def _receive(
         text_budget -= letters
         if text_budget < 0:
             raise PdfRasterError("PDF text byte limit exceeded")
-        text.pages.append(_lines(await reader.readexactly(letters)))
+        lines, tables = _checked(await reader.readexactly(letters))
+        text.pages.append(lines)
+        text.tables.append(tables)
         tiles.append(
             TileSlice(
                 index=index,

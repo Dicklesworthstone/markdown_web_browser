@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import Counter, deque
 from dataclasses import dataclass, field, replace
 import difflib
 from functools import lru_cache, reduce
 from heapq import heapify, heappop, heappush
-from itertools import accumulate, pairwise
+from itertools import accumulate, chain, pairwise
 import math
 import re
 from typing import Any, Iterable, Iterator, Sequence, cast
@@ -2898,12 +2899,12 @@ def _undivided(before: str, after: str, known: Counter[str]) -> str | None:
     compound, whole = known[f"{start}-{end}"], known[start + end]
     if compound == whole:
         # "self-" and "attention" are words, "transduc-" and "tion" aren't, "in-" can be both.
-        # Nothing is divided after its first letter or after a number.
+        # Nothing is divided after its first letter, and "33b-" belongs to a name.
         part = start.rpartition("-")[2]
         keep = (
             not second[0][0].islower()
             or len(part) == 1
-            or part[-1].isdigit()
+            or any(map(str.isdigit, part))
             or bool(len(part) > 2 and known[part] and known[end])
         )
     else:
@@ -3162,23 +3163,150 @@ def _pdf_headings(pages: list[list[_Piece]], on: list[list[bool]]) -> list[list[
     return levels
 
 
-def _pdf_page(
-    numbers: list[int], rows: list[_Piece], on: list[bool], levels: list[int], known: Counter[str]
-) -> str:
+@dataclass
+class _PdfTable:
+    """A table of a PDF, with the number that the first of its lines has in the written text."""
+
+    number: int
+    rows: list[list[list[str]]]  # the words of each cell
+    # For a row that was read differently: the number of its first line, and what was read.
+    misread: dict[int, tuple[int, str]]
+
+
+@dataclass
+class _PdfPage:
+    """What was read on a page of a PDF: its lines, and the numbers they have in the written text."""
+
+    numbers: list[int] = field(default_factory=list)
+    rows: list[_Piece] = field(default_factory=list)  # without the lines in tables
+    tables: list[_PdfTable] = field(default_factory=list)
+
+
+def _pdf_tables(
+    page: _PdfPage, shown: list[tuple[_Rect, DomTextOverlay]], tables: list[_Rect]
+) -> None:
+    """Take the words that were read in tables from the lines of a page.
+
+    As for a line, the PDF's text only counts if it is mostly what was read.
+    """
+    from app.tesseract import recognized_text
+
+    for rect in tables:
+        cells = {
+            box.cell[:2]: (place, _pdf_order(box.text.split()).split())
+            for place, box in shown
+            if box.cell and _center_inside(place, rect)
+        }
+        inside: dict[int, set[int]] = {}  # which words of which lines are in the table
+        for index, row in enumerate(page.rows):
+            edge = (row.bottom - row.top) / 2
+            words = {
+                number
+                for number, (left, right) in enumerate(row.spans)
+                if rect[0] - edge < (left + right) / 2 < rect[2] + edge
+            }
+            if words and rect[1] < row.middle < rect[3]:
+                inside[index] = words
+        places = [
+            (sum(row.spans[number]) / 2, row.middle, recognized_text(row.words[number]))
+            for row, words in ((page.rows[index], words) for index, words in inside.items())
+            for number in sorted(words)
+        ]
+        read = {word for *_, word in places}
+        for _, words in cells.values():
+            # A PDF can have a line instead of this sign.
+            for number in range(len(words) - 1, 0, -1):
+                whole = f"{words[number - 1]}_{words[number]}"
+                if whole in read and re.search(r"[^\W\d_]", whole):
+                    words[number - 1 : number + 1] = [whole]
+        if (
+            any("\ufffd" in word for _, words in cells.values() for word in words)
+            or _table_likeness(places, list(cells.values())) < 0.6
+        ):
+            continue
+        width = 1 + max(column for _, column in cells)
+        table = _PdfTable(page.numbers[min(inside)], [], {})
+        for number in range(1 + max(line for line, _ in cells)):
+            own_row = [cells.get((number, column), (rect, [])) for column in range(width)]
+            if any(word not in read for _, words in own_row for word in words):
+                filled = [place for place, words in own_row if words]
+                top, bottom = min(place[1] for place in filled), max(place[3] for place in filled)
+                lines = [index for index in inside if top <= page.rows[index].middle <= bottom]
+                table.misread[number] = (
+                    page.numbers[min(lines or inside)],
+                    "\n".join(page.rows[index].text for index in lines),
+                )
+            table.rows.append([words for _, words in own_row])
+        page.tables.append(table)
+        for index, words in inside.items():
+            row = page.rows[index]
+            row.spans = [span for number, span in enumerate(row.spans) if number not in words]
+            row.words = [word for number, word in enumerate(row.words) if number not in words]
+        page.numbers = [
+            number for number, row in zip(page.numbers, page.rows, strict=True) if row.words
+        ]
+        page.rows = [row for row in page.rows if row.words]
+    page.tables.sort(key=lambda table: table.number)
+
+
+def _pdf_table(table: _PdfTable, known: Counter[str]) -> list[str]:
+    """Write a table in Markdown, with divided words whole."""
+    result: list[str] = []
+    for row in table.rows:
+        line = "|"
+        for cell in row:
+            words: list[str] = []
+            for word in cell:
+                whole = _undivided(words[-1], word, known) if words else None
+                words[-1:] = [*words[-1:], word] if whole is None else [whole + word]
+            line += f" {_literal(' '.join(words))} |" if words else "  |"
+        result.append(line)
+    return [result[0], "|" + " --- |" * len(table.rows[0]), *result[1:]]
+
+
+def _table_likeness(
+    read: list[tuple[float, float, str]], cells: Sequence[tuple[_Rect, list[str]]]
+) -> float:
+    """How much of what was read at each place of a table is what the PDF has in that cell, 0 to 1."""
+    near = [""] * len(cells)
+    same = total = 0
+    for x, y, word in read:
+        look = _look(word)
+        beside = [
+            (max(left - x, x - right, 0), number)
+            for number, ((left, top, right, bottom), _) in enumerate(cells)
+            if top <= y <= bottom
+        ]
+        if beside:
+            near[min(beside)[1]] += look
+        else:
+            total += len(look)
+    for text, (_, words) in zip(near, cells, strict=True):
+        own = "".join(map(_look, words))
+        matcher = difflib.SequenceMatcher(None, text, own, autojunk=False)
+        same += 2 * sum(block.size for block in matcher.get_matching_blocks())
+        total += len(text) + len(own)
+    return same / total if total else 0.0
+
+
+def _pdf_page(page: _PdfPage, on: list[bool], levels: list[int], known: Counter[str]) -> str:
     """Write a page with its paragraphs as lines, and divided words whole."""
     from app.tesseract import recognized_text
 
+    numbers, rows, tables = page.numbers, page.rows, deque(page.tables)
     result: list[str] = []
     many = False  # the last paragraph has several lines
     item, heading = False, 0
     for index, row in enumerate(rows):
+        while tables and tables[0].number < numbers[index]:
+            result += ["", *_pdf_table(tables.popleft(), known), ""]
         if not on[index]:
             before_item, before_heading, heading = item, heading, levels[index]
             bullet = None if heading else _bullet(row)
             item = bullet is not None
             text = " ".join(row.words[bullet or 0 :])
             goes_on = index + 1 < len(rows) and on[index + 1]
-            if result and (
+            if "".join(result[-1:]) and (
                 before_item != item
                 or heading
                 or before_heading
@@ -3199,7 +3327,9 @@ def _pdf_page(
         else:
             dropped = len(recognized_text(before)) - len(joined)
             result[-1] = result[-1][: len(result[-1]) - dropped] + text
-    return "\n".join(result)
+    for table in tables:
+        result += ["", *_pdf_table(table, known), ""]
+    return "\n".join(result).strip("\n")
 
 
 def read_pdf_text(
@@ -3208,7 +3338,7 @@ def read_pdf_text(
     layouts: Sequence[dict[str, Any] | None],
     lines: Sequence[DomTextOverlay],
 ) -> tuple[list[str], list[DomAssistEntry]]:
-    """Correct the words of a PDF from its own text, and join the lines of its paragraphs.
+    """Correct the words of a PDF from its own text, join its paragraphs and write its tables.
 
     That text can be gibberish, belong to something else on the page or have its letters in
     another order, so it counts only for a line that mostly agrees with it. Scans have none.
@@ -3223,27 +3353,28 @@ def read_pdf_text(
         if line.seen:
             by_page.setdefault(line.seen[0], []).append(line)
     assists: list[DomAssistEntry] = []
-    pages: list[tuple[list[int], list[_Piece]] | None] = []
+    pages: list[_PdfPage] = []
     for chunk, tile, layout in zip(chunks, tiles, layouts, strict=True):
         written = _split_lines(chunk)
         numbers = [number for number, line in enumerate(written) if line.strip()]
         if not layout or [written[number] for number in numbers] != [
             row["text"] for row in layout["lines"]
         ]:
-            pages.append(None)
+            pages.append(_PdfPage())
             continue
         shown = [
             (rect, line)
             for line in by_page.get(tile.viewport_y_offset, ())
             if (rect := _tile_rect(line, tile))
         ]
+        pages.append(page := _PdfPage(numbers, _layout_lines(layout)))
+        _pdf_tables(page, shown, [rect for rect, box in shown if box.source == "table"])
+        shown = [(rect, line) for rect, line in shown if line.source == "line"]
         unsure = _unsure_words(layout)
-        rows = _layout_lines(layout)
-        pages.append((numbers, rows))
-        for number, row in zip(numbers, rows, strict=True):
+        for number, row in zip(page.numbers, page.rows, strict=True):
             # Words written from right to left begin at the right.
             left, right = min(span[0] for span in row.spans), max(span[1] for span in row.spans)
-            # The cells of a table are lines of their own.
+            # Parts of a line that are far apart are lines of their own.
             beside = sorted(
                 (
                     (rect[0], line, away)
@@ -3281,20 +3412,35 @@ def read_pdf_text(
             ]
 
     known: Counter[str] = Counter()
-    for _, rows in filter(None, pages):
+    for page in pages:
         divided = False
-        for row in rows:
+        for row in page.rows:
             text = recognized_text(row.text).casefold()
             words = re.findall(r"\w+(?:-\w+)*", text)
             # The two parts of a divided word aren't words.
             cut = bool(re.search(r"\w[-‐]$", text))
             known.update(words[divided : len(words) - cut])
             divided = cut
-    ready = [_labelled(*page) if page else ([], []) for page in pages]
-    on = [_goes_on(rows) for _, rows in ready]
-    levels = _pdf_headings([rows for _, rows in ready], on) if ready else []
-    for tile, (numbers, rows), about in zip(tiles, ready, levels, strict=True):
-        for number, row, level in zip(numbers, rows, about, strict=True):
+        for table in page.tables:
+            for cell in chain.from_iterable(table.rows):
+                text = re.sub(r"\S*\w[-‐] \S+", " ", " ".join(cell).casefold())
+                known.update(re.findall(r"\w+(?:-\w+)*", text))
+    on: list[list[bool]] = []
+    for page in pages:
+        page.numbers, page.rows = _labelled(page.numbers, page.rows)
+        on.append(_goes_on(page.rows))
+        for table in page.tables:
+            if (below := bisect_right(page.numbers, table.number)) < len(page.rows):
+                on[-1][below] = False
+    levels = _pdf_headings([page.rows for page in pages], on) if pages else []
+    for tile, page, about in zip(tiles, pages, levels, strict=True):
+        for table in page.tables:
+            now = _pdf_table(table, known)
+            assists += [
+                DomAssistEntry(tile.index, number, "table", now[row + (row > 0)], read)
+                for row, (number, read) in table.misread.items()
+            ]
+        for number, row, level in zip(page.numbers, page.rows, about, strict=True):
             # A heading is cited and looked up by its exact words, so its signs count too.
             if level and (own := _pdf_text(row)):
                 now = _literal_markdown(own.encode())
@@ -3302,8 +3448,8 @@ def read_pdf_text(
                     assists.append(DomAssistEntry(tile.index, number, "heading", now, row.text))
                     row.words = now.split()
     return [
-        _pdf_page(numbers, rows, joined, about, known) if rows else chunk
-        for chunk, (numbers, rows), joined, about in zip(chunks, ready, on, levels, strict=True)
+        _pdf_page(page, joined, about, known) if page.rows or page.tables else chunk
+        for chunk, page, joined, about in zip(chunks, pages, on, levels, strict=True)
     ], assists
 
 

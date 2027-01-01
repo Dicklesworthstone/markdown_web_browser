@@ -28,7 +28,10 @@ from app.egress import (
 from app.profiles import ProfileError
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from app.capture import CaptureConfig, CaptureResult
+    from app.pdf_raster import PdfCell, PdfLine, PdfTable
     from app.profiles import ProfileSnapshot
     from app.settings import Settings
 
@@ -555,23 +558,43 @@ async def capture_pdf(
         # As the elements of a web page, so that they correct what was misread.
         dom_overlay=[
             {
-                "tag": "line",
-                "text": line.text,
-                "font_size": line.size,
-                "bold": line.bold,
-                "heading": line.heading,
-                "continued": line.continued,
+                **element,
                 "href": None,
                 "css_box": {
-                    "x": line.left,
-                    "y": tile.source_y_offset + line.top,
-                    "width": line.right - line.left,
-                    "height": line.bottom - line.top,
+                    "x": part.left,
+                    "y": tile.source_y_offset + part.top,
+                    "width": part.right - part.left,
+                    "height": part.bottom - part.top,
                 },
                 "viewport_y_offset": tile.source_y_offset,
             }
-            for tile, page in zip(tiles, text.pages, strict=True)
-            for line in page
-            if line.drawn and not line.sideways
+            for tile, lines, tables in zip(tiles, text.pages, text.tables, strict=True)
+            for part, element in _elements(lines, tables)
         ],
     )
+
+
+def _elements(
+    lines: list[PdfLine], tables: list[PdfTable]
+) -> Iterator[tuple[PdfLine | PdfTable | PdfCell, dict[str, object]]]:
+    """The lines of a page that can be seen, and its tables with their cells."""
+    for line in lines:
+        if line.drawn and not line.sideways:
+            yield (
+                line,
+                {
+                    "tag": "line",
+                    "text": line.text,
+                    "font_size": line.size,
+                    "bold": line.bold,
+                    "heading": line.heading,
+                    "continued": line.continued,
+                },
+            )
+    for table in tables:
+        yield table, {"tag": "table", "text": "table"}
+        for number, row in enumerate(table.rows):
+            for column, cell in enumerate(row):
+                if cell:
+                    tag = "td" if number else "th"
+                    yield cell, {"tag": tag, "text": cell.text, "cell": [number, column, 1, 1]}
