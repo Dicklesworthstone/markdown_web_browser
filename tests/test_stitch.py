@@ -1023,6 +1023,119 @@ def test_lines_of_a_pdf_become_paragraphs(lines, expected) -> None:
     assert result == [expected]
 
 
+def _table_boxes(table: list[tuple[int, int, list[str]]]) -> list[dict]:
+    """A table as it is recorded for a PDF: itself, and the cells of each row from top to bottom."""
+
+    def box(tag, text, x, y, width, height, **more):
+        place = {"x": x, "y": y, "width": width, "height": height}
+        return {"tag": tag, "text": text, "css_box": place, "viewport_y_offset": 0, **more}
+
+    top, bottom = table[0][0], table[-1][1]
+    return [
+        box("table", "table", 50, top, 300 * len(table[0][2]), bottom - top),
+        *(
+            box("td", text, 50 + 300 * n, y, 10 * len(text), end - y, cell=[row, n, 1, 1])
+            for row, (y, end, texts) in enumerate(table)
+            for n, text in enumerate(texts)
+            if text
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("read", "table", "expected", "misread"),
+    [
+        # What was read at a height in each column, and the rows that the PDF has.
+        pytest.param(
+            [
+                (190, ["Light", "Height", "Seen"]),
+                (220, ["Kiel", "2Am", "17nm"]),
+                (250, ["Amrum", "", "23nm"]),
+            ],
+            [
+                (190, 210, ["Light", "Height", "Seen"]),
+                (220, 240, ["Kiel", "24m", "17nm"]),
+                (250, 270, ["Amrum", "", "23nm"]),
+            ],
+            ["| Light | Height | Seen |", "| Kiel | 24m | 17nm |", "| Amrum |  | 23nm |"],
+            [(2, "| Kiel | 24m | 17nm |", "Kiel 2Am 17nm")],
+            id="a misread value and an empty cell",
+        ),
+        pytest.param(
+            [(190, ["Setting", "Meaning"]), (220, [r"light\_on", r"a\|b"]), (250, ["max", "2"])],
+            [
+                (190, 210, ["Setting", "Meaning"]),
+                (220, 240, ["light on", "a|b"]),
+                (250, 270, ["max", "2"]),
+            ],
+            ["| Setting | Meaning |", r"| light\_on | a\|b |", "| max | 2 |"],
+            [],
+            id="signs with a meaning in Markdown, and one that a PDF has as a line",
+        ),
+        pytest.param(
+            [
+                (190, ["Kind", "Name"]),
+                (220, ["sea-", "light-33b-"]),
+                (250, ["marks", "large"]),
+            ],
+            [(190, 210, ["Kind", "Name"]), (220, 270, ["sea- marks", "light-33b- large"])],
+            ["| Kind | Name |", "| seamarks | light-33b-large |"],
+            [],
+            id="words divided in a cell",
+        ),
+        pytest.param(
+            [(190, ["Light", "Height"]), (220, ["Kiel", "24m"])],
+            [(190, 210, ["Mjhiu", "Ifjhiu"]), (220, 240, ["Ljfm", "57n"])],
+            None,
+            [],
+            id="gibberish from a font without a proper table",
+        ),
+        pytest.param(
+            [(190, ["المنارة", "24m"]), (220, ["القديمة", "17m"])],
+            [(190, 210, ["المنارة", "24m"]), (220, 240, ["القديمة", "17m"])],
+            None,
+            [],
+            id="letters that can be in another order",
+        ),
+    ],
+)
+def test_tables_of_a_pdf(read, table, expected, misread) -> None:
+    # A paragraph doesn't go on behind a table, and what is beside one isn't part of it.
+    above, beside, below = "These towers are at the coast, and", "north", "they are still in use."
+    lines = [(top, [*texts, "", beside] if top == read[0][0] else texts) for top, texts in read]
+    rows = [
+        *_page_rows([(50, 100, above)], 0)[0],
+        *(
+            {
+                "text": " ".join(filter(None, texts)),
+                "left": 50,
+                "top": top,
+                "width": 300 * len(texts),
+                "height": 20,
+                "words": [
+                    [50 + 300 * n, 10 * len(text), 95] for n, text in enumerate(texts) if text
+                ],
+            }
+            for top, texts in lines
+        ),
+        *_page_rows([(50, 400, below)], 0)[0],
+    ]
+    chunk = "\n".join(str(row["text"]) for row in rows)
+    tile = _tile(0, 0, height=1000)
+    tile.scale = tile.scale_x = tile.scale_y = 1.0
+    boxes = overlays_from_dom_boxes(_table_boxes(table))
+    [result], noted = read_pdf_text([chunk], [tile], [{"lines": rows}], boxes)
+    if expected is None:
+        assert (result.split(), noted) == (chunk.split(), [])
+        return
+    names, *others = expected
+    line = "|" + " --- |" * len(read[0][1])
+    written = "\n".join([names, line, *others])
+    assert result == f"{above}\n{beside}\n\n{written}\n\n{below}"
+    assert [(note.line, note.dom_text, note.original_text) for note in noted] == misread
+    assert {note.reason for note in noted} <= {"table"}
+
+
 def _read_pages(*pages):
     """What becomes of these pages: left end, top and text of each line, and what the PDF has."""
     chunks, tiles, layouts, shown = [], [], [], []

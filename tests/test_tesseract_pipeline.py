@@ -27,7 +27,14 @@ from app.settings import get_settings
 from app.store import StorageConfig, Store
 from tests.test_ocr_client import _MemoryOCRCheckpoints
 from tests.test_pdf_capture import _done
-from tests.test_pdf_raster import _document, written
+from tests.test_pdf_raster import (
+    TOWER_LINES,
+    TOWER_ROWS,
+    TOWERS,
+    _document,
+    drawn,
+    written,
+)
 from tests.test_tesseract import program
 
 
@@ -713,6 +720,50 @@ async def test_a_pdf_corrects_what_was_misread(local, tmp_path, monkeypatch, see
                 both = (await client.post(f"/jobs/{job}/cite", json=span)).json()
                 assert both["support"] == "dom_element", both
                 assert both["y0_px"] == cite["y0_px"] and both["y1_px"] > 332, both
+    finally:
+        await manager.shutdown()
+        await store.aclose()
+
+
+@pytest.mark.skipif(not shutil.which("tesseract"), reason="Optional local Tesseract unavailable")
+async def test_a_table_of_a_pdf_can_be_extracted_and_cited(local, tmp_path, monkeypatch):
+    """An empty cell stays empty, and each value is still found on the page."""
+    around = [(50, 60, "Towers at the coast"), (50, 200, "They are all still in use.")]
+    data = drawn([*around, *TOWERS], TOWER_LINES)
+    store, manager = _application(local, tmp_path, monkeypatch)
+    try:
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+            ) as client,
+            await asyncio.start_server(_serving(data), "127.0.0.1", 0) as server,
+        ):
+            url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/a.pdf"
+            body = {"url": url, "capture_mode": "pdf", "long_side_px": 1600}
+            response = await client.post("/jobs", json=body)
+            assert response.is_success, response.text
+            first = response.json()["id"]
+            await _done(client, first)
+            await manager.wait_for_job_cleanup(first)
+            # The saved page is read again without the document.
+            child = await client.post(f"/jobs/{first}/reprocess", json={"ocr_policy": "tesseract"})
+            assert child.is_success, child.text
+            second = child.json()["new_job_id"]
+            await _done(client, second)
+            for job in (first, second):
+                text = (await client.get(f"/jobs/{job}/result.md?raw=true")).text
+                [table] = (await client.get(f"/jobs/{job}/extract")).json()["tables"]
+                assert [table["headers"], *table["rows"]] == TOWER_ROWS, text
+                assert text.split("\n\n")[0].endswith("Towers at the coast"), text
+                assert "\n\nThey are all still in use." in text, text
+                page = (await client.get(f"/jobs/{job}/tables/0")).json()
+                assert page["total_rows"] == len(TOWER_ROWS) - 1, page
+                for span, top in (("Hiddensee", 135), ("23 nm", 150)):
+                    cite = (await client.post(f"/jobs/{job}/cite", json={"span": span})).json()
+                    assert cite["page_number"] == 1 and cite["support"] != "tile", cite
+                    # Its line on the page, which is drawn twice as large.
+                    assert cite["y0_px"] < 2 * (top - 4) < cite["y1_px"] < 2 * (top + 8), cite
+                assert not store.read_manifest(job)["validation_failures"]
     finally:
         await manager.shutdown()
         await store.aclose()
