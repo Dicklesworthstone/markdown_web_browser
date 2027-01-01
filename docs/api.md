@@ -85,6 +85,15 @@ whether they are bold, and the level of their bookmark in `heading` (`tag` is
 of the PDF, and the reason of such a correction is `heading`. The lines of a
 paragraph are then joined, also in scans, which have no headings;
 `artifact/ocr_layout.json` keeps them as they were read.
+
+Tables with ruled lines or colored rows become Markdown tables, which
+`/extract`, `/tables/{index}` and `/cite` can use. Their cells also have the
+exact words of the PDF, with the reason `table`, but only if what Tesseract read
+there agrees with most of them; otherwise, and if the columns aren't clear, the
+lines stay as they are. In `artifact/dom_overlay.json` such a table is an entry
+with the `tag` `table`, and each cell that isn't empty one with `th` or `td` and
+its row and column in `cell`. Scans have no tables.
+
 The service retains the page images and the original document hash.
 The original PDF bytes are discarded. `/result.json` includes the final URL,
 `pdf_sha256`, `pdf_bytes`, `pdf_pages` and renderer information under
