@@ -199,6 +199,7 @@ from app.schemas import (
     WebhookDeleteRequest,
     WebhookDeliveryList,
     WebhookDeliveryReceipt,
+    heading_matches,
 )
 from app import bundled_path
 from app.settings import settings
@@ -2789,7 +2790,10 @@ async def job_heading(
     occurrence: Annotated[int, Query(ge=0)] = 0,
     markdown_sha256: Annotated[str | None, Query(pattern=r"^[a-fA-F0-9]{64}$")] = None,
 ) -> HeadingBodyResponse:
-    """Read one case-insensitive heading match, its own body and links, and descendant headings."""
+    """Read one case-insensitive heading match, its own body and links, and descendant headings.
+
+    If no heading has exactly this text, a number in front of it may be missing.
+    """
     try:
         structured = await _async_get_structured(job_id)
     except KeyError as exc:
@@ -2805,14 +2809,17 @@ async def job_heading(
         )
     sections = structured.get("sections", []) or []
     target = heading.casefold()
-    matches = [i for i, s in enumerate(sections) if s["heading"].casefold() == target]
+    matches = [i for i, s in enumerate(sections) if s["heading"].casefold() == target] or [
+        i for i, s in enumerate(sections) if heading_matches(s["heading"], heading)
+    ]
     if occurrence >= len(matches):
         raise HTTPException(
             status_code=404, detail=f"Heading {heading!r} occurrence {occurrence} not found"
         )
     match_idx = matches[occurrence]
     matched = sections[match_idx]
-    entry = _toc_entry(matched)
+    # "Results" can be both "3 Results" and "5 Results", each the first of its own text.
+    entry = _toc_entry(matched).model_copy(update={"occurrence": occurrence})
     subsections: list[TocEntry] = []
     for s in sections[match_idx + 1 :]:
         if s["level"] <= entry.level:

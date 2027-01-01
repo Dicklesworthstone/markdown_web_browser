@@ -94,6 +94,12 @@ def test_jobs_and_agent_navigate_a_real_duplicate_heading(tmp_path, monkeypatch)
         assert _invoke(shlex.split(last_read)[1:])["data"]["start_char"] == ARTICLE.index(
             "# " + TITLE.upper()
         )
+        store.write_markdown(job_id="guide", content="# 1 Aim\nOne\n# 2 Aim\nTwo\n")
+        _publish_source_fixture(store, "guide")
+        one = _invoke(["agent", "heading", "guide", "aim"])
+        assert (one["data"]["heading"], one["data"]["match_count"]) == ("1 Aim", 2)
+        two = _invoke(shlex.split(one["next_actions"][1])[1:])
+        assert (two["data"]["heading"], two["data"]["body"]) == ("2 Aim", "Two")
         store.write_markdown(job_id="guide", content="# Changed")
         _publish_source_fixture(store, "guide")
         for action in (read, more):

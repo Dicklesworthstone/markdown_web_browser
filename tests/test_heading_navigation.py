@@ -148,6 +148,43 @@ def test_missing_stale_and_foreign_selections_never_silently_fall_back(guide):
     assert client.get(HEADING).status_code == 404
 
 
+def test_a_heading_is_found_without_its_number(guide):
+    store, client, _ = guide
+    titles = [
+        "3 Results",
+        "Conclusion",
+        "5.2. RESULTS",
+        "7 Conclusion",
+        "§ 107. Fair use",
+        "Appendix A: Setup",
+        "Part IV – Duties",
+        "B.1 Data",
+        "Results of 2024",
+        "1999",
+    ]
+    store.write_markdown(
+        job_id="guide", content="\n\n".join(f"# {title}\n\nAbout {title}." for title in titles)
+    )
+
+    def read(text, occurrence=0):
+        reply = client.get(f"/jobs/guide/headings/{text}", params={"occurrence": occurrence})
+        if reply.status_code == 404:
+            return None
+        found = reply.json()
+        assert found["occurrence"] == occurrence and found["heading"] in found["body"]
+        return found["heading"], found["match_count"]
+
+    assert read("results") == ("3 Results", 2) and read("Results", 1) == ("5.2. RESULTS", 2)
+    assert read("Results", 2) is None
+    # Another heading has exactly this text.
+    assert read("Conclusion") == ("Conclusion", 1) and read("Conclusion", 1) is None
+    assert read("7 conclusion") == ("7 Conclusion", 1)
+    assert read("Fair use") == ("§ 107. Fair use", 1) and read("setup") == ("Appendix A: Setup", 1)
+    assert read("Duties") == ("Part IV – Duties", 1) and read("Data") == ("B.1 Data", 1)
+    # Neither another number nor a part of the words.
+    assert read("8 Conclusion") is None and read("2024") is None and read("Fair") is None
+
+
 def test_plain_text_sections_get_the_links_seen_on_the_page(guide):
     store, client, _ = guide
     store.write_markdown(

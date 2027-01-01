@@ -202,7 +202,9 @@ Use `GET /jobs/{job_id}/toc` to discover section names, unique anchors and
 the saved `markdown_sha256`. Read a matching section with
 `GET /jobs/{job_id}/headings/{heading}?occurrence=0&markdown_sha256={digest}`.
 URL-encode the rendered heading text. Matching ignores case and starts at
-occurrence zero. The response includes `match_count`, the section's own body,
+occurrence zero. If no heading has exactly this text, the number in front may
+be missing: `Conclusion` finds `7 Conclusion`, and `heading` in the response has
+its full text. The response includes `match_count`, the section's own body,
 up to 200 distinct outbound links, and a separate list of descendant headings.
 Tesseract returns text without links. The section then lists the page's links
 whose visible text stands in it. A link whose text occurs elsewhere too is listed

@@ -4667,7 +4667,7 @@ def _heading_lookup(
     *,
     require_location: bool,
 ) -> dict[str, Any]:
-    from app.schemas import HeadingBodyResponse
+    from app.schemas import HeadingBodyResponse, heading_matches
 
     if not heading.strip() or occurrence < 0:
         raise _AgentFailure("invalid_request", "Provide a heading and a zero-based occurrence.")
@@ -4691,6 +4691,7 @@ def _heading_lookup(
         or data.get("job_id") != job_id
         or not isinstance(data.get("heading"), str)
         or data["heading"].casefold() != heading.casefold()
+        and not heading_matches(data["heading"], heading)
     ):
         raise ValueError("Heading response identity changed")
     # An unpinned human lookup can still display older, unlocated captures.
@@ -4721,7 +4722,9 @@ def _heading_lookup(
 @agent_cli.command("heading")
 def agent_heading(
     job_id: str = typer.Argument(..., help="Completed capture to navigate"),
-    heading: str = typer.Argument(..., help="Heading text, matched case-insensitively"),
+    heading: str = typer.Argument(
+        ..., help="Heading text in any case. A number in front may be left out"
+    ),
     occurrence: int = typer.Option(0, "--occurrence", help="Zero-based match in article order"),
     markdown_sha256: Optional[str] = typer.Option(
         None, "--markdown-sha256", help="Require this Markdown revision"

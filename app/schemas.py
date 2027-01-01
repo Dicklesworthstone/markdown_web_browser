@@ -1779,6 +1779,19 @@ class TocEntry(SectionLocation):
     body_chars: int = 0
 
 
+# "7 Conclusion", "3.2. Attention", "§ 107. Fair use", "Appendix A: Setup", "Part IV – Results"
+_HEADING_NUMBER = re.compile(
+    r"(?:(?i:appendix|chapter|section|part)\s+|§\s*)?"
+    r"(?:\d+(?:\.\d+)*|[A-Z](?:\.\d+)*|[IVXLC]+)(?:[.):]|\s*[-–—])?\s+(?=\S)"
+)
+
+
+def heading_matches(heading: str, wanted: str) -> bool:
+    """Whether a heading is the wanted text with a number in front, which a reader may leave out."""
+    number = _HEADING_NUMBER.match(heading)
+    return bool(number) and heading[number.end() :].casefold() == wanted.casefold()
+
+
 class ExtractedSourceSpan(BaseModel):
     """One exact visible quotation in the original, revision-bound result.md."""
 
