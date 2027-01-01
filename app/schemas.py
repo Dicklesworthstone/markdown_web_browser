@@ -136,9 +136,9 @@ class JobCreateRequest(_PriorityRequest):
         default="screenshot",
         exclude_if=lambda value: value == "screenshot",
         description=(
-            "Use Chromium, render a PDF with optional saved login cookies, or detect PDFs "
-            "from URL paths and anonymous HTTP responses in auto mode; opaque URLs with "
-            "a profile use Chromium unless PDF mode is selected"
+            "Every mode captures web pages and PDFs, except pdf, which takes only PDFs and "
+            "starts no browser. screenshot opens the URL in Chromium; auto first looks for "
+            "a PDF by the URL path and, without a profile, by the HTTP response"
         ),
     )
 

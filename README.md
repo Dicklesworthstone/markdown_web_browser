@@ -105,7 +105,7 @@ from Arabic to Vietnamese. Check the installation on the worker, then submit a c
 ```sh
 mdwb doctor --ocr-policy tesseract
 mdwb fetch https://example.org --ocr-policy tesseract --watch
-mdwb fetch https://example.org/report.pdf --capture-mode pdf --ocr-policy tesseract --watch
+mdwb fetch https://example.org/report.pdf --ocr-policy tesseract --watch
 ```
 
 The check starts the browser and reads a generated test image with Tesseract.
@@ -420,10 +420,12 @@ mdwb fetch https://finviz.com --watch
 
 ### Capture a PDF or a mix of documents and web pages
 
-Choose **PDF document** in the browser or dashboard for a direct PDF download.
-Choose **Auto (web page or PDF)** for a mix of web pages and documents, including
-extensionless download URLs. The default **Web page** mode keeps using browser
-screenshots.
+Just give the address. If the browser finds a PDF there, all its pages are captured,
+also behind a redirect, a login profile or a download link.
+
+Choose **PDF document** in the browser or dashboard if you know that it is one: that
+saves starting the browser. **Auto (web page or PDF)** does so for `.pdf` addresses and
+asks the server about others first.
 
 ```bash
 mdwb fetch 'https://example.org/download?id=7' --capture-mode pdf
@@ -437,11 +439,10 @@ The same `--capture-mode` option works with `batch`, `crawl` and `agent follow`.
 In auto mode, `.pdf` URL paths select PDF input immediately. Other anonymous
 URLs receive a bounded GET that checks the actual document signature and reuses
 that response for PDF rendering. HTML responses then proceed to Chromium, so
-auto mode makes an extra request for ordinary web pages. Saved browser profiles
-skip anonymous detection and keep using Chromium for extensionless paths.
-Direct PDF mode and `.pdf` auto captures can use a saved profile's unexpired,
-unpartitioned login cookies. Choose **PDF document** explicitly for a private
-extensionless download. Cookies received during redirects apply only to that
+auto mode makes an extra request for ordinary web pages. With a saved browser
+profile, addresses without `.pdf` open in Chromium right away.
+PDF downloads can use a saved profile's unexpired,
+unpartitioned login cookies. Cookies received during redirects apply only to that
 download; the saved login stays unchanged. Profiles that depend only on
 JavaScript, local storage or IndexedDB cannot authenticate direct downloads.
 Each page is rendered independently. Citations include a one-based page number

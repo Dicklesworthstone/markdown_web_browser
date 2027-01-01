@@ -434,8 +434,12 @@ async def capture_pdf(
     settings: Settings,
     *,
     auto_detect: bool = False,
+    url: str | None = None,
 ) -> CaptureResult | None:
-    """Render PDF pages without Chromium, or return None for auto-detected HTML."""
+    """Render PDF pages without Chromium, or return None for auto-detected HTML.
+
+    With url, the document is there: a browser opened the page and was sent on to it.
+    """
     from app.auth import current_owner
     from app.capture import (
         CaptureManifest,
@@ -454,7 +458,7 @@ async def capture_pdf(
     config.report_stage("NAVIGATING")
     owner = config.owner if config.owner is not None else current_owner()
     downloaded = await fetch_pdf(
-        config.url,
+        url or config.url,
         network_policy(settings, owner=owner),
         auto_detect=auto_detect,
         profile=snapshot,

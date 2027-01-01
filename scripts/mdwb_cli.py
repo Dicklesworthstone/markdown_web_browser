@@ -61,7 +61,8 @@ class _DefaultTimeout:
 
 _DEFAULT_TIMEOUT = _DefaultTimeout()
 _CAPTURE_MODE_HELP = (
-    "Use browser screenshots, render PDF pages directly, or detect PDF responses in auto mode."
+    "All read web pages and PDFs, except pdf, which takes only PDFs and starts no browser. "
+    "auto looks for a PDF before it starts one."
 )
 
 _TyperOptionInfo: Any | None

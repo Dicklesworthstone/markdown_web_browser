@@ -368,9 +368,14 @@ async def origin():
                 "/report.PDF?token=x": b"302 Found\r\nLocation: /download#page=1\r\nSet-Cookie: a=b\r\n\r\n",
                 "/download": b"200 OK\r\nContent-Type: application/octet-stream\r\n\r\n" + pdf,
                 "/typed": b"200 OK\r\nContent-Type: application/pdf; charset=binary\r\n\r\n" + pdf,
+                "/attached": b"200 OK\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment\r\n\r\n"
+                + pdf,
+                "/script": b"200 OK\r\nContent-Type: text/html\r\n\r\n<script>location = '/typed'</script>",
+                "/favicon.ico": b"404 Not Found\r\nContent-Length: 0\r\n\r\n",
                 "/wrong-type": b"200 OK\r\nContent-Type: text/html\r\n\r\n" + pdf,
                 "/opaque-redirect": b"302 Found\r\nLocation: /download\r\n\r\n",
                 "/html": b"200 OK\r\nContent-Type: text/html\r\n\r\n<html>Article</html>",
+                "/fake-opaque?token=secret": b"200 OK\r\nContent-Type: application/octet-stream\r\n\r\n<html>Article</html>",
                 "/fake-opaque": b"200 OK\r\nContent-Type: application/octet-stream\r\n\r\n<html>Article</html>",
                 "/not-found": b"404 Not Found\r\nContent-Type: text/html\r\n\r\n<html>Missing</html>",
                 "/encoded-html": b"200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\n\r\n",
@@ -570,7 +575,50 @@ async def test_html_auto_fallback_and_profile_bypass(
     assert [path for path, _ in origin[2]] == expected_requests
 
 
-def test_auto_cache_identity_tracks_both_renderers(monkeypatch):
+@pytest.mark.parametrize(
+    ("path", "fetched"),
+    [
+        ("/typed", ["/typed"]),
+        ("/download", ["/download"]),  # the browser doesn't show this type but saves the file
+        ("/attached", ["/attached"]),
+        ("/report.PDF?token=x", ["/report.PDF?token=x", "/download"]),
+        ("/script", ["/typed"]),
+        ("/private.PDF", ["/private.PDF", "/private/download"]),
+    ],
+)
+async def test_browser_mode_reads_a_pdf_instead_of_its_viewer(
+    origin, operator_network_settings, tmp_path, path, fetched
+):
+    url, pdf, requests = origin
+    settings = replace(
+        operator_network_settings,
+        storage=replace(operator_network_settings.storage, profiles_root=tmp_path),
+    )
+    config = capture.CaptureConfig(url=url + path, long_side_px=320)
+    if "private" in path:
+        _profile(tmp_path, [_cookie(domain="127.0.0.1")])
+        config.profile_id = "work"
+        capture.bind_profile_snapshot(config, tmp_path)
+    result = await capture._capture_tiles(config, settings)
+    manifest = result.manifest
+    assert manifest.url == url + path and manifest.browser_transport == "pdfium"
+    assert manifest.navigation["pdf_sha256"] == hashlib.sha256(pdf).hexdigest()
+    assert manifest.navigation["document_url"] == url + fetched[-1]
+    assert [max(tile.width, tile.height) for tile in result.tiles] == [320, 320]
+    assert [asked for asked, _ in requests if asked != "/favicon.ico"][-len(fetched) :] == fetched
+    if "private" in path:
+        assert b"session=profile-secret" in requests[-1][1]
+        assert manifest.profile_state_status == "saved"
+
+
+async def test_browser_mode_names_a_download_that_is_no_pdf(origin, operator_network_settings):
+    config = capture.CaptureConfig(url=origin[0] + "/fake-opaque?token=secret")
+    with pytest.raises(RuntimeError, match="it is a download that isn't a PDF") as failure:
+        await capture._capture_tiles(config, operator_network_settings)
+    assert "secret" not in str(failure.value)
+
+
+def test_cache_identity_tracks_both_renderers(monkeypatch):
     request = JobCreateRequest(url="https://example.org/document", capture_mode="auto")
     config = jobs._build_capture_config(request, main.settings)
     baseline = jobs._build_cache_seed(config=config, settings=main.settings)
@@ -578,7 +626,8 @@ def test_auto_cache_identity_tracks_both_renderers(monkeypatch):
     screenshot_seed = jobs._build_cache_seed(config=screenshot, settings=main.settings)
     monkeypatch.setattr(pdf_capture, "renderer_version", lambda: "different-pdfium")
     assert jobs._build_cache_seed(config=config, settings=main.settings) != baseline
-    assert jobs._build_cache_seed(config=screenshot, settings=main.settings) == screenshot_seed
+    # The browser may find a PDF behind any address.
+    assert jobs._build_cache_seed(config=screenshot, settings=main.settings) != screenshot_seed
     monkeypatch.setattr(pdf_capture, "renderer_version", lambda: pdf_capture.version("pypdfium2"))
     browser = replace(main.settings.browser, cft_version="chrome-131.0.0.0")
     assert (

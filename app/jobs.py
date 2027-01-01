@@ -5422,20 +5422,15 @@ def _build_cache_seed(
     }
     if config.capture_mode != "screenshot":
         payload["capture_mode"] = config.capture_mode
+    from app.pdf_capture import AUTO_DETECT_VERSION, renderer_version
+
+    # The live response selects the renderer. Keep both versions even for a web page, so an entry
+    # from before can't hide a PDF, or reuse pages from another PDFium build.
+    payload["pypdfium2_version"] = renderer_version()
     if config.capture_mode == "auto" and not pdf and not config.profile_id:
-        from app.pdf_capture import AUTO_DETECT_VERSION, renderer_version
-
-        # Either renderer may be selected by the live response. Retain both
-        # versions even for HTML, so a formerly browser-only auto cache entry
-        # cannot hide an opaque PDF or reuse pages from another PDFium build.
-        payload["pdf_detection"] = {
-            "protocol": AUTO_DETECT_VERSION,
-            "pypdfium2_version": renderer_version(),
-        }
+        payload["pdf_detection"] = AUTO_DETECT_VERSION
     if pdf:
-        from app.pdf_capture import renderer_version
-
-        payload.update(browser_transport="pdfium", pypdfium2_version=renderer_version())
+        payload["browser_transport"] = "pdfium"
     else:
         payload.update(
             {

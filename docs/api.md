@@ -11,8 +11,13 @@ Development: http://localhost:8000
 
 ## Capturing PDF documents
 
-`POST /jobs` accepts `capture_mode`. The default `screenshot` keeps Chromium
-capture unchanged. Use `pdf` for a direct PDF download, including an opaque
+`POST /jobs` accepts `capture_mode`. The default `screenshot` opens the URL in
+Chromium. If that shows a PDF or starts a download, the file is fetched again
+with a GET, following the same redirects and with the profile's cookies, and its
+pages are captured as in the other modes; `browser_transport` in the manifest is
+then `pdfium`. A download that isn't a PDF fails the job.
+
+Use `pdf` for a direct PDF download without the browser, including an opaque
 URL such as `/download?id=7`. With `auto`, a decoded URL path ending in
 `.pdf` (case insensitive) selects PDF input immediately. Other anonymous
 URLs receive a bounded GET that checks the actual `%PDF-` signature, including
@@ -26,9 +31,7 @@ declaring `application/pdf` must contain a valid PDF signature.
 
 Auto mode with a saved browser profile goes directly to Chromium for other
 paths, without an anonymous detection request. Explicit PDF mode and `.pdf`
-auto requests accept `profile_id` for cookie-authenticated downloads. Select
-`pdf` explicitly for an authenticated extensionless URL. Use `screenshot`
-when you want browser navigation without document detection.
+auto requests accept `profile_id` for cookie-authenticated downloads.
 
 ```json
 {
@@ -40,7 +43,8 @@ when you want browser navigation without document detection.
 ```
 
 The same field on `POST /jobs/batch` and `POST /jobs/crawl` applies to each child.
-Use `auto` for a crawl that follows links from HTML pages to PDF documents.
+A crawl follows links from HTML pages to PDF documents in every mode but `pdf`;
+`auto` starts no browser for links that end in `.pdf`.
 PDF input uses an HTTP(S) GET with the owner's network restrictions and up to
 five redirects. Browser viewport and color settings have no effect. Input must
 be an unencrypted PDF served without HTTP content

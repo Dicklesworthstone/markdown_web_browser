@@ -769,6 +769,7 @@ async def _capture_tiles(config: CaptureConfig, settings: Settings) -> CaptureRe
     warning_cfg = settings.warnings
     extra_artifacts: dict[str, Any] = {"abandoned_tiles": [], "dom_overlay": []}
     profile_state_status: str | None = None
+    file: _NotAPage | None = None
 
     async with (
         EgressProxy(network_policy(settings, owner=current_owner())) as egress,
@@ -816,6 +817,8 @@ async def _capture_tiles(config: CaptureConfig, settings: Settings) -> CaptureRe
                 warning_settings=warning_cfg,
                 _artifacts_out=extra_artifacts,
             )
+        except _NotAPage as found:
+            file = found
         except EgressDenied:
             # The caller can't be told whether the address was refused or didn't answer.
             LOGGER.warning("Page not opened. Connections refused or failed: %s", egress.denials)
@@ -832,6 +835,21 @@ async def _capture_tiles(config: CaptureConfig, settings: Settings) -> CaptureRe
                         await _close(context)
             finally:
                 await _close(browser)
+
+    if file is not None:
+        # A screenshot would show the browser's PDF viewer: a part of page one, with its toolbar.
+        from app.pdf_capture import capture_pdf
+        from app.pdf_raster import MAX_PDF_LONG_SIDE
+
+        size = min(config.long_side_px or settings.browser.long_side_px, MAX_PDF_LONG_SIDE)
+        result = await capture_pdf(
+            replace(config, long_side_px=size), settings, auto_detect=file.download, url=file.url
+        )
+        if result is None:
+            raise RuntimeError("The page can't be opened: it is a download that isn't a PDF")
+        result.manifest.capture_ms = int((time.perf_counter() - start) * 1000)
+        result.manifest.profile_state_status = profile_state_status
+        return result
 
     capture_ms = int((time.perf_counter() - start) * 1000)
     ocr_cfg = getattr(settings, "ocr", None)
@@ -908,6 +926,15 @@ async def _capture_tiles(config: CaptureConfig, settings: Settings) -> CaptureRe
     )
 
 
+class _NotAPage(Exception):
+    """The browser shows a PDF in its viewer, or downloads a file that may be one."""
+
+    def __init__(self, url: str, *, download: bool) -> None:
+        super().__init__("The address is a file, not a web page")
+        self.url = url
+        self.download = download
+
+
 class _DocumentTracker:
     """Pair the committed top-level document with its own browser network response."""
 
@@ -918,6 +945,8 @@ class _DocumentTracker:
         self.redirects: dict[str, int] = {}
         self.responses: dict[str, dict[str, object]] = {}
         self.denied: set[str] = set()
+        self.pdfs: set[str] = set()
+        self.requested: dict[str, str] = {}  # the address before any redirects
         session.on("Page.frameNavigated", self._committed)
         session.on("Network.requestWillBeSent", self._request)
         session.on("Network.responseReceived", self._response)
@@ -938,13 +967,13 @@ class _DocumentTracker:
             self.commits += 1
 
     def _request(self, event: dict[str, Any]) -> None:
-        if (
-            event.get("frameId") == self.frame_id
-            and event.get("type") == "Document"
-            and "redirectResponse" in event
-        ):
-            loader = event["loaderId"]
+        if event.get("frameId") != self.frame_id or event.get("type") != "Document":
+            return
+        loader = event["loaderId"]
+        if "redirectResponse" in event:
             self.redirects[loader] = self.redirects.get(loader, 0) + 1
+        else:
+            self.requested[loader] = event["request"]["url"]
 
     def _response(self, event: dict[str, Any]) -> None:
         if event.get("frameId") != self.frame_id or event.get("type") != "Document":
@@ -956,6 +985,8 @@ class _DocumentTracker:
             "status": int(response["status"]),
             "redirect_count": self.redirects.get(loader, 0),
         }
+        if response.get("mimeType") == "application/pdf":
+            self.pdfs.add(loader)
         if any(key.lower() == "x-mdwb-egress-denied" for key in response["headers"]):
             self.denied.add(loader)
 
@@ -1085,6 +1116,9 @@ async def _perform_viewport_sweeps(
             # The egress proxy answers a refused or failed HTTPS connection this way.
             if "ERR_TUNNEL_CONNECTION_FAILED" in exc.message:
                 raise EgressDenied(PAGE_UNREACHABLE) from exc
+            if "Download is starting" in exc.message:
+                url = next(reversed(tracker.requested.values()), config.url)
+                raise _NotAPage(url, download=True) from exc
             # Without the URL that follows: the server logs this and URLs can hold tokens.
             reason = exc.message.partition("\nCall log:")[0].partition(" at http")[0]
             reason = reason.removeprefix("Page.goto: ")
@@ -1096,6 +1130,9 @@ async def _perform_viewport_sweeps(
             identity = await tracker.identity()
             generation, loader = identity
             navigation = dict(tracker.responses.get(loader, {}))
+            if loader in tracker.pdfs:
+                # Redirects may set cookies that the file needs, so they are followed again.
+                raise _NotAPage(tracker.requested.get(loader, config.url), download=False)
             if restart:
                 navigation["document_restarts"] = restart
             artifacts: dict[str, Any] = {}
