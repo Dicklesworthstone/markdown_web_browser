@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
@@ -130,8 +130,14 @@ async def _scripts_of_scan(pictures: Sequence[bytes], settings: Settings) -> lis
     )
 
 
-async def _scripts_of_pictures(pictures: Sequence[bytes], settings: Settings) -> list[Script]:
-    """Tesseract guesses the script of each. Then one is read, and its words tell the language."""
+async def _scripts_of_pictures(
+    pictures: Sequence[bytes], settings: Settings, parts: Sequence[float] = ()
+) -> list[Script]:
+    """Tesseract guesses the script of each. Then one is read, and its words tell the language.
+
+    With ``parts``, the pictures have only lines that were hard to read, and these parts of the
+    document's text. Formulas and drawings are also hard to read, so the guess has to fit better.
+    """
     from app.tesseract import (
         LEAST_CERTAINTY,
         SCRIPT_LANGUAGES,
@@ -142,6 +148,7 @@ async def _scripts_of_pictures(pictures: Sequence[bytes], settings: Settings) ->
         recognize_tile,
         recognized_text,
         scripts_of,
+        unsure_lines,
     )
 
     ocr = settings.ocr
@@ -164,13 +171,18 @@ async def _scripts_of_pictures(pictures: Sequence[bytes], settings: Settings) ->
 
     guesses = await asyncio.gather(*map(guess, pictures))
     votes = Counter(script for _, names in guesses for script in names if script != "Latin")
+    if parts and not votes:
+        return []
     _, _, best = max(
         (max((votes[script] for script in names), default=0), sure, number)
         for number, (sure, names) in enumerate(guesses)
     )
+    shares: Counter[str] = Counter()
+    for share, (_, names) in zip(parts or [1 / len(pictures)] * len(pictures), guesses):
+        shares.update(dict.fromkeys(names, share))
     guessed = [
-        (script, count / len(pictures), SCRIPT_LANGUAGES[script][0])
-        for script, count in votes.most_common()
+        (script, shares[script], SCRIPT_LANGUAGES[script][0])
+        for script, _ in votes.most_common()
         if script in SCRIPT_LANGUAGES
     ]
     async with async_capacity_slot(capacity) as slot:
@@ -189,9 +201,24 @@ async def _scripts_of_pictures(pictures: Sequence[bytes], settings: Settings) ->
             inherited_fds=slot.inherited_fds,
             include_layout=True,
         )
-    if certainty([read.layout]) < LEAST_CERTAINTY:
-        return unreadable  # If there are none, the guess was wrong.
     scripts = scripts_of(recognized_text(read.markdown), None)
+    if parts:
+        names = guesses[best][1]
+        scripts = [entry for entry in scripts if entry[0] in names]
+        unsure, _ = unsure_lines(read.layout)
+        # In 22 documents with another script, at most 46 % of these lines stayed unsure, and at
+        # least half of the letters were in it. In 15 wrong guesses, over 60 % or under 30 %.
+        if unsure > 0.6 or sum(share for _, share, _ in scripts) < 0.4:
+            return [
+                (script, share, language)
+                for script, share, language in unreadable
+                if script in names and share >= 0.03 and unsure >= 0.9
+            ]
+        scripts = [
+            (script, share * shares[script], language) for script, share, language in scripts
+        ]
+    elif certainty([read.layout]) < LEAST_CERTAINTY:
+        return unreadable  # If there are none, the guess was wrong.
     # Read with both, a text in one kind of Chinese characters gets some of the other.
     chinese = [script for script in scripts if script[0].endswith("Chinese")]
     return [script for script in scripts if script not in chinese[1:]]
@@ -249,6 +276,34 @@ async def settings_for_page(
             )
         )
     return replace(settings, ocr=ocr), failures
+
+
+async def settings_for_unsure_lines(
+    settings: Settings, pages: Sequence[bytes], layouts: Sequence[dict[str, Any] | None]
+) -> tuple[Settings, list[tuple[str, float]]]:
+    """Add the language of text in another script to those a scan was read in, as settings_for_page.
+
+    Tesseract takes a page with nine paragraphs in English and one in Thai for an English one. The
+    lines it was unsure of are in Thai if it is sure of them in that language.
+    """
+    from app.tesseract import unsure_lines, with_only
+
+    if settings.ocr.backend != "tesseract":
+        return settings, []
+    found = [
+        (*unsure_lines(layout), page)
+        for page, layout in zip(pages, layouts, strict=True)
+        if layout is not None
+    ]
+    most = sorted((entry for entry in found if entry[1]), key=lambda entry: -entry[0])[:4]
+    if not most:
+        return settings, []
+    pictures = await asyncio.gather(
+        *(asyncio.to_thread(with_only, page, lines) for _, lines, page in most)
+    )
+    parts = [share / len(found) for share, _, _ in most]
+    scripts = await _scripts_of_pictures(pictures, settings, parts)
+    return await settings_for_page(settings, scripts, pages) if scripts else (settings, [])
 
 
 BACKEND_MODE_OPENAI_COMPATIBLE = "openai-compatible"

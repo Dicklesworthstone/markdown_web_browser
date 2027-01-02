@@ -22,7 +22,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.capture_warnings import describe_failures
 from app.ocr_client import OCRRequest, submit_tiles
-from app.ocr_policy import settings_for_page, settings_for_policy
+from app.ocr_policy import settings_for_page, settings_for_policy, settings_for_unsure_lines
 from app.settings import get_settings
 from app.stitch import stitch_markdown
 from app.store import (
@@ -376,6 +376,11 @@ def replay_bundle(
     pages = [tile.png_bytes for tile in tiles] if pdf else []
     local, unreadable = asyncio.run(settings_for_page(local, scripts, pdf=pages))
     result = asyncio.run(submit_tiles(requests=requests, settings=local))
+    if pdf and result.ocr_layouts and not unreadable:
+        more, unreadable = asyncio.run(settings_for_unsure_lines(local, pages, result.ocr_layouts))
+        if more.ocr.tesseract_language != local.ocr.tesseract_language:
+            local = more
+            result = asyncio.run(submit_tiles(requests=requests, settings=local))
     content = stitch_markdown(
         result.markdown_chunks,
         tiles,

@@ -76,7 +76,12 @@ from app.ocr_client import (
     resolve_ocr_backend,
     submit_tiles,
 )
-from app.ocr_policy import resolve_model_policy, settings_for_page, settings_for_policy
+from app.ocr_policy import (
+    resolve_model_policy,
+    settings_for_page,
+    settings_for_policy,
+    settings_for_unsure_lines,
+)
 from app.profiles import ProfileError, read_profile
 from app.schemas import (
     BatchJobRequest,
@@ -4891,13 +4896,42 @@ async def _in_page_language(settings: Settings, capture: CaptureResult) -> Setti
             )
     except TesseractError:
         return settings  # Reading the first picture tells what is wrong.
+    _note_unreadable(manifest, unreadable)
+    return settings
+
+
+async def _in_more_languages(
+    settings: Settings, capture: CaptureResult, layouts: Sequence[dict[str, Any] | None]
+) -> Settings:
+    """Add the languages of the lines of a scan that Tesseract was unsure of."""
+    from app.tesseract import TesseractError
+
+    manifest = capture.manifest
+    visible: Any = manifest.navigation.get("pdf_visible_text") or 0
+    # The text of other PDFs and of web pages tells all their languages.
+    if (
+        manifest.browser_transport != "pdfium"
+        or visible >= 0.9
+        or any(warning.code == "ocr-language-missing" for warning in manifest.warnings)
+    ):
+        return settings
+    try:
+        settings, unreadable = await settings_for_unsure_lines(
+            settings, [tile.png_bytes for tile in capture.tiles], layouts
+        )
+    except TesseractError:
+        return settings
+    _note_unreadable(manifest, unreadable)
+    return settings
+
+
+def _note_unreadable(manifest: CaptureManifest, unreadable: list[tuple[str, float]]) -> None:
     for failure, share in unreadable:
         if failure not in manifest.validation_failures:
             manifest.validation_failures.append(failure)
             manifest.warnings.append(
                 CaptureWarningEntry("ocr-language-missing", failure, round(100 * share, 1), 10.0)
             )
-    return settings
 
 
 def _note_uncertain_pdf(
@@ -5039,12 +5073,19 @@ async def _run_ocr_pipeline(
         submission_options["checkpoint_store"] = checkpoint_store
     if early is not None:
         submission_options["early"] = early
-    ocr_output = await submit_tiles(
-        requests=requests,
-        settings=effective_settings,
-        on_progress=report_progress,
-        **submission_options,
-    )
+    for last in (False, True):
+        ocr_output = await submit_tiles(
+            requests=requests,
+            settings=effective_settings,
+            on_progress=report_progress,
+            **submission_options,
+        )
+        if last or not ocr_output.ocr_layouts:
+            break
+        more = await _in_more_languages(effective_settings, capture_result, ocr_output.ocr_layouts)
+        if more.ocr.tesseract_language == effective_settings.ocr.tesseract_language:
+            break
+        effective_settings = more
     capture_result.ocr_layout = []
     if ocr_output.ocr_layouts:
         if len(ocr_output.ocr_layouts) != len(tiles):

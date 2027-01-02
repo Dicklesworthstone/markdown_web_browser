@@ -338,6 +338,7 @@ _LEAST_SHARE = 0.1  # of a page's letters, for a script to count
 # Of 100, for a text to be read in the right language. On our test PDFs Chinese that was read right
 # had 48 or more, and pages all in a script that Tesseract wasn't told to read had 41 or less.
 LEAST_CERTAINTY = 42
+SURE_LINE = 60  # Most lines in another script have less, and nearly all that are read right more.
 Script = tuple[str, float, str]  # its name, its share of the letters, the language to read it with
 
 
@@ -1153,6 +1154,33 @@ async def guess_script(
         "Katakana": ["Japanese"],
     }
     return float(sure[1]), alike.get(script[1], [script[1]])
+
+
+def unsure_lines(layout: dict[str, Any]) -> tuple[float, list[dict[str, Any]]]:
+    """The lines of a page that Tesseract was unsure of, and their part of its text, 0 to 1."""
+    everything, part, unsure = 0, 0, []
+    for line in layout["lines"]:
+        words = [word[1:] for word in line.get("words", []) if len(word) == 3]
+        width = sum(width for width, _ in words)
+        everything += width
+        if sum(width * sure for width, sure in words) < SURE_LINE * width:
+            part += width
+            unsure.append(line)
+    return part / max(1, everything), unsure
+
+
+def with_only(png: bytes, lines: Iterable[dict[str, Any]]) -> bytes:
+    """A page with only some of its lines, in their places."""
+    vips = _require_pyvips()
+    pixels = vips.Image.new_from_buffer(png, "").numpy()
+    page = np.full_like(pixels, 255)
+    for line in lines:
+        area = np.s_[
+            max(0, line["top"] - 6) : line["top"] + line["height"] + 6,
+            max(0, line["left"] - 6) : line["left"] + line["width"] + 6,
+        ]
+        page[area] = pixels[area]
+    return vips.Image.new_from_array(page).pngsave_buffer()
 
 
 def certainty(layouts: Iterable[dict[str, Any] | None]) -> float:
