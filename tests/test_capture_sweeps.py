@@ -251,6 +251,37 @@ async def test_a_screenshot_is_taken_again_if_the_view_jumped_meanwhile(monkeypa
         assert image.getpoint(50, 90)[0] == (tile.source_y_offset + 90) % 256
 
 
+@pytest.mark.parametrize(
+    "message,refusals,calls",
+    [
+        ("Protocol error (Page.captureScreenshot): Unable to capture screenshot", 1, 4),
+        ("Protocol error (Page.captureScreenshot): Unable to capture screenshot", 99, 3),
+        ("Target page, context or browser has been closed", 1, 1),
+    ],
+)
+async def test_a_refused_screenshot_is_taken_again(monkeypatch, message, refusals, calls) -> None:
+    from playwright.async_api import Error
+
+    class RefusingPage(_FakePage):
+        async def screenshot(self, **kwargs: Any) -> bytes:
+            import pyvips
+
+            self.screenshot_calls += 1
+            if self.screenshot_calls <= refusals:
+                raise Error(f"Page.screenshot: {message}")
+            return pyvips.Image.black(100, 240).pngsave_buffer()
+
+    page = RefusingPage([600] * 60)
+    if calls == 4:
+        tiles, stats, *_ = await _sweep_geometry_fixture(page, monkeypatch)
+        assert [tile.source_y_offset for tile in tiles] == [0, 180, 360]
+        assert (stats.sweep_count, stats.shrink_events) == (3, 0)
+    else:
+        with pytest.raises(Error, match=message.rpartition(": ")[2]):
+            await _sweep_geometry_fixture(page, monkeypatch)
+    assert page.screenshot_calls == calls
+
+
 @pytest.mark.parametrize("trouble", [None, "damaged screenshot", "the browser is gone"])
 async def test_the_page_scrolls_on_while_a_screenshot_becomes_tiles(monkeypatch, trouble) -> None:
     import pyvips

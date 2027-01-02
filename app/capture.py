@@ -24,6 +24,7 @@ from playwright.async_api import (
     CDPSession,
     ElementHandle,
     Error as PlaywrightError,
+    Locator,
     Page,
     Request,
     Response,
@@ -1263,6 +1264,30 @@ class _InnerScrollport:
         )
 
 
+async def _screenshot(page: Page, masks: list[Locator]) -> bytes:
+    """Take a screenshot of the viewport, again if Chrome had no picture.
+
+    On a busy computer, 15 of 455 browsers that had just started refused the first screenshot,
+    and none refused a later one. The second try worked each time.
+    """
+    options: dict[str, Any] = {
+        "type": "png",
+        "full_page": False,
+        "animations": "disabled",
+        "caret": "hide",
+        "mask": masks or None,
+    }
+    for _ in range(2):
+        try:
+            return await page.screenshot(**options)
+        except PlaywrightError as exc:
+            if "Unable to capture screenshot" not in exc.message:
+                raise
+        LOGGER.info("Chrome refused a screenshot, trying again")
+        await asyncio.sleep(0.05)
+    return await page.screenshot(**options)
+
+
 async def _sweep_document(
     page: Page,
     config: CaptureConfig,
@@ -1583,13 +1608,7 @@ async def _sweep_document(
             at_bottom=at_bottom,
         )
         config.report_stage("CAPTURING")
-        screenshot = await page.screenshot(
-            type="png",
-            full_page=False,
-            animations="disabled",
-            caret="hide",
-            mask=mask_locators if mask_locators else None,
-        )
+        screenshot = await _screenshot(page, mask_locators)
         screenshot_x, screenshot_y, screenshot_height = await _viewport_geometry(page, pane)
         moved = (screenshot_x, screenshot_y) != (x_offset, y_offset)
         # An ad above the screen can push the page's text down, or a header can shrink.
