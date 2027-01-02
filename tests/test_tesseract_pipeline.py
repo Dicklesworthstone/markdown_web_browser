@@ -21,7 +21,7 @@ from app.ocr_client import (
     resolve_ocr_backend,
     submit_tiles,
 )
-from app.ocr_policy import settings_for_policy
+from app.ocr_policy import settings_for_policy, settings_for_unsure_lines
 from app.schemas import JobCreateRequest
 from app.settings import get_settings
 from app.store import StorageConfig, Store
@@ -865,3 +865,147 @@ async def test_a_pdf_is_read_in_its_own_language(
     finally:
         await manager.shutdown()
         await store.aclose()
+
+
+@pytest.mark.parametrize(
+    ("script", "installed", "readings", "problem"),
+    [
+        ("Greek", "eng ell", ["eng", "eng", "ell+eng", "ell+eng"], ""),
+        ("Greek", "eng", ["eng", "eng", "eng"], "50% of the letters in this PDF are Greek"),
+        # Formulas are hard to read in any language.
+        ("Thai", "eng tha", ["eng", "eng", "tha+eng"], ""),
+        ("Latin", "eng ell", ["eng", "eng"], ""),
+    ],
+)
+async def test_a_scan_has_some_text_in_another_script(
+    local, tmp_path, monkeypatch, script, installed, readings, problem
+):
+    """Its first line is English, so the whole page is. The engine sees which lines a picture has."""
+    (tmp_path / "script").write_text(script)
+    (tmp_path / "languages").write_text(installed)
+    for name in installed.split():
+        (tmp_path / f"{name}.traineddata").write_text(name)
+    binary = program(
+        tmp_path,
+        """
+        root = Path(__file__).parent
+        script, names = ((root / name).read_text() for name in ("script", "languages"))
+        if sys.argv[1:] == ["--version"]:
+            print("tesseract 5.5.0")
+            sys.exit()
+        if sys.argv[1:] == ["--list-langs"]:
+            names = names.split()
+            print(f'List of available languages in "{root}" ({len(names)}):', *names, sep="\\n")
+            sys.exit()
+        import pyvips
+        page = pyvips.Image.new_from_buffer(sys.stdin.buffer.read(), "").colourspace("b-w")
+        english, other = (page.crop(x, 0, 700, page.height).min() < 100 for x in (100, 900))
+        if "osd" in sys.argv:
+            print(f"Script: {'Latin' if english else script}\\nScript confidence: 7.54")
+            sys.exit()
+        with open(root / "readings", "a") as readings:
+            print(sys.argv[4], file=readings)
+        known = script == "Greek" and "ell" in sys.argv[4].split("+")
+        header = "level page_num block_num par_num line_num word_num left top width height conf text"
+        print(*header.split(), sep="\\t")
+        print(1, 1, 0, 0, 0, 0, 0, 0, page.width, page.height, -1, "", sep="\\t")
+        above = (2560 - page.height) // 2  # The language is found in the middle of the page.
+        for block, (shown, left, top, sure, text) in enumerate((
+            (english, 100, 1000, 95, "The lamp of the lighthouse is on and that is for the boats"),
+            (other, 900, 1400, 95 if known else 20, "Ο φάρος είναι αναμμένος " * 3 if known else "Oapoc " * 13),
+        ), 1):
+            for number, word in enumerate(text.split() if shown else (), 1):
+                box = (left + 50 * number - 50, top - above, 40, 30)
+                print(5, 1, block, 1, 1, number, *box, sure, word, sep="\\t")
+        """,
+    )
+    page, scan = Image.new("L", (1810, 2560), 255), BytesIO()
+    for left, top in ((100, 1000), (900, 1400)):
+        ImageDraw.Draw(page).rectangle((left, top, left + 640, top + 30), fill=0)
+    page.save(scan, format="PDF")
+    engine = replace(local, ocr=replace(local.ocr, tesseract_executable=binary))
+    store, manager = _application(engine, tmp_path, monkeypatch)
+    try:
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+            ) as client,
+            await asyncio.start_server(_serving(scan.getvalue()), "127.0.0.1", 0) as server,
+        ):
+            url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/a.pdf"
+            response = await client.post("/jobs", json={"url": url, "capture_mode": "pdf"})
+            assert response.is_success, response.text
+            job = response.json()["id"]
+            await _done(client, job)
+        monkeypatch.setattr(bundle_replay, "get_settings", lambda: engine)
+        archive, out = await asyncio.to_thread(store.build_bundle, job_id=job), tmp_path / "out.md"
+        assert (tmp_path / "readings").read_text().split() == readings
+        receipt = await asyncio.to_thread(bundle_replay.replay_bundle, archive, out)
+        assert (tmp_path / "readings").read_text().split() == readings * 2
+        manifest = store.read_manifest(job)
+        for service, failures, text in (
+            (
+                manifest["ocr_local_service"],
+                manifest["validation_failures"],
+                store.read_markdown(job),
+            ),
+            (receipt["inference"], receipt["warnings"], out.read_text()),
+        ):
+            assert service["language"] == ("ell+eng" if "ell+eng" in readings else "eng")
+            assert problem in failures[0] and len(failures) == 1 if problem else failures == []
+            assert "The lamp of the lighthouse" in text
+            assert ("φάρος" in text, "Oapoc" in text) == (
+                (True, False) if "ell+eng" in readings else (False, True)
+            )
+    finally:
+        await manager.shutdown()
+        await store.aclose()
+
+
+@pytest.mark.parametrize(
+    ("unsure", "greek", "installed", "part", "language", "warning"),
+    [
+        (6, 4, "eng ell", 50, "ell+eng", ""),
+        (7, 10, "eng ell", 50, "eng", ""),
+        (0, 3, "eng ell", 50, "eng", ""),
+        (9, 0, "eng", 6, "eng", "3% of the letters in this PDF are Greek"),
+        (9, 0, "eng", 4, "eng", ""),
+        (8, 0, "eng", 50, "eng", ""),
+    ],
+)
+async def test_unsure_lines_are_in_another_script_only_if_it_reads_them_well(
+    local, tmp_path, unsure, greek, installed, part, language, warning
+):
+    """Ten lines of one word. So many stay unsure, and so many are Greek when read as that."""
+    rows = [(20 if n < unsure else 90, "Φάρος" if n < greek else "Lamps") for n in range(10)]
+    binary = program(
+        tmp_path,
+        f"""
+        if sys.argv[1:] == ["--list-langs"]:
+            names = {installed.split()}
+            print('List of available languages in "/models/" (2):', *names, sep="\\n")
+        elif "osd" in sys.argv:
+            print("Script: Greek\\nScript confidence: 7.54")
+        else:
+            header = "level page_num block_num par_num line_num word_num left top width height conf text"
+            print(*header.split(), sep="\\t")
+            print(1, 1, 0, 0, 0, 0, 0, 0, 600, 400, -1, "", sep="\\t")
+            for number, (sure, word) in enumerate({rows}, 1):
+                print(5, 1, 1, 1, number, 1, 50, 30 * number, 80, 20, sure, word, sep="\\t")
+        """,
+    )
+
+    def line(top, width, sure):
+        words = [[0, width, sure]]
+        return {"text": "?", "left": 50, "top": top, "width": width, "height": 20, "words": words}
+
+    page = BytesIO()
+    Image.new("RGB", (600, 400), "white").save(page, format="PNG")
+    layouts = [
+        {"lines": [line(50, 90, 95)]},
+        {"lines": [line(50, 100 - part, 95), line(90, part, 30)]},
+    ]
+    engine = replace(local, ocr=replace(local.ocr, tesseract_executable=binary))
+    settings, failures = await settings_for_unsure_lines(engine, [page.getvalue()] * 2, layouts)
+    assert settings.ocr.tesseract_language == language
+    assert [failure.startswith(warning) for failure, _ in failures] == ([True] if warning else [])
