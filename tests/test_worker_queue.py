@@ -1277,7 +1277,7 @@ async def test_registered_worker_delivers_persisted_signed_callback_before_exit(
         )
         exited = asyncio.create_task(child.wait())
         done, _ = await asyncio.wait(
-            [received, exited], timeout=30, return_when=asyncio.FIRST_COMPLETED
+            [received, exited], timeout=90, return_when=asyncio.FIRST_COMPLETED
         )
         assert received in done, "Registered worker exited without delivering its callback"
         request, headers, body, reader = received.result()

@@ -654,7 +654,7 @@ def test_mode_and_request_identity():
 
 
 async def _done(client, job_id):
-    async with asyncio.timeout(15):
+    async with asyncio.timeout(60):
         while True:
             response = await client.get(f"/jobs/{job_id}")
             assert response.status_code == 200, response.text

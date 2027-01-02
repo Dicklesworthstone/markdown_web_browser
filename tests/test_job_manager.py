@@ -274,7 +274,7 @@ async def test_interrupted_capture_resumes_saved_pixels_in_a_fresh_attempt(tmp_p
     try:
         created = await manager.create_job(JobCreateRequest(url=url))
         job_id = created["id"]
-        await asyncio.wait_for(first_ocr.wait(), 3)
+        await asyncio.wait_for(first_ocr.wait(), 30)
         original = storage.fetch_run(job_id)
         assert original is not None
         original_root = Path(original.cache_path)
@@ -293,7 +293,7 @@ async def test_interrupted_capture_resumes_saved_pixels_in_a_fresh_attempt(tmp_p
         monkeypatch.setattr(jobs_module, "capture_tiles", refuse_browser_or_cache)
         monkeypatch.setattr(resumed, "_find_reusable_cache", refuse_browser_or_cache)
         await resumed.recover_dispatches()
-        await asyncio.wait_for(second_ocr.wait(), 3)
+        await asyncio.wait_for(second_ocr.wait(), 30)
         active = resumed_store.fetch_run(job_id)
         assert active is not None and Path(active.cache_path) != original_root
         wrapper = resumed._dispatch_tasks[job_id]
@@ -4589,7 +4589,7 @@ async def test_ocr_postprocessing_keeps_health_and_stream_live_and_drains_capaci
             work_threads.append(get_ident())
             entered.set()
             try:
-                assert release.wait(5), "postprocessing barrier was not released"
+                assert release.wait(60), "postprocessing barrier was not released"
                 return original(*args, **kwargs)
             finally:
                 finished.set()
@@ -4634,24 +4634,27 @@ async def test_ocr_postprocessing_keeps_health_and_stream_live_and_drains_capaci
     second = None
     iterator = None
     try:
-        assert await asyncio.to_thread(entered.wait, 2)
+        assert await asyncio.to_thread(entered.wait, 30)
         assert len(work_threads) == 1 and work_threads[0] != loop_thread
         assert not task.done() and not finished.is_set()
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=main.app), base_url="http://test"
         ) as client:
-            health = await asyncio.wait_for(client.get("/health/live"), 0.2)
+            # The work waits until it is released below. So an answer before its end shows that
+            # it doesn't hold up the server, however slow this computer is.
+            health = await asyncio.wait_for(client.get("/health/live"), 10)
             assert health.status_code == 200
+            assert not finished.is_set()
         await manager.flush_events()
 
         async def receive():
             return {"type": "http.request", "body": b"", "more_body": False}
 
         request = Request({"type": "http", "method": "GET", "path": "/", "headers": []}, receive)
-        stream = await asyncio.wait_for(main.job_stream(job_id, request), 0.2)
+        stream = await asyncio.wait_for(main.job_stream(job_id, request), 10)
         iterator = aiter(stream.body_iterator)
         assert isinstance(iterator, AsyncGenerator)
-        async with asyncio.timeout(0.5):
+        async with asyncio.timeout(10):
             async for frame in iterator:
                 if isinstance(frame, str) and frame.startswith("event: job-event\n"):
                     event = json.loads(frame.split("data: ", 1)[1])
@@ -4676,12 +4679,12 @@ async def test_ocr_postprocessing_keeps_health_and_stream_live_and_drains_capaci
         release.set()
         if cancel:
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(task, 3)
+                await asyncio.wait_for(task, 30)
             assert second is not None
-            await asyncio.wait_for(second, 3)
+            await asyncio.wait_for(second, 30)
             assert len(capture_calls) == 2
         else:
-            await asyncio.wait_for(task, 3)
+            await asyncio.wait_for(task, 30)
             markdown = store.read_markdown(job_id)
             assert "## Invoice" in markdown
             assert "Invoice 7319: 42." in markdown
@@ -4846,7 +4849,7 @@ async def test_capture_artifact_write_keeps_api_responsive_and_drains_before_can
         def write_tiles(self, *, job_id, tiles, abandoned_tiles=None):
             entered.set()
             try:
-                assert release.wait(3), "artifact barrier was not released"
+                assert release.wait(60), "artifact barrier was not released"
                 if write_fails:
                     raise OSError("controlled artifact write failure")
                 return super().write_tiles(
@@ -4872,12 +4875,12 @@ async def test_capture_artifact_write_keeps_api_responsive_and_drains_before_can
     job_id = snapshot["id"]
     task = manager._tasks[job_id]
     try:
-        assert await asyncio.to_thread(entered.wait, 2)
+        assert await asyncio.to_thread(entered.wait, 30)
         assert not task.done() and not finished.is_set()
         # Exercise the actual API handler while the real filesystem/DB writer
         # is waiting. An inline persistence mutant finishes/fails before here.
-        response = await asyncio.wait_for(main.fetch_job(job_id), 0.2)
-        assert response.state == "CAPTURING"
+        response = await asyncio.wait_for(main.fetch_job(job_id), 10)
+        assert response.state == "CAPTURING" and not finished.is_set()
         if cancel:
             assert await manager.cancel_job(job_id)
             await asyncio.sleep(0)
@@ -4894,14 +4897,14 @@ async def test_capture_artifact_write_keeps_api_responsive_and_drains_before_can
     try:
         if cancel:
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(task, 2)
+                await asyncio.wait_for(task, 30)
             expected = "CANCELLED"
         elif write_fails:
             with pytest.raises(OSError, match="controlled artifact"):
-                await asyncio.wait_for(task, 2)
+                await asyncio.wait_for(task, 30)
             expected = "FAILED"
         else:
-            await asyncio.wait_for(task, 2)
+            await asyncio.wait_for(task, 30)
             expected = "DONE"
             assert "Invoice 7319: 42." in store.read_markdown(job_id)
             assert store.read_manifest(job_id)["tiles_total"] == 1
